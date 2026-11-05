@@ -58,6 +58,8 @@
 -export([
     mark_persisted/1,
     is_persisted/1,
+    mark_consumed/1,
+    is_consumed/1,
     portable_headers/0,
     keep_portable_headers/1
 ]).
@@ -92,6 +94,8 @@
 
 %% Set by a `message.publish' hook that stored the message.
 -define(HEADER_PERSISTED, message_persisted).
+%% Set by a `message.publish' hook that consumed the message.
+-define(HEADER_CONSUMED, consumed).
 
 -export_type([
     timestamp/0,
@@ -317,6 +321,26 @@ mark_persisted(Msg) ->
 -spec is_persisted(emqx_types:message()) -> boolean().
 is_persisted(#message{headers = #{?HEADER_PERSISTED := true}}) -> true;
 is_persisted(#message{}) -> false.
+
+-doc """
+Report that a `message.publish` hook consumed the message.
+
+When no subscriber matches the topic, the broker then treats the message as delivered:
+it does not count it as dropped, does not run the `message.dropped` hook, and returns
+`[consumed]` as the publish result. The mark does not change delivery to matching subscribers.
+
+The mark cannot be cleared: `emqx_hooks` keeps it for the rest of the `message.publish`
+hook chain. Another node of this cluster that dispatches the message also reads the mark.
+The mark does not leave this cluster: `keep_portable_headers/1` removes it.
+""".
+-spec mark_consumed(emqx_types:message()) -> emqx_types:message().
+mark_consumed(Msg) ->
+    set_header(?HEADER_CONSUMED, true, Msg).
+
+-doc "Return `true` when a `message.publish` hook marked the message as consumed.".
+-spec is_consumed(emqx_types:message()) -> boolean().
+is_consumed(#message{headers = #{?HEADER_CONSUMED := true}}) -> true;
+is_consumed(#message{}) -> false.
 
 -doc """
 Return the headers that describe the message and its publisher.
