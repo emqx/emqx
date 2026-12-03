@@ -909,7 +909,8 @@ fields("node") ->
                     default => rlog,
                     'readOnly' => true,
                     importance => ?IMPORTANCE_HIDDEN,
-                    desc => ?DESC(db_backend)
+                    desc => ?DESC(db_backend),
+                    deprecated => {since, "7.0.0"}
                 }
             )},
         {"role",
