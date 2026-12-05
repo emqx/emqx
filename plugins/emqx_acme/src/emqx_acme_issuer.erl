@@ -33,6 +33,8 @@
 
 -ifdef(TEST).
 -export([
+    acme_tls_opts/1,
+    run_acme/1,
     pre_state/2,
     maybe_migrate_listeners/3,
     build_acc_key_opt/2,
@@ -405,7 +407,60 @@ pre_state(Namespace, BundleName) ->
             bundle_empty
     end.
 
-run_acme(#{bundle_name := BundleName, challenge_port := ChallengePort} = Params) ->
+run_acme(Params) ->
+    case acme_tls_opts(maps:get(dir_url, Params)) of
+        {ok, SSLOpts, CACerts} ->
+            run_acme(Params, SSLOpts, CACerts);
+        {error, _} = Error ->
+            Error
+    end.
+
+acme_tls_opts(DirURL) ->
+    #{host := Host} = uri_string:parse(DirURL),
+    SSLOpts = emqx_tls_lib:to_client_opts(tls, #{
+        enable => true,
+        verify => verify_peer,
+        server_name_indication => Host
+    }),
+    case acme_ca_certs() of
+        {ok, [_ | _] = CACerts} ->
+            DERs = [public_key:pkix_encode('OTPCertificate', CA, otp) || CA <- CACerts],
+            {ok, [{cacerts, DERs} | proplists:delete(cacertfile, SSLOpts)], CACerts};
+        {ok, []} ->
+            {error, no_trusted_ca_certificates};
+        {error, _} = Error ->
+            Error
+    end.
+
+acme_ca_certs() ->
+    case application:get_env(emqx, trusted_certs_path) of
+        {ok, undefined} ->
+            {error, no_trusted_ca_certificates};
+        {ok, Path} ->
+            acme_client_lib:read_cert_file(Path);
+        undefined ->
+            legacy_ca_certs()
+    end.
+
+legacy_ca_certs() ->
+    %% EMQX 6.1 and 6.2 predate node.trusted_certs.
+    case erlang:function_exported(emqx_tls_lib, resolve_cacertfile_path, 1) of
+        true ->
+            {error, no_trusted_ca_certificates};
+        false ->
+            try
+                {ok, [decode_ca_cert(Cert) || Cert <- public_key:cacerts_get()]}
+            catch
+                _:_ -> {error, no_trusted_ca_certificates}
+            end
+    end.
+
+decode_ca_cert(#cert{otp = Cert}) ->
+    Cert;
+decode_ca_cert(DER) when is_binary(DER) ->
+    public_key:pkix_decode_cert(DER, otp).
+
+run_acme(#{bundle_name := BundleName, challenge_port := ChallengePort} = Params, SSLOpts, CACerts) ->
     AccKeyOpt = build_acc_key_opt(Params, BundleName),
     ChallengeFn = fun(Challenges) ->
         emqx_acme_challenge:set_challenges(Challenges),
@@ -418,7 +473,9 @@ run_acme(#{bundle_name := BundleName, challenge_port := ChallengePort} = Params)
             contact => maps:get(contact, Params),
             cert_type => maps:get(cert_type, Params),
             challenge_type => <<"http-01">>,
-            challenge_fn => ChallengeFn
+            challenge_fn => ChallengeFn,
+            httpc_opts => #{ssl => SSLOpts},
+            ca_certs => CACerts
         },
         AccKeyOpt
     ),
