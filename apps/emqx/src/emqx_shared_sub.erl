@@ -222,8 +222,8 @@ strategy(Group) ->
     try binary_to_existing_atom(Group) of
         GroupAtom ->
             Key = [broker, shared_subscription_group, GroupAtom, strategy],
-            case emqx:get_config(Key, ?CONFIG_NOT_FOUND_MAGIC) of
-                ?CONFIG_NOT_FOUND_MAGIC -> get_default_shared_subscription_strategy();
+            case emqx_config:get(Key, undefined) of
+                undefined -> get_default_shared_subscription_strategy();
                 Strategy -> Strategy
             end
     catch
@@ -236,8 +236,8 @@ initial_sticky_pick(Group) ->
     try binary_to_existing_atom(Group) of
         GroupAtom ->
             Key = [broker, shared_subscription_group, GroupAtom, initial_sticky_pick],
-            case emqx:get_config(Key, ?CONFIG_NOT_FOUND_MAGIC) of
-                ?CONFIG_NOT_FOUND_MAGIC -> get_default_shared_subscription_initial_sticky_pick();
+            case emqx_config:get(Key, undefined) of
+                undefined -> get_default_shared_subscription_initial_sticky_pick();
                 InitialStickyPick -> InitialStickyPick
             end
     catch
