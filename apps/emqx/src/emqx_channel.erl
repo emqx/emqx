@@ -1503,13 +1503,7 @@ maybe_nack(Delivers0, ClientInfo, Session) ->
     NotNacked.
 
 not_nacked_by_shared_sub({deliver, _Topic, Msg}) ->
-    case emqx_shared_sub:is_ack_required(Msg) of
-        true ->
-            ok = emqx_shared_sub:nack_no_connection(Msg),
-            false;
-        false ->
-            true
-    end.
+    not emqx_shared_sub:nack_message_no_connection(Msg).
 
 not_nacked_by_hook({deliver, _Topic, Msg}) ->
     %% NOTE if a callback nacks a message, it returns `true`

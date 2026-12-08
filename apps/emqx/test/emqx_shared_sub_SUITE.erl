@@ -72,10 +72,10 @@ end_per_testcase(Case, Config) ->
 t_is_ack_required(Config) when is_list(Config) ->
     ?assertEqual(false, emqx_shared_sub:is_ack_required(#message{headers = #{}})).
 
-t_maybe_nack_dropped(Config) when is_list(Config) ->
-    ?assertEqual(false, emqx_shared_sub:maybe_nack_dropped(#message{headers = #{}})),
+t_nack_message_dropped(Config) when is_list(Config) ->
+    ?assertEqual(false, emqx_shared_sub:nack_message_dropped(#message{headers = #{}})),
     Msg = #message{headers = #{shared_dispatch_ack => {<<"group">>, self(), for_test}}},
-    ?assertEqual(true, emqx_shared_sub:maybe_nack_dropped(Msg)),
+    ?assertEqual(true, emqx_shared_sub:nack_message_dropped(Msg)),
     ?assertEqual(
         ok,
         receive
@@ -84,9 +84,10 @@ t_maybe_nack_dropped(Config) when is_list(Config) ->
         end
     ).
 
-t_nack_no_connection(Config) when is_list(Config) ->
+t_nack_message_no_connection(Config) when is_list(Config) ->
+    ?assertEqual(false, emqx_shared_sub:nack_message_no_connection(#message{headers = #{}})),
     Msg = #message{headers = #{shared_dispatch_ack => {<<"group">>, self(), for_test}}},
-    ?assertEqual(ok, emqx_shared_sub:nack_no_connection(Msg)),
+    ?assertEqual(true, emqx_shared_sub:nack_message_no_connection(Msg)),
     ?assertEqual(
         ok,
         receive

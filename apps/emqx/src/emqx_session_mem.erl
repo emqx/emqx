@@ -1112,7 +1112,7 @@ maybe_ack(Msg) ->
 
 maybe_nack(ClientInfo, S, Msg) ->
     maybe
-        false ?= emqx_shared_sub:maybe_nack_dropped(Msg),
+        false ?= emqx_shared_sub:nack_message_dropped(Msg),
         nack_by_hook(ClientInfo, S, Msg)
     end.
 
