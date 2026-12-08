@@ -2373,8 +2373,7 @@ maybe_nack(Delivers) ->
     lists:filter(fun not_nacked/1, Delivers).
 
 not_nacked({deliver, _Topic, Msg}) ->
-    not (emqx_shared_sub:is_ack_required(Msg) andalso
-        (ok == emqx_shared_sub:nack_no_connection(Msg))).
+    not emqx_shared_sub:nack_message_no_connection(Msg).
 
 %%--------------------------------------------------------------------
 %% Handle timeout

@@ -46,8 +46,8 @@
 
 -export([
     maybe_ack/1,
-    maybe_nack_dropped/1,
-    nack_no_connection/1,
+    nack_message_dropped/1,
+    nack_message_no_connection/1,
     is_ack_required/1
 ]).
 
@@ -354,28 +354,28 @@ get_redispatch_to(Msg) ->
     emqx_message:get_header(redispatch_to, Msg, false).
 
 -spec is_ack_required(emqx_types:message()) -> boolean().
-is_ack_required(Msg) -> ?NO_ACK =/= get_group_ack(Msg).
+is_ack_required(Msg) ->
+    ?NO_ACK =/= get_group_ack(Msg).
 
 %% @doc Negative ack dropped message due to inflight window or message queue being full.
--spec maybe_nack_dropped(emqx_types:message()) -> boolean().
-maybe_nack_dropped(Msg) ->
+-spec nack_message_dropped(emqx_types:message()) -> boolean().
+nack_message_dropped(Msg) ->
+    nack_message(Msg, dropped).
+
+%% @doc Negative ack a message when the connection is down.
+-spec nack_message_no_connection(emqx_types:message()) -> boolean().
+nack_message_no_connection(Msg) ->
+    nack_message(Msg, no_connection).
+
+-spec nack_message(emqx_types:message(), dropped | no_connection) -> boolean().
+nack_message(Msg, Reason) ->
     case get_group_ack(Msg) of
-        ?NO_ACK -> false;
-        {_Group, Sender, Ref} -> ok == nack(Sender, Ref, dropped)
+        ?NO_ACK ->
+            false;
+        {_Group, Sender, Ref} ->
+            Sender ! {Ref, ?NACK(Reason)},
+            true
     end.
-
-%% @doc Negative ack message due to connection down.
-%% Assuming this function is always called when ack is required
-%% i.e is_ack_required returned true.
--spec nack_no_connection(emqx_types:message()) -> ok.
-nack_no_connection(Msg) ->
-    {_Group, Sender, Ref} = get_group_ack(Msg),
-    nack(Sender, Ref, no_connection).
-
--spec nack(pid(), reference(), dropped | no_connection) -> ok.
-nack(Sender, Ref, Reason) ->
-    Sender ! {Ref, ?NACK(Reason)},
-    ok.
 
 -spec maybe_ack(emqx_types:message()) -> emqx_types:message().
 maybe_ack(Msg) ->
