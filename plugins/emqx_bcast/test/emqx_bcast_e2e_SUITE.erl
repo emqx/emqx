@@ -63,6 +63,8 @@ init_per_testcase(_Case, Config) ->
      || T <-
             [
                 bcast_msg,
+                %% Legacy tables stay in the cleanup list so old backlog from
+                %% an earlier test run cannot leak into this suite.
                 bcast_msg_meta,
                 bcast_msg_meta_counter,
                 bcast_msg_acked,
@@ -538,9 +540,16 @@ t_unacked_delivery_retries_after_clean_session_reconnect(_Config) ->
         )
     ),
     DeliveryUuid = emqx_bcast_utils:guid_to_uuid(DeliveryId),
-    ?assertMatch(
-        {error, 404, _, _},
-        emqx_bcast_api:handle(get, [<<"deliveries">>, DeliveryUuid], #{})
+    ?assert(
+        wait_until(
+            fun() ->
+                case emqx_bcast_api:handle(get, [<<"deliveries">>, DeliveryUuid], #{}) of
+                    {error, 404, _, _} -> true;
+                    _ -> false
+                end
+            end,
+            100
+        )
     ),
     disconnect(C2).
 

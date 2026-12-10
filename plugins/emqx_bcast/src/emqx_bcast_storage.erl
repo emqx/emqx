@@ -46,6 +46,9 @@
     release_client_claims/3
 ]).
 
+%% Durable delivery ACK state.
+-export([recovered_acked_devices/1, all_targets_acked/2, flush_delivery_acks/2]).
+
 %% Management and cleanup.
 -export([
     list_messages/2,
@@ -162,11 +165,11 @@ refresh_message_ttl(MsgId) ->
 %%--------------------------------------------------------------------
 
 %% Promote one batch of intake entries with a single mnesia transaction:
-%% per entry one hash resolve + message create/refresh and one delivery
-%% row write. The number of mnesia rows per entry is independent of the
-%% batch size (the per-device index is appended to ETS by the index owner
-%% after the commit), which is what keeps promotion capacity above the
-%% 1600 req/s target at any batch size.
+%% per entry one hash resolve + message create/refresh and one canonical
+%% delivery row write. The number of mnesia rows per entry is independent
+%% of the batch size (the per-device index is appended to ETS by the index
+%% owner after the commit), which is what keeps promotion capacity above
+%% the 1600 req/s target at any batch size.
 %%
 %% Idempotent: an entry whose delivery row already exists (crash between
 %% commit and queue dequeue) resolves to `already_promoted` and is safe to
@@ -225,7 +228,7 @@ promoted_result(Entry, ByDid) ->
 
 %% Promote one hash-group: drop the entries that a Delete Message already
 %% superseded, then one message create/refresh for the survivors and one
-%% delivery + meta row per survivor. Runs inside the promote_batch
+%% canonical delivery row per survivor. Runs inside the promote_batch
 %% transaction.
 %%
 %% Order matters: the hash row's write lock is taken FIRST and the delete
@@ -262,9 +265,10 @@ promote_group_tx(Entries) ->
             %% An entry whose rows were already committed is never written
             %% again, whatever removed them since. Every purge path (the TTL
             %% reaper, a completed delivery, a management delete) deletes the
-            %% meta row, so a retried batch that trusted "no meta row = never
-            %% promoted" would re-create the delivery and deliver a message
-            %% that already expired, was already delivered, or was deleted.
+            %% canonical delivery row, so a retried batch that trusted "no
+            %% delivery row = never promoted" would re-create the delivery and
+            %% deliver a message that already expired, was already delivered,
+            %% or was deleted.
             {Committed, Fresh} = lists:partition(
                 fun(Entry) -> maps:get(promoted, Entry, false) end,
                 Live
@@ -297,7 +301,7 @@ promote_group_tx(Entries) ->
 %% logical devices in wanted without re-creating or re-indexing the delivery.
 committed_results(Entries) ->
     [
-        case mnesia:wread({?TAB_MSG_META, delivery_id(Entry)}) of
+        case mnesia:wread({?TAB_MSG_REC, delivery_id(Entry)}) of
             [_] -> {delivery_id(Entry), already_promoted};
             [] -> {delivery_id(Entry), committed_gone}
         end
@@ -312,7 +316,7 @@ committed_delivery_ids(Entries) ->
     lists:filtermap(
         fun(Entry) ->
             DeliveryId = delivery_id(Entry),
-            case mnesia:dirty_read(?TAB_MSG_META, DeliveryId) of
+            case mnesia:dirty_read(?TAB_MSG_REC, DeliveryId) of
                 [_] -> {true, DeliveryId};
                 [] -> false
             end
@@ -323,8 +327,8 @@ committed_delivery_ids(Entries) ->
 dropped_results(Entries) ->
     [{delivery_id(Entry), deleted} || Entry <- Entries].
 
-%% One message create/refresh for the group, then one delivery + meta row per
-%% entry. The message rows are keyed by the content hash, so a single
+%% One message create/refresh for the group, then one canonical delivery row
+%% per entry. The message rows are keyed by the content hash, so a single
 %% create/refresh covers the whole group.
 promote_entries([First | _] = Entries) ->
     %% A deferred entry can rejoin the ready queue behind a newer request for
@@ -392,10 +396,10 @@ write_new_message_group_tx(MsgId, ApiMsgId, Hash, Payload, Now, ExpiresAt) ->
         expires_at = ExpiresAt
     }).
 
-%% Delivery + meta rows for one entry, using the group-resolved message.
+%% Canonical delivery row for one entry, using the group-resolved message.
 promote_entry_delivery_tx(Entry, _ResolvedApiMsgId, ResolvedMsgId) ->
     DeliveryId = maps:get(delivery_id, Entry),
-    case mnesia:wread({?TAB_MSG_META, DeliveryId}) of
+    case mnesia:wread({?TAB_MSG_REC, DeliveryId}) of
         [_] ->
             already_promoted;
         [] ->
@@ -410,24 +414,6 @@ promote_entry_delivery_tx(Entry, _ResolvedApiMsgId, ResolvedMsgId) ->
                 created_at = maps:get(created_at, Entry),
                 expires_at = maps:get(expires_at, Entry)
             },
-            %% Lock order meta -> counter -> rec, matching complete_delivery/1
-            %% and delete_one_expired_delivery_tx/1 (the previous rec-first
-            %% order deadlocked with the ack hot path under load).
-            mnesia:write(#bcast_msg_meta{
-                delivery_id = DeliveryId,
-                msg_id = ResolvedMsgId,
-                topic_template = maps:get(topic_template, Entry),
-                counter = length(maps:get(devices, Entry))
-            }),
-            mnesia:write(#bcast_msg_meta_counter{
-                delivery_id = DeliveryId,
-                counter = length(maps:get(devices, Entry))
-            }),
-            mnesia:write(#bcast_msg_part_accounted{
-                delivery_id = DeliveryId,
-                shard = delivery,
-                acked = 0
-            }),
             mnesia:write(Delivery),
             ok
     end.
@@ -440,7 +426,7 @@ promote_entry_delivery_tx(Entry, _ResolvedApiMsgId, ResolvedMsgId) ->
 -spec promote_entry_tx(map()) -> {ok, api_msg_id(), #bcast_msg{}} | {error, term()}.
 promote_entry_tx(Entry) ->
     DeliveryId = maps:get(delivery_id, Entry),
-    case mnesia:wread({?TAB_MSG_META, DeliveryId}) of
+    case mnesia:wread({?TAB_MSG_REC, DeliveryId}) of
         [_] ->
             {error, already_exists};
         [] ->
@@ -474,22 +460,6 @@ promote_entry_tx_new(Entry, DeliveryId) ->
         created_at = CreatedAt,
         expires_at = ExpiresAt
     },
-    %% Lock order meta -> counter -> rec, matching complete_delivery/1.
-    mnesia:write(#bcast_msg_meta{
-        delivery_id = DeliveryId,
-        msg_id = ResolvedMsgId,
-        topic_template = TopicTemplate,
-        counter = length(Devices)
-    }),
-    mnesia:write(#bcast_msg_meta_counter{
-        delivery_id = DeliveryId,
-        counter = length(Devices)
-    }),
-    mnesia:write(#bcast_msg_part_accounted{
-        delivery_id = DeliveryId,
-        shard = delivery,
-        acked = 0
-    }),
     mnesia:write(Delivery),
     {ok, ResolvedApiMsgId, Delivery}.
 
@@ -630,6 +600,151 @@ ack_batch_results(Acks) ->
 
 normalize_ack_result({counted, _RemQueued}) -> counted;
 normalize_ack_result(Other) -> Other.
+
+%% Recover all durable ACK evidence for a delivery without applying legacy
+%% counters. Numeric part-account rows contribute their whole canonical
+%% partition only when their count matches that partition; an inconsistent
+%% row is fail-closed and never acknowledges an unnamed device.
+-spec recovered_acked_devices(#bcast_msg{}) -> sets:set(binary()).
+recovered_acked_devices(#bcast_msg{delivery_id = DeliveryId} = Delivery) ->
+    recovered_acked_devices(
+        Delivery,
+        mnesia:dirty_read(?TAB_MSG_ACKED, DeliveryId),
+        mnesia:dirty_read(?TAB_MSG_PART_ACCOUNTED, DeliveryId)
+    ).
+
+%% Persist the ACK set known to the delivery owner. The transaction merges the
+%% durable markers and legacy accounting before deciding completion, so a
+%% restarted owner cannot drop evidence written before its reset. Legacy
+%% accounting is folded into one full marker once; afterwards only the
+%% difference between Acks and the durable markers is appended. An empty Acks
+%% set still runs the completion check.
+-spec flush_delivery_acks(delivery_id(), sets:set(binary())) ->
+    complete | pending | {error, term()}.
+flush_delivery_acks(DeliveryId, Acks) ->
+    case transaction(fun() -> flush_delivery_acks_tx(DeliveryId, Acks) end) of
+        {atomic, Result} -> Result;
+        {aborted, Reason} -> {error, Reason}
+    end.
+
+flush_delivery_acks_tx(DeliveryId, Acks) ->
+    _ = mnesia:lock({record, ?TAB_MSG_ACKED, DeliveryId}, write),
+    _ = mnesia:lock({record, ?TAB_MSG_PART_ACCOUNTED, DeliveryId}, write),
+    _ = mnesia:lock({record, ?TAB_MSG_META, DeliveryId}, write),
+    _ = mnesia:lock({record, ?TAB_MSG_META_CNT, DeliveryId}, write),
+    case mnesia:read(?TAB_MSG_REC, DeliveryId, write) of
+        [] ->
+            {error, not_found};
+        [#bcast_msg{} = Delivery] ->
+            Accounts = mnesia:read(?TAB_MSG_PART_ACCOUNTED, DeliveryId, write),
+            OldMarkers = mnesia:read(?TAB_MSG_ACKED, DeliveryId, write),
+            Durable = recovered_acked_devices(Delivery, OldMarkers, Accounts),
+            Effective = sets:union(Acks, Durable),
+            case all_targets_acked(Delivery, Effective) of
+                true ->
+                    complete_delivery_tx(DeliveryId);
+                false when Accounts =:= [] ->
+                    write_ack_delta(DeliveryId, sets:subtract(Acks, Durable)),
+                    pending;
+                false ->
+                    consolidate_legacy_acks_tx(DeliveryId, Effective, OldMarkers),
+                    mnesia:delete({?TAB_MSG_PART_ACCOUNTED, DeliveryId}),
+                    mnesia:delete({?TAB_MSG_META, DeliveryId}),
+                    mnesia:delete({?TAB_MSG_META_CNT, DeliveryId}),
+                    pending
+            end
+    end.
+
+-spec all_targets_acked(#bcast_msg{}, sets:set(binary())) -> boolean().
+all_targets_acked(#bcast_msg{device_names = Names}, Acked) ->
+    lists:all(fun(DN) -> sets:is_element(DN, Acked) end, Names).
+
+complete_delivery_tx(DeliveryId) ->
+    mnesia:delete({?TAB_MSG_ACKED, DeliveryId}),
+    mnesia:delete({?TAB_MSG_PART_ACCOUNTED, DeliveryId}),
+    mnesia:delete({?TAB_MSG_META, DeliveryId}),
+    mnesia:delete({?TAB_MSG_META_CNT, DeliveryId}),
+    mnesia:delete({?TAB_MSG_REC, DeliveryId}),
+    complete.
+
+consolidate_legacy_acks_tx(DeliveryId, Effective, OldMarkers) ->
+    Marker = #bcast_msg_acked{
+        delivery_id = DeliveryId,
+        device_names = lists:sort(sets:to_list(Effective))
+    },
+    mnesia:write(Marker),
+    lists:foreach(
+        fun mnesia:delete_object/1,
+        [OldMarker || OldMarker <- OldMarkers, OldMarker =/= Marker]
+    ).
+
+write_ack_delta(DeliveryId, Delta) ->
+    case sets:size(Delta) of
+        0 ->
+            ok;
+        _ ->
+            mnesia:write(#bcast_msg_acked{
+                delivery_id = DeliveryId,
+                device_names = lists:sort(sets:to_list(Delta))
+            })
+    end.
+
+%% With no legacy accounting rows the markers are the complete durable
+%% evidence, so returning them must not hash the target list into partitions.
+recovered_acked_devices(_Delivery, MarkerRows, []) ->
+    marker_acked_devices(MarkerRows);
+recovered_acked_devices(Delivery, MarkerRows, AccountRows) ->
+    Acked = marker_acked_devices(MarkerRows),
+    Partitions = canonical_device_partitions(Delivery),
+    lists:foldl(
+        fun
+            (#bcast_msg_part_accounted{shard = Shard, acked = Count}, Acc) when
+                is_integer(Shard), is_integer(Count)
+            ->
+                case maps:get(Shard, Partitions, undefined) of
+                    {Count, PartDevices} ->
+                        sets:union(Acc, PartDevices);
+                    {Expected, _} ->
+                        ?SLOG(warning, #{
+                            msg => "bcast_legacy_part_account_inconsistent",
+                            delivery_id => Delivery#bcast_msg.delivery_id,
+                            shard => Shard,
+                            acked => Count,
+                            expected => Expected
+                        }),
+                        Acc;
+                    undefined ->
+                        Acc
+                end;
+            (_, Acc) ->
+                Acc
+        end,
+        Acked,
+        AccountRows
+    ).
+
+marker_acked_devices(MarkerRows) ->
+    lists:foldl(
+        fun(#bcast_msg_acked{device_names = DeviceNames}, Acc) ->
+            sets:union(Acc, sets:from_list(DeviceNames))
+        end,
+        sets:new(),
+        MarkerRows
+    ).
+
+canonical_device_partitions(#bcast_msg{product_key = ProductKey, device_names = DeviceNames}) ->
+    lists:foldl(
+        fun(DeviceName, Acc) ->
+            Shard = emqx_bcast_index_owner:shard_of({ProductKey, DeviceName}),
+            {Count, Devices} = maps:get(Shard, Acc, {0, sets:new()}),
+            case sets:is_element(DeviceName, Devices) of
+                true -> Acc;
+                false -> maps:put(Shard, {Count + 1, sets:add_element(DeviceName, Devices)}, Acc)
+            end
+        end,
+        #{},
+        DeviceNames
+    ).
 
 -spec claim_want_next_batch([map()]) ->
     [
@@ -807,122 +922,57 @@ delete_message(ApiMsgId) ->
 get_delivery(DeliveryId) ->
     case mnesia:dirty_read(?TAB_MSG_REC, DeliveryId) of
         [#bcast_msg{} = D] ->
-            Counter =
-                case mnesia:dirty_read(?TAB_MSG_META_CNT, DeliveryId) of
-                    [#bcast_msg_meta_counter{counter = C}] ->
-                        C;
-                    [] ->
-                        case mnesia:dirty_read(?TAB_MSG_META, DeliveryId) of
-                            [#bcast_msg_meta{counter = C0}] -> C0;
-                            [] -> D#bcast_msg.counter
-                        end
-                end,
             ApiMsgId =
                 case lookup_message(D#bcast_msg.msg_id) of
                     {ok, M} -> M#bcast_message.api_msg_id;
                     _ -> undefined
                 end,
-            {ok, D#bcast_msg{counter = projected_pending_count(D, Counter)}, ApiMsgId};
+            {ok, D#bcast_msg{counter = management_pending_count(D)}, ApiMsgId};
         [] ->
             {error, not_found}
     end.
 
-%% The durable counter is decremented once per completed shard-part. A part
-%% with several devices therefore leaves the counter above the exact
-%% unacknowledged count until its last device ACKs. Device ACK markers are
-%% persisted for unfinished parts, so project them here instead of paying a
-%% counter write on every hot-path ACK.
-%%
-%% A new delivery has a `{shard = delivery, acked = 0}` sentinel. Its completed
-%% parts are represented by part-accounting rows and have no full marker. Count
-%% partial markers only for shards not in that completed set: the counter
-%% already excludes completed parts, and subtracting those same devices from
-%% the full target would report them as pending again.
-%%
-%% Deliveries committed by an older build have no sentinel and may retain
-%% full-part or per-device markers from completed parts. Their marker history
-%% cannot be classified safely, so keep the previous conservative upper-bound
-%% projection for them.
-projected_pending_count(
-    #bcast_msg{
-        delivery_id = DeliveryId,
-        product_key = ProductKey,
-        target_ack_count = Target,
-        device_names = DeviceNames
-    },
-    Counter
-) ->
-    AckedDevices = acked_device_set(DeliveryId),
-    Accounts = part_accounts(DeliveryId),
-    case has_delivery_account(Accounts) of
-        true ->
-            CompletedShards = maps:from_keys(
-                [Shard || #bcast_msg_part_accounted{shard = Shard} <- Accounts, is_integer(Shard)],
-                true
-            ),
-            CompletedAcked = lists:sum([
-                Acked
-             || #bcast_msg_part_accounted{shard = Shard, acked = Acked} <- Accounts,
-                is_integer(Shard)
-            ]),
-            PartialAcked = count_unfinished_partial_acks(
-                ProductKey, DeviceNames, AckedDevices, CompletedShards
-            ),
-            FromCounter = max(0, Counter - PartialAcked),
-            FromAccounts = max(0, Target - CompletedAcked - PartialAcked),
-            min(FromCounter, FromAccounts);
-        false ->
-            AckedInTarget = count_acked_in_target(DeviceNames, AckedDevices),
-            min(Counter, max(0, Target - AckedInTarget))
-    end.
-
-acked_device_set(DeliveryId) ->
-    try
-        maps:from_keys(
-            lists:append([
-                DNs
-             || #bcast_msg_acked{device_names = DNs} <-
-                    mnesia:dirty_read(?TAB_MSG_ACKED, DeliveryId)
-            ]),
-            true
-        )
+management_pending_count(Delivery) ->
+    try sets:size(sets:subtract(target_devices(Delivery), recovered_acked_devices(Delivery))) of
+        Count -> Count
     catch
-        _:_ -> #{}
+        _:_ -> legacy_pending_count(Delivery)
     end.
 
-part_accounts(DeliveryId) ->
-    try mnesia:dirty_read(?TAB_MSG_PART_ACCOUNTED, DeliveryId) of
-        Accounts -> Accounts
-    catch
-        _:_ -> []
-    end.
-
-has_delivery_account(Accounts) ->
-    lists:any(
-        fun
-            (#bcast_msg_part_accounted{shard = delivery}) -> true;
-            (_) -> false
-        end,
-        Accounts
+legacy_pending_count(#bcast_msg{
+    delivery_id = DeliveryId,
+    counter = Counter,
+    target_ack_count = Target
+}) ->
+    first_positive_counter(
+        [
+            read_legacy_counter(?TAB_MSG_META_CNT, DeliveryId),
+            read_legacy_counter(?TAB_MSG_META, DeliveryId),
+            Counter
+        ],
+        Target
     ).
 
-count_unfinished_partial_acks(ProductKey, DeviceNames, AckedDevices, CompletedShards) ->
-    length([
-        DN
-     || DN <- lists:usort(DeviceNames),
-        maps:is_key(DN, AckedDevices),
-        not maps:is_key(
-            emqx_bcast_index_owner:shard_of({ProductKey, DN}),
-            CompletedShards
-        )
-    ]).
+read_legacy_counter(Tab, DeliveryId) ->
+    try mnesia:dirty_read(Tab, DeliveryId) of
+        [#bcast_msg_meta_counter{counter = Counter}] -> Counter;
+        [#bcast_msg_meta{counter = Counter}] -> Counter;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end.
 
-count_acked_in_target(DeviceNames, AckedDevices) ->
-    length([
-        DN
-     || DN <- lists:usort(DeviceNames),
-        maps:is_key(DN, AckedDevices)
-    ]).
+first_positive_counter([Counter | _], Target) when
+    is_integer(Counter), Counter > 0, Counter =< Target
+->
+    Counter;
+first_positive_counter([_ | Rest], Target) ->
+    first_positive_counter(Rest, Target);
+first_positive_counter([], Target) ->
+    Target.
+
+target_devices(#bcast_msg{device_names = DeviceNames}) ->
+    sets:from_list(DeviceNames).
 
 -spec deliveries_for_device(product_key(), device_name()) ->
     {ok, [{#bcast_msg{}, api_msg_id() | undefined}]}.

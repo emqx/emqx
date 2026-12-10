@@ -119,14 +119,9 @@ traced_hot_paths() ->
     [
         {emqx_bcast_index_owner, create_delivery, 6},
         {emqx_bcast_index_owner, ack_one_index, 2},
-        {emqx_bcast_index_owner, report_part_accounted, 4},
-        {emqx_bcast_index_owner, report_part_accounted, 5},
-        {emqx_bcast_index_owner, report_part_done, 3},
-        {emqx_bcast_index_owner, report_part_done, 4},
-        {emqx_bcast_index_owner, delivery_row_gone, 1},
-        {emqx_bcast_index_owner, flush_partial_ack_marker, 6},
-        {emqx_bcast_index_owner, flush_partial_ack_markers, 1},
-        {emqx_bcast_index_owner, prune_ended_parts, 1},
+        {emqx_bcast_index_owner, add_delivery_acks, 3},
+        {emqx_bcast_index_owner, flush_delivery_ack, 3},
+        {emqx_bcast_index_owner, flush_delivery_acks, 2},
         {emqx_bcast_storage, promote_entry_tx, 1},
         {emqx_bcast_storage, get_device_deliveries, 1}
     ].

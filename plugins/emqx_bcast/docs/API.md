@@ -86,7 +86,7 @@ Publishes messages to a specified list of devices, up to 10,000 per call (config
 | QoS | Online Devices | Offline Devices | Storage | ACK Tracking |
 |-----|---------------|-----------------|---------|-------------|
 | 0 | Deliver | Skip | None | None |
-| 1 | Deliver + wait PUBACK | Store, replay on reconnect | TTL = `msg_ttl` (default 15 days) | Deleted when the remaining-ack counter reaches 0 |
+| 1 | Deliver + wait PUBACK | Store, replay on reconnect | TTL = `msg_ttl` (default 15 days) | Deleted atomically with its ACK rows when a flush confirms every target device ACKed |
 
 For QoS=1 `MessageId` reuse, the admission lookup reads the stored payload from
 the message table and does not change its TTL. A successful promotion extends
@@ -290,20 +290,23 @@ GET /api/v5/plugin_api/emqx_bcast/deliveries/:deliveryId
 }
 ```
 
-`PendingCount` is the number of target devices that have not yet
-acknowledged. It is projected from durable partial-ACK markers and the
-completion counter. A completed index-shard part is represented by its durable
-watermark and counter decrement, so it does not retain a full device-list
-marker. Partial markers are coalesced and flushed at 500 ms intervals; the
-count can therefore lag a new partial ACK by one flush interval, or longer when
-the scheduler delays the shard. Completed-part accounting and unfinished-part
-partial ACKs are projected separately, so devices from a completed part are not
-reported pending when another part has a partial ACK. Deliveries committed by
-older plugin versions without part-accounting rows retain the conservative
-projection. `MessageId` is `null` when the message record the delivery belongs
-to has already been removed (deleted through the management API, or reclaimed
-when it expired): the delivery row outlives it until its own cleanup. 404
-`DeliveryNotFound` if unknown.
+`PendingCount` is the number of named target devices without durable ACK
+evidence. The delivery owner batches new ACKs, so the count can lag until
+the batch commits. A local read miss alone cannot confirm deletion.
+The delivery row and its ACK rows are deleted in one transaction only
+after every target device is ACKed. If durable ACK evidence is temporarily
+unreadable, the count falls back to a positive legacy counter, or to the full
+target count when none exists. Interval and retry details are in
+DEVELOPMENT.md.
+
+For deliveries from older plugin versions, recovery unions the legacy ACK
+subsets. A numeric `bcast_msg_part_accounted` row contributes its canonical
+partition only when its count equals that partition's unique device count. A
+counter, a missing queue entry, or an inconsistent part account never proves an
+ACK for an unnamed device. `MessageId` is `null` when the message record the
+delivery belongs to has already been removed (deleted through the management
+API, or reclaimed when it expired): the delivery row outlives it until its own
+cleanup. 404 `DeliveryNotFound` if unknown.
 
 ### Query Deliveries by Device
 
@@ -411,7 +414,7 @@ ratio of the shares. That is expected and is not a leak.
 | `bcast_batch_pub_qos1_wanted` | intake | Logical deliveries durably committed to mria (promotion). Ledger base; incremented once per committed device of every batch this node accepted, NOT at API acceptance |
 | `bcast_batch_pub_qos1_delivered` | device | Actual PUBLISH sends by this node (includes redeliveries and the QoS0-subscription auto path) |
 | `bcast_batch_pub_qos1_redelivered` | device | Sends whose core claim attempt number was >= 2 (same logical delivery attempted before: lease expiry, disconnect, unsubscribe, claim-race release) |
-| `bcast_batch_pub_qos1_acked` | device | PUBACKs matched to a pending delivery. Matching an ack removes the device from the index, so a duplicate PUBACK is not matched twice while the index shard survives. Partial ACK markers are replaced once per delivery part and flushed every 500 ms. A completed part keeps only its accounting watermark. If the shard dies before a partial marker is durable, the rebuild re-indexes that device and the redelivered duplicate's PUBACK is counted once more — delivery itself stays at-least-once |
+| `bcast_batch_pub_qos1_acked` | device | PUBACKs matched to a pending delivery. A match removes the device from the index and forwards the ACK to the delivery owner. The owner batches new ACKs for 10 ms and retries failed deliveries independently after 500 ms. Recovery skips devices with durable ACKs. If an ACK is lost before it commits, redelivery can count a later PUBACK for the same device again. |
 | `bcast_batch_pub_qos1_auto_acked` | device | Logical deliveries completed because the subscription QoS is 0 |
 | `bcast_batch_pub_qos1_ttl_expired` | index | Logical deliveries abandoned because the delivery TTL expired before confirmation; counted on the core that reclaims them |
 | `bcast_batch_pub_qos1_canceled` | index | Logical deliveries removed by management delete or reset before confirmation; counted on the core that runs the removal |

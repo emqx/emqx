@@ -126,15 +126,17 @@ wait_channel_gone(Node, ClientId) ->
         100
     ).
 
-reporter_delivery_on(OwnerNode, ReporterNode) ->
-    reporter_delivery_on(OwnerNode, ReporterNode, 0).
+delivery_owned_by(OwnerNode, TargetNode) ->
+    delivery_owned_by(OwnerNode, TargetNode, 0).
 
-reporter_delivery_on(OwnerNode, ReporterNode, Attempts) when Attempts < 1000 ->
+delivery_owned_by(OwnerNode, TargetNode, Attempts) when Attempts < 1000 ->
     DeliveryId = erpc:call(OwnerNode, emqx_bcast_utils, gen_guid, []),
-    ReporterShard = erlang:phash2(DeliveryId, emqx_bcast_part_reporter:shard_count()),
-    case erpc:call(OwnerNode, emqx_bcast_index_owner, shard_owner, [ReporterShard]) of
-        ReporterNode -> DeliveryId;
-        _ -> reporter_delivery_on(OwnerNode, ReporterNode, Attempts + 1)
+    DeliveryShard = erpc:call(
+        OwnerNode, emqx_bcast_index_owner, shard_of_delivery, [DeliveryId]
+    ),
+    case erpc:call(OwnerNode, emqx_bcast_index_owner, shard_owner, [DeliveryShard]) of
+        TargetNode -> DeliveryId;
+        _ -> delivery_owned_by(OwnerNode, TargetNode, Attempts + 1)
     end.
 
 device_on_node(OwnerNode, TargetNode, PK, I) ->
@@ -831,7 +833,8 @@ t_reused_message_fifo_survives_core_shutdown(Config) ->
     emqtt:stop(C2).
 
 -doc "A partially acknowledged delivery reopened by owner handover may be\n"
-"redelivered, but each logical device ACK is counted once in the ledger.".
+"redelivered. Its repeated matched PUBACK follows the documented recovery\n"
+"metric, while quota and durable rows are still consumed only once.".
 t_partial_batch_ack_ledger_after_owner_handover(Config) ->
     [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
     settle_cluster([N1, N2]),
@@ -864,9 +867,9 @@ t_partial_batch_ack_ledger_after_owner_handover(Config) ->
     ),
     ok = erpc:call(N2, application, stop, [emqx_bcast]),
     emqx_bcast_test_cluster:wait_ready([N1], [N1]),
-    %% Reconnect D1 through MQTT to arm the rebuilt index. The shard has no
-    %% durable marker for the incomplete part, so D1 is legitimately
-    %% redelivered.
+    %% Reconnect D1 through MQTT to arm the rebuilt index. The volatile ACK
+    %% may not have reached a durable snapshot before the handover, so D1 is
+    %% legitimately redelivered.
     emqtt:stop(C1),
     ?assert(wait_channel_gone(N1, D1)),
     C1b = connect(N1, D1),
@@ -874,7 +877,7 @@ t_partial_batch_ack_ledger_after_owner_handover(Config) ->
     ?assert(wait_until(fun() -> node_client_subscribed(N1, D1, topic(D1)) end, 50)),
     %% Redelivery is allowed by QoS1. Drain it when it happens; the ledger
     %% assertion below is what must remain exact.
-    _ = recv_ordered(1),
+    Redelivered = recv_ordered(1),
     C2 = connect(N1, D2),
     sub(C2, topic(D2)),
     ?assert(wait_until(fun() -> node_client_subscribed(N1, D2, topic(D2)) end, 50)),
@@ -890,6 +893,8 @@ t_partial_batch_ack_ledger_after_owner_handover(Config) ->
     RowsGone = wait_until(
         fun() ->
             erpc:call(N1, fun() ->
+                %% Legacy rows are asserted absent too: new traffic writes
+                %% only the canonical delivery and one aggregate ACK snapshot.
                 lists:all(
                     fun(Tab) -> mnesia:dirty_read(Tab, DeliveryId) =:= [] end,
                     [
@@ -906,12 +911,13 @@ t_partial_batch_ack_ledger_after_owner_handover(Config) ->
     ),
     ?assert(RowsGone),
     ?assertEqual(2, node_metric(N1, <<"batch_pub_qos1_wanted">>) - W0),
-    ?assertEqual(2, node_metric(N1, <<"batch_pub_qos1_acked">>) - A0),
+    ?assertEqual(2 + length(Redelivered), node_metric(N1, <<"batch_pub_qos1_acked">>) - A0),
     emqtt:stop(C1b),
     emqtt:stop(C2).
 
--doc "A QoS1 ACK must not wait for a reporter on another core. Replication and\n"
-"completion resume asynchronously, and the cross-core delivery completes.".
+-doc "A QoS1 ACK must not wait for the delivery ACK owner on another core.\n"
+"The device shard returns counted, then the delivery owner flushes the named\n"
+"set and completes the cross-core delivery asynchronously.".
 t_part_reporter_does_not_block_cross_core_ack(Config) ->
     [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
     settle_cluster([N1, N2]),
@@ -922,16 +928,20 @@ t_part_reporter_does_not_block_cross_core_ack(Config) ->
     ok = erpc:call(N1, emqx_bcast_storage, create_message, [
         ApiMsgId, MsgGuid, Hash, Payload
     ]),
-    DeliveryId = reporter_delivery_on(N1, N2),
+    DeliveryId = delivery_owned_by(N1, N2),
     DN = device_on_node(N1, N1, PK, 1),
     {ok, _} = erpc:call(N1, emqx_bcast_storage, create_delivery, [
         DeliveryId, MsgGuid, PK, <<"tpl">>, [DN], 1
     ]),
-    ReporterShard = erlang:phash2(DeliveryId, emqx_bcast_part_reporter:shard_count()),
-    ReporterName = emqx_bcast_part_reporter:shard_name(ReporterShard),
-    Reporter = erpc:call(N2, erlang, whereis, [ReporterName]),
-    ?assert(is_pid(Reporter)),
-    ok = erpc:call(N2, sys, suspend, [Reporter]),
+    DeliveryShard = erpc:call(
+        N1, emqx_bcast_index_owner, shard_of_delivery, [DeliveryId]
+    ),
+    OwnerName = list_to_atom(
+        "emqx_bcast_index_owner_" ++ integer_to_list(DeliveryShard)
+    ),
+    Owner = erpc:call(N2, erlang, whereis, [OwnerName]),
+    ?assert(is_pid(Owner)),
+    ok = erpc:call(N2, sys, suspend, [Owner]),
     Parent = self(),
     Ack = spawn(fun() ->
         Result = erpc:call(N1, emqx_bcast_storage, process_ack, [PK, DN, DeliveryId]),
@@ -943,7 +953,7 @@ t_part_reporter_does_not_block_cross_core_ack(Config) ->
         after 500 ->
             timeout
         end,
-    ok = erpc:call(N2, sys, resume, [Reporter]),
+    ok = erpc:call(N2, sys, resume, [Owner]),
     case AckResult of
         counted ->
             ok;
@@ -958,11 +968,13 @@ t_part_reporter_does_not_block_cross_core_ack(Config) ->
     ?assert(
         wait_until(
             fun() ->
-                erpc:call(N1, mnesia, dirty_read, [bcast_msg, DeliveryId]) =:= []
+                erpc:call(N1, mnesia, dirty_read, [bcast_msg, DeliveryId]) =:= [] andalso
+                    erpc:call(N1, mnesia, dirty_read, [bcast_msg_acked, DeliveryId]) =:= []
             end,
             100
         )
-    ).
+    ),
+    ?assert(erpc:call(N2, erlang, is_process_alive, [Owner])).
 
 -doc "A plugin roll under QoS1 publish load must account every committed\n"
 "logical delivery in wanted even when rebuild delivers it before promoter\n"

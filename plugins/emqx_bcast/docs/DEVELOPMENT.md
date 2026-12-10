@@ -33,7 +33,8 @@ HTTP POST /pub
 
 emqx_bcast_intake.erl     -- bounded node-local ETS acceptance queue (the 200 path)
 emqx_bcast_promoter.erl   -- drains intake, commits to mria, appends index, broadcasts trigger
-emqx_bcast_storage.erl    -- mria message/delivery tables, promotion tx, management queries, cleanup
+emqx_bcast_storage.erl    -- mria message/delivery tables, durable ACK rows,
+                             legacy recovery, promotion tx, management queries, cleanup
 emqx_bcast_id.erl         -- emqx_guid <-> API UUID mapping, content-hash derived message ids
 ```
 
@@ -41,7 +42,8 @@ Delivery and accounting:
 
 ```
 emqx_bcast_index_owner.erl    -- 48 core-side shards; authoritative per-device FIFO,
-                                 claim/ack/release, admission quota, ledger gauges, rebuild
+                                 delivery-owned ACK aggregation, claim/ack/release,
+                                 admission quota, ledger gauges, rebuild
 emqx_bcast_pull_shard.erl     -- per-node device pull shards; per-client state row
                                  (claim round + unacked window + cached subscriptions)
 emqx_bcast_pull_server_pool.erl -- core-side worker pool: want_next claims, ack workers,
@@ -74,6 +76,39 @@ Key contracts:
   shards own it in their process heaps and rebuild it from `bcast_msg` on
   activation/takeover; the legacy `bcast_msg_index`/`bcast_quota` mnesia
   tables are migration-only.
+- **ACK ownership is split.** A device shard removes the index entry and
+  forwards the named ACK to `shard_of_delivery(Did)`. The delivery owner
+  batches device names and their source shards for 10 ms. Storage merges
+  these names with durable evidence under a transaction lock. It appends
+  only new names to `bcast_msg_acked` or deletes the delivery and its ACK
+  rows together when every target has acknowledged. The owner drops each
+  committed batch and confirms its names to the source shards. A failed
+  delivery retries after 500 ms independently of other deliveries.
+- **The source tracks unconfirmed names.** It retries every 500 ms. On
+  the third tick it restores the index entry and quota without consuming
+  another request's reservation, then triggers delivery to online devices.
+  A confirmation clears only the pending name. Management and expiry
+  deletion send `forget_delivery_acks` after commit. If the notification
+  is lost, the owner tolerates a temporary local miss and checks the
+  canonical row under the storage transaction's lock.
+- **Recovery uses durable ACK evidence.** Both targeted activation and a
+  full rebuild exclude devices with durable ACKs. A lost volatile ACK can
+  cause redelivery. Activation flushes pending names before rebuilding.
+  If any flush fails, the shard keeps its index and retries only the
+  unfinished work. Ownership loss makes a best-effort flush before the
+  shard drops volatile state.
+- **New deliveries write one canonical row.** Promotion writes `bcast_msg` and
+  does not write `bcast_msg_meta`, `bcast_msg_meta_counter`, or
+  `bcast_msg_part_accounted`. The old tables remain for read-only recovery and
+  old-backlog drain. Recovery unions legacy ACK subsets; a numeric
+  `bcast_msg_part_accounted` row contributes its canonical partition only when
+  `acked` equals that partition's unique device count. A counter or a missing
+  queue entry never proves an ACK. An aggregate flush or delete removes the old
+  rows for that delivery after the new ACK evidence is durable; startup does not
+  purge the old backlog.
+- **Public behavior is unchanged.** Metric names and logical-delivery units,
+  200/429 acceptance, QoS0 delivery, offline replay, and management API shapes
+  keep their existing contracts.
 - **Counters are node-local and eventually consistent**, anchored at the
   durable commit; the ledger identity is
   `wanted = acked + auto_acked + ttl_expired + canceled + queued + inflight`.
