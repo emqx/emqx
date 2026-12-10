@@ -561,7 +561,7 @@ t_claim_no_deadlock_on_dropped_head(_Config) ->
     DeliveryB = emqx_bcast_utils:gen_guid(),
     {ok, _} = emqx_bcast_storage:create_delivery(DeliveryA, MsgGuid, PK, <<"tpl">>, [DN], 1),
     {ok, _} = emqx_bcast_storage:create_delivery(DeliveryB, MsgGuid, PK, <<"tpl">>, [DN], 1),
-    %% Drop the FIFO head entry from the index: the dids entry goes away but
+    %% Drop the FIFO head entry from the index: the entries entry goes away but
     %% the queue residual stays (lazy removal), so the claim walk sees a
     %% dropped head followed by a topic-mismatch entry that would retry
     %% forever if the wrap anchor pointed at the vanished head.
@@ -870,7 +870,7 @@ t_claim_mixed_queue_residual_nonhead_terminates(_Config) ->
     DB = emqx_bcast_utils:gen_guid(),
     {ok, _} = emqx_bcast_storage:create_delivery(DA, MsgGuid, PK, <<"tpl">>, [DN], 1),
     {ok, _} = emqx_bcast_storage:create_delivery(DB, MsgGuid, PK, <<"tpl">>, [DN], 1),
-    %% Remove B: its queue residual stays (dids gone) as a lazy residual.
+    %% Remove B: its queue residual stays (index entry gone) as a lazy residual.
     ok = emqx_bcast_storage:remove_index_entries(PK, [DN], DB),
     %% Claim with a mismatched topic: both entries are skipped; the claim
     %% must terminate (not wedge) with A left in the queue. A carries the
@@ -5602,7 +5602,7 @@ t_index_shard_deactivates_when_ownership_moves(_Config) ->
         %% The stale heap index is dropped, not kept for a later takeover.
         State = sys:get_state(Name),
         ?assertEqual(#{}, maps:get(counts, State)),
-        ?assertEqual(#{}, maps:get(dids, State)),
+        ?assertEqual(#{}, maps:get(entries, State)),
         ?assertEqual(#{}, maps:get(queues, State))
     after
         meck:unload(emqx_bcast)
@@ -5822,8 +5822,11 @@ backdate_index_entry(PK, DN, Did) ->
     Shard = emqx_bcast_index_owner:shard_of({PK, DN}),
     Name = list_to_atom("emqx_bcast_index_owner_" ++ integer_to_list(Shard)),
     Old = erlang:system_time(millisecond) - 60000,
+    Key3 = {PK, DN, Did},
     _ = sys:replace_state(Name, fun(St) ->
-        St#{dids => maps:update({PK, DN, Did}, Old, maps:get(dids, St))}
+        Entries = maps:get(entries, St),
+        {_Ts, Attempts} = maps:get(Key3, Entries),
+        St#{entries => maps:put(Key3, {Old, Attempts}, Entries)}
     end),
     ok.
 
@@ -7211,8 +7214,8 @@ reporter_has_pending(Name, Did) ->
 part_held(Shard, Did) ->
     State = sys:get_state(index_shard_name(Shard)),
     HasEntry = lists:any(
-        fun({{_PK, _DN, D}, _Ts}) -> D =:= Did end,
-        maps:to_list(maps:get(dids, State))
+        fun({{_PK, _DN, D}, {_Ts, _Attempts}}) -> D =:= Did end,
+        maps:to_list(maps:get(entries, State))
     ),
     HasAccounting = lists:any(
         fun(Key) -> maps:is_key(Did, maps:get(Key, State, #{})) end,

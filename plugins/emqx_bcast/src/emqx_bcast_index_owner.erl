@@ -13,7 +13,7 @@
 %%
 %% Storage layout (process heap, no ETS):
 %%   * queues    :: #{Key => queue:queue()}  per-device FIFO of Did
-%%   * dids      :: #{Key3 => Ts}            existence + append timestamp
+%%   * entries   :: #{Key3 => {Ts, Attempts}} existence, timestamp, attempts
 %%   * inflights :: #{Key => #{Key3 => {Ts, Tag}}}  claimed-not-acked
 %%   * counts    :: #{Key => N}              pending count per device
 %%   * reserves  :: #{Key => {Count, Ts}}    admission reservations
@@ -288,14 +288,12 @@ init([Shard]) ->
         active => false,
         %% per-device FIFO: #{Key => queue:queue()} of Did
         queues => #{},
-        %% existence + append timestamp: #{Key3 => Ts}
-        dids => #{},
+        %% existence + append timestamp + attempts: #{Key3 => {Ts, Attempts}}
+        entries => #{},
         %% claimed-not-acked: #{Key => #{Key3 => {Ts, ClaimTag}}}
         inflights => #{},
         %% pending count per device: #{Key => N}
         counts => #{},
-        %% delivery attempts per logical delivery: #{Key3 => N}
-        attempts => #{},
         %% claim holder node per device: #{Key => Node}; set when a claim
         %% succeeds, used for node-down reclaim (the holder's ack can never
         %% arrive once its node is gone)
@@ -1574,17 +1572,13 @@ handle_call({delete_delivery_rows, DeliveryIds}, _From, State = #{active := true
 handle_call({delete_message_meta_rows, ApiId}, _From, State = #{active := true}) ->
     {reply, safe(fun() -> delete_message_meta_rows_local(ApiId) end), State};
 handle_call({cleanup_local}, _From, State = #{active := true}) ->
-    State2 = cleanup_orphan_index_local(State),
-    State2b = reclaim_down_holders(State2),
-    State3 = cleanup_stale_reservations(State2b),
-    State4 = retry_pending_completions(State3),
-    %% Retry the parts that finished but whose report failed.
-    State5 = retry_unreported_parts(State4),
-    %% Persist partial ACK markers even if the periodic timer was delayed.
-    State5b = flush_partial_ack_markers(State5),
-    %% Then drop the accounting of deliveries that no longer exist (see
-    %% prune_ended_parts/1).
-    {reply, ok, prune_ended_parts(State5b)};
+    State1 = cleanup_stale_reservations(
+        reclaim_down_holders(cleanup_orphan_index_local(State))
+    ),
+    %% Retry parts whose report failed, persist partial ACK markers even if
+    %% the timer was delayed, then drop accounting for gone deliveries.
+    State2 = retry_pending_completions(State1),
+    {reply, ok, prune_ended_parts(flush_partial_ack_markers(retry_unreported_parts(State2)))};
 handle_call({rebuild_index}, From, State = #{active := true}) ->
     %% A manual rebuild used to run inside this call, so its caller could
     %% rebuild and then look at the result. Keep that contract - answer when the
@@ -1659,22 +1653,18 @@ handle_cast({release_batch, Releases}, State = #{active := true}) ->
     %% Batched async release (one cast per shard instead of one per
     %% release): idempotent per entry, claim lease is the backstop.
     State2 = lists:foldl(
-        fun
-            ({claim, PK, DN, Did}, St) ->
-                release_claim_local(PK, DN, Did, St);
-            ({tag, PK, DN, Tag}, St) ->
-                release_client_claims_local(PK, DN, Tag, St);
-            %% A peer that has not been upgraded yet still sends the nested
-            %% shape - the very shape whose fold clause crashed its own index
-            %% shards. Release it here instead of crashing this shard, and
-            %% never crash on a shape this build does not know.
-            ({claim, {PK, DN, Did}}, St) ->
-                release_claim_local(PK, DN, Did, St);
-            ({tag, {PK, DN, Tag}}, St) ->
-                release_client_claims_local(PK, DN, Tag, St);
-            (Other, St) ->
-                ?SLOG(warning, #{msg => "bcast_release_batch_unknown_entry", entry => Other}),
-                St
+        fun(Entry, St) ->
+            case normalize_release(Entry) of
+                {claim, PK, DN, Did} ->
+                    release_claim_local(PK, DN, Did, St);
+                {tag, PK, DN, Tag} ->
+                    release_client_claims_local(PK, DN, Tag, St);
+                Other ->
+                    ?SLOG(warning, #{
+                        msg => "bcast_release_batch_unknown_entry", entry => Other
+                    }),
+                    St
+            end
         end,
         State,
         Releases
@@ -1709,6 +1699,11 @@ handle_cast({quota_baseline_sync, Epoch}, State = #{shard := 0}) ->
     {noreply, State#{quota_last_synced => local_quota_total(), quota_epoch => Epoch}};
 handle_cast(_Msg, State) ->
     {noreply, State}.
+
+%% A peer that has not been upgraded yet still sends the nested shape.
+normalize_release({claim, {PK, DN, Did}}) -> {claim, PK, DN, Did};
+normalize_release({tag, {PK, DN, Tag}}) -> {tag, PK, DN, Tag};
+normalize_release(Other) -> Other.
 
 handle_info(maybe_activate, State = #{active := false, shard := 0}) ->
     %% The poll must survive this branch even though nothing is armed here:
@@ -1915,18 +1910,8 @@ code_change(_OldVsn, State, _Extra) ->
 %% test dropping tables under us) must not kill the owner process; the
 %% heap index survives and callers retry or the next cleanup repairs.
 safe(Fun) ->
-    try Fun() of
-        Result -> Result
-    catch
-        Error:Reason:Stacktrace ->
-            ?SLOG(error, #{
-                msg => "bcast_index_owner_op_failed",
-                exception => Error,
-                reason => Reason,
-                stacktrace => Stacktrace
-            }),
-            {error, {Error, Reason}}
-    end.
+    {Result, _} = safe_state(fun() -> {Fun(), ok} end, ok),
+    Result.
 
 %% Like safe/1 but the Fun returns {Result, NewState}: state updates
 %% that raised mid-way are discarded, so the caller keeps the previous
@@ -1950,7 +1935,7 @@ safe_state(Fun, State) ->
 %% its peak, force a major GC so the allocator can return the dead heap
 %% to the OS. During load/growth the heap is left to minor GCs.
 maybe_fullsweep(State) ->
-    Pending = maps:size(maps:get(dids, State)),
+    Pending = maps:size(maps:get(entries, State)),
     Peak = maps:get(peak, State, 0),
     Peak1 = max(Peak, Pending),
     State1 = State#{peak => Peak1},
@@ -2885,7 +2870,7 @@ activate_partition(Proj, State, Completed) ->
             {State1, Completed},
             Proj
         ),
-        Count = maps:size(maps:get(dids, State2)),
+        Count = maps:size(maps:get(entries, State2)),
         ?SLOG(warning, #{
             msg => "bcast_index_shard_rebuilt",
             shard => Shard,
@@ -3379,10 +3364,9 @@ reset_state(State) ->
     ),
     State#{
         queues => #{},
-        dids => #{},
+        entries => #{},
         inflights => #{},
         counts => #{},
-        attempts => #{},
         holders => #{},
         reserves => #{},
         peak => 0,
@@ -3515,21 +3499,21 @@ fold_append(Entries, State) ->
     ).
 
 %% Append one delivery to the device FIFO. O(1): queue:in at the tail.
-%% The dids map is the idempotence guard (re-promotion dedup) and the
-%% append timestamp for the fresh/old replication-lag heuristic.
+%% The entries map is the idempotence guard (re-promotion dedup) and keeps
+%% the append timestamp for the fresh/old replication-lag heuristic.
 %% Returns {NewState, GlobalDelta}: the caller batches the global counter
 %% update (quota_update/1) so remote shards do one RPC per batch, not one
 %% per entry. Delta = +1 (real index entry) - reserve slots consumed.
 append_entry(State, Key = {PK, DN}, Did) ->
     Key3 = {PK, DN, Did},
-    case maps:is_key(Key3, maps:get(dids, State)) of
+    case maps:is_key(Key3, maps:get(entries, State)) of
         true ->
             {State, 0};
         false ->
             Ts = erlang:system_time(millisecond),
             Q = maps:get(Key, maps:get(queues, State), queue:new()),
             State1 = put_in(queues, Key, queue:in(Did, Q), State),
-            State2 = put_in(dids, Key3, Ts, State1),
+            State2 = put_in(entries, Key3, {Ts, 0}, State1),
             State3 = incr_in(counts, Key, State2),
             State3b = bump_part_pending(Did, 1, State3),
             State3c = record_part_device(Did, DN, State3b),
@@ -3537,13 +3521,13 @@ append_entry(State, Key = {PK, DN}, Did) ->
             {State4, 1 - Decr}
     end.
 
-%% Lazy removal: the dids/counts/global bookkeeping is updated now; the
-%% queue residual is dropped by the next claim pass (the dids guard).
+%% Lazy removal: the entries/counts/global bookkeeping is updated now; the
+%% queue residual is dropped by the next claim pass (the entries guard).
 %% When the device drains to zero the whole device entry is dropped.
 %% Returns {NewState, GlobalDelta} (batched by the caller).
 remove_entry(State, Key = {PK, DN}, Did) ->
     Key3 = {PK, DN, Did},
-    case maps:is_key(Key3, maps:get(dids, State)) of
+    case maps:is_key(Key3, maps:get(entries, State)) of
         false ->
             {State, 0};
         true ->
@@ -3562,8 +3546,7 @@ incr_in(MapName, K, State) ->
 remove_did(State, Key, Key3) ->
     State1 = decr_in(counts, Key, State),
     State2 = unmark_inflight(State1, Key, Key3),
-    State3 = maps:put(dids, maps:remove(Key3, maps:get(dids, State2)), State2),
-    State4 = maps:put(attempts, maps:remove(Key3, maps:get(attempts, State3)), State3),
+    State3 = maps:put(entries, maps:remove(Key3, maps:get(entries, State2)), State2),
     %% NB: removing the entry must NOT touch the per-part ack accounting. The
     %% last acknowledgement of a part removes that part's last index entry and
     %% then reports the part; dropping the accounting here would throw away the
@@ -3571,7 +3554,7 @@ remove_did(State, Key, Key3) ->
     %% short, and the delivery would never complete - its rows and markers
     %% would sit until msg_ttl. The accounting of a delivery that is really
     %% gone is dropped by prune_ended_parts/1 on the cleanup tick.
-    maybe_drop_device(State4, Key).
+    maybe_drop_device(State3, Key).
 
 decr_in(MapName, K, State) ->
     M = maps:get(MapName, State),
@@ -3749,13 +3732,7 @@ maybe_restage_device(Key, true, State) ->
         Inflights when map_size(Inflights) =:= 0 ->
             State;
         Inflights ->
-            State1 = requeue_inflight(State, Key, maps:to_list(Inflights)),
-            State2 = maps:put(
-                inflights,
-                maps:put(Key, #{}, maps:get(inflights, State1)),
-                State1
-            ),
-            clear_holder(State2, Key)
+            clear_holder(requeue_inflight(State, Key, maps:to_list(Inflights)), Key)
     end.
 
 %% Per-device in-flight window is FIXED at 1 (one outstanding delivery
@@ -3809,13 +3786,13 @@ claim_scan(State, Key, Q, Topics, PK, DN, Tag, Capacity, Budget, CycleAnchor, Ac
 
 claim_scan_step(State, Key, Q, Topics, PK, DN, Tag, Capacity, Budget, CycleAnchor, Acc, Did) ->
     Key3 = {PK, DN, Did},
-    case maps:is_key(Key3, maps:get(dids, State)) of
+    case maps:is_key(Key3, maps:get(entries, State)) of
         false ->
             %% Lazy residual (acked/removed): drop and continue.
             claim_scan(State, Key, Q, Topics, PK, DN, Tag, Capacity, Budget, CycleAnchor, Acc);
         true ->
             Now = erlang:system_time(millisecond),
-            Ts = maps:get(Key3, maps:get(dids, State)),
+            {Ts, _} = maps:get(Key3, maps:get(entries, State)),
             case claim_check(State, Key, Did, Key3, Ts, Now, Topics, PK, DN, Tag) of
                 {claim, Map, State2} ->
                     claim_scan(
@@ -3854,7 +3831,7 @@ claim_scan_step(State, Key, Q, Topics, PK, DN, Tag, Capacity, Budget, CycleAncho
                         Acc
                     );
                 {drop, State2} ->
-                    %% Stale entry dropped: the dids entry was removed by
+                    %% Stale entry dropped: the entries entry was removed by
                     %% maybe_drop_stale; quota_update is a local ETS
                     %% update, so account immediately (the owner RPC that
                     %% once made batching necessary is gone).
@@ -3890,8 +3867,8 @@ claim_check(State, Key, Did, Key3, Ts, Now, Topics, PK, DN, Tag) ->
                 false ->
                     {retry, State};
                 {ok, SubQos} ->
-                    case mnesia:dirty_read(?TAB_MSG, MsgId) of
-                        [#bcast_message{}] ->
+                    case ets:member(?TAB_MSG, MsgId) of
+                        true ->
                             %% Attempt counter: one per claim of this logical
                             %% delivery, surviving release and lease-expiry
                             %% re-queues, so a redelivery (attempt >= 2) is
@@ -3899,13 +3876,14 @@ claim_check(State, Key, Did, Key3, Ts, Now, Topics, PK, DN, Tag) ->
                             %% that never results in a send (session died in
                             %% the claim->send window) also consumes an
                             %% attempt; redelivered therefore counts sends
-                            %% whose claim number was >= 2. The map lives in
+                            %% whose claim number was >= 2. The counter lives in
                             %% shard state only: an index rebuild restarts
                             %% every entry at attempt 1, so a redelivery of a
                             %% rebuilt entry counts as a first attempt
                             %% (metric-only skew, delivery is unaffected).
-                            Attempts = maps:get(Key3, maps:get(attempts, State), 0) + 1,
-                            State1 = put_in(attempts, Key3, Attempts, State),
+                            {_Ts, Attempts0} = maps:get(Key3, maps:get(entries, State)),
+                            Attempts = Attempts0 + 1,
+                            State1 = put_in(entries, Key3, {Ts, Attempts}, State),
                             {claim,
                                 #{
                                     delivery_id => Did,
@@ -3917,7 +3895,7 @@ claim_check(State, Key, Did, Key3, Ts, Now, Topics, PK, DN, Tag) ->
                                     attempt => Attempts
                                 },
                                 mark_inflight(State1, Key, Key3, Now, Tag)};
-                        [] ->
+                        false ->
                             maybe_drop_stale(State, Key, Did, Key3, Ts, Now)
                     end
             end;
@@ -3958,31 +3936,20 @@ release_expired_inflights(Key, State) ->
             %% live node is recovered by the pull restart release-by-tag path,
             %% and this timer covers any residual orphan).
             HolderDown = holder_node_down(Key, State),
-            {Expired, Kept} = maps:fold(
-                fun(Key3, {Ts, Tag}, {Exp, Kp}) ->
-                    case HolderDown orelse Now - Ts >= ?PENDING_TTL_MS of
-                        true -> {[{Key3, {Ts, Tag}} | Exp], Kp};
-                        false -> {Exp, maps:put(Key3, {Ts, Tag}, Kp)}
-                    end
-                end,
-                {[], #{}},
-                Infl
-            ),
+            Expired = [
+                {Key3, Entry}
+             || {Key3, Entry = {Ts, _Tag}} <- maps:to_list(Infl),
+                HolderDown orelse Now - Ts >= ?PENDING_TTL_MS
+            ],
             case Expired of
                 [] ->
                     State;
                 _ ->
                     State1 = requeue_inflight(State, Key, Expired),
-                    State2 =
-                        case maps:size(Kept) of
-                            0 -> clear_holder(State1, Key);
-                            _ -> State1
-                        end,
-                    maps:put(
-                        inflights,
-                        maps:put(Key, Kept, maps:get(inflights, State2)),
-                        State2
-                    )
+                    case map_size(Infl) =:= length(Expired) of
+                        true -> clear_holder(State1, Key);
+                        false -> State1
+                    end
             end
     end.
 
@@ -3990,8 +3957,13 @@ release_expired_inflights(Key, State) ->
 %% front first): with several in-flight entries per device an unordered
 %% requeue would scramble the per-device FIFO. Input: [{Key3, {Ts, _Tag}}].
 requeue_inflight(State, Key, Entries) ->
+    Released = [Key3 || {Key3, _} <- Entries],
+    Infl = maps:get(Key, maps:get(inflights, State), #{}),
+    State1 = maps:put(
+        inflights, maps:put(Key, maps:without(Released, Infl), maps:get(inflights, State)), State
+    ),
     save_queue(
-        State,
+        State1,
         Key,
         requeued_queue(Key, Entries, maps:get(Key, maps:get(queues, State), queue:new()))
     ).
@@ -4105,7 +4077,7 @@ topics_match(Topic, [{Filter, Qos} | Rest]) ->
 ack_one_index({PK, DN, Did}, State) ->
     Key = {PK, DN},
     Key3 = {PK, DN, Did},
-    case maps:is_key(Key3, maps:get(dids, State)) of
+    case maps:is_key(Key3, maps:get(entries, State)) of
         false ->
             %% Already acked (or completed): duplicate PUBACKs must not
             %% count twice.
@@ -4244,7 +4216,7 @@ queued_remaining(State, Key) ->
 %% acks only move this shard's local counters; the durable pair of writes (the
 %% acked marker, then the remaining-ack decrement) happens once, when the part
 %% has nothing left to acknowledge. Duplicate suppression is done in
-%% ack_one_index/2 (counting an ack removes its dids entry), so an entry is
+%% ack_one_index/2 (counting an ack removes its entries entry), so an entry is
 %% counted at most once per incarnation of the shard.
 %%
 %% Cross-incarnation safety: the marker row carries the *whole* device list
@@ -4934,51 +4906,27 @@ release_claim_local(PK, DN, Did, State) ->
     case maps:take(Key3, Infl) of
         error ->
             State;
-        {_Old, Infl2} ->
-            %% Back to the FIFO head (it was the oldest entry).
-            State1 =
-                case maps:is_key(Key3, maps:get(dids, State)) of
-                    false ->
-                        State;
-                    true ->
-                        Q = maps:get(Key, maps:get(queues, State), queue:new()),
-                        save_queue(State, Key, queue:in_r(Did, Q))
-                end,
-            maps:put(inflights, maps:put(Key, Infl2, maps:get(inflights, State1)), State1)
+        {Entry, Infl2} ->
+            case maps:is_key(Key3, maps:get(entries, State)) of
+                true ->
+                    %% Back to the FIFO head (it was the oldest entry).
+                    requeue_inflight(State, Key, [{Key3, Entry}]);
+                false ->
+                    maps:put(inflights, maps:put(Key, Infl2, maps:get(inflights, State)), State)
+            end
     end.
 
 release_client_claims_local(PK, DN, Tag, State) ->
     Key = {PK, DN},
     Infl = maps:get(Key, maps:get(inflights, State), #{}),
-    {ToRelease, Kept} = maps:fold(
-        fun(Key3, {Ts, EntryTag}, {Rel, Kp}) ->
-            case EntryTag =:= Tag of
-                true -> {[{Ts, Key3} | Rel], Kp};
-                false -> {Rel, maps:put(Key3, {Ts, EntryTag}, Kp)}
-            end
-        end,
-        {[], #{}},
-        Infl
-    ),
-    case ToRelease of
-        [] ->
-            State;
-        _ ->
-            %% Requeue in claim order (Ts ascending, front first): with
-            %% several in-flight entries per device, an unordered requeue
-            %% would scramble the per-device FIFO.
-            Sorted = [K3 || {_Ts1, K3} <- lists:keysort(1, ToRelease)],
-            Q = maps:get(Key, maps:get(queues, State), queue:new()),
-            Q1 = lists:foldl(
-                fun(K3, Qq) ->
-                    {_, _, Did} = K3,
-                    queue:in_r(Did, Qq)
-                end,
-                Q,
-                Sorted
-            ),
-            State1 = save_queue(State, Key, Q1),
-            maps:put(inflights, maps:put(Key, Kept, maps:get(inflights, State1)), State1)
+    Released = [
+        {Key3, Entry}
+     || {Key3, Entry = {_Ts, EntryTag}} <- maps:to_list(Infl),
+        EntryTag =:= Tag
+    ],
+    case Released of
+        [] -> State;
+        _ -> requeue_inflight(State, Key, Released)
     end.
 
 %%--------------------------------------------------------------------
@@ -5141,14 +5089,14 @@ device_delivery_entries_local(Key, State) ->
     {ok, device_entries(Key, State)}.
 
 %% FIFO entries (queue order) then in-flight entries. Queue residuals
-%% whose dids entry is gone are filtered out.
+%% whose entries entry is gone are filtered out.
 device_entries(Key = {PK, DN}, State) ->
     Q = maps:get(Key, maps:get(queues, State), queue:new()),
-    Dids = maps:get(dids, State),
+    Entries = maps:get(entries, State),
     Stored = [
         {Did, stored}
      || Did <- queue:to_list(Q),
-        maps:is_key({PK, DN, Did}, Dids)
+        maps:is_key({PK, DN, Did}, Entries)
     ],
     Infl = maps:get(Key, maps:get(inflights, State), #{}),
     Pending = [
@@ -5754,18 +5702,18 @@ cleanup_orphan_index_local(State) ->
 %% index for good - the device then hears nothing about it until the message
 %% TTL expires, and nothing logs the loss.
 cleanup_orphan_head(Key = {PK, DN}, Now, State) ->
-    Dids = maps:get(dids, State),
+    Entries = maps:get(entries, State),
     Q = maps:get(Key, maps:get(queues, State), queue:new()),
     case queue:out(Q) of
         {empty, _} ->
             State;
         {{value, Did}, Q2} ->
             Key3 = {PK, DN, Did},
-            case maps:find(Key3, Dids) of
+            case maps:find(Key3, Entries) of
                 error ->
                     %% Lazy residual: drop.
                     save_queue(State, Key, Q2);
-                {ok, Ts} ->
+                {ok, {Ts, _Attempts}} ->
                     case index_entry_valid(Did) of
                         true ->
                             save_queue(State, Key, queue:in_r(Did, Q2));
