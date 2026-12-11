@@ -623,14 +623,26 @@ discover_cluster_schema_vsn() ->
     Peers = emqx:running_nodes() -- [node()],
     Replies = emqx_shared_sub_proto_v2:get_membership_schema_vsn(Peers),
     Results = lists:zipwith(fun peer_schema_vsn/2, Peers, Replies),
-    maps:groups_from_list(
+    ClusterView = maps:groups_from_list(
         fun({_Node, Vsn, _Details}) -> Vsn end,
         fun({Node, _Vsn, Details}) -> {Node, Details} end,
         Results
-    ).
+    ),
+    case ClusterView of
+        #{timeout := TimedOut} ->
+            ?SLOG(warning, #{
+                msg => "shared_subscription_schema_discovery_timeout",
+                peers => TimedOut
+            }),
+            discover_cluster_schema_vsn();
+        #{} ->
+            ClusterView
+    end.
 
 peer_schema_vsn(Node, {ok, Version}) when Version =:= v1; Version =:= v2 ->
     {Node, Version, configured};
+peer_schema_vsn(Node, {error, {erpc, timeout}}) ->
+    {Node, timeout, timeout};
 peer_schema_vsn(Node, {error, {exception, badarg, _Stacktrace}}) ->
     %% Peer implements this API and has yet to select its schema.
     {Node, unknown, starting};
