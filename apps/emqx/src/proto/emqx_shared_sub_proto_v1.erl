@@ -7,6 +7,7 @@
 
 -export([
     introduced_in/0,
+    deprecated_since/0,
     send/4,
     dispatch_with_ack/5
 ]).
@@ -19,6 +20,9 @@
 
 introduced_in() ->
     "5.0.8".
+
+deprecated_since() ->
+    "6.3.4".
 
 %%================================================================================
 %% API functions

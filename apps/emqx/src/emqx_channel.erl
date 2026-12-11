@@ -4330,7 +4330,7 @@ handle_heal_partition(
             ok;
         _ ->
             emqx_cm_registry:register_channel(ClientId),
-            emqx_broker:heal_subscriptions()
+            emqx_shared_sub:heal_subscriptions(self())
     end.
 
 connect_attrs(Packet, Channel) ->

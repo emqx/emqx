@@ -17,7 +17,6 @@
 -define(dispatcher_pool, dispatcher_pool).
 
 start_link() ->
-    ok = mria:wait_for_tables(emqx_shared_sub:create_tables()),
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
 get_broker_pool_workers() ->
