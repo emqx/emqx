@@ -2,15 +2,10 @@
 %% Copyright (c) 2018-2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 %%--------------------------------------------------------------------
 
-%% TODO
-%% This server might crash during the runtime. Naturally, `?SHARED_SUBSCRIPTION`
-%% table can be used to reconstruct local state in `init/1`.
-
 -module(emqx_shared_sub).
 
 -behaviour(gen_server).
 
--include("emqx_schema.hrl").
 -include("emqx.hrl").
 -include("emqx_mqtt.hrl").
 -include("emqx_shared_sub.hrl").
@@ -20,27 +15,27 @@
 -include_lib("stdlib/include/ms_transform.hrl").
 
 %% Mnesia bootstrap
--export([create_tables/0]).
+-export([
+    create_tables/0,
+    init_schema/0,
+    get_schema_vsn/0
+]).
 
 %% APIs
 -export([
-    start_link/0,
-    post_start/0
+    start_link/0
 ]).
 
 -export([
     subscribe/3,
+    subscribers/2,
     unsubscribe/3,
-    unsubscribe_down/3,
-    purge_node/1,
-    member_nodes/1,
-    has_members_on/1
+    unsubscribe_down/3
 ]).
 
 -export([
     dispatch/3,
     dispatch/4,
-    do_dispatch_with_ack/4,
     redispatch/1
 ]).
 
@@ -51,10 +46,27 @@
     is_ack_required/1
 ]).
 
+%% Legacy (v1) membership cleanup / recovery
+-export([
+    post_start/0,
+    orphan_nodes/1,
+    needs_purge/1,
+    purge_node/1,
+    heal_subscriptions/1
+]).
+
+%% RPC Targets
+-export([
+    %% RPC target @ `emqx_shared_sub_proto_v1:dispatch_with_ack/5`
+    %% Unused: broker has always called `do_dispatch_with_ack/4` locally.
+    do_dispatch_with_ack/4
+]).
+
 %% for testing
 -ifdef(TEST).
 -export([
-    subscribers/2,
+    create_tables/1,
+    membership_table/0,
     strategy/1,
     initial_sticky_pick/1
 ]).
@@ -68,15 +80,9 @@
     handle_info/2
 ]).
 
-%% Internal exports
--export([
-    %% RPC Targets:
-    init_monitors/0,
-    %% Other:
-    update_stats/0
-]).
+-export_type([schemavsn/0, strategy/0]).
 
--export_type([strategy/0]).
+-type schemavsn() :: v1 | v2.
 
 -type strategy() ::
     random
@@ -107,21 +113,75 @@
 
 -record(state, {pmon}).
 
--record(?SHARED_SUBSCRIPTION, {group, topic, subpid}).
+-record(?SHARED_SUBSCRIPTION_V1, {group, topic, subpid}).
+-record(?SHARED_SUBSCRIPTION_V2, {group, topic, subpid, owner}).
+
+-define(PT_SCHEMA_VSN, emqx_shared_sub_pt_schema_vsn).
 
 %%--------------------------------------------------------------------
 %% Mnesia bootstrap
 %%--------------------------------------------------------------------
 
+-spec init_schema() -> ok.
+init_schema() ->
+    ClusterView = discover_cluster_schema_vsn(),
+    ok = validate_cluster_schema_view(ClusterView),
+    MriaVersions = discover_mria_tables(),
+    SchemaVsn =
+        case ClusterView of
+            #{v1 := [_ | _]} ->
+                v1;
+            #{} ->
+                case MriaVersions of
+                    #{v1 := _} ->
+                        v1;
+                    #{} ->
+                        v2
+                end
+        end,
+    SchemaVsn =:= v2 orelse
+        warn_outdated_schema_vsn(ClusterView, MriaVersions),
+    persistent_term:put(?PT_SCHEMA_VSN, SchemaVsn).
+
+-spec get_schema_vsn() -> schemavsn().
+get_schema_vsn() ->
+    persistent_term:get(?PT_SCHEMA_VSN).
+
 create_tables() ->
-    ok = mria:create_table(?SHARED_SUBSCRIPTION, [
+    Version = get_schema_vsn(),
+    ok = create_tables(Version),
+    [membership_table(Version)].
+
+membership_table() ->
+    membership_table(get_schema_vsn()).
+
+membership_table(v1) ->
+    ?SHARED_SUBSCRIPTION_V1;
+membership_table(v2) ->
+    ?SHARED_SUBSCRIPTION_V2.
+
+create_tables(SchemaVsn) ->
+    Options = [
         {type, bag},
-        {rlog_shard, ?SHARED_SUB_SHARD},
-        {storage, ram_copies},
-        {record_name, ?SHARED_SUBSCRIPTION},
-        {attributes, record_info(fields, ?SHARED_SUBSCRIPTION)}
-    ]),
-    [?SHARED_SUBSCRIPTION].
+        {storage, ram_copies}
+        | membership_table_options(SchemaVsn)
+    ],
+    mria:create_table(membership_table(SchemaVsn), Options).
+
+membership_table_options(v2) ->
+    [
+        {rlog_shard, ?SHARED_SUB_SHARD_V2},
+        {merge_table, true},
+        {auto_clean, true},
+        {node_pattern, #?SHARED_SUBSCRIPTION_V2{owner = '$1', _ = '_'}},
+        {attributes, record_info(fields, ?SHARED_SUBSCRIPTION_V2)}
+    ];
+membership_table_options(v1) ->
+    [
+        {rlog_shard, ?SHARED_SUB_SHARD_V1},
+        {record_name, ?SHARED_SUBSCRIPTION_V1},
+        {attributes, record_info(fields, ?SHARED_SUBSCRIPTION_V1)}
+    ].
 
 %%--------------------------------------------------------------------
 %% API
@@ -133,9 +193,6 @@ start_link() ->
 
 -spec post_start() -> ignore.
 post_start() ->
-    %% There may be leftovers from older incarnation of this node, clean them up:
-    %% Might take lots of time.
-    _ = mria:wait_for_tables([?SHARED_SUBSCRIPTION]),
     ok = purge_node(node()),
     ignore.
 
@@ -151,50 +208,97 @@ unsubscribe(Group, Topic, SubPid) when is_pid(SubPid) ->
 unsubscribe_down(Group, Topic, SubPid) when is_pid(SubPid) ->
     gen_server:cast(?SERVER, {unsubscribe, Group, Topic, SubPid}).
 
--spec purge_node(node()) -> ok | false.
-purge_node(Node) ->
-    %% TODO: Refactor `emqx_router_helper` to avoid this hack.
-    erlang:whereis(?SERVER) =/= undefined andalso
-        gen_server:call(?SERVER, {purge, Node}, infinity).
-
 -doc """
-Return the nodes that own at least one member in the shared subscription table,
-except the nodes in `Exclude`.
-
-The function scans the table once for each node that it returns, plus one time.
-Each scan stops at the first matching row and returns only that row.
+Return the subscriber PIDs recorded in the membership table for this group and
+topic filter.
 """.
--spec member_nodes(_Exclude :: [node()]) -> [node()].
-member_nodes(Exclude) ->
-    case ets:whereis(?SHARED_SUBSCRIPTION) of
-        undefined -> [];
-        _ -> member_nodes(Exclude, [])
+-spec subscribers(emqx_types:group(), emqx_types:topic()) -> [pid()].
+subscribers(Group, Topic) ->
+    case get_schema_vsn() of
+        v1 -> subscribers_v1(Group, Topic);
+        v2 -> subscribers_v2(Group, Topic)
     end.
 
-member_nodes(Exclude, Acc) ->
+-doc """
+Write the shared subscriptions of the local subscriber `SubPid` to the cluster again
+when using shared subscription schema v1.
+
+The cluster can lose them while the subscriber stays connected. When a network
+partition between core nodes heals, the core node that rejoins takes the tables of
+the other side. The shared subscriptions that were made through this core node
+during the partition are then gone from the cluster.
+
+With shared subscription schema v2, each node owns its shared subscriptions and
+Mria publishes them again.
+""".
+-spec heal_subscriptions(pid()) -> ok.
+heal_subscriptions(SubPid) when is_pid(SubPid) ->
+    case get_schema_vsn() of
+        v2 ->
+            ok;
+        v1 ->
+            lists:foreach(
+                fun
+                    (#share{group = Group, topic = Topic}) ->
+                        %% Writes the same record again, so it is safe when nothing is lost.
+                        ok = subscribe(Group, Topic, SubPid);
+                    (_) ->
+                        ok
+                end,
+                emqx_broker:subscription_topics(SubPid)
+            )
+    end.
+
+-doc """
+Return nodes outside `Exclude` whose shared memberships require explicit cleanup.
+""".
+-spec orphan_nodes([node()]) -> [node()].
+orphan_nodes(Exclude) ->
+    case get_schema_vsn() of
+        v1 -> member_nodes_v1(Exclude, []);
+        v2 -> []
+    end.
+
+-doc """
+Return whether the node has shared memberships that require explicit cleanup.
+""".
+-spec needs_purge(node()) -> boolean().
+needs_purge(Node) ->
+    case get_schema_vsn() of
+        v1 -> has_members_on_v1(Node);
+        v2 -> false
+    end.
+
+-spec purge_node(node()) -> ok.
+purge_node(Node) ->
+    case get_schema_vsn() of
+        v2 ->
+            ok;
+        v1 ->
+            gen_server:call(?SERVER, {purge, Node}, infinity)
+    end.
+
+%% Each scan stops at the first matching row. The final scan finds no more nodes.
+member_nodes_v1(Exclude, Acc) ->
+    Pat = #?SHARED_SUBSCRIPTION_V1{subpid = '$1', _ = '_'},
+    NodeBinding = {node, '$1'},
     Guard = lists:foldl(
-        fun(Node, G) -> {'andalso', {'=/=', {node, '$1'}, {const, Node}}, G} end,
+        fun(Node, G) -> {'andalso', {'=/=', NodeBinding, {const, Node}}, G} end,
         true,
         Exclude
     ),
-    MS = [{#?SHARED_SUBSCRIPTION{subpid = '$1', _ = '_'}, [Guard], [{node, '$1'}]}],
-    case ets:select(?SHARED_SUBSCRIPTION, MS, 1) of
+    MS = [{Pat, [Guard], [NodeBinding]}],
+    case ets:select(?SHARED_SUBSCRIPTION_V1, MS, 1) of
         {[Node], _Continuation} ->
-            member_nodes([Node | Exclude], [Node | Acc]);
+            member_nodes_v1([Node | Exclude], [Node | Acc]);
         '$end_of_table' ->
             lists:reverse(Acc)
     end.
 
--doc "Return `true` when the node owns at least one member in the shared subscription table.".
--spec has_members_on(node()) -> boolean().
-has_members_on(Node) ->
-    Guard = {'=:=', {node, '$1'}, {const, Node}},
-    MS = [{#?SHARED_SUBSCRIPTION{subpid = '$1', _ = '_'}, [Guard], [true]}],
-    ets:whereis(?SHARED_SUBSCRIPTION) =/= undefined andalso
-        ets:select(?SHARED_SUBSCRIPTION, MS, 1) =/= '$end_of_table'.
-
-record(Group, Topic, SubPid) ->
-    #?SHARED_SUBSCRIPTION{group = Group, topic = Topic, subpid = SubPid}.
+has_members_on_v1(Node) ->
+    Pat = #?SHARED_SUBSCRIPTION_V1{subpid = '$1', _ = '_'},
+    MS = [{Pat, [{'=:=', {node, '$1'}, {const, Node}}], [true]}],
+    ets:select(?SHARED_SUBSCRIPTION_V1, MS, 1) =/= '$end_of_table'.
 
 -spec dispatch(emqx_types:group(), emqx_types:topic(), emqx_types:delivery()) ->
     emqx_types:deliver_result().
@@ -413,6 +517,12 @@ pick(Strategy, ClientId, SourceTopic, Group, Topic, FailedSubs) ->
     All = subscribers(Group, Topic, FailedSubs),
     do_pick(All, Strategy, ClientId, SourceTopic, Group, Topic, FailedSubs).
 
+subscribers(Group, Topic, FailedSubs) ->
+    case get_schema_vsn() of
+        v1 -> subscribers_v1(Group, Topic, FailedSubs);
+        v2 -> subscribers_v2(Group, Topic, FailedSubs)
+    end.
+
 do_pick([], _Strategy, _ClientId, _SourceTopic, _Group, _Topic, _FailedSubs) ->
     false;
 do_pick(All, Strategy, ClientId, SourceTopic, Group, Topic, FailedSubs) ->
@@ -460,64 +570,43 @@ do_pick_subscriber(Group, Topic, round_robin_per_group, _ClientId, _SourceTopic,
         {Group, Topic}, 0
     }).
 
-%% Select ETS table to get all subscriber pids which are not down, and which
-%% are not on a node that is down or has left the cluster.
-%% A member on such a node stays in the shared subscription table until a core
-%% node purges it (see `emqx_router_helper'). Messages dispatched to it
-%% meanwhile are lost.
-subscribers(Group, Topic, FailedSubs) ->
-    Unreachable = emqx_router_helper:unreachable_nodes(),
-    lists:filter(
-        fun(P) ->
-            ?SUBSCRIBER_DOWN =/= maps:get(P, FailedSubs, false) andalso
-                not lists:member(node(P), Unreachable)
-        end,
-        subscribers(Group, Topic)
-    ).
-
-%% Select ETS table to get all subscriber pids.
-subscribers(Group, Topic) ->
-    ets:select(?SHARED_SUBSCRIPTION, [{{?SHARED_SUBSCRIPTION, Group, Topic, '$1'}, [], ['$1']}]).
-
 %%--------------------------------------------------------------------
 %% gen_server callbacks
 %%--------------------------------------------------------------------
 
 init([]) ->
     %% Set up tables:
-    ok = mria:wait_for_tables([?SHARED_SUBSCRIPTION]),
+    ok = mria:wait_for_tables([membership_table()]),
     ok = emqx_utils_ets:new(?SHARED_SUBSCRIBER, [protected, bag]),
     ok = emqx_utils_ets:new(?SHARED_SUBS_ROUND_ROBIN_COUNTER, [
         public, set, {write_concurrency, true}
     ]),
     %% Let `emqx_stats` periodically update stats instead of relying on mnesia events:
-    ok = emqx_stats:update_interval(?MODULE, fun ?MODULE:update_stats/0),
+    ok = emqx_stats:update_interval(?MODULE, fun() -> update_stats(get_schema_vsn()) end),
     {ok, #state{}}.
 
-%% Deprecated, left for backwards compatibility.
-%% Should be removed in the next release.
-init_monitors() ->
-    emqx_pmon:new().
-
 handle_call({subscribe, Group, Topic, SubPid}, _From, State) ->
-    handle_subscribe(Group, Topic, SubPid),
-    update_stats(),
+    SchemaVsn = get_schema_vsn(),
+    handle_subscribe(SchemaVsn, Group, Topic, SubPid),
+    update_stats(SchemaVsn),
     {reply, ok, State};
 handle_call({unsubscribe, Group, Topic, SubPid}, _From, State) ->
-    handle_unsubscribe(Group, Topic, SubPid),
-    update_stats(),
+    SchemaVsn = get_schema_vsn(),
+    handle_unsubscribe(SchemaVsn, Group, Topic, SubPid),
+    update_stats(SchemaVsn),
     {reply, ok, State};
 handle_call({purge, Node}, _From, State) ->
     handle_purge_node(Node),
-    update_stats(),
+    update_stats(v1),
     {reply, ok, State};
 handle_call(Req, _From, State) ->
     ?SLOG(error, #{msg => "unexpected_call", req => Req}),
     {reply, ignored, State}.
 
 handle_cast({unsubscribe, Group, Topic, SubPid}, State) ->
-    handle_unsubscribe(Group, Topic, SubPid),
-    update_stats(),
+    SchemaVsn = get_schema_vsn(),
+    handle_unsubscribe(SchemaVsn, Group, Topic, SubPid),
+    update_stats(SchemaVsn),
     {noreply, State};
 handle_cast(Msg, State) ->
     ?SLOG(error, #{msg => "unexpected_cast", req => Msg}),
@@ -530,6 +619,90 @@ handle_info(_Info, State) ->
 %% Internal functions
 %%--------------------------------------------------------------------
 
+discover_cluster_schema_vsn() ->
+    Peers = emqx:running_nodes() -- [node()],
+    Replies = emqx_shared_sub_proto_v2:get_membership_schema_vsn(Peers),
+    Results = lists:zipwith(fun peer_schema_vsn/2, Peers, Replies),
+    maps:groups_from_list(
+        fun({_Node, Vsn, _Details}) -> Vsn end,
+        fun({Node, _Vsn, Details}) -> {Node, Details} end,
+        Results
+    ).
+
+peer_schema_vsn(Node, {ok, Version}) when Version =:= v1; Version =:= v2 ->
+    {Node, Version, configured};
+peer_schema_vsn(Node, {error, {exception, badarg, _Stacktrace}}) ->
+    %% Peer implements this API and has yet to select its schema.
+    {Node, unknown, starting};
+peer_schema_vsn(Node, Error) ->
+    %% Peer likely does not understand this API.
+    {Node, v1, Error}.
+
+validate_cluster_schema_view(#{v1 := V1 = [_ | _], v2 := V2 = [_ | _]} = ClusterView) ->
+    Message = io_lib:format(
+        """
+        Peer nodes have shared subscription storage schema resolved into
+        conflicting versions.
+
+        Nodes using V2 schema: ~0p
+        Nodes using V1 schema: ~0p
+
+        This node cannot boot before the conflicts are resolved.
+
+        Situation requires manual intervention:
+        1. Upgrade all nodes to 6.3.5 or newer.
+        2. Stop ALL running nodes, then restart them one by one.
+        """,
+        [V1, V2]
+    ),
+    io:format(standard_error, "Error: ~ts", [Message]),
+    ?SLOG(critical, #{
+        msg => "conflicting_shared_subscription_schemas_in_cluster",
+        responses => ClusterView,
+        description => Message
+    }),
+    error(conflicting_shared_subscription_schemas_configured_in_cluster);
+validate_cluster_schema_view(#{}) ->
+    ok.
+
+warn_outdated_schema_vsn(ClusterView, MriaVersions) ->
+    Message = io_lib:format(
+        """
+        This node is running in compatibility mode with outdated (v1) shared
+        subscription storage schema.
+
+        Versions in the cluster: ~0p
+        Versions in the Mria schema: ~0p
+
+        Complete upgade to the current (v2) schema, with the following steps:
+        1. Upgrade all nodes to 6.3.5 or newer.
+        2. Stop ALL running nodes, then restart them one by one.
+        """,
+        [ClusterView, MriaVersions]
+    ),
+    io:put_chars(standard_error, Message),
+    ?SLOG(warning, #{msg => Message}).
+
+discover_mria_tables() ->
+    %% Read the registered tables on a core, including when starting a replicant.
+    Ret = mria:transaction('$mria_meta_shard', fun mnesia:all_keys/1, [mria_schema]),
+    case Ret of
+        {atomic, Tables} ->
+            Versions = [V || V <- [v1, v2], lists:member(membership_table(V), Tables)],
+            maps:from_keys(Versions, true);
+        {aborted, Reason} ->
+            ?SLOG(info, #{
+                msg =>
+                    "Waiting for core node to get decision which"
+                    " shared subscription schema to use",
+                reason => Reason
+            }),
+            timer:sleep(5_000),
+            discover_mria_tables()
+    end.
+
+%%--------------------------------------------------------------------
+
 send(Pid, Topic, Msg) ->
     Node = node(Pid),
     _ =
@@ -537,12 +710,43 @@ send(Pid, Topic, Msg) ->
             true ->
                 Pid ! Msg;
             false ->
-                emqx_shared_sub_proto_v1:send(Node, Pid, Topic, Msg)
+                emqx_shared_sub_proto_v2:send(Node, Pid, Topic, Msg)
         end,
     ok.
 
-handle_subscribe(Group, Topic, SubPid) ->
-    mria:dirty_write(?SHARED_SUBSCRIPTION, record(Group, Topic, SubPid)),
+record(v2, Group, Topic, SubPid) ->
+    #?SHARED_SUBSCRIPTION_V2{group = Group, topic = Topic, subpid = SubPid, owner = node(SubPid)};
+record(v1, Group, Topic, SubPid) ->
+    #?SHARED_SUBSCRIPTION_V1{group = Group, topic = Topic, subpid = SubPid}.
+
+subscribers_v1(Group, Topic, FailedSubs) ->
+    %% The legacy table can retain unreachable members until a core purges them.
+    Unreachable = emqx_router_helper:unreachable_nodes(),
+    [
+        Pid
+     || Pid <- subscribers_v1(Group, Topic),
+        maps:get(Pid, FailedSubs, false) =/= ?SUBSCRIBER_DOWN,
+        not lists:member(node(Pid), Unreachable)
+    ].
+
+subscribers_v1(Group, Topic) ->
+    Pattern = #?SHARED_SUBSCRIPTION_V1{group = Group, topic = Topic, subpid = '$1'},
+    ets:select(?SHARED_SUBSCRIPTION_V1, [{Pattern, [], ['$1']}]).
+
+subscribers_v2(Group, Topic, FailedSubs) ->
+    %% Mria removes unreachable owners from the merge table.
+    [
+        Pid
+     || Pid <- subscribers_v2(Group, Topic),
+        maps:get(Pid, FailedSubs, false) =/= ?SUBSCRIBER_DOWN
+    ].
+
+subscribers_v2(Group, Topic) ->
+    Pattern = #?SHARED_SUBSCRIPTION_V2{group = Group, topic = Topic, subpid = '$1', owner = '_'},
+    ets:select(?SHARED_SUBSCRIPTION_V2, [{Pattern, [], ['$1']}]).
+
+handle_subscribe(SchemaVsn, Group, Topic, SubPid) ->
+    mria:dirty_write(record(SchemaVsn, Group, Topic, SubPid)),
     case ets:member(?SHARED_SUBSCRIBER, {Group, Topic}) of
         true ->
             ok;
@@ -561,9 +765,9 @@ maybe_delete_round_robin_count({Group, _Topic} = GroupTopic) ->
     strategy(Group) =:= round_robin_per_group andalso
         ets:delete(?SHARED_SUBS_ROUND_ROBIN_COUNTER, GroupTopic).
 
-handle_unsubscribe(Group, Topic, SubPid) ->
+handle_unsubscribe(SchemaVsn, Group, Topic, SubPid) ->
     GroupTopic = {Group, Topic},
-    mria:dirty_delete_object(?SHARED_SUBSCRIPTION, record(Group, Topic, SubPid)),
+    mria:dirty_delete_object(record(SchemaVsn, Group, Topic, SubPid)),
     true = ets:delete_object(?SHARED_SUBSCRIBER, {GroupTopic, SubPid}),
     if_no_more_subscribers(GroupTopic, fun() ->
         maybe_delete_round_robin_count(GroupTopic),
@@ -579,23 +783,23 @@ if_no_more_subscribers(GroupTopic, Fn) ->
 
 handle_purge_node(Node) ->
     Records = mnesia:dirty_select(
-        ?SHARED_SUBSCRIPTION,
+        ?SHARED_SUBSCRIPTION_V1,
         ets:fun2ms(
-            fun(Record = #?SHARED_SUBSCRIPTION{subpid = SubPid}) when node(SubPid) == Node ->
+            fun(Record = #?SHARED_SUBSCRIPTION_V1{subpid = SubPid}) when node(SubPid) == Node ->
                 Record
             end
         )
     ),
     lists:foreach(
-        fun(Record) -> mria:dirty_delete_object(?SHARED_SUBSCRIPTION, Record) end,
+        fun(Record) -> mria:dirty_delete_object(?SHARED_SUBSCRIPTION_V1, Record) end,
         Records
     ).
 
-update_stats() ->
+update_stats(SchemaVsn) ->
     emqx_stats:setstat(
         'subscriptions.shared.count',
         'subscriptions.shared.max',
-        ets:info(?SHARED_SUBSCRIPTION, size)
+        ets:info(membership_table(SchemaVsn), size)
     ).
 
 %% Return 'true' if the subscriber process is alive AND not in the failed list

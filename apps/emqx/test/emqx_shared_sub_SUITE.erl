@@ -509,7 +509,7 @@ wait_for_sub(Group, N) ->
 wait_for_sub(_Group, _N, 0) ->
     error(timeout);
 wait_for_sub(Group, N, T) ->
-    Subs = ets:lookup(emqx_shared_subscription, Group),
+    Subs = ets:lookup(emqx_shared_sub:membership_table(), Group),
     case length(Subs) of
         N ->
             ok;
@@ -526,7 +526,7 @@ wait_for_unsub(Group) ->
 wait_for_unsub(Group, 0) ->
     error({timeout, Group});
 wait_for_unsub(Group, N) ->
-    case ets:lookup(emqx_shared_subscription, Group) of
+    case ets:lookup(emqx_shared_sub:membership_table(), Group) of
         [] ->
             ok;
         [_ | _] ->
