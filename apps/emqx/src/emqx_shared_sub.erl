@@ -148,9 +148,7 @@ get_schema_vsn() ->
     persistent_term:get(?PT_SCHEMA_VSN).
 
 create_tables() ->
-    Version = get_schema_vsn(),
-    ok = create_tables(Version),
-    [membership_table(Version)].
+    create_tables(get_schema_vsn()).
 
 membership_table() ->
     membership_table(get_schema_vsn()).
@@ -161,12 +159,14 @@ membership_table(v2) ->
     ?SHARED_SUBSCRIPTION_V2.
 
 create_tables(SchemaVsn) ->
+    Tab = membership_table(SchemaVsn),
     Options = [
         {type, bag},
         {storage, ram_copies}
         | membership_table_options(SchemaVsn)
     ],
-    mria:create_table(membership_table(SchemaVsn), Options).
+    ok = mria:create_table(Tab, Options),
+    [Tab].
 
 membership_table_options(v2) ->
     [
