@@ -7,6 +7,7 @@
 -compile(export_all).
 -compile(nowarn_export_all).
 
+-include_lib("emqx/include/asserts.hrl").
 -include_lib("emqx/include/emqx.hrl").
 -include_lib("emqx/include/emqx_mqtt.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -67,6 +68,58 @@ end_per_testcase(Case, Config) ->
     catch
         error:function_clause ->
             ok
+    end.
+
+t_membership_cluster_autoclean({'init', Config}) ->
+    Specs = emqx_cth_cluster:mk_nodespecs(
+        [
+            {merged_core, #{role => core, apps => [emqx]}},
+            {merged_repl, #{role => replicant, apps => [emqx]}}
+        ],
+        #{work_dir => emqx_cth_suite:work_dir(?FUNCTION_NAME, Config)}
+    ),
+    Cluster = emqx_cth_cluster:start(Specs),
+    [{cluster, Cluster}, {cluster_specs, Specs} | Config];
+t_membership_cluster_autoclean({'end', Config}) ->
+    emqx_cth_cluster:stop(?config(cluster, Config));
+t_membership_cluster_autoclean(Config) when is_list(Config) ->
+    [Core, Replicant] = ?config(cluster, Config),
+    [_CoreSpec, ReplicantSpec] = ?config(cluster_specs, Config),
+    Group = <<"g">>,
+    Filter = <<"t/merged/#">>,
+    Share = emqx_topic:make_shared_record(Group, Filter),
+    ?assertEqual(
+        {ok, true},
+        erpc:call(Core, fun() -> mria_schema:is_merge_table(emqx_shared_sub:membership_table()) end)
+    ),
+    Members = fun(Node) ->
+        lists:sort(erpc:call(Node, emqx_shared_sub, subscribers, [Group, Filter]))
+    end,
+    CoreSub = start_remote_member(Core, Share),
+    ReplSub1 = start_remote_member(Replicant, Share),
+    ?retry(100, 50, ?assertEqual(lists:sort([CoreSub, ReplSub1]), Members(Core))),
+    ok = emqx_cth_peer:kill(Replicant),
+    ?retry(200, 50, ?assertEqual([CoreSub], Members(Core))),
+    Msg = emqx_message:make(<<"publisher">>, <<"t/merged/1">>, <<"payload">>),
+    _ = erpc:call(Core, emqx_broker, publish, [Msg]),
+    ?assertReceive({CoreSub, {deliver, Filter, #message{payload = <<"payload">>}}}),
+    [Replicant] = emqx_cth_cluster:restart(ReplicantSpec),
+    ?retry(200, 50, ?assertEqual([CoreSub], Members(Replicant))),
+    ReplSub2 = start_remote_member(Replicant, Share),
+    ?retry(100, 50, ?assertEqual(lists:sort([CoreSub, ReplSub2]), Members(Core))).
+
+start_remote_member(Node, Share) ->
+    Owner = self(),
+    spawn(Node, fun() ->
+        ok = emqx_broker:subscribe(Share),
+        forward_messages(Owner)
+    end).
+
+forward_messages(Owner) ->
+    receive
+        Msg ->
+            Owner ! {self(), Msg},
+            forward_messages(Owner)
     end.
 
 t_is_ack_required(Config) when is_list(Config) ->
