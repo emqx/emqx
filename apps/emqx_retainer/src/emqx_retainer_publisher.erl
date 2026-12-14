@@ -51,7 +51,7 @@ store_retained(#message{topic = Topic, payload = Payload} = Msg) ->
         _ ->
             WithinLimits = with_limiter(fun() ->
                 _ = emqx_retainer:with_backend(
-                    fun(Mod, State) -> Mod:store_retained(State, Msg) end
+                    fun(Mod, State) -> store_retained(Mod, State, Msg) end
                 )
             end),
             case WithinLimits of
@@ -91,6 +91,37 @@ delete_message(Topic) ->
 %%--------------------------------------------------------------------
 %% Internal functions
 %%--------------------------------------------------------------------
+
+%% The built-in database backend checks `max_retained_messages' with a size read of its
+%% message table. That read suspends the caller until all schedulers make thread
+%% progress. So check the limit here with the cached count, and give the backend a
+%% limit of 0, which makes it skip its own check.
+store_retained(
+    emqx_retainer_mnesia = Mod, #{max_retained_messages := MaxRetainedMessages} = State, Msg
+) when MaxRetainedMessages > 0 ->
+    case is_table_full(MaxRetainedMessages) andalso is_new_topic(Msg) of
+        true ->
+            ?SLOG_THROTTLE(
+                error,
+                #{
+                    msg => failed_to_retain_message,
+                    reason => table_is_full
+                },
+                #{topic => Msg#message.topic}
+            ),
+            ok;
+        false ->
+            Mod:store_retained(State#{max_retained_messages := 0}, Msg)
+    end;
+store_retained(Mod, State, Msg) ->
+    Mod:store_retained(State, Msg).
+
+is_table_full(MaxRetainedMessages) ->
+    emqx_retainer:cached_retained_count() >= MaxRetainedMessages.
+
+%% Same read as `emqx_retainer_mnesia:is_new_topic/1'.
+is_new_topic(#message{topic = Topic}) ->
+    mnesia:dirty_read(?TAB_MESSAGE, emqx_topic:words(Topic)) =:= [].
 
 with_limiter(Fun) ->
     Client = emqx_limiter:connect(?LIMITER_ID),
