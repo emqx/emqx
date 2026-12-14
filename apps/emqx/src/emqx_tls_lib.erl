@@ -1052,13 +1052,16 @@ Returns the `ssl` options `signature_algs` and `signature_algs_cert` for a TLS
 client whose SSL options are disabled or not set, but that still uses TLS, for
 example for an `https` URL. Only the `signature_algs` field of the options is
 used: `["default"]` turns off the SLH-DSA default there too. The `ssl` versions
-are not set for such a client, so the default versions apply.
+are not set for such a client, so the schemes are resolved for the versions that
+`ssl` uses by default: the `supported` versions of `ssl:versions/0`, which follow
+the `protocol_version` setting of the `ssl` application.
 """.
 -spec to_disabled_client_signature_opts(undefined | map()) -> [ssl:tls_client_option()].
 to_disabled_client_signature_opts(undefined) ->
     to_disabled_client_signature_opts(#{});
 to_disabled_client_signature_opts(Opts) ->
-    maps:to_list(resolve_signature_algs(maps:with([signature_algs], Opts))).
+    Versions = proplists:get_value(supported, ssl:versions()),
+    signature_algs_opts(Versions, maps:with([signature_algs], Opts)).
 
 drop_middlebox_comp_mode_without_tls13(#{versions := Versions} = Opts) when is_list(Versions) ->
     case lists:member('tlsv1.3', Versions) of

@@ -790,6 +790,45 @@ ssl_connect_closed_port(SslOpts) ->
     ok = gen_tcp:close(L),
     ssl:connect({127, 0, 0, 1}, Port, SslOpts, 5000).
 
+%% A client without SSL options gets the default versions of `ssl', so the
+%% schemes follow the `protocol_version' setting of the `ssl' application.
+disabled_client_signature_opts_test_() ->
+    Opts = #{enable => false, signature_algs => [rsa_pkcs1_sha256]},
+    {setup,
+        fun() ->
+            {ok, _} = application:ensure_all_started(ssl),
+            application:get_env(ssl, protocol_version)
+        end,
+        fun
+            (undefined) -> application:unset_env(ssl, protocol_version);
+            ({ok, V}) -> application:set_env(ssl, protocol_version, V)
+        end, fun(_) ->
+            [
+                ?_test(begin
+                    application:unset_env(ssl, protocol_version),
+                    ?assertEqual(
+                        [{signature_algs, [rsa_pkcs1_sha256]}],
+                        emqx_tls_lib:to_disabled_client_signature_opts(Opts)
+                    ),
+                    ?assertEqual(
+                        [],
+                        emqx_tls_lib:to_disabled_client_signature_opts(Opts#{
+                            signature_algs => [default]
+                        })
+                    )
+                end),
+                ?_test(begin
+                    application:set_env(ssl, protocol_version, ['tlsv1.2']),
+                    ?assertEqual(
+                        [{signature_algs, [{sha256, rsa}]}],
+                        emqx_tls_lib:to_disabled_client_signature_opts(Opts)
+                    ),
+                    %% No SLH-DSA default without TLS 1.3.
+                    ?assertEqual([], emqx_tls_lib:to_disabled_client_signature_opts(undefined))
+                end)
+            ]
+        end}.
+
 signature_algs_dropped_without_tls12_test_() ->
     %% `ssl' rejects the option when TLS 1.2 and TLS 1.3 are both disabled.
     Opts = #{

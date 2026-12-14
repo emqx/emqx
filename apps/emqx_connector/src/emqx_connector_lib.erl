@@ -49,9 +49,9 @@ Wrapper for `emqx_tls_lib:to_client_opts/1` when construction options for `hackn
 will ignore the former and force `verify_peer`...
 
 When SSL is disabled, the URL scheme can still select HTTPS. `hackney` then
-applies its own defaults: verification with the CA certificates of the OS and a
-hostname check. Only the signature schemes are set in that case, as for enabled
-SSL options. `hackney` merges them with its defaults.
+applies its own defaults. Only the signature schemes are set in that case, as for
+enabled SSL options. `hackney` merges them with its defaults, so it keeps its
+existing CA and hostname verification settings.
 """.
 to_hackney_tls_client_opts(#{} = SSLOpts0) ->
     case emqx_tls_lib:to_client_opts(SSLOpts0) of
