@@ -651,7 +651,8 @@ t_plugin_config_upload_redacted(_) ->
         files => [{<<"config">>, FileName, Content}],
         auth_token => emqx_mgmt_api_test_util:auth_header_()
     }),
-    ?assert(Code >= 400, Code),
+    %% No such plugin. The audit log records a rejected request too.
+    ?assertEqual(404, Code),
     Record = latest_audit_record("operation_id=/plugins/:name/config/upload", StartAt),
     #{<<"http_request">> := #{<<"body">> := AuditBody}} = Record,
     ?assertEqual(nomatch, binary:match(AuditBody, Secret), AuditBody),
@@ -681,7 +682,8 @@ t_authn_user_import_upload_redacted(_) ->
         files => [{<<"filename">>, FileName, Content}],
         auth_token => emqx_mgmt_api_test_util:auth_header_()
     }),
-    ?assert(Code >= 400, Code),
+    %% No such authenticator. The audit log records a rejected request too.
+    ?assertEqual(404, Code),
     Record = latest_audit_record("operation_id=/authentication/:id/import_users", StartAt),
     #{<<"http_request">> := #{<<"body">> := AuditBody}} = Record,
     ?assertEqual(nomatch, binary:match(AuditBody, Secret), AuditBody),
@@ -720,6 +722,42 @@ t_authn_user_import_json_password_redacted(_) ->
         ],
         AuditBody
     ),
+    ok.
+
+-doc """
+An authn user import with a JSON body and `type=hash` carries password hashes
+and salts. The audit record replaces each `password_hash` and `salt` value
+with `******`, in `GET /audit` and in the audit log file.
+""".
+t_authn_user_import_json_hash_redacted(_) ->
+    StartAt = erlang:system_time(microsecond),
+    UserId = <<"json-hash-import-audit-user">>,
+    Hash = <<"json-hash-import-audit-probe-hash">>,
+    Salt = <<"json-hash-import-audit-probe-salt">>,
+    Body = [
+        #{
+            <<"user_id">> => UserId,
+            <<"password_hash">> => Hash,
+            <<"salt">> => Salt,
+            <<"is_superuser">> => false
+        }
+    ],
+    URL = emqx_mgmt_api_test_util:api_path(
+        ["authentication", "password_based:built_in_database", "import_users"]
+    ),
+    {ok, Code, _} = emqx_mgmt_api_test_util:request_api_with_body(
+        post, URL ++ "?type=hash", Body
+    ),
+    %% No such authenticator. The audit log records a rejected request too.
+    ?assertEqual(404, Code),
+    Record = latest_audit_record("operation_id=/authentication/:id/import_users", StartAt),
+    #{<<"http_request">> := #{<<"body">> := AuditBody}} = Record,
+    ?assertNotEqual(nomatch, binary:match(AuditBody, UserId), AuditBody),
+    ?assertEqual(nomatch, binary:match(AuditBody, Hash), AuditBody),
+    ?assertEqual(nomatch, binary:match(AuditBody, Salt), AuditBody),
+    FileLine = wait_for_audit_file_line(UserId, 5000),
+    ?assertEqual(nomatch, binary:match(FileLine, Hash), FileLine),
+    ?assertEqual(nomatch, binary:match(FileLine, Salt), FileLine),
     ok.
 
 t_kickout_clients_without_log(_) ->
