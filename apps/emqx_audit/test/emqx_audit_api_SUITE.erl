@@ -651,7 +651,8 @@ t_plugin_config_upload_redacted(_) ->
         files => [{<<"config">>, FileName, Content}],
         auth_token => emqx_mgmt_api_test_util:auth_header_()
     }),
-    ?assert(Code >= 400, Code),
+    %% No such plugin. The audit log records a rejected request too.
+    ?assertEqual(404, Code),
     Record = latest_audit_record("operation_id=/plugins/:name/config/upload", StartAt),
     #{<<"http_request">> := #{<<"body">> := AuditBody}} = Record,
     ?assertEqual(nomatch, binary:match(AuditBody, Secret), AuditBody),
@@ -681,7 +682,8 @@ t_authn_user_import_upload_redacted(_) ->
         files => [{<<"filename">>, FileName, Content}],
         auth_token => emqx_mgmt_api_test_util:auth_header_()
     }),
-    ?assert(Code >= 400, Code),
+    %% No such authenticator. The audit log records a rejected request too.
+    ?assertEqual(404, Code),
     Record = latest_audit_record("operation_id=/authentication/:id/import_users", StartAt),
     #{<<"http_request">> := #{<<"body">> := AuditBody}} = Record,
     ?assertEqual(nomatch, binary:match(AuditBody, Secret), AuditBody),
@@ -746,7 +748,8 @@ t_authn_user_import_json_hash_redacted(_) ->
     {ok, Code, _} = emqx_mgmt_api_test_util:request_api_with_body(
         post, URL ++ "?type=hash", Body
     ),
-    ?assert(Code >= 400, Code),
+    %% No such authenticator. The audit log records a rejected request too.
+    ?assertEqual(404, Code),
     Record = latest_audit_record("operation_id=/authentication/:id/import_users", StartAt),
     #{<<"http_request">> := #{<<"body">> := AuditBody}} = Record,
     ?assertNotEqual(nomatch, binary:match(AuditBody, UserId), AuditBody),
