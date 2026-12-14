@@ -25,6 +25,8 @@ make SLH-DSA keys.
 -define(SLH_DSA_SCHEME, slh_dsa_sha2_128f).
 -define(SLH_DSA_ALG, "SLH-DSA-SHA2-128f").
 -define(OPT_OUT, #{<<"signature_algs">> => [<<"default">>]}).
+-define(LISTENER, signature_algs_test).
+-define(NO_SUITABLE_SIGALG, "no_suitable_signature_algorithm").
 
 all() -> emqx_common_test_helpers:all(?MODULE).
 
@@ -97,6 +99,33 @@ t_slh_dsa_client_opt_out(Config) ->
     end).
 
 -doc """
+A running listener that opts out of SLH-DSA rejects the handshake with
+`no_suitable_signature_algorithm`. After its SSL options are updated to add an
+SLH-DSA scheme, the same client connects, and the listener does not report the
+error again.
+""".
+t_slh_dsa_listener_ssl_options_update(Config) ->
+    with_listener(slh_dsa, ?OPT_OUT, Config, fun(Port) ->
+        with_log_capture(fun() ->
+            ?assertMatch(
+                {error, {tls_alert, {insufficient_security, _}}},
+                mqtt_connect(Port, slh_dsa, #{}, Config)
+            ),
+            ?assertMatch({ok, _}, wait_server_alert_log(?NO_SUITABLE_SIGALG, 5_000)),
+            {ok, _} = emqx:update_config(
+                [listeners, ssl, ?LISTENER],
+                {update, #{
+                    <<"ssl_options">> => #{
+                        <<"signature_algs">> => <<"default,slh_dsa_sha2_128f">>
+                    }
+                }}
+            ),
+            ?assertEqual(ok, mqtt_connect(Port, slh_dsa, #{}, Config)),
+            ?assertEqual(timeout, wait_server_alert_log(?NO_SUITABLE_SIGALG, 1_000))
+        end)
+    end).
+
+-doc """
 Both sides set an explicit list with `default` and one SLH-DSA scheme: the
 handshake succeeds.
 """.
@@ -131,7 +160,7 @@ t_default_accepts_sha1_rsa_cert(Config) ->
 with_listener(CertType, SSLOpts, Config, Fun) ->
     Dir = ?config(cert_dir, Config),
     Port = emqx_common_test_helpers:select_free_port(ssl),
-    Name = ?FUNCTION_NAME,
+    Name = ?LISTENER,
     Conf = #{
         <<"bind">> => iolist_to_binary(["127.0.0.1:", integer_to_list(Port)]),
         <<"ssl_options">> => SSLOpts#{
@@ -182,6 +211,43 @@ check_client_ssl_opts(RawConf) ->
         Schema, #{<<"ssl">> => RawConf}, #{atom_key => true}
     ),
     Checked.
+
+%% Forwards each log event to the test process.
+with_log_capture(Fun) ->
+    #{level := PrimaryLevel} = logger:get_primary_config(),
+    ok = logger:add_handler(?MODULE, ?MODULE, #{
+        level => all,
+        config => #{pid => self()}
+    }),
+    ok = logger:set_primary_config(level, all),
+    try
+        Fun()
+    after
+        logger:set_primary_config(level, PrimaryLevel),
+        logger:remove_handler(?MODULE)
+    end.
+
+%% logger handler callback
+log(Event, #{config := #{pid := Pid}}) ->
+    Text = logger_formatter:format(Event, #{single_line => true, template => [msg]}),
+    Pid ! {log, unicode:characters_to_list(Text)}.
+
+%% Waits for the log event of `ssl' for an alert that the listener sends.
+%% `ssl' logs one such event for each alert, and its text starts with
+%% "TLS server:". Other events, such as the report of the connection
+%% supervisor, can repeat the alert text, so they are skipped.
+wait_server_alert_log(Pattern, Timeout) ->
+    receive
+        {log, "TLS server:" ++ _ = Text} ->
+            case string:find(Text, Pattern) of
+                nomatch -> wait_server_alert_log(Pattern, Timeout);
+                _ -> {ok, Text}
+            end;
+        {log, _} ->
+            wait_server_alert_log(Pattern, Timeout)
+    after Timeout ->
+        timeout
+    end.
 
 cert_path(Dir, CertType, File) ->
     iolist_to_binary(filename:join([Dir, atom_to_list(CertType), File])).
