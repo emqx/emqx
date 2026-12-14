@@ -5,11 +5,14 @@
 -module(emqx_tls_signature_algs_SUITE).
 
 -moduledoc """
-TLS handshakes with an SLH-DSA server certificate on an MQTT SSL listener.
+TLS handshakes on an MQTT SSL listener with the default signature schemes of
+EMQX, and with the `signature_algs` SSL option.
 
-The default signature scheme list of `ssl` does not include SLH-DSA. The
-`signature_algs` SSL option must add it on the listener and on the client.
-The cases skip when the `crypto` library or the `openssl` command cannot
+The default signature scheme list of `ssl` does not include SLH-DSA. EMQX adds
+the SLH-DSA schemes when `crypto` supports them. `signature_algs = [default]`
+restores the default list of `ssl`.
+
+The SLH-DSA cases skip when the `crypto` library or the `openssl` command cannot
 make SLH-DSA keys.
 """.
 
@@ -21,59 +24,60 @@ make SLH-DSA keys.
 
 -define(SLH_DSA_SCHEME, slh_dsa_sha2_128f).
 -define(SLH_DSA_ALG, "SLH-DSA-SHA2-128f").
--define(WITH_SLH_DSA, <<"default,slh_dsa_sha2_128f">>).
+-define(OPT_OUT, #{<<"signature_algs">> => [<<"default">>]}).
 
 all() -> emqx_common_test_helpers:all(?MODULE).
 
 init_per_suite(Config) ->
-    case slh_dsa_unsupported_reason() of
-        false ->
-            CertDir = ?config(priv_dir, Config),
-            ok = gen_certs(CertDir),
-            Apps = emqx_cth_suite:start([emqx], #{work_dir => emqx_cth_suite:work_dir(Config)}),
-            [{apps, Apps}, {cert_dir, CertDir} | Config];
-        Reason ->
-            {skip, Reason}
-    end.
+    CertDir = ?config(priv_dir, Config),
+    ok = gen_cert_chain(
+        filename:join(CertDir, "ecdsa"),
+        ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"],
+        []
+    ),
+    ok = gen_cert_chain(filename:join(CertDir, "rsa_sha1"), ["-newkey", "rsa:2048"], ["-sha1"]),
+    SlhDsa =
+        case slh_dsa_unsupported_reason() of
+            false ->
+                ok = gen_cert_chain(
+                    filename:join(CertDir, "slh_dsa"), ["-newkey", ?SLH_DSA_ALG], []
+                ),
+                supported;
+            Reason ->
+                {unsupported, Reason}
+        end,
+    Apps = emqx_cth_suite:start([emqx], #{work_dir => emqx_cth_suite:work_dir(Config)}),
+    [{apps, Apps}, {cert_dir, CertDir}, {slh_dsa, SlhDsa} | Config].
 
 end_per_suite(Config) ->
     ok = emqx_cth_suite:stop(?config(apps, Config)).
 
-init_per_testcase(_Case, Config) ->
+init_per_testcase(Case, Config) ->
     ct:timetrap({seconds, 30}),
-    Config.
+    case {lists:prefix("t_slh_dsa_", atom_to_list(Case)), ?config(slh_dsa, Config)} of
+        {true, {unsupported, Reason}} -> {skip, Reason};
+        _ -> Config
+    end.
 
 end_per_testcase(_Case, _Config) ->
     ok.
 
 -doc """
-The listener and the client both add the SLH-DSA scheme: the handshake succeeds.
+Neither the listener nor the client sets `signature_algs`: the default schemes
+of EMQX include SLH-DSA, so the handshake with an SLH-DSA certificate succeeds.
 """.
-t_slh_dsa_both_sides(Config) ->
-    with_listener(slh_dsa, #{<<"signature_algs">> => ?WITH_SLH_DSA}, Config, fun(Port) ->
-        ?assertEqual(
-            ok, mqtt_connect(Port, slh_dsa, #{<<"signature_algs">> => ?WITH_SLH_DSA}, Config)
-        )
-    end).
-
--doc """
-The listener does not set `signature_algs`: the listener has no scheme for its
-own certificate, so it rejects the handshake.
-""".
-t_slh_dsa_listener_not_set(Config) ->
+t_slh_dsa_default(Config) ->
     with_listener(slh_dsa, #{}, Config, fun(Port) ->
-        ?assertMatch(
-            {error, {tls_alert, {insufficient_security, _}}},
-            mqtt_connect(Port, slh_dsa, #{<<"signature_algs">> => ?WITH_SLH_DSA}, Config)
-        )
+        ?assertEqual(ok, mqtt_connect(Port, slh_dsa, #{}, Config))
     end).
 
 -doc """
-The client does not set `signature_algs`: the client does not offer the
-SLH-DSA scheme, so the listener rejects the handshake.
+The listener sets `signature_algs = [default]`: it uses the default list of
+`ssl`, which has no scheme for its own SLH-DSA certificate, so it rejects the
+handshake.
 """.
-t_slh_dsa_client_not_set(Config) ->
-    with_listener(slh_dsa, #{<<"signature_algs">> => ?WITH_SLH_DSA}, Config, fun(Port) ->
+t_slh_dsa_listener_opt_out(Config) ->
+    with_listener(slh_dsa, ?OPT_OUT, Config, fun(Port) ->
         ?assertMatch(
             {error, {tls_alert, {insufficient_security, _}}},
             mqtt_connect(Port, slh_dsa, #{}, Config)
@@ -81,12 +85,43 @@ t_slh_dsa_client_not_set(Config) ->
     end).
 
 -doc """
-A listener with an ECDSA certificate and `default` plus the SLH-DSA scheme
-still accepts a client that uses the default list.
+The client sets `signature_algs = [default]`: it does not offer an SLH-DSA
+scheme, so the listener rejects the handshake.
 """.
-t_default_keeps_default_clients(Config) ->
-    with_listener(ecdsa, #{<<"signature_algs">> => ?WITH_SLH_DSA}, Config, fun(Port) ->
-        ?assertEqual(ok, mqtt_connect(Port, ecdsa, #{}, Config))
+t_slh_dsa_client_opt_out(Config) ->
+    with_listener(slh_dsa, #{}, Config, fun(Port) ->
+        ?assertMatch(
+            {error, {tls_alert, {insufficient_security, _}}},
+            mqtt_connect(Port, slh_dsa, ?OPT_OUT, Config)
+        )
+    end).
+
+-doc """
+Both sides set an explicit list with `default` and one SLH-DSA scheme: the
+handshake succeeds.
+""".
+t_slh_dsa_explicit_list(Config) ->
+    SSLOpts = #{<<"signature_algs">> => <<"default,slh_dsa_sha2_128f">>},
+    with_listener(slh_dsa, SSLOpts, Config, fun(Port) ->
+        ?assertEqual(ok, mqtt_connect(Port, slh_dsa, SSLOpts, Config))
+    end).
+
+-doc """
+A listener with an ECDSA certificate and the default schemes of EMQX accepts a
+client that uses the default list of `ssl`.
+""".
+t_opt_out_client_connects_to_default_listener(Config) ->
+    with_listener(ecdsa, #{}, Config, fun(Port) ->
+        ?assertEqual(ok, mqtt_connect(Port, ecdsa, ?OPT_OUT, Config))
+    end).
+
+-doc """
+A client with the default schemes of EMQX accepts a server certificate that is
+signed with SHA-1 RSA, as the default of `ssl` does.
+""".
+t_default_accepts_sha1_rsa_cert(Config) ->
+    with_listener(rsa_sha1, #{}, Config, fun(Port) ->
+        ?assertEqual(ok, mqtt_connect(Port, rsa_sha1, #{}, Config))
     end).
 
 %%--------------------------------------------------------------------
@@ -155,25 +190,26 @@ slh_dsa_unsupported_reason() ->
     PubKeys = proplists:get_value(public_keys, crypto:supports()),
     case lists:member(?SLH_DSA_SCHEME, PubKeys) of
         true ->
-            case os:find_executable("openssl") of
-                false -> "no openssl command";
-                _ -> false
+            case openssl_can_make_slh_dsa_key() of
+                true -> false;
+                false -> "the openssl command cannot make SLH-DSA keys"
             end;
         false ->
             {_, _, LibName} = hd(crypto:info_lib()),
             "crypto has no SLH-DSA support: " ++ binary_to_list(LibName)
     end.
 
-gen_certs(Dir) ->
-    ok = gen_cert_chain(filename:join(Dir, "slh_dsa"), ["-newkey", ?SLH_DSA_ALG]),
-    ok = gen_cert_chain(
-        filename:join(Dir, "ecdsa"),
-        ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"]
-    ).
+openssl_can_make_slh_dsa_key() ->
+    try
+        ok = openssl(["genpkey", "-algorithm", ?SLH_DSA_ALG, "-out", "/dev/null"]),
+        true
+    catch
+        error:_ -> false
+    end.
 
 %% A CA and a server certificate for `localhost', signed by the CA. The
 %% certificates are valid for one day, so they cannot expire in CI.
-gen_cert_chain(Dir, NewKey) ->
+gen_cert_chain(Dir, NewKey, SignOpts) ->
     ok = filelib:ensure_path(Dir),
     F = fun(Name) -> filename:join(Dir, Name) end,
     ok = openssl(
@@ -185,23 +221,12 @@ gen_cert_chain(Dir, NewKey) ->
             ["-addext", "subjectAltName=DNS:localhost"] ++
             NewKey ++ ["-keyout", F("server.key"), "-out", F("server.csr")]
     ),
-    openssl([
-        "x509",
-        "-req",
-        "-days",
-        "1",
-        "-copy_extensions",
-        "copyall",
-        "-in",
-        F("server.csr"),
-        "-CA",
-        F("ca.pem"),
-        "-CAkey",
-        F("ca.key"),
-        "-CAcreateserial",
-        "-out",
-        F("server.pem")
-    ]).
+    openssl(
+        ["x509", "-req", "-days", "1", "-copy_extensions", "copyall"] ++
+            SignOpts ++
+            ["-in", F("server.csr"), "-CA", F("ca.pem"), "-CAkey", F("ca.key")] ++
+            ["-CAcreateserial", "-out", F("server.pem")]
+    ).
 
 openssl(Args) ->
     Port = open_port(

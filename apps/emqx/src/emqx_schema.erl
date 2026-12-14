@@ -3093,12 +3093,12 @@ signature_algs_schema() ->
         #{
             required => false,
             converter => fun converter_signature_algs/2,
-            importance => ?IMPORTANCE_LOW,
+            importance => ?IMPORTANCE_HIDDEN,
             desc => ?DESC(common_ssl_opts_schema_signature_algs)
         }
     ).
 
-%% An empty value means unset: `ssl' then applies its default list.
+%% An empty value means unset. See `emqx_tls_lib:to_server_opts/2'.
 converter_signature_algs(<<>>, _Opts) ->
     undefined;
 converter_signature_algs([], _Opts) ->

@@ -671,13 +671,49 @@ ssl_file_name_hash_test() ->
 
 signature_algs_unset_test_() ->
     Opts = #{enable => true, versions => ['tlsv1.3', 'tlsv1.2']},
+    Base = ssl:signature_algs(default, 'tlsv1.3'),
+    Expected =
+        case slh_dsa_schemes() of
+            [] ->
+                [];
+            SlhDsa ->
+                [
+                    {signature_algs, Base ++ SlhDsa},
+                    {signature_algs_cert, Base ++ SlhDsa ++ [rsa_pkcs1_sha1]}
+                ]
+        end,
     [
-        ?_assertNot(proplists:is_defined(signature_algs, emqx_tls_lib:to_server_opts(tls, Opts))),
-        ?_assertNot(proplists:is_defined(signature_algs, emqx_tls_lib:to_client_opts(tls, Opts))),
-        ?_assertMatch(
-            {ok, ClientOpts} when not is_map_key(signature_algs, ClientOpts),
-            emqtt_opts_map(Opts)
-        )
+        ?_assertEqual(Expected, signature_opts(emqx_tls_lib:to_server_opts(tls, Opts))),
+        ?_assertEqual(Expected, signature_opts(emqx_tls_lib:to_client_opts(tls, Opts))),
+        ?_assertEqual(Expected, signature_opts(emqtt_opts(Opts)))
+    ].
+
+signature_algs_unset_tls13_only_test_() ->
+    %% Without TLS 1.2, the default list of `ssl' has no `{Hash, Sign}' pairs.
+    Opts = #{enable => true, versions => ['tlsv1.3']},
+    Base = [S || S <- ssl:signature_algs(default, 'tlsv1.3'), is_atom(S)],
+    Expected =
+        case slh_dsa_schemes() of
+            [] -> undefined;
+            SlhDsa -> Base ++ SlhDsa
+        end,
+    ?_assertEqual(Expected, signature_algs(emqx_tls_lib:to_server_opts(tls, Opts))).
+
+signature_algs_unset_without_tls13_test_() ->
+    Tls12 = #{enable => true, versions => ['tlsv1.2']},
+    Dtls12 = #{enable => true, versions => ['dtlsv1.2']},
+    [
+        ?_assertEqual([], signature_opts(emqx_tls_lib:to_server_opts(tls, Tls12))),
+        ?_assertEqual([], signature_opts(emqx_tls_lib:to_client_opts(tls, Tls12))),
+        ?_assertEqual([], signature_opts(emqx_tls_lib:to_server_opts(dtls, Dtls12)))
+    ].
+
+signature_algs_opt_out_test_() ->
+    Opts = #{enable => true, versions => ['tlsv1.3', 'tlsv1.2'], signature_algs => [default]},
+    [
+        ?_assertEqual([], signature_opts(emqx_tls_lib:to_server_opts(tls, Opts))),
+        ?_assertEqual([], signature_opts(emqx_tls_lib:to_client_opts(tls, Opts))),
+        ?_assertEqual([], signature_opts(emqtt_opts(Opts)))
     ].
 
 signature_algs_explicit_list_test_() ->
@@ -686,7 +722,7 @@ signature_algs_explicit_list_test_() ->
     [
         ?_assertEqual(Schemes, signature_algs(emqx_tls_lib:to_server_opts(tls, Opts))),
         ?_assertEqual(Schemes, signature_algs(emqx_tls_lib:to_client_opts(tls, Opts))),
-        ?_assertMatch({ok, #{signature_algs := Schemes}}, emqtt_opts_map(Opts))
+        ?_assertEqual([{signature_algs, Schemes}], signature_opts(emqtt_opts(Opts)))
     ].
 
 signature_algs_default_tls13_test_() ->
@@ -700,11 +736,14 @@ signature_algs_default_tls13_test_() ->
     [
         ?_assertEqual(Expected, signature_algs(emqx_tls_lib:to_server_opts(tls, Opts))),
         ?_assertEqual(Expected, signature_algs(emqx_tls_lib:to_client_opts(tls, Opts))),
-        ?_assertMatch({ok, #{signature_algs := Expected}}, emqtt_opts_map(Opts))
+        ?_assertEqual([{signature_algs, Expected}], signature_opts(emqtt_opts(Opts)))
     ].
 
 signature_algs_default_tls12_test_() ->
-    Opts = #{enable => true, versions => ['tlsv1.2'], signature_algs => [default]},
+    %% `rsa_pss_rsae_sha256' is in the default list, so it is not repeated.
+    Opts = #{
+        enable => true, versions => ['tlsv1.2'], signature_algs => [default, rsa_pss_rsae_sha256]
+    },
     Expected = ssl:signature_algs(default, 'tlsv1.2'),
     DtlsOpts = Opts#{versions => ['dtlsv1.2']},
     [
@@ -715,24 +754,41 @@ signature_algs_default_tls12_test_() ->
 
 signature_algs_dropped_without_tls12_test_() ->
     %% `ssl' rejects the option when TLS 1.2 and TLS 1.3 are both disabled.
-    Opts = #{enable => true, versions => ['tlsv1.1'], signature_algs => [default]},
+    Opts = #{
+        enable => true, versions => ['tlsv1.1'], signature_algs => [default, rsa_pss_rsae_sha256]
+    },
     [
-        ?_assertNot(proplists:is_defined(signature_algs, emqx_tls_lib:to_server_opts(tls, Opts))),
-        ?_assertNot(proplists:is_defined(signature_algs, emqx_tls_lib:to_client_opts(tls, Opts))),
-        ?_assertMatch(
-            {ok, ClientOpts} when not is_map_key(signature_algs, ClientOpts),
-            emqtt_opts_map(Opts)
-        )
+        ?_assertEqual([], signature_opts(emqx_tls_lib:to_server_opts(tls, Opts))),
+        ?_assertEqual([], signature_opts(emqx_tls_lib:to_client_opts(tls, Opts))),
+        ?_assertEqual([], signature_opts(emqtt_opts(Opts)))
     ].
 
 signature_algs(SslOpts) ->
     proplists:get_value(signature_algs, SslOpts).
 
-emqtt_opts_map(Opts) ->
-    maybe
-        {ok, List} ?= emqx_tls_lib:to_emqtt_client_opts(?global_ns, Opts),
-        {ok, maps:from_list(List)}
-    end.
+%% The signature options are checked in the `signature_algs_*' tests.
+non_signature_keys(SslOpts) ->
+    proplists:get_keys(SslOpts) -- [signature_algs, signature_algs_cert].
+
+signature_opts(SslOpts) ->
+    [
+        {K, proplists:get_value(K, SslOpts)}
+     || K <- [signature_algs, signature_algs_cert], proplists:is_defined(K, SslOpts)
+    ].
+
+emqtt_opts(Opts) ->
+    {ok, List} = emqx_tls_lib:to_emqtt_client_opts(?global_ns, Opts),
+    List.
+
+slh_dsa_schemes() ->
+    PubKeys = proplists:get_value(public_keys, crypto:supports()),
+    [
+        S
+     || S <- ssl:signature_algs(all, 'tlsv1.3'),
+        is_atom(S),
+        lists:prefix("slh_dsa_", atom_to_list(S)),
+        lists:member(S, PubKeys)
+    ].
 
 to_client_opts_test() ->
     VersionsAll = [tlsv1, 'tlsv1.1', 'tlsv1.2', 'tlsv1.3'],
@@ -751,12 +807,12 @@ to_client_opts_test() ->
     Expected0 = lists:usort(maps:keys(Options) -- [enable]),
     Expected1 = lists:sort(Expected0 ++ [customize_hostname_check]),
     ?assertEqual(
-        Expected0, lists:usort(proplists:get_keys(emqx_tls_lib:to_client_opts(tls, Options)))
+        Expected0, lists:usort(non_signature_keys(emqx_tls_lib:to_client_opts(tls, Options)))
     ),
     ?assertEqual(
         Expected1,
         lists:usort(
-            proplists:get_keys(emqx_tls_lib:to_client_opts(tls, Options#{verify => verify_peer}))
+            non_signature_keys(emqx_tls_lib:to_client_opts(tls, Options#{verify => verify_peer}))
         )
     ),
     Expected2 =
@@ -767,7 +823,7 @@ to_client_opts_test() ->
     ?assertEqual(
         Expected2,
         lists:usort(
-            proplists:get_keys(
+            non_signature_keys(
                 emqx_tls_lib:to_client_opts(tls, Options#{versions := Versions13Only})
             )
         )
@@ -776,7 +832,7 @@ to_client_opts_test() ->
     ?assertEqual(
         Expected3,
         lists:usort(
-            proplists:get_keys(
+            non_signature_keys(
                 emqx_tls_lib:to_client_opts(tls, Options#{depth := undefined, password := ""})
             )
         )
@@ -1236,13 +1292,13 @@ to_server_opts_test() ->
     },
     Expected1 = lists:usort(maps:keys(Options)),
     ?assertEqual(
-        Expected1, lists:usort(proplists:get_keys(emqx_tls_lib:to_server_opts(tls, Options)))
+        Expected1, lists:usort(non_signature_keys(emqx_tls_lib:to_server_opts(tls, Options)))
     ),
     Expected2 = lists:usort(maps:keys(Options) -- [user_lookup_fun, client_renegotiation]),
     ?assertEqual(
         Expected2,
         lists:usort(
-            proplists:get_keys(
+            non_signature_keys(
                 emqx_tls_lib:to_server_opts(tls, Options#{versions := Versions13Only})
             )
         )

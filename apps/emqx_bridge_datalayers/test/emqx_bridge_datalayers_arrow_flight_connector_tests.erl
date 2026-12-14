@@ -157,6 +157,19 @@ ssl_opts_test_() ->
                 }
             )
         ),
+        ?_assertMatch(
+            #{tls_enable := true},
+            emqx_bridge_datalayers_arrow_flight_connector:ssl_opts(
+                <<"test:ssl_opts">>,
+                <<"datalayers.example.com">>,
+                #{
+                    enable => true,
+                    verify => verify_peer,
+                    cacertfile => CacertFile,
+                    signature_algs => [default]
+                }
+            )
+        ),
         ?_assertEqual(
             {error, ssl_server_name_indication_disabled},
             emqx_bridge_datalayers_arrow_flight_connector:ssl_opts(

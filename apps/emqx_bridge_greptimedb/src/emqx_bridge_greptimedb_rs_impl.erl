@@ -988,8 +988,11 @@ ensure_consistent_ssl_opts(_ConnConfig) ->
     ok.
 
 %% The gRPC driver has its own TLS implementation, which does not take this option.
+%% `[default]' asks for the default list of the TLS implementation, so it is accepted.
 ensure_no_signature_algs(SSLOpts) ->
     case find_opt([signature_algs, <<"signature_algs">>], SSLOpts) of
+        {ok, [default]} ->
+            ok;
         {ok, [_ | _]} ->
             throw(<<"The signature_algs SSL option is not supported by the gRPC driver.">>);
         _ ->
@@ -1103,12 +1106,13 @@ ensure_consistent_ssl_opts_rejects_signature_algs_test() ->
     ?assertEqual(ok, ensure_consistent_ssl_opts(#{ssl => SSL})),
     ?assertThrow(
         <<"The signature_algs SSL option is not supported by the gRPC driver.">>,
-        ensure_consistent_ssl_opts(#{ssl => SSL#{signature_algs => [default]}})
+        ensure_consistent_ssl_opts(#{ssl => SSL#{signature_algs => [default, mldsa65]}})
     ),
+    ?assertEqual(ok, ensure_consistent_ssl_opts(#{ssl => SSL#{signature_algs => [default]}})),
     ?assertThrow(
         <<"The signature_algs SSL option is not supported by the gRPC driver.">>,
         ensure_consistent_ssl_opts(#{
-            ssl => #{enable => true, verify => verify_none, signature_algs => [default]}
+            ssl => #{enable => true, verify => verify_none, signature_algs => [mldsa65]}
         })
     ).
 
