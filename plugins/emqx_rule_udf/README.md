@@ -48,8 +48,12 @@ Set the function server in the plugin config:
   trust. The file must exist on every node. When it is empty, the plugin trusts
   the CAs in `node.trusted_certs`, or the CAs of the operating system when that
   is not set.
-- EMQX sends a config change to all running nodes. A node that is down at that
-  time keeps its old config: save the config again after it is back.
+- EMQX sends a config change to all running nodes. A node that starts while
+  other nodes run copies the config from one of them, so a node that was down
+  during a change gets the new config when it starts.
+- A node that starts while no other node runs keeps its own config. When that
+  node missed a change, the nodes that start after it copy its old config. In
+  that case, save the config again after all nodes are back.
 
 ## Programs
 
