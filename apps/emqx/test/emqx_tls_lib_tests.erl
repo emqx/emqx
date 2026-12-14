@@ -669,6 +669,71 @@ ssl_file_name_hash_test() ->
     ),
     ok.
 
+signature_algs_unset_test_() ->
+    Opts = #{enable => true, versions => ['tlsv1.3', 'tlsv1.2']},
+    [
+        ?_assertNot(proplists:is_defined(signature_algs, emqx_tls_lib:to_server_opts(tls, Opts))),
+        ?_assertNot(proplists:is_defined(signature_algs, emqx_tls_lib:to_client_opts(tls, Opts))),
+        ?_assertMatch(
+            {ok, ClientOpts} when not is_map_key(signature_algs, ClientOpts),
+            emqtt_opts_map(Opts)
+        )
+    ].
+
+signature_algs_explicit_list_test_() ->
+    Schemes = [slh_dsa_sha2_128f, rsa_pss_rsae_sha256],
+    Opts = #{enable => true, versions => ['tlsv1.3'], signature_algs => Schemes},
+    [
+        ?_assertEqual(Schemes, signature_algs(emqx_tls_lib:to_server_opts(tls, Opts))),
+        ?_assertEqual(Schemes, signature_algs(emqx_tls_lib:to_client_opts(tls, Opts))),
+        ?_assertMatch({ok, #{signature_algs := Schemes}}, emqtt_opts_map(Opts))
+    ].
+
+signature_algs_default_tls13_test_() ->
+    Opts = #{
+        enable => true,
+        versions => ['tlsv1.3', 'tlsv1.2'],
+        signature_algs => [default, slh_dsa_sha2_128f, mldsa65]
+    },
+    %% `mldsa65' is in the default list, so it is not repeated.
+    Expected = ssl:signature_algs(default, 'tlsv1.3') ++ [slh_dsa_sha2_128f],
+    [
+        ?_assertEqual(Expected, signature_algs(emqx_tls_lib:to_server_opts(tls, Opts))),
+        ?_assertEqual(Expected, signature_algs(emqx_tls_lib:to_client_opts(tls, Opts))),
+        ?_assertMatch({ok, #{signature_algs := Expected}}, emqtt_opts_map(Opts))
+    ].
+
+signature_algs_default_tls12_test_() ->
+    Opts = #{enable => true, versions => ['tlsv1.2'], signature_algs => [default]},
+    Expected = ssl:signature_algs(default, 'tlsv1.2'),
+    DtlsOpts = Opts#{versions => ['dtlsv1.2']},
+    [
+        ?_assertEqual(Expected, signature_algs(emqx_tls_lib:to_server_opts(tls, Opts))),
+        ?_assertEqual(Expected, signature_algs(emqx_tls_lib:to_client_opts(tls, Opts))),
+        ?_assertEqual(Expected, signature_algs(emqx_tls_lib:to_server_opts(dtls, DtlsOpts)))
+    ].
+
+signature_algs_dropped_without_tls12_test_() ->
+    %% `ssl' rejects the option when TLS 1.2 and TLS 1.3 are both disabled.
+    Opts = #{enable => true, versions => ['tlsv1.1'], signature_algs => [default]},
+    [
+        ?_assertNot(proplists:is_defined(signature_algs, emqx_tls_lib:to_server_opts(tls, Opts))),
+        ?_assertNot(proplists:is_defined(signature_algs, emqx_tls_lib:to_client_opts(tls, Opts))),
+        ?_assertMatch(
+            {ok, ClientOpts} when not is_map_key(signature_algs, ClientOpts),
+            emqtt_opts_map(Opts)
+        )
+    ].
+
+signature_algs(SslOpts) ->
+    proplists:get_value(signature_algs, SslOpts).
+
+emqtt_opts_map(Opts) ->
+    maybe
+        {ok, List} ?= emqx_tls_lib:to_emqtt_client_opts(?global_ns, Opts),
+        {ok, maps:from_list(List)}
+    end.
+
 to_client_opts_test() ->
     VersionsAll = [tlsv1, 'tlsv1.1', 'tlsv1.2', 'tlsv1.3'],
     Versions13Only = ['tlsv1.3'],

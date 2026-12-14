@@ -145,6 +145,19 @@ ssl_opts_test_() ->
             )
         ),
         ?_assertEqual(
+            {error, tls_signature_algs_not_supported},
+            emqx_bridge_datalayers_arrow_flight_connector:ssl_opts(
+                <<"test:ssl_opts">>,
+                <<"datalayers.example.com">>,
+                #{
+                    enable => true,
+                    verify => verify_peer,
+                    cacertfile => CacertFile,
+                    signature_algs => [default, slh_dsa_sha2_128f]
+                }
+            )
+        ),
+        ?_assertEqual(
             {error, ssl_server_name_indication_disabled},
             emqx_bridge_datalayers_arrow_flight_connector:ssl_opts(
                 <<"test:ssl_opts">>,

@@ -14,6 +14,7 @@
     selected_ciphers/1,
     integral_ciphers/2,
     all_ciphers_set_cached/0,
+    all_signature_schemes/0,
     cipher_to_rfc/1,
     convert_ciphers_to_rfc/2
 ]).
@@ -37,7 +38,8 @@
     to_server_opts/2,
     to_client_opts/1,
     to_client_opts/2,
-    to_emqtt_client_opts/2
+    to_emqtt_client_opts/2,
+    resolve_signature_algs/1
 ]).
 
 %% ssl:tls_version/0 is not exported.
@@ -175,6 +177,22 @@ all_ciphers_set_cached() ->
             S;
         Set ->
             Set
+    end.
+
+-doc """
+Returns the names of the signature schemes that the `signature_algs` option
+of `ssl` accepts. TLS 1.2 `{Hash, Sign}` pairs are not included.
+""".
+-spec all_signature_schemes() -> [atom()].
+all_signature_schemes() ->
+    Key = {?MODULE, ?FUNCTION_NAME},
+    case persistent_term:get(Key, undefined) of
+        undefined ->
+            Schemes = [S || S <- ssl:signature_algs(all, 'tlsv1.3'), is_atom(S)],
+            persistent_term:put(Key, Schemes),
+            Schemes;
+        Schemes ->
+            Schemes
     end.
 
 %% @doc Convert an OpenSSL cipher name to RFC/IANA format.
@@ -738,6 +756,7 @@ to_server_opts(Type, Opts) ->
                 {hibernate_after, fun conf_get_opt/2},
                 {reuse_sessions, fun conf_get_opt/2, #{omit_if => true}},
                 {session_tickets, fun conf_get_opt/2, #{omit_if => disabled}},
+                {signature_algs, conf_signature_algs(Versions, Opts)},
                 %% esockd-only
                 {gc_after_handshake, fun conf_get_opt/2, #{omit_if => false}},
                 {crl_check, conf_crl_check(Opts)},
@@ -762,6 +781,40 @@ to_server_opts(Type, Opts) ->
             ensure_valid_options(TLSServerOptsWithSeed ++ CertsOpts ++ TLSAuthExt)
         )
     ).
+
+%% Returns the value of the `ssl' option `signature_algs', or `undefined' to
+%% leave the option out. `default' is replaced with the default list of `ssl'
+%% for the highest enabled version. The configured order is kept.
+conf_signature_algs(Versions, Opts) ->
+    case conf_get_opt(signature_algs, Opts) of
+        [_ | _] = Schemes ->
+            case lists:any(fun is_signature_algs_version/1, Versions) of
+                true ->
+                    dedup(
+                        lists:flatmap(fun(S) -> expand_signature_scheme(S, Versions) end, Schemes)
+                    );
+                false ->
+                    ?SLOG(warning, #{
+                        msg => "drop_incompatible_tls_option",
+                        option => signature_algs,
+                        versions => Versions
+                    }),
+                    undefined
+            end;
+        _ ->
+            undefined
+    end.
+
+is_signature_algs_version(V) ->
+    lists:member(V, tls_option_compatible_versions(signature_algs)).
+
+expand_signature_scheme(default, Versions) ->
+    case lists:member('tlsv1.3', Versions) of
+        true -> ssl:signature_algs(default, 'tlsv1.3');
+        false -> ssl:signature_algs(default, 'tlsv1.2')
+    end;
+expand_signature_scheme(Scheme, _Versions) ->
+    [Scheme].
 
 conf_crl_check(#{enable_crl_check := true}) ->
     %% `{crl_check, true}' doesn't work
@@ -810,7 +863,8 @@ to_client_opts(Type, Opts = #{enable := true}) ->
                     {server_name_indication, fun conf_get_sni/2},
                     {customize_hostname_check, customize_hostname_check(Verify)},
                     {reuse_sessions, fun conf_get_opt/2, #{omit_if => true}},
-                    {secure_renegotiate, fun conf_get_opt/2, #{omit_if => true}}
+                    {secure_renegotiate, fun conf_get_opt/2, #{omit_if => true}},
+                    {signature_algs, conf_signature_algs(Versions, Opts)}
                 ]
             )
         ],
@@ -860,11 +914,14 @@ options change:
 * CA options follow the node trust settings, including an explicit `system_default'.
 * `middlebox_comp_mode' is left out when TLS 1.3 is not enabled, because `ssl'
   accepts it only together with TLS 1.3.
+* `default' in `signature_algs' is replaced with the default list of `ssl'.
 """.
 -spec to_emqtt_client_opts(emqx_config:maybe_namespace(), map()) ->
     {ok, [ssl:tls_client_option()]} | {error, map()}.
 to_emqtt_client_opts(Namespace, #{enable := true} = Opts0) ->
-    Opts = drop_middlebox_comp_mode_without_tls13(maps:without([enable, managed_certs], Opts0)),
+    Opts = resolve_signature_algs(
+        drop_middlebox_comp_mode_without_tls13(maps:without([enable, managed_certs], Opts0))
+    ),
     case conf_get_opt(managed_certs, Opts0) of
         undefined ->
             {ok, emqtt_trust_opts(maps:to_list(Opts))};
@@ -906,6 +963,22 @@ resolve_owned_managed_certs(OwnerNamespace, Ref) ->
                 bundle => conf_get_opt(bundle_name, Ref)
             }}
     end.
+
+-doc """
+Sets `signature_algs` in a map of hocon-checked TLS client options to the value
+that the `ssl` option takes, or removes it when it is not set or when no
+enabled TLS version takes it. For code that passes the options on to `ssl` as
+they are, instead of with `to_client_opts/2`.
+""".
+-spec resolve_signature_algs(map()) -> map().
+resolve_signature_algs(#{signature_algs := [_ | _]} = Opts) ->
+    Versions = integral_versions(tls, conf_get_opt(versions, Opts)),
+    case conf_signature_algs(Versions, Opts) of
+        undefined -> maps:remove(signature_algs, Opts);
+        Schemes -> Opts#{signature_algs => Schemes}
+    end;
+resolve_signature_algs(Opts) ->
+    maps:remove(signature_algs, Opts).
 
 drop_middlebox_comp_mode_without_tls13(#{versions := Versions} = Opts) when is_list(Versions) ->
     case lists:member('tlsv1.3', Versions) of
@@ -1182,6 +1255,8 @@ tls_option_compatible_versions(supported_groups) ->
     ['tlsv1.3'];
 tls_option_compatible_versions(use_ticket) ->
     ['tlsv1.3'];
+tls_option_compatible_versions(signature_algs) ->
+    ['dtlsv1.2', 'tlsv1.2', 'tlsv1.3'];
 tls_option_compatible_versions(_) ->
     all.
 

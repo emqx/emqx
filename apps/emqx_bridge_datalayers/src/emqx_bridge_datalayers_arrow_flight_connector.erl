@@ -774,9 +774,19 @@ make_tls_opts(Host, SSL) ->
 validate_tls_opts(SSL) ->
     case maps:get(verify, SSL, verify_none) of
         verify_peer ->
-            validate_client_certificates(SSL);
+            maybe
+                ok ?= validate_client_certificates(SSL),
+                validate_no_signature_algs(SSL)
+            end;
         _ ->
             {error, verify_none_not_supported}
+    end.
+
+%% The Arrow Flight driver has its own TLS implementation, which does not take this option.
+validate_no_signature_algs(SSL) ->
+    case has_nonempty_value(signature_algs, SSL) of
+        true -> {error, tls_signature_algs_not_supported};
+        false -> ok
     end.
 
 validate_client_certificates(SSL) ->

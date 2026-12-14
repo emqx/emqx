@@ -279,6 +279,7 @@ RSA
 runtime
 saml
 SASL
+SLH-DSA
 sc
 scalable
 seg
