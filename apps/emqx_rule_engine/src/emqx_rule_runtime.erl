@@ -14,7 +14,6 @@
 
 -export([
     apply_rule/3,
-    apply_rules/3,
     apply_rules/4,
     eval_action_reply_to/2,
     rule_namespace/0
@@ -55,25 +54,13 @@
 %%------------------------------------------------------------------------------
 %% Apply rules
 %%------------------------------------------------------------------------------
--spec apply_rules(
-    list(#{
-        rule => rule(),
-        trigger := binary(),
-        matched := binary()
-    }),
-    columns(),
-    envs()
-) -> ok.
-apply_rules(RichedRules, Columns, Envs) ->
-    _ = apply_rules(RichedRules, Columns, Envs, ?global_ns),
-    ok.
-
 -doc """
-Apply the rules to a published message from namespace `MsgNamespace`.
+Apply the rules to a message or an event from namespace `MsgNamespace`.
 
 Return `consumed` when an enabled rule with `consume_message` produces output,
 whatever its actions return. Only a global rule or a rule in `MsgNamespace`
-can mark the message.
+can mark the message. Only the `message.publish` hook uses the result; event
+callers ignore it.
 """.
 -spec apply_rules(
     list(#{

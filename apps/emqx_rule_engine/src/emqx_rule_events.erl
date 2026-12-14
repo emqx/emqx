@@ -966,7 +966,8 @@ apply_event_namespaced(Namespace, EventName, GenEventMsg, _Conf) ->
         EnrichedRules ->
             %% delay the generating of eventmsg after we have found some rules to apply
             {Columns, Envs} = GenEventMsg(),
-            emqx_rule_runtime:apply_rules(EnrichedRules, Columns, Envs)
+            _ = emqx_rule_runtime:apply_rules(EnrichedRules, Columns, Envs, Namespace),
+            ok
     end.
 
 apply_event_all_namespaces(EventName, GenEventMsg, _Conf) ->
@@ -976,7 +977,9 @@ apply_event_all_namespaces(EventName, GenEventMsg, _Conf) ->
         EnrichedRules ->
             %% delay the generating of eventmsg after we have found some rules to apply
             {Columns, Envs} = GenEventMsg(),
-            emqx_rule_runtime:apply_rules(EnrichedRules, Columns, Envs)
+            %% Rules of every namespace match; the result is not used.
+            _ = emqx_rule_runtime:apply_rules(EnrichedRules, Columns, Envs, ?global_ns),
+            ok
     end.
 
 %%--------------------------------------------------------------------
