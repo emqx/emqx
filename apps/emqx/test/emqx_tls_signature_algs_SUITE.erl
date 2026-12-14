@@ -145,6 +145,20 @@ t_opt_out_client_connects_to_default_listener(Config) ->
     end).
 
 -doc """
+With TLS 1.2 only, a listener and a client that list the TLS 1.3 name of an
+ECDSA scheme connect. `ssl` takes this scheme only in the TLS 1.2 form
+`{sha256, ecdsa}` when TLS 1.3 is disabled, so EMQX converts the name.
+""".
+t_tls12_only_tls13_scheme_name(Config) ->
+    SSLOpts = #{
+        <<"versions">> => [<<"tlsv1.2">>],
+        <<"signature_algs">> => [<<"ecdsa_secp256r1_sha256">>]
+    },
+    with_listener(ecdsa, SSLOpts, Config, fun(Port) ->
+        ?assertEqual(ok, mqtt_connect(Port, ecdsa, SSLOpts, Config))
+    end).
+
+-doc """
 A client with the default schemes of EMQX accepts a server certificate that is
 signed with SHA-1 RSA, as the default of `ssl` does.
 """.

@@ -752,6 +752,44 @@ signature_algs_default_tls12_test_() ->
         ?_assertEqual(Expected, signature_algs(emqx_tls_lib:to_server_opts(dtls, DtlsOpts)))
     ].
 
+signature_algs_tls12_names_test_() ->
+    Schemes = [ecdsa_secp256r1_sha256, rsa_pkcs1_sha256, rsa_pss_rsae_sha256],
+    Tls12 = [{sha256, ecdsa}, {sha256, rsa}, rsa_pss_rsae_sha256],
+    Opts = #{enable => true, versions => ['tlsv1.2'], signature_algs => Schemes},
+    MixedOpts = Opts#{versions => ['tlsv1.3', 'tlsv1.2']},
+    ClientOpts = Opts#{verify => verify_none},
+    PlainClientOpts = [{versions, ['tlsv1.2']}, {verify, verify_none}],
+    [
+        ?_assertEqual(Tls12, signature_algs(emqx_tls_lib:to_server_opts(tls, Opts))),
+        ?_assertEqual(Tls12, signature_algs(emqx_tls_lib:to_client_opts(tls, Opts))),
+        ?_assertEqual(
+            Tls12,
+            signature_algs(emqx_tls_lib:to_server_opts(dtls, Opts#{versions => ['dtlsv1.2']}))
+        ),
+        ?_assertEqual([{signature_algs, Tls12}], signature_opts(emqtt_opts(Opts))),
+        %% With TLS 1.3, `ssl' takes the names for TLS 1.2 too.
+        ?_assertEqual(Schemes, signature_algs(emqx_tls_lib:to_server_opts(tls, MixedOpts))),
+        %% `ssl' checks the options before it connects.
+        ?_assertEqual(
+            {error, econnrefused},
+            ssl_connect_closed_port(emqx_tls_lib:to_client_opts(tls, ClientOpts))
+        ),
+        %% Untranslated, `ssl' drops the two names, and fails when no scheme is left.
+        ?_assertMatch(
+            {error, {options, {no_supported_algorithms, _}}},
+            ssl_connect_closed_port([
+                {signature_algs, [ecdsa_secp256r1_sha256, rsa_pkcs1_sha256]} | PlainClientOpts
+            ])
+        )
+    ].
+
+ssl_connect_closed_port(SslOpts) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    {ok, L} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(L),
+    ok = gen_tcp:close(L),
+    ssl:connect({127, 0, 0, 1}, Port, SslOpts, 5000).
+
 signature_algs_dropped_without_tls12_test_() ->
     %% `ssl' rejects the option when TLS 1.2 and TLS 1.3 are both disabled.
     Opts = #{

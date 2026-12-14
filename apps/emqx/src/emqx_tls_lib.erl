@@ -810,7 +810,12 @@ configured_signature_algs_opts(Versions, Schemes) ->
                 end,
                 Schemes
             ),
-            [{signature_algs, dedup(Expanded)}];
+            Translated =
+                case lists:member('tlsv1.3', Versions) of
+                    true -> Expanded;
+                    false -> lists:map(fun tls12_signature_scheme/1, Expanded)
+                end,
+            [{signature_algs, dedup(Translated)}];
         false ->
             ?SLOG(warning, #{
                 msg => "drop_incompatible_tls_option",
@@ -819,6 +824,19 @@ configured_signature_algs_opts(Versions, Schemes) ->
             }),
             []
     end.
+
+%% Without TLS 1.3, `ssl' takes the RSA PKCS#1 and ECDSA schemes only in the
+%% `{Hash, Sign}' form of TLS 1.2, and rejects their TLS 1.3 names. With TLS 1.3
+%% enabled, it takes the TLS 1.3 names for TLS 1.2 handshakes too.
+tls12_signature_scheme(rsa_pkcs1_sha512) -> {sha512, rsa};
+tls12_signature_scheme(rsa_pkcs1_sha384) -> {sha384, rsa};
+tls12_signature_scheme(rsa_pkcs1_sha256) -> {sha256, rsa};
+tls12_signature_scheme(rsa_pkcs1_sha1) -> {sha, rsa};
+tls12_signature_scheme(ecdsa_secp521r1_sha512) -> {sha512, ecdsa};
+tls12_signature_scheme(ecdsa_secp384r1_sha384) -> {sha384, ecdsa};
+tls12_signature_scheme(ecdsa_secp256r1_sha256) -> {sha256, ecdsa};
+tls12_signature_scheme(ecdsa_sha1) -> {sha, ecdsa};
+tls12_signature_scheme(Scheme) -> Scheme.
 
 %% `ssl' adds `rsa_pkcs1_sha1' to its default `signature_algs_cert' list, so that
 %% peers with a SHA-1 RSA certificate chain can still connect. Keep that.
