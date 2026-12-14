@@ -315,7 +315,7 @@ enrich_conninfo(
         conn_props => #{},
         receive_maximum => 0,
         no_responders => maps:get(no_responders, ConnParams, 0),
-        conn_params => ConnParams
+        conn_params => maps:without(?CONNECT_CREDENTIAL_KEYS, ConnParams)
     },
     {ok, refresh_publish_hotpath_state(Channel#channel{conninfo = NConnInfo})}.
 
@@ -436,8 +436,7 @@ auth_connect(
                     %% Internal auth intentionally bypasses `emqx_gateway_ctx:authenticate/2`.
                     %% This skips `client.authenticate`/`client.check_authn_complete` hooks
                     %% as a known implementation trade-off for NATS internal auth.
-                    NClientInfo = normalize_mountpoint(ConnParams, NClientInfo0),
-                    {ok, set_clientinfo(Channel, NClientInfo)};
+                    finish_auth_connect(ConnParams, NClientInfo0, Channel);
                 {continue, NClientInfo} ->
                     case maps:get(gateway_auth_enabled, Authn, false) of
                         true ->
@@ -467,9 +466,8 @@ auth_connect(
 auth_connect_without_configured_authn(ConnParams, ClientInfo, Channel, ClientId, Username) ->
     case emqx_security_profile:policy(authn_not_configured) of
         allow ->
-            NClientInfo0 = maps:put(auth_expire_at, undefined, ClientInfo),
-            NClientInfo1 = normalize_mountpoint(ConnParams, NClientInfo0),
-            {ok, set_clientinfo(Channel, NClientInfo1)};
+            NClientInfo = maps:put(auth_expire_at, undefined, ClientInfo),
+            finish_auth_connect(ConnParams, NClientInfo, Channel);
         deny ->
             log_auth_failed("client_login_failed", ClientId, Username, not_authorized),
             {error, not_authorized}
@@ -478,12 +476,15 @@ auth_connect_without_configured_authn(ConnParams, ClientInfo, Channel, ClientId,
 auth_connect_with_gateway(Ctx, ConnParams, ClientInfo, Channel, ClientId, Username) ->
     case emqx_gateway_ctx:authenticate(Ctx, ClientInfo) of
         {ok, NClientInfo0} ->
-            NClientInfo = normalize_mountpoint(ConnParams, NClientInfo0),
-            {ok, set_clientinfo(Channel, NClientInfo)};
+            finish_auth_connect(ConnParams, NClientInfo0, Channel);
         {error, Reason} ->
             log_auth_failed("client_login_failed", ClientId, Username, Reason),
             {error, Reason}
     end.
+
+finish_auth_connect(ConnParams, ClientInfo0, Channel) ->
+    ClientInfo = normalize_mountpoint(ConnParams, ClientInfo0),
+    {ok, set_clientinfo(Channel, maps:remove(password, ClientInfo))}.
 
 normalize_mountpoint(ConnParams, ClientInfo) ->
     case fix_mountpoint(ConnParams, ClientInfo) of
