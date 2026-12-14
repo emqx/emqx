@@ -307,15 +307,6 @@ The new node joins the cluster by connecting to one of the bootstrap nodes."""
 desc_cluster_static.label:
 """Cluster Static"""
 
-db_default_shard_transport.desc:
-"""Defines the default transport for pushing transaction logs.<br/>
-This may be overridden on a per-shard basis in <code>db.shard_transports</code>.
-<code>gen_rpc</code> uses the <code>gen_rpc</code> library,
-<code>distr</code> uses the Erlang distribution."""
-
-db_default_shard_transport.label:
-"""Default Shard Transport"""
-
 cluster_static_seeds.desc:
 """List EMQX node names in the static cluster. See <code>node.name</code>."""
 
@@ -543,12 +534,6 @@ or <code>hostname</code>."""
 
 cluster_k8s_suffix.label:
 """K8s Suffix"""
-
-db_rpc_module.desc:
-"""Protocol used for pushing transaction logs to the replicant nodes."""
-
-db_rpc_module.label:
-"""RPC Module"""
 
 cluster_etcd_prefix.desc:
 """Key prefix used for EMQX service discovery."""
@@ -976,15 +961,6 @@ rpc_socket_buffer.desc:
 
 rpc_socket_buffer.label:
 """RPC Socket Buffer"""
-
-db_shard_transports.desc:
-"""Allows to tune the transport method used for transaction log replication, on a per-shard basis.<br/>
-<code>gen_rpc</code> uses the <code>gen_rpc</code> library,
-<code>distr</code> uses the Erlang distribution.<br/>If not specified,
-the default is to use the value set in <code>db.default_shard_transport</code>."""
-
-db_shard_transports.label:
-"""Shard Transports"""
 
 db_default_bootstrap_batch_size.desc:
 """The number of built-in database table records to be pushed in one chunk from a core node to a replicant node during bootstrap.

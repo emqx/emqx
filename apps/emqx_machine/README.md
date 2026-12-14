@@ -40,7 +40,6 @@ Configuration: [node.global_gc_interval](https://www.emqx.io/docs/en/v5.0/config
 The following application environment variables are used:
 
 - `emqx_machine.global_gc_interval`: interval at which global GC is run
-- `emqx_machine.custom_shard_transports`: contains a map that allows to fine tune transport (`rpc` or `gen_rpc`) used to send Mria transactions from the core node to the replicant
 - `emqx_machine.backtrace_depth`: set maximum depth of Erlang stacktraces in crash reports
 
 

@@ -941,11 +941,8 @@ fields("node") ->
             sc(
                 hoconsc:enum([gen_rpc, rpc]),
                 #{
-                    mapping => "mria.rlog_rpc_module",
-                    default => rpc,
-                    'readOnly' => true,
-                    importance => ?IMPORTANCE_HIDDEN,
-                    desc => ?DESC(db_rpc_module)
+                    deprecated => {since, "7.0.0"},
+                    importance => ?IMPORTANCE_HIDDEN
                 }
             )},
         {"tlog_push_mode",
@@ -964,20 +961,16 @@ fields("node") ->
             sc(
                 hoconsc:enum([gen_rpc, distr]),
                 #{
-                    mapping => "mria.shard_transport",
-                    importance => ?IMPORTANCE_HIDDEN,
-                    default => distr,
-                    desc => ?DESC(db_default_shard_transport)
+                    deprecated => {since, "7.0.0"},
+                    importance => ?IMPORTANCE_HIDDEN
                 }
             )},
         {"shard_transports",
             sc(
                 map(shard, hoconsc:enum([gen_rpc, distr])),
                 #{
-                    desc => ?DESC(db_shard_transports),
-                    importance => ?IMPORTANCE_HIDDEN,
-                    mapping => "emqx_machine.custom_shard_transports",
-                    default => #{}
+                    deprecated => {since, "7.0.0"},
+                    importance => ?IMPORTANCE_HIDDEN
                 }
             )},
         {"default_bootstrap_batch_size",
