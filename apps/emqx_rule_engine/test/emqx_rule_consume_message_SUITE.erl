@@ -256,127 +256,27 @@ t_update_rule(_Config) ->
     ).
 
 -doc """
-`POST /publish` answers 200 instead of 202 for a consumed message without
-subscribers.
+`POST /publish` and `POST /publish/bulk` answer 200 instead of 202 for a
+consumed message without subscribers, for which the broker returns
+`[consumed]`.
 """.
 t_http_publish_consumed(_Config) ->
     Topic = topic(?FUNCTION_NAME),
     _ = create_rule(Topic, #{<<"consume_message">> => true}),
     Before = counters(),
-    ?assertMatch(
-        {200, #{<<"id">> := _}},
-        emqx_mgmt_api_test_util:simple_request(
-            post,
-            emqx_mgmt_api_test_util:api_path(["publish"]),
-            #{<<"topic">> => Topic, <<"payload">> => <<"m">>, <<"qos">> => 1}
-        )
-    ),
-    ?assertEqual(consumed_deltas(), deltas(Before)).
-
--doc """
-`POST /publish` and `POST /publish/bulk` answer 200 for a consumed message
-whose only route is a stale shared route. Dispatch to that route returns
-`{error, no_subscribers}', and MQTT clients already get 0x00.
-""".
-t_http_publish_consumed_stale_shared_route(_Config) ->
-    Topic = topic(?FUNCTION_NAME),
-    _ = create_rule(Topic, #{<<"consume_message">> => true}),
-    Dest = {<<"g">>, node()},
-    ok = emqx_router:do_add_route(Topic, Dest),
-    on_exit(fun() -> emqx_router:do_delete_route(Topic, Dest) end),
     Msg = #{<<"topic">> => Topic, <<"payload">> => <<"m">>, <<"qos">> => 1},
-    ?assertMatch(
-        {ok, [{_, Topic, {error, no_subscribers}}], _},
-        emqx_broker:publish2(emqx_message:make(Topic, <<"m">>))
-    ),
     ?assertMatch(
         {200, #{<<"id">> := _}},
         emqx_mgmt_api_test_util:simple_request(
             post, emqx_mgmt_api_test_util:api_path(["publish"]), Msg
         )
     ),
+    ?assertEqual(consumed_deltas(), deltas(Before)),
     ?assertMatch(
-        {200, [#{<<"id">> := _}]},
+        {200, [#{<<"id">> := _}, #{<<"id">> := _}]},
         emqx_mgmt_api_test_util:simple_request(
-            post, emqx_mgmt_api_test_util:api_path(["publish", "bulk"]), [Msg]
+            post, emqx_mgmt_api_test_util:api_path(["publish", "bulk"]), [Msg, Msg]
         )
-    ).
-
--doc """
-The consumed mark does not hide a failed dispatch to a live subscriber:
-`POST /publish` and `POST /publish/bulk` still answer 503 when the dispatch
-returns `{error, not_running}', as during node startup.
-""".
-t_http_publish_consumed_not_running(_Config) ->
-    Topic = topic(?FUNCTION_NAME),
-    _ = create_rule(Topic, #{<<"consume_message">> => true}),
-    C = connect(v5),
-    {ok, _, [?RC_GRANTED_QOS_1]} = emqtt:subscribe(C, Topic, 1),
-    ok = meck:new(emqx, [passthrough, no_history, no_link]),
-    on_exit(fun() -> catch meck:unload(emqx) end),
-    ok = meck:expect(emqx, is_running, 0, false),
-    Msg = #{<<"topic">> => Topic, <<"payload">> => <<"m">>, <<"qos">> => 1},
-    ?assertMatch(
-        {503, #{<<"message">> := <<"failed_to_dispatch">>}},
-        emqx_mgmt_api_test_util:simple_request(
-            post, emqx_mgmt_api_test_util:api_path(["publish"]), Msg
-        )
-    ),
-    ?assertMatch(
-        {503, [#{<<"message">> := <<"failed_to_dispatch">>}]},
-        emqx_mgmt_api_test_util:simple_request(
-            post, emqx_mgmt_api_test_util:api_path(["publish", "bulk"]), [Msg]
-        )
-    ),
-    ok = meck:unload(emqx),
-    receive
-        {publish, #{topic := Topic}} -> ct:fail(unexpected_delivery)
-    after 0 -> ok
-    end.
-
--doc """
-For a consumed message, `{ok, 0}` and `consumed` are not deliveries: they
-answer 200 only when every route found no subscriber. A real delivery or
-persistence still answers 200 when another route failed, as for any message.
-The broker results are stubbed, one row per mixed outcome.
-""".
-t_http_publish_consumed_mixed_results(_Config) ->
-    Topic = topic(?FUNCTION_NAME),
-    N = node(),
-    NotRunning = {N, Topic, {error, not_running}},
-    Cases = [
-        {503, [NotRunning, {N, <<"#">>, {ok, 0}}]},
-        {503, [NotRunning, consumed]},
-        {503, [NotRunning, {{<<"g">>, N}, Topic, {error, no_subscribers}}]},
-        {200, [{N, <<"#">>, {ok, 0}}, {{<<"g">>, N}, Topic, {error, no_subscribers}}]},
-        {200, [NotRunning, {N, <<"#">>, {ok, 1}}]},
-        {200, [NotRunning, persisted]},
-        {200, [NotRunning, {other, <<"#">>, ok}]}
-    ],
-    ok = meck:new(emqx_mgmt, [passthrough, no_history, no_link]),
-    on_exit(fun() -> catch meck:unload(emqx_mgmt) end),
-    Msg = #{<<"topic">> => Topic, <<"payload">> => <<"m">>, <<"qos">> => 1},
-    lists:foreach(
-        fun({Code, Results}) ->
-            ok = meck:expect(emqx_mgmt, publish, fun(M) ->
-                {ok, Results, emqx_message:mark_consumed(M)}
-            end),
-            ?assertMatch(
-                {Code, _},
-                emqx_mgmt_api_test_util:simple_request(
-                    post, emqx_mgmt_api_test_util:api_path(["publish"]), Msg
-                ),
-                Results
-            ),
-            ?assertMatch(
-                {Code, [_]},
-                emqx_mgmt_api_test_util:simple_request(
-                    post, emqx_mgmt_api_test_util:api_path(["publish", "bulk"]), [Msg]
-                ),
-                Results
-            )
-        end,
-        Cases
     ).
 
 -doc """

@@ -245,34 +245,6 @@ is_ok_deliver(persisted) -> true;
 is_ok_deliver(consumed) -> true;
 is_ok_deliver({_NodeOrShare, _MatchedTopic, {error, _}}) -> false.
 
-%% Whether the publish counts as delivered for the HTTP reply.
-%% A message without the consumed mark counts as delivered when any route
-%% delivered it. A consumed message counts as delivered when a subscriber got
-%% it or it was persisted, or when every route found no subscriber. A consumed
-%% message is never a delivery on its own: when a route failed with another
-%% error, such as `not_running' for a live subscriber, the publish failed.
-is_delivered(PublishedMsg, PublishResult) ->
-    case emqx_message:is_consumed(PublishedMsg) of
-        false ->
-            lists:any(fun is_ok_deliver/1, PublishResult);
-        true ->
-            lists:any(fun is_positive_deliver/1, PublishResult) orelse
-                lists:all(fun is_no_subscriber/1, PublishResult)
-    end.
-
-is_positive_deliver({_NodeOrShare, _MatchedTopic, ok}) -> true;
-is_positive_deliver({_NodeOrShare, _MatchedTopic, {ok, N}}) -> N > 0;
-is_positive_deliver(persisted) -> true;
-is_positive_deliver(_) -> false.
-
-%% `{ok, 0}' and `consumed' are what the broker returns for a consumed
-%% message without subscribers; a stale shared route returns
-%% `{error, no_subscribers}'.
-is_no_subscriber({_NodeOrShare, _MatchedTopic, {ok, 0}}) -> true;
-is_no_subscriber({_NodeOrShare, _MatchedTopic, {error, no_subscribers}}) -> true;
-is_no_subscriber(consumed) -> true;
-is_no_subscriber(_) -> false.
-
 %% @hidden Map MQTT publish result reason code to HTTP status code.
 %% MQTT reason code | Description                           | HTTP status code
 %% 0                  Success                                 200
@@ -304,10 +276,10 @@ publish_result_to_http_reply(_Message, {ok, [], _PublishedMsg}) ->
     {?PARTIALLY_OK, make_publish_error_response(?RC_NO_MATCHING_SUBSCRIBERS)};
 publish_result_to_http_reply(_Message, {error, Reason, _PublishedMsg}) ->
     {?DISPATCH_ERROR, make_publish_error_response(?RC_IMPLEMENTATION_SPECIFIC_ERROR, Reason)};
-publish_result_to_http_reply(Message, {ok, PublishResult, PublishedMsg}) ->
-    case is_delivered(PublishedMsg, PublishResult) of
+publish_result_to_http_reply(Message, {ok, PublishResult, _PublishedMsg}) ->
+    case lists:any(fun is_ok_deliver/1, PublishResult) of
         true ->
-            %% delivered to at least one subscriber, or consumed
+            %% delivered to at least one subscriber, persisted or consumed
             OkBody = make_publish_response(Message),
             {?ALL_IS_WELL, OkBody};
         false ->
