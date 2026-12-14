@@ -76,7 +76,7 @@ if_enabled(Fn) ->
         false ->
             Error = mk_error(<<"A2A Registry is not enabled">>),
             print_json(Error),
-            false;
+            {error, registry_disabled};
         true ->
             Fn()
     end.

@@ -437,7 +437,9 @@ t_registry_disabled(_TCConfig) ->
     on_exit(fun() -> {ok, _} = emqx:update_config(Path, true, Opts) end),
     {ok, _} = emqx:update_config(Path, false, Opts),
     ?assertEqual(
-        {false, [#{<<"error">> => true, <<"message">> => <<"A2A Registry is not enabled">>}]},
+        {{error, registry_disabled}, [
+            #{<<"error">> => true, <<"message">> => <<"A2A Registry is not enabled">>}
+        ]},
         ?CAPTURE(Cmd())
     ),
     {ok, _} = emqx:update_config(Path, true, Opts),
