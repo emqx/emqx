@@ -23,7 +23,6 @@
           {
             "name": "token",
             "type": "string",
-            "default": "",
             "$ui": {
               "component": "input-password",
               "flex": 24,
@@ -35,7 +34,6 @@
           {
             "name": "cacertfile",
             "type": "string",
-            "default": "",
             "$ui": {
               "component": "input",
               "flex": 24,

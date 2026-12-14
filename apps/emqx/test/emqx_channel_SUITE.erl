@@ -797,6 +797,58 @@ t_bad_receive_maximum(_) ->
             C1
         ).
 
+-doc """
+A CONNECT that the packet check rejects does not run the `client.connect` hook.
+A CONNECT that passes the check runs it.
+""".
+t_connect_hook_runs_after_check(_) ->
+    mock_cm_open_session(),
+    Self = self(),
+    ok = emqx_hooks:add('client.connect', {?MODULE, record_connect_hook, [Self]}, ?HP_HIGHEST),
+    on_exit(fun() -> emqx_hooks:del('client.connect', {?MODULE, record_connect_hook}) end),
+    Rejected = [
+        #{'Receive-Maximum' => 0},
+        #{'Maximum-Packet-Size' => 0},
+        #{'Request-Problem-Information' => 2}
+    ],
+    lists:foreach(
+        fun(Props) ->
+            {shutdown, protocol_error, ?CONNACK_PACKET(?RC_PROTOCOL_ERROR), _} =
+                emqx_channel:handle_in(
+                    ?CONNECT_PACKET((connpkt(Props))#mqtt_packet_connect{proto_ver = ?MQTT_PROTO_V5}),
+                    channel(#{conn_state => idle})
+                ),
+            ?assertNotReceive({connect_hook_called, _}, 100, Props)
+        end,
+        Rejected
+    ),
+    {continue, _Replies, _} =
+        emqx_channel:handle_in(
+            ?CONNECT_PACKET(connpkt(#{'Receive-Maximum' => 1})),
+            channel(#{conn_state => idle})
+        ),
+    ?assertReceive({connect_hook_called, #{'Receive-Maximum' := 1}}).
+
+record_connect_hook(_ConnInfo, Props, Pid) ->
+    Pid ! {connect_hook_called, Props},
+    {ok, Props}.
+
+-doc """
+A discarded CONNACK or AUTH packet makes the connection process exit. A
+discarded packet of another type does not.
+""".
+t_discarded_connack_or_auth_exits(_) ->
+    ?assertExit(
+        {shutdown, connack_too_large},
+        emqx_channel:notify_discarded(?CONNACK_PACKET(?RC_SUCCESS))
+    ),
+    ?assertExit(
+        {shutdown, auth_too_large},
+        emqx_channel:notify_discarded(?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION))
+    ),
+    ok = emqx_channel:notify_discarded(?SUBACK_PACKET(1, [?QOS_0])),
+    ok = emqx_channel:notify_discarded(?PUBLISH_PACKET(?QOS_0, <<"t">>, undefined, <<>>)).
+
 t_override_client_receive_maximum(_) ->
     mock_cm_open_session(),
     emqx_config:put_zone_conf(default, [mqtt, response_information], test),
