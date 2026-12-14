@@ -129,9 +129,10 @@ channel_opts(Opts = #{url := URL, socket_options := SockOpts}) ->
             SslOpts =
                 case maps:get(ssl, Opts, undefined) of
                     undefined ->
-                        default_tls_opts();
-                    #{enable := false} ->
-                        default_tls_opts();
+                        emqx_tls_lib:to_disabled_client_signature_opts(undefined);
+                    #{enable := false} = MapOpts ->
+                        %% `gun' verifies the server with the CA certificates of the OS.
+                        emqx_tls_lib:to_disabled_client_signature_opts(MapOpts);
                     MapOpts ->
                         emqx_tls_lib:to_client_opts(MapOpts)
                 end,
@@ -145,11 +146,6 @@ channel_opts(Opts = #{url := URL, socket_options := SockOpts}) ->
         Error ->
             {error, {bad_server_url, URL, Error}}
     end.
-
-%% Without SSL options, `gun' verifies the server with the CA certificates of
-%% the OS. Only the signature schemes are set, as for configured SSL options.
-default_tls_opts() ->
-    maps:to_list(emqx_tls_lib:resolve_signature_algs(#{})).
 
 %% @private
 format_http_uri(Scheme, Host, Port) ->

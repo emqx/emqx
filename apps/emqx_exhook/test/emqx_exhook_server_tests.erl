@@ -11,7 +11,11 @@ https_without_ssl_options_test_() ->
     Expected = maps:to_list(emqx_tls_lib:resolve_signature_algs(#{})),
     [
         ?_assertEqual(Expected, tls_opts(Opts)),
-        ?_assertEqual(Expected, tls_opts(Opts#{ssl => #{enable => false}}))
+        ?_assertEqual(Expected, tls_opts(Opts#{ssl => #{enable => false}})),
+        %% `["default"]' turns off the SLH-DSA default.
+        ?_assertEqual(
+            [], tls_opts(Opts#{ssl => #{enable => false, signature_algs => [default]}})
+        )
     ].
 
 https_with_ssl_options_test() ->

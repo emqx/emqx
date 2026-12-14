@@ -39,7 +39,8 @@
     to_client_opts/1,
     to_client_opts/2,
     to_emqtt_client_opts/2,
-    resolve_signature_algs/1
+    resolve_signature_algs/1,
+    to_disabled_client_signature_opts/1
 ]).
 
 %% ssl:tls_version/0 is not exported.
@@ -1045,6 +1046,19 @@ resolve_signature_algs(Opts) ->
     Versions = integral_versions(tls, conf_get_opt(versions, Opts)),
     SignatureOpts = signature_algs_opts(Versions, Opts),
     maps:merge(maps:remove(signature_algs, Opts), maps:from_list(SignatureOpts)).
+
+-doc """
+Returns the `ssl` options `signature_algs` and `signature_algs_cert` for a TLS
+client whose SSL options are disabled or not set, but that still uses TLS, for
+example for an `https` URL. Only the `signature_algs` field of the options is
+used: `["default"]` turns off the SLH-DSA default there too. The `ssl` versions
+are not set for such a client, so the default versions apply.
+""".
+-spec to_disabled_client_signature_opts(undefined | map()) -> [ssl:tls_client_option()].
+to_disabled_client_signature_opts(undefined) ->
+    to_disabled_client_signature_opts(#{});
+to_disabled_client_signature_opts(Opts) ->
+    maps:to_list(resolve_signature_algs(maps:with([signature_algs], Opts))).
 
 drop_middlebox_comp_mode_without_tls13(#{versions := Versions} = Opts) when is_list(Versions) ->
     case lists:member('tlsv1.3', Versions) of
