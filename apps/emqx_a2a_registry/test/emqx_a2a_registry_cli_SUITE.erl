@@ -423,6 +423,23 @@ t_card_stats(TCConfig) ->
     ok.
 
 -doc """
+A valid command reports failure when the registry is disabled without changing its JSON
+error. Re-enabling the registry restores the normal command result.
+""".
+t_registry_disabled(_TCConfig) ->
+    Cmd = fun() -> emqx_ctl:run_command(["a2a_registry", "stats"]) end,
+    Path = [a2a_registry, enable],
+    Opts = #{override_to => cluster},
+    on_exit(fun() -> {ok, _} = emqx:update_config(Path, true, Opts) end),
+    {ok, _} = emqx:update_config(Path, false, Opts),
+    ?assertEqual(
+        {false, [#{<<"error">> => true, <<"message">> => <<"A2A Registry is not enabled">>}]},
+        ?CAPTURE(Cmd())
+    ),
+    {ok, _} = emqx:update_config(Path, true, Opts),
+    ?assertEqual({ok, [#{<<"total">> => 0}]}, ?CAPTURE(Cmd())).
+
+-doc """
 Verifies that the CLI prints a friendly "retainer disabled" error (rather than crashing)
 on every command when the retainer feature that backs the A2A registry is disabled.
 """.
