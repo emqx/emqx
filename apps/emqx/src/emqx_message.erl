@@ -329,10 +329,9 @@ When no subscriber matches the topic, the broker then treats the message as deli
 it does not count it as dropped, does not run the `message.dropped` hook, and returns
 `[consumed]` as the publish result. The mark does not change delivery to matching subscribers.
 
-The mark cannot be cleared when the chain runs through `emqx_hooks:'message.publish'/1`,
-as it does in the broker: that function keeps the mark for the rest of the chain. The generic
-`emqx_hooks:run_fold/3,4` does not. Another node of this cluster that dispatches the message also reads the mark.
-The mark does not leave this cluster: `keep_portable_headers/1` removes it.
+Like any header, a later callback in the chain can remove the mark. Another node of this
+cluster that dispatches the message also reads the mark. The mark does not leave this
+cluster: `keep_portable_headers/1` removes it.
 """.
 -spec mark_consumed(emqx_types:message()) -> emqx_types:message().
 mark_consumed(Msg) ->

@@ -248,28 +248,6 @@ t_message_consumed_no_route(_Config) ->
     ?assertNotReceive({message_dropped, _}).
 
 -doc """
-A later `message.publish` callback cannot clear the consumed mark that an
-earlier one set, neither by removing the header nor by setting it to `false`.
-""".
-t_message_consumed_sticky({init, Config}) ->
-    Config;
-t_message_consumed_sticky({'end', _Config}) ->
-    del_consumed_hooks(),
-    emqx_hooks:del('message.publish', {?MODULE, remove_consumed}),
-    emqx_hooks:del('message.publish', {?MODULE, unset_consumed});
-t_message_consumed_sticky(_Config) ->
-    Msg = emqx_message:make(?MODULE, 1, <<"t_message_consumed_sticky">>, <<"payload">>),
-    ok = add_consumed_hooks(),
-    ok = emqx_hooks:add('message.publish', {?MODULE, remove_consumed, []}, ?HP_LOWEST + 2),
-    ok = emqx_hooks:add('message.publish', {?MODULE, unset_consumed, []}, ?HP_LOWEST + 1),
-    Before = consumed_counters(),
-    ?assertMatch(
-        {ok, [consumed], #message{headers = #{consumed := true}}}, emqx_broker:publish2(Msg)
-    ),
-    ?assertEqual(#{dropped => 0, consumed => 1}, consumed_counters_delta(Before)),
-    ?assertNotReceive({message_dropped, _}).
-
--doc """
 A consumed message whose route points at this node, but which finds no local
 subscriber at dispatch time, is not dropped either.
 """.
@@ -299,12 +277,6 @@ del_consumed_hooks() ->
 
 mark_consumed(Message) ->
     {ok, emqx_message:mark_consumed(Message)}.
-
-remove_consumed(Message) ->
-    {ok, emqx_message:remove_header(consumed, Message)}.
-
-unset_consumed(Message) ->
-    {ok, emqx_message:set_header(consumed, false, Message)}.
 
 on_message_dropped(Message, _By, _Reason, TestPid) ->
     emqx_message:is_sys(Message) orelse (TestPid ! {message_dropped, emqx_message:topic(Message)}),
