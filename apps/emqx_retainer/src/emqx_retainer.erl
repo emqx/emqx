@@ -23,6 +23,7 @@
     page_read/4,
     retained_count/0,
     cached_retained_count/0,
+    put_cached_retained_count/1,
     is_enabled/0,
     is_started/0
 ]).
@@ -66,7 +67,8 @@
 
 -type state() :: #{
     is_started := boolean(),
-    clear_timer := undefined | reference()
+    clear_timer := undefined | reference(),
+    size_timer := undefined | reference()
 }.
 
 -type backend_state() :: term().
@@ -85,6 +87,8 @@
 -type has_next() :: boolean().
 
 -define(CONTEXT_KEY, {?MODULE, context}).
+-define(SIZE_CACHE_KEY, {?MODULE, size_cache}).
+-define(SIZE_REFRESH_INTERVAL, 1000).
 
 -callback create(hocon:config()) -> backend_state().
 -callback update(backend_state(), hocon:config()) -> ok | need_recreate.
@@ -188,13 +192,22 @@ retained_count() ->
     with_backend(fun(Mod, BackendState) -> Mod:size(BackendState) end, 0).
 
 -doc """
-Return the retained message count that `stats_fun/0` saved last.
-The stats server calls `stats_fun/0` every second, so the value can be one second old.
-This call does not read the backend.
+Return the retained message count that was saved last. This call does not read the
+backend.
+
+When the backend is the built-in database and `max_retained_messages` is above 0, the
+retainer process saves the size of the message table when it starts. After each save it
+starts a 1-second timer for the next one. When the process is busy, the next save
+comes later. `emqx_retainer_publisher` also saves the size each time it reads it.
 """.
 -spec cached_retained_count() -> non_neg_integer().
 cached_retained_count() ->
-    emqx_stats:getstat('retained.count').
+    atomics:get(size_cache(), 1).
+
+-doc "Save a retained message count that the caller read from the backend.".
+-spec put_cached_retained_count(non_neg_integer()) -> ok.
+put_cached_retained_count(Count) ->
+    atomics:put(size_cache(), 1, Count).
 
 -spec read_message(topic()) -> {ok, list(message())}.
 read_message(Topic) ->
@@ -263,6 +276,7 @@ with_backend(Fun) ->
 
 init([]) ->
     erlang:process_flag(trap_exit, true),
+    ok = ensure_size_cache(),
     emqx_conf:add_handler([retainer], ?MODULE),
     State = new_state(),
     RetainerConfig = emqx:get_config([retainer]),
@@ -298,6 +312,8 @@ handle_info(
     IsStarted andalso start_clear_expired(),
     ClearInterval = emqx_conf:get([retainer, msg_clear_interval]),
     {noreply, State#{clear_timer := maybe_start_timer(ClearInterval, clear_expired)}};
+handle_info({timeout, TRef, refresh_size}, #{size_timer := TRef} = State) ->
+    {noreply, State#{size_timer := refresh_size_cache()}};
 handle_info(Info, State) ->
     ?SLOG(error, #{msg => "unexpected_info", info => Info}),
     {noreply, State}.
@@ -321,7 +337,8 @@ get_stop_publish_clear_msg() ->
 new_state() ->
     #{
         is_started => false,
-        clear_timer => undefined
+        clear_timer => undefined,
+        size_timer => undefined
     }.
 
 -spec start_clear_expired() -> ok.
@@ -383,17 +400,20 @@ start_retainer(
     BackendConfig
 ) ->
     ok = create_context(BackendConfig),
+    SizeTimer = refresh_size_cache(),
     ok = emqx_retainer_sup:start_workers(),
     ok = load_hooks(),
     State#{
         is_started := true,
-        clear_timer := maybe_start_timer(ClearInterval, clear_expired)
+        clear_timer := maybe_start_timer(ClearInterval, clear_expired),
+        size_timer := SizeTimer
     }.
 
 -spec stop_retainer(state()) -> state().
 stop_retainer(
     #{
-        clear_timer := ClearTimer
+        clear_timer := ClearTimer,
+        size_timer := SizeTimer
     } = State
 ) ->
     ok = unload_hooks(),
@@ -401,7 +421,8 @@ stop_retainer(
     ok = close_context(),
     State#{
         is_started := false,
-        clear_timer := stop_timer(ClearTimer)
+        clear_timer := stop_timer(ClearTimer),
+        size_timer := stop_timer(SizeTimer)
     }.
 
 -spec stop_timer(undefined | reference()) -> undefined.
@@ -466,6 +487,31 @@ create_context(Cfg) ->
     },
     _ = persistent_term:put(?CONTEXT_KEY, Context),
     ok.
+
+%% The atomics is created once and never erased, so a reader never finds the key
+%% missing, and the update of the count does not touch persistent_term.
+ensure_size_cache() ->
+    case persistent_term:get(?SIZE_CACHE_KEY, undefined) of
+        undefined -> persistent_term:put(?SIZE_CACHE_KEY, atomics:new(1, []));
+        _ -> ok
+    end.
+
+size_cache() ->
+    persistent_term:get(?SIZE_CACHE_KEY).
+
+%% Only `emqx_retainer_publisher' reads the cached count, for the built-in database
+%% backend when `max_retained_messages' is above 0. Read the backend size only then.
+-spec refresh_size_cache() -> undefined | reference().
+refresh_size_cache() ->
+    case context() of
+        #{module := Mod, state := #{max_retained_messages := Max} = BackendState} when
+            Mod =:= emqx_retainer_mnesia, Max > 0
+        ->
+            ok = put_cached_retained_count(Mod:size(BackendState)),
+            start_timer(?SIZE_REFRESH_INTERVAL, refresh_size);
+        _ ->
+            undefined
+    end.
 
 -spec close_context() -> ok | {error, term()}.
 close_context() ->

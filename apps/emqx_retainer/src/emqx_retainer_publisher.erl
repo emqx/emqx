@@ -94,12 +94,12 @@ delete_message(Topic) ->
 
 %% The built-in database backend checks `max_retained_messages' with a size read of its
 %% message table. That read suspends the caller until all schedulers make thread
-%% progress. So check the limit here with the cached count, and give the backend a
-%% limit of 0, which makes it skip its own check.
+%% progress. So check the limit here, and give the backend a limit of 0, which makes it
+%% skip its own check.
 store_retained(
     emqx_retainer_mnesia = Mod, #{max_retained_messages := MaxRetainedMessages} = State, Msg
 ) when MaxRetainedMessages > 0 ->
-    case is_table_full(MaxRetainedMessages) andalso is_new_topic(Msg) of
+    case is_table_full(Mod, State, MaxRetainedMessages, Msg) of
         true ->
             ?SLOG_THROTTLE(
                 error,
@@ -116,8 +116,18 @@ store_retained(
 store_retained(Mod, State, Msg) ->
     Mod:store_retained(State, Msg).
 
-is_table_full(MaxRetainedMessages) ->
-    emqx_retainer:cached_retained_count() >= MaxRetainedMessages.
+%% The cached count can be up to about one second old. Read the size of the table only
+%% when the cached count says that the table is full and the topic is new, and save it,
+%% so that a count that is too high does not refuse a message.
+is_table_full(Mod, State, MaxRetainedMessages, Msg) ->
+    emqx_retainer:cached_retained_count() >= MaxRetainedMessages andalso
+        is_new_topic(Msg) andalso
+        is_table_full_now(Mod, State, MaxRetainedMessages).
+
+is_table_full_now(Mod, State, MaxRetainedMessages) ->
+    Size = Mod:size(State),
+    ok = emqx_retainer:put_cached_retained_count(Size),
+    Size >= MaxRetainedMessages.
 
 %% Same read as `emqx_retainer_mnesia:is_new_topic/1'.
 is_new_topic(#message{topic = Topic}) ->
