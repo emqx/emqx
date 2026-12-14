@@ -22,6 +22,7 @@
     page_read/3,
     page_read/4,
     retained_count/0,
+    cached_retained_count/0,
     is_enabled/0,
     is_started/0
 ]).
@@ -185,6 +186,15 @@ delete(Topic) ->
 -spec retained_count() -> non_neg_integer().
 retained_count() ->
     with_backend(fun(Mod, BackendState) -> Mod:size(BackendState) end, 0).
+
+-doc """
+Return the retained message count that `stats_fun/0` saved last.
+The stats server calls `stats_fun/0` every second, so the value can be one second old.
+This call does not read the backend.
+""".
+-spec cached_retained_count() -> non_neg_integer().
+cached_retained_count() ->
+    emqx_stats:getstat('retained.count').
 
 -spec read_message(topic()) -> {ok, list(message())}.
 read_message(Topic) ->

@@ -499,6 +499,7 @@ t_message_expiry_2(Config) ->
     end,
     with_conf(Config, ConfMod, Case).
 
+-doc "When the table is full, a retained message for a new topic is not stored.".
 t_table_full(Config) ->
     ConfMod = fun(Conf) ->
         Conf#{<<"backend">> => #{<<"max_retained_messages">> => <<"1">>}}
@@ -506,9 +507,10 @@ t_table_full(Config) ->
     Case = fun() ->
         {ok, C1} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}]),
         {ok, _} = emqtt:connect(C1),
-        emqtt:publish(C1, <<"retained/t/1">>, <<"a">>, [{qos, 0}, {retain, true}]),
-        emqtt:publish(C1, <<"retained/t/2">>, <<"b">>, [{qos, 0}, {retain, true}]),
-        ct:sleep(100),
+        wait_cached_retained_count(0),
+        {ok, _} = emqtt:publish(C1, <<"retained/t/1">>, <<"a">>, [{qos, 1}, {retain, true}]),
+        wait_cached_retained_count(1),
+        {ok, _} = emqtt:publish(C1, <<"retained/t/2">>, <<"b">>, [{qos, 1}, {retain, true}]),
         {ok, #{}, [0]} = emqtt:subscribe(C1, <<"retained/t/1">>, [{qos, 0}, {rh, 0}]),
         ?assertEqual(1, length(receive_messages(1))),
         {ok, #{}, [0]} = emqtt:subscribe(C1, <<"retained/t/2">>, [{qos, 0}, {rh, 0}]),
@@ -517,6 +519,29 @@ t_table_full(Config) ->
         ok = emqtt:disconnect(C1)
     end,
     with_conf(Config, ConfMod, Case).
+
+-doc "When the table is full, a retained message for a topic that is already stored replaces it.".
+t_table_full_update_existing(Config) ->
+    ConfMod = fun(Conf) ->
+        Conf#{<<"backend">> => #{<<"max_retained_messages">> => <<"1">>}}
+    end,
+    Case = fun() ->
+        {ok, C1} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}]),
+        {ok, _} = emqtt:connect(C1),
+        wait_cached_retained_count(0),
+        {ok, _} = emqtt:publish(C1, <<"retained/t/1">>, <<"a">>, [{qos, 1}, {retain, true}]),
+        wait_cached_retained_count(1),
+        {ok, _} = emqtt:publish(C1, <<"retained/t/1">>, <<"b">>, [{qos, 1}, {retain, true}]),
+        {ok, #{}, [0]} = emqtt:subscribe(C1, <<"retained/t/1">>, [{qos, 0}, {rh, 0}]),
+        ?assertMatch([#{payload := <<"b">>}], receive_messages(1)),
+
+        ok = emqtt:disconnect(C1)
+    end,
+    with_conf(Config, ConfMod, Case).
+
+%% The table-full check reads the count that the stats server refreshes every second.
+wait_cached_retained_count(Expected) ->
+    ?retry(200, 20, ?assertEqual(Expected, emqx_retainer:cached_retained_count())).
 
 t_clean(Config) ->
     {ok, C1} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}]),

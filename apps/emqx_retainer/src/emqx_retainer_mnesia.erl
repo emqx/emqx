@@ -516,8 +516,11 @@ make_index_match_spec(Index, Tokens, NowMs) ->
     MsHd = #retained_index{key = Cond, expiry_time = '$3'},
     {[{MsHd, [{'orelse', {'=:=', '$3', 0}, {'>', '$3', NowMs}}], ['$_']}], IsExact}.
 
+%% Use the cached count: a size read of this table suspends the caller until all
+%% schedulers make thread progress.
 is_table_full(#{max_retained_messages := MaxRetainedMessages} = _State) ->
-    MaxRetainedMessages > 0 andalso (table_size() >= MaxRetainedMessages).
+    MaxRetainedMessages > 0 andalso
+        (emqx_retainer:cached_retained_count() >= MaxRetainedMessages).
 
 is_new_topic(Tokens) ->
     case mnesia:dirty_read(?TAB_MESSAGE, Tokens) of
