@@ -449,7 +449,8 @@ do_route([], #delivery{message = Msg}, _PersistRes = []) ->
             ok = inc_consumed_cnt(Msg),
             [consumed];
         false ->
-            drop_no_route(Msg)
+            ok = drop_no_route(Msg),
+            []
     end;
 do_route([], _Delivery, PersistRes = [_ | _]) ->
     PersistRes;
@@ -465,7 +466,7 @@ do_route(Routes, Delivery, PersistRes) ->
 drop_no_route(Msg) ->
     ok = emqx_hooks:'message.dropped'(Msg, #{node => node()}, no_subscribers),
     ok = inc_dropped_cnt(Msg),
-    ?EXT_TRACE_ADD_ATTRS(
+    _ = ?EXT_TRACE_ADD_ATTRS(
         begin
             case Msg of
                 #message{flags = #{sys := true}} ->
@@ -478,7 +479,7 @@ drop_no_route(Msg) ->
             end
         end
     ),
-    [].
+    ok.
 
 do_route2({To, Node}, Delivery) when Node =:= node() ->
     {Node, To, do_dispatch(To, Delivery)};
@@ -963,8 +964,7 @@ do_dispatch2(Topic, #delivery{message = MsgIn}) ->
                     ok = inc_consumed_cnt(Msg),
                     {ok, 0};
                 false ->
-                    ok = emqx_hooks:'message.dropped'(Msg, #{node => node()}, no_subscribers),
-                    ok = inc_dropped_cnt(Msg),
+                    ok = drop_no_route(Msg),
                     {error, no_subscribers}
             end;
         _ ->
