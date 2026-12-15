@@ -7,6 +7,8 @@
 -include_lib("typerefl/include/types.hrl").
 -include_lib("hocon/include/hoconsc.hrl").
 
+-export([normalize_delivery_rate/1]).
+
 -export([roots/0, fields/1, desc/1, namespace/0]).
 
 -define(DEFAULT_INDICES, [
@@ -262,13 +264,16 @@ check_duplicate(List) ->
     end.
 
 retainer_converter(Conf0, _Opts) ->
-    Conf1 = rename_delivery_rate(Conf0),
+    Conf1 = normalize_delivery_rate(Conf0),
     convert_delivery_rate(Conf1).
 
-rename_delivery_rate(#{<<"deliver_rate">> := Delivery} = Conf) ->
+normalize_delivery_rate(#{<<"delivery_rate">> := _} = Conf) ->
+    %% A canonical cluster override must win over an old alias in base.hocon.
+    maps:remove(<<"deliver_rate">>, Conf);
+normalize_delivery_rate(#{<<"deliver_rate">> := Delivery} = Conf) ->
     Conf1 = maps:remove(<<"deliver_rate">>, Conf),
     Conf1#{<<"delivery_rate">> => Delivery};
-rename_delivery_rate(Conf) ->
+normalize_delivery_rate(Conf) ->
     Conf.
 
 convert_delivery_rate(#{<<"delivery_rate">> := <<"infinity">>} = Conf) ->

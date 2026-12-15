@@ -1198,6 +1198,45 @@ t_compatibility_for_deliver_rate(_) ->
         Parser(DeliveryInf)
     ).
 
+t_delivery_rate_alias_conflict(_) ->
+    Conf = #{
+        <<"retainer">> => #{
+            <<"deliver_rate">> => <<"10/s">>,
+            <<"delivery_rate">> => <<"20/s">>
+        }
+    },
+    Checked = hocon_tconf:check_plain(emqx_retainer_schema, Conf, #{
+        required => false, atom_key => false
+    }),
+    ?assertMatch(
+        #{<<"retainer">> := #{<<"flow_control">> := #{<<"batch_deliver_limiter">> := {20, 1000}}}},
+        Checked
+    ).
+
+t_delivery_rate_alias_update(_) ->
+    Legacy = <<"deliver_rate">>,
+    Canonical = <<"delivery_rate">>,
+    Limiter = {?RETAINER_LIMITER_GROUP, ?DISPATCHER_LIMITER_NAME},
+    {ok, _} = emqx_retainer:update_config(#{Legacy => <<"10/s">>}),
+    ?assertMatch(#{capacity := 10}, emqx_limiter_registry:get_limiter_options(Limiter)),
+    lists:foreach(
+        fun({Update, Rate, Capacity}) ->
+            {ok, _} = emqx_retainer:update_config(Update),
+            Raw = emqx_config:get_raw([retainer]),
+            ?assertMatch(
+                #{capacity := Capacity}, emqx_limiter_registry:get_limiter_options(Limiter)
+            ),
+            ?assertEqual(Rate, maps:get(Canonical, Raw)),
+            ?assertNot(maps:is_key(Legacy, Raw))
+        end,
+        [
+            {#{Canonical => <<"20/s">>}, <<"20/s">>, 20},
+            {#{Legacy => <<"30/s">>}, <<"30/s">>, 30},
+            {#{Legacy => <<"40/s">>, Canonical => <<"50/s">>}, <<"50/s">>, 50},
+            {#{<<"max_payload_size">> => <<"1MB">>}, <<"50/s">>, 50}
+        ]
+    ).
+
 t_update_config(_) ->
     OldConf = emqx_config:get_raw([retainer]),
     NewConf = emqx_utils_maps:deep_put([<<"backend">>, <<"storage_type">>], OldConf, <<"disc">>),
