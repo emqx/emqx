@@ -525,6 +525,7 @@ t_leave_rejected_ds_nonempty(Config) ->
     ?assertEqual(ok, ?ON(N2, emqx_mgmt_cli:cluster(["leave"]))),
     %% Make N1 forget about S2
     LostSite = binary_to_list(?ON(N2, emqx_ds_builtin_raft_meta:this_site())),
+    ?retry(500, 10, ?assertEqual(lost, ?ON(N1, emqx_ds_builtin_raft_meta:node_status(N2)))),
     ?assertEqual(ok, ?ON(N1, emqx_mgmt_cli:ds(["forget", LostSite]))),
     ?retry(500, 10, undefined = ?ON(N1, emqx_ds_builtin_raft_meta:node(S2))),
     ?ON(N1, emqx_mgmt_cli:ds(["info"])),
