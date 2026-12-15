@@ -139,7 +139,8 @@ t_gc_retains_recent_months(_Config) ->
     %% 2026-04-18T00:00:00Z
     ok = emqx_license_session_hwm:observe(1_776_470_400_000, 3),
     ok = emqx_license_session_hwm:sync(),
-    ok = emqx_license_session_hwm:gc(),
+    %% A fixed clock, so that the rows do not age out as time goes by.
+    ok = emqx_license_session_hwm:gc(1_776_470_400_000),
     Rows = emqx_license_session_hwm:list_history(daily, 10),
     ?assertEqual([<<"2026-04-18">>, <<"2025-05-18">>], [maps:get(period, R) || R <- Rows]).
 
