@@ -53,6 +53,40 @@ array_nodes_test() ->
     ),
     ok.
 
+%% The etcd client passes the SSL options on to `ssl' as they are, so
+%% `default' in `signature_algs' must be replaced with the default list.
+etcd_ssl_signature_algs_test() ->
+    ensure_acl_conf(),
+    ConfFile =
+        """
+        node {
+           name = "emqx1@127.0.0.1"
+           cookie = "emqxsecretcookie"
+           data_dir = "data"
+        }
+        cluster {
+           name = emqxcl
+           discovery_strategy = etcd
+           etcd {
+             server = "https://127.0.0.1:2379"
+             ssl_options {
+               enable = true
+               versions = [tlsv1.3, tlsv1.2]
+               signature_algs = "default,slh_dsa_sha2_128f"
+             }
+           }
+        }
+        """,
+    {ok, Conf} = hocon:binary(ConfFile, #{format => richmap}),
+    ConfList = hocon_tconf:generate(emqx_conf_schema, Conf),
+    {etcd, Etcd} = proplists:get_value(cluster_discovery, proplists:get_value(ekka, ConfList)),
+    SSLOpts = proplists:get_value(ssl_options, Etcd),
+    ?assertEqual(
+        ssl:signature_algs(default, 'tlsv1.3') ++ [slh_dsa_sha2_128f],
+        proplists:get_value(signature_algs, SSLOpts)
+    ),
+    ok.
+
 %% The node cookie must NOT be emitted into the generated vm.args. It is passed
 %% to the Erlang VM via the `-setcookie` command-line flag from `bin/emqx`
 %% instead, so the secret is never persisted to the vm.<time>.args file on disk.

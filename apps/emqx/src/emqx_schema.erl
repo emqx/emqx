@@ -1359,7 +1359,8 @@ fields("listener_wss_opts") ->
 fields("listener_quic_ssl_opts") ->
     %% Mark unsupported TLS options deprecated.
     Schema0 = server_ssl_opts_schema(#{}, false),
-    Schema1 = lists:keydelete("ocsp", 1, Schema0),
+    %% msquic does not take `signature_algs': reject it instead of ignoring it.
+    Schema1 = lists:keydelete("signature_algs", 1, lists:keydelete("ocsp", 1, Schema0)),
     lists:map(
         fun({Name, Schema}) ->
             case is_quic_ssl_opts(Name) of
@@ -2727,6 +2728,7 @@ common_ssl_opts_schema(Defaults, Type) ->
             )},
         {"versions", tls_versions_schema(Collection)},
         {"ciphers", ciphers_schema(D(ciphers))},
+        {"signature_algs", signature_algs_schema()},
         {"secure_renegotiate",
             sc(
                 boolean(),
@@ -3083,6 +3085,29 @@ ciphers_schema(Default) ->
             desc => Desc
         }
     ).
+
+-spec signature_algs_schema() -> hocon_schema:field_schema().
+signature_algs_schema() ->
+    sc(
+        hoconsc:array(hoconsc:enum([default | emqx_tls_lib:all_signature_schemes()])),
+        #{
+            required => false,
+            converter => fun converter_signature_algs/2,
+            importance => ?IMPORTANCE_HIDDEN,
+            desc => ?DESC(common_ssl_opts_schema_signature_algs)
+        }
+    ).
+
+%% An empty value means unset. See `emqx_tls_lib:to_server_opts/2'.
+converter_signature_algs(<<>>, _Opts) ->
+    undefined;
+converter_signature_algs([], _Opts) ->
+    undefined;
+converter_signature_algs(Schemes, Opts) when is_binary(Schemes) ->
+    {ok, List} = to_comma_separated_binary(binary_to_list(Schemes)),
+    converter_signature_algs(List, Opts);
+converter_signature_algs(Schemes, _Opts) ->
+    Schemes.
 
 converter_ciphers(undefined, _Opts) ->
     [];
