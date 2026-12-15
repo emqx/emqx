@@ -36,6 +36,7 @@
 -export([connector_examples/1]).
 
 -export([connect/1, do_get_status/2, execute/3, do_batch_insert/6]).
+-export([client_watcher/1]).
 
 -import(hoconsc, [enum/1]).
 
@@ -408,7 +409,28 @@ connect(Opts) ->
     %% TODO: teach `tdengine` to accept 0-arity closures as passwords.
     {value, {password, Secret}, OptsRest} = lists:keytake(password, 1, Opts),
     NOpts = [{password, emqx_secret:unwrap(Secret)} | OptsRest],
-    tdengine:start_link(NOpts).
+    case tdengine:start_link(NOpts) of
+        {ok, Client} = Result ->
+            PoolName = {proplists:get_value(pool, Opts, default), Client},
+            proc_lib:spawn(fun() ->
+                Ref = monitor(process, Client),
+                client_watcher({Ref, PoolName})
+            end),
+            Result;
+        Error ->
+            Error
+    end.
+
+%% The driver starts a pool under hackney_sup for each client.
+%% Monitor the client independently of its ecpool worker so either can crash.
+client_watcher({Ref, PoolName} = State) ->
+    receive
+        {'DOWN', Ref, process, _Client, _Reason} ->
+            ok = hackney_pool:stop_pool(PoolName)
+    after 1000 ->
+        %% Switch to the current module version after a hot upgrade.
+        ?MODULE:client_watcher(State)
+    end.
 
 parse_prepare_sql(SQL) ->
     case emqx_sql_plan:compile(emqx_bridge_tdengine_sql, SQL) of
