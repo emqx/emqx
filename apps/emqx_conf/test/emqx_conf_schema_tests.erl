@@ -78,8 +78,9 @@ etcd_ssl_signature_algs_test() ->
         """,
     {ok, Conf} = hocon:binary(ConfFile, #{format => richmap}),
     ConfList = hocon_tconf:generate(emqx_conf_schema, Conf),
-    {etcd, Etcd} = proplists:get_value(cluster_discovery, proplists:get_value(ekka, ConfList)),
-    SSLOpts = proplists:get_value(ssl_options, Etcd),
+    {etcd, #{ssl_options := SSLOpts}} = proplists:get_value(
+        discovery_strategy, proplists:get_value(classy, ConfList)
+    ),
     ?assertEqual(
         ssl:signature_algs(default, 'tlsv1.3') ++ [slh_dsa_sha2_128f],
         proplists:get_value(signature_algs, SSLOpts)
