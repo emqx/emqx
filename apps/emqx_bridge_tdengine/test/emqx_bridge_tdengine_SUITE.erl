@@ -393,6 +393,29 @@ t_create_via_http(Config) ->
 t_on_get_status(Config) ->
     emqx_bridge_v2_testlib:t_on_get_status(Config).
 
+%% Each TDengine client's HTTP pool must stop when the client exits.
+t_pool_cleanup(Config) ->
+    {ok, {{_, 201, _}, _, _}} = emqx_bridge_v2_testlib:create_connector_api(Config, #{
+        <<"pool_size">> => 2
+    }),
+    Id = emqx_bridge_v2_testlib:connector_resource_id(Config),
+    [{_, Worker1}, {_, Worker2}] = ecpool:workers(Id),
+    {ok, Client1} = ecpool_worker:client(Worker1),
+    {ok, Client2} = ecpool_worker:client(Worker2),
+    Pool1 = hackney_pool:find_pool({Id, Client1}),
+    Pool2 = hackney_pool:find_pool({Id, Client2}),
+    ?assert(is_pid(Pool1)),
+    ?assert(is_pid(Pool2)),
+    exit(Client1, kill),
+    ?retry(50, 100, ?assertEqual(undefined, hackney_pool:find_pool({Id, Client1}))),
+    ?assertNot(is_process_alive(Pool1)),
+    ?assertEqual(Pool2, hackney_pool:find_pool({Id, Client2})),
+    Type = ?config(connector_type, Config),
+    Name = ?config(connector_name, Config),
+    {ok, {{_, 204, _}, _, _}} = emqx_bridge_v2_testlib:disable_connector_api(Type, Name),
+    ?retry(50, 100, ?assertEqual(undefined, hackney_pool:find_pool({Id, Client2}))),
+    ?assertNot(is_process_alive(Pool2)).
+
 t_start_stop(Config) ->
     emqx_bridge_v2_testlib:t_start_stop(Config, tdengine_connector_stop).
 
