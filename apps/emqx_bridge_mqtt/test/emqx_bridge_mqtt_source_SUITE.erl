@@ -736,39 +736,31 @@ t_connect_with_more_clients_than_the_broker_accepts(TCConfig) ->
     end),
     NewConf = OrgConf#{<<"max_connections">> => 3},
     {ok, _} = emqx_mgmt_listeners_conf:update(tcp, default, NewConf),
-    ?check_trace(
-        #{timetrap => 10_000},
-        begin
-            %% The listener rejects the extra connections, so the pool cannot be
-            %% started and the reason is the connection error itself.  It is not
-            %% explained as a listener capacity problem: the connector cannot know
-            %% why the peer closed the connection.
-            ?assertMatch(
-                {201, #{
-                    <<"status">> := <<"disconnected">>,
-                    <<"status_reason">> := <<"tcp_closed">>
-                }},
-                create_connector_api(
-                    TCConfig,
-                    #{<<"pool_size">> => 100}
-                )
-            ),
-            ?block_until(#{?snk_kind := emqx_bridge_mqtt_connector_tcp_closed}),
-            ?assertMatch(
-                {200, #{
-                    <<"status">> := <<"disconnected">>,
-                    <<"status_reason">> := <<"tcp_closed">>
-                }},
-                get_connector_api(TCConfig)
-            ),
-            ok
-        end,
-        fun(Trace) ->
-            ?assertMatch([_ | _], ?of_kind(emqx_bridge_mqtt_connector_tcp_closed, Trace)),
-            ok
-        end
+    ct:timetrap({seconds, 10}),
+    ConnectorId = connector_resource_id(TCConfig),
+    Reports = emqx_cth_log_capture:capture(warning, fun() ->
+        {201, Created} = create_connector_api(TCConfig, #{<<"pool_size">> => 100}),
+        assert_disconnected_with_closed_socket(Created)
+    end),
+    ?assertMatch(
+        [_ | _],
+        [
+            Reason
+         || #{msg := "ingress_client_connect_failed", name := Id, reason := Reason} <- Reports,
+            Id =:= ConnectorId,
+            Reason =:= closed orelse Reason =:= tcp_closed
+        ]
     ),
-    ok.
+    {200, Retrieved} = get_connector_api(TCConfig),
+    assert_disconnected_with_closed_socket(Retrieved).
+
+assert_disconnected_with_closed_socket(Body) ->
+    %% The peer can close during the CONNECT send or while emqtt waits for CONNACK.
+    ?assertMatch(
+        #{<<"status">> := <<"disconnected">>, <<"status_reason">> := Reason} when
+            Reason =:= <<"closed">> orelse Reason =:= <<"tcp_closed">>,
+        Body
+    ).
 
 t_shared_subscription(TCConfig) ->
     {201, _} = create_connector_api(TCConfig, #{<<"pool_size">> => 1}),

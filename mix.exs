@@ -178,7 +178,7 @@ defmodule EMQXUmbrella.MixProject do
     end
   end
 
-  def common_dep(:ekka), do: {:ekka, github: "emqx/ekka", tag: "1.0.3", override: true}
+  def common_dep(:ekka), do: {:ekka, github: "emqx/ekka", tag: "1.0.5", override: true}
 
   def common_dep(:esockd), do: {:esockd, github: "emqx/esockd", tag: "5.18.3", override: true}
 

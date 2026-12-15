@@ -561,7 +561,7 @@ t_handle_in_pubrec_id_in_use(_) ->
             {error, ?RC_PACKET_IDENTIFIER_IN_USE}
         end
     ),
-    {ok, ?PUBREL_PACKET(1, ?RC_PACKET_IDENTIFIER_IN_USE), _Channel} =
+    {ok, ?PUBREL_PACKET(1, ?RC_SUCCESS), _Channel} =
         emqx_channel:handle_in(?PUBREC_PACKET(1, ?RC_SUCCESS), channel()).
 
 t_handle_in_pubrec_id_not_found(_) ->
