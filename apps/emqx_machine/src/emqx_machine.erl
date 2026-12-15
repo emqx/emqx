@@ -126,7 +126,6 @@ start_sys_apps(DataDir) ->
     %% match of the version of EMQX OTP application:
     mria_config:register_callback(lb_custom_info, fun ?MODULE:mria_lb_custom_info/0),
     mria_config:register_callback(lb_custom_info_check, fun ?MODULE:mria_lb_custom_info_check/1),
-    configure_shard_transports(),
     set_mnesia_extra_diagnostic_checks(),
     mria_config:register_callback(heal_partition, fun emqx_broker_heal:on_autoheal/1),
     Started1 ++ Started2.
@@ -228,17 +227,6 @@ node_status() ->
         backend => mria_rlog:backend(),
         role => mria_rlog:role()
     }).
-
-%% TODO: deprecate custom_shard_transports parameter.
-configure_shard_transports() ->
-    ShardTransports = application:get_env(emqx_machine, custom_shard_transports, #{}),
-    lists:foreach(
-        fun({ShardBin, Transport}) ->
-            ShardName = binary_to_existing_atom(ShardBin),
-            mria_config:set_shard_transport(ShardName, Transport)
-        end,
-        maps:to_list(ShardTransports)
-    ).
 
 set_mnesia_extra_diagnostic_checks() ->
     Checks = [{check_open_ports, ok, fun ?MODULE:open_ports_check/0}],
