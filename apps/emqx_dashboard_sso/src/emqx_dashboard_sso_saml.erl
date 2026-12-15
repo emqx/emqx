@@ -332,19 +332,38 @@ validate_signature_config(IdpSignsEnvelopes, IdpSignsAssertions, TrustedFingerpr
     end.
 
 do_validate_assertion(SP, DuplicateFun, Body) ->
-    PostVals = cow_qs:parse_qs(Body),
-    SAMLEncoding = proplists:get_value(<<"SAMLEncoding">>, PostVals),
-    SAMLResponse = proplists:get_value(<<"SAMLResponse">>, PostVals),
-    RelayState = proplists:get_value(<<"RelayState">>, PostVals),
+    case decode_response(Body) of
+        {ok, Xml, RelayState} ->
+            case validate_assertion(Xml, DuplicateFun, SP) of
+                {ok, A} -> {ok, A, RelayState};
+                {error, _} = Error -> Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% The form parser and esaml raise on malformed input (bad percent-escapes,
+%% bad Base64, a missing signature element) instead of returning
+%% `{error, _}'. Both steps below turn any exception into `{error, _}',
+%% which `callback/2' reports as a failed assertion.
+decode_response(Body) ->
     try
-        Xml = esaml_binding:decode_response(SAMLEncoding, SAMLResponse),
-        case esaml_sp:validate_assertion(Xml, DuplicateFun, SP) of
-            {ok, A} -> {ok, A, RelayState};
-            {error, E} -> {error, E}
-        end
+        PostVals = cow_qs:parse_qs(Body),
+        SAMLEncoding = proplists:get_value(<<"SAMLEncoding">>, PostVals),
+        SAMLResponse = proplists:get_value(<<"SAMLResponse">>, PostVals),
+        RelayState = proplists:get_value(<<"RelayState">>, PostVals),
+        {ok, esaml_binding:decode_response(SAMLEncoding, SAMLResponse), RelayState}
     catch
-        exit:Reason ->
+        _:Reason ->
             {error, {bad_decode, Reason}}
+    end.
+
+validate_assertion(Xml, DuplicateFun, SP) ->
+    try
+        esaml_sp:validate_assertion(Xml, DuplicateFun, SP)
+    catch
+        _:Reason ->
+            {error, {bad_assertion, Reason}}
     end.
 
 gen_redirect_response(DashboardAddr, Username) ->

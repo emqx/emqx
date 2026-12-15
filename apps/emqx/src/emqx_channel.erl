@@ -889,10 +889,10 @@ process_pubrec(
             handle_out(pubrel, {PacketId, ?RC_SUCCESS}, NChannel);
         {error, RC = ?RC_PROTOCOL_ERROR} ->
             handle_out(disconnect, RC, Channel);
-        {error, RC = ?RC_PACKET_IDENTIFIER_IN_USE} ->
+        {error, ?RC_PACKET_IDENTIFIER_IN_USE} ->
             ?SLOG(warning, #{msg => "pubrec_packetId_inuse", packetId => PacketId}),
             ok = inc_metrics('packets.pubrec.inuse', Channel),
-            handle_out(pubrel, {PacketId, RC}, Channel);
+            handle_out(pubrel, {PacketId, ?RC_SUCCESS}, Channel);
         {error, RC = ?RC_PACKET_IDENTIFIER_NOT_FOUND} ->
             ?SLOG(warning, #{msg => "pubrec_packetId_not_found", packetId => PacketId}),
             ok = inc_metrics('packets.pubrec.missed', Channel),

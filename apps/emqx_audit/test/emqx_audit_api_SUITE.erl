@@ -54,6 +54,7 @@ init_per_suite(Config) ->
                 schema_mod => emqx_enterprise_schema
             }},
             emqx_modules,
+            emqx_auth,
             emqx_license,
             emqx_audit,
             emqx_management,
@@ -627,6 +628,138 @@ t_sso_mfa_credentials_redacted(_) ->
     ),
     ok.
 
+-doc """
+A plugin config file upload is a `multipart/form-data` request. The audit
+record keeps the form field and the file name, and replaces the file content
+with `******`, in `GET /audit` and in the audit log file.
+""".
+t_plugin_config_upload_redacted(_) ->
+    StartAt = erlang:system_time(microsecond),
+    FileName = <<"plugin-config-audit-probe.json">>,
+    Secret = <<"plugin-config-secret-audit-probe">>,
+    Content = emqx_utils_json:encode(#{
+        <<"credential">> => Secret,
+        <<"nested">> => #{<<"value">> => Secret}
+    }),
+    URL = emqx_mgmt_api_test_util:api_path(
+        ["plugins", "audit_probe-1.0.0", "config", "upload"]
+    ),
+    {ok, {{_, Code, _}, _, _}} = emqx_mgmt_api_test_util:upload_request(#{
+        url => URL,
+        mime_type => <<"application/json">>,
+        other_params => [],
+        files => [{<<"config">>, FileName, Content}],
+        auth_token => emqx_mgmt_api_test_util:auth_header_()
+    }),
+    %% No such plugin. The audit log records a rejected request too.
+    ?assertEqual(404, Code),
+    Record = latest_audit_record("operation_id=/plugins/:name/config/upload", StartAt),
+    #{<<"http_request">> := #{<<"body">> := AuditBody}} = Record,
+    ?assertEqual(nomatch, binary:match(AuditBody, Secret), AuditBody),
+    ?assertNotEqual(nomatch, binary:match(AuditBody, FileName), AuditBody),
+    ?assertNotEqual(nomatch, binary:match(AuditBody, <<"******">>), AuditBody),
+    FileLine = wait_for_audit_file_line(FileName, 5000),
+    ?assertEqual(nomatch, binary:match(FileLine, Secret), FileLine),
+    ?assertNotEqual(nomatch, binary:match(FileLine, <<"******">>), FileLine),
+    ok.
+
+-doc """
+An authn user import with a CSV file upload is a `multipart/form-data`
+request. The audit record replaces the CSV content with `******`.
+""".
+t_authn_user_import_upload_redacted(_) ->
+    StartAt = erlang:system_time(microsecond),
+    FileName = <<"user-import-audit-probe.csv">>,
+    Secret = <<"user-import-password-audit-probe">>,
+    Content = <<"user_id,password,is_superuser\nuser1,", Secret/binary, ",false\n">>,
+    URL = emqx_mgmt_api_test_util:api_path(
+        ["authentication", "password_based:built_in_database", "import_users"]
+    ),
+    {ok, {{_, Code, _}, _, _}} = emqx_mgmt_api_test_util:upload_request(#{
+        url => URL ++ "?type=plain",
+        mime_type => <<"text/csv">>,
+        other_params => [],
+        files => [{<<"filename">>, FileName, Content}],
+        auth_token => emqx_mgmt_api_test_util:auth_header_()
+    }),
+    %% No such authenticator. The audit log records a rejected request too.
+    ?assertEqual(404, Code),
+    Record = latest_audit_record("operation_id=/authentication/:id/import_users", StartAt),
+    #{<<"http_request">> := #{<<"body">> := AuditBody}} = Record,
+    ?assertEqual(nomatch, binary:match(AuditBody, Secret), AuditBody),
+    ?assertNotEqual(nomatch, binary:match(AuditBody, FileName), AuditBody),
+    ?assertNotEqual(nomatch, binary:match(AuditBody, <<"******">>), AuditBody),
+    ok.
+
+-doc """
+A JSON request body is not a file upload, even when it holds a map with a
+`type` key. The audit record keeps such a value.
+""".
+t_json_body_with_type_key_not_redacted(_) ->
+    Body = #{connector => #{type => http, <<"url">> => <<"http://audit-probe.example">>}},
+    #{http_request := #{body := AuditBody}} = audit_meta_for_body(
+        <<"application/json">>, Body
+    ),
+    ?assertEqual(Body, AuditBody),
+    ok.
+
+-doc """
+An authn user import with a JSON body has no file part. The key-name
+redaction replaces each `password` value with `******`.
+""".
+t_authn_user_import_json_password_redacted(_) ->
+    Body = [
+        #{<<"user_id">> => <<"user1">>, <<"password">> => <<"json-import-audit-probe">>},
+        #{<<"user_id">> => <<"user2">>, <<"password">> => <<"json-import-audit-probe">>}
+    ],
+    #{http_request := #{body := AuditBody}} = audit_meta_for_body(
+        <<"application/json">>, Body
+    ),
+    ?assertEqual(
+        [
+            #{<<"user_id">> => <<"user1">>, <<"password">> => <<"******">>},
+            #{<<"user_id">> => <<"user2">>, <<"password">> => <<"******">>}
+        ],
+        AuditBody
+    ),
+    ok.
+
+-doc """
+An authn user import with a JSON body and `type=hash` carries password hashes
+and salts. The audit record replaces each `password_hash` and `salt` value
+with `******`, in `GET /audit` and in the audit log file.
+""".
+t_authn_user_import_json_hash_redacted(_) ->
+    StartAt = erlang:system_time(microsecond),
+    UserId = <<"json-hash-import-audit-user">>,
+    Hash = <<"json-hash-import-audit-probe-hash">>,
+    Salt = <<"json-hash-import-audit-probe-salt">>,
+    Body = [
+        #{
+            <<"user_id">> => UserId,
+            <<"password_hash">> => Hash,
+            <<"salt">> => Salt,
+            <<"is_superuser">> => false
+        }
+    ],
+    URL = emqx_mgmt_api_test_util:api_path(
+        ["authentication", "password_based:built_in_database", "import_users"]
+    ),
+    {ok, Code, _} = emqx_mgmt_api_test_util:request_api_with_body(
+        post, URL ++ "?type=hash", Body
+    ),
+    %% No such authenticator. The audit log records a rejected request too.
+    ?assertEqual(404, Code),
+    Record = latest_audit_record("operation_id=/authentication/:id/import_users", StartAt),
+    #{<<"http_request">> := #{<<"body">> := AuditBody}} = Record,
+    ?assertNotEqual(nomatch, binary:match(AuditBody, UserId), AuditBody),
+    ?assertEqual(nomatch, binary:match(AuditBody, Hash), AuditBody),
+    ?assertEqual(nomatch, binary:match(AuditBody, Salt), AuditBody),
+    FileLine = wait_for_audit_file_line(UserId, 5000),
+    ?assertEqual(nomatch, binary:match(FileLine, Hash), FileLine),
+    ?assertEqual(nomatch, binary:match(FileLine, Salt), FileLine),
+    ok.
+
 t_kickout_clients_without_log(_) ->
     process_flag(trap_exit, true),
     AuditPath = emqx_mgmt_api_test_util:api_path(["audit"]),
@@ -810,6 +943,49 @@ delete_client(ClientId, AuthHeader) ->
     emqx_mgmt_api_test_util:request_api(
         delete, Path, "", AuthHeader, [], #{compatible_mode => true}
     ).
+
+%% Build the audit meta for a `POST' request with this content type and the
+%% body that minirest decoded.
+audit_meta_for_body(ContentType, Body) ->
+    Now = erlang:monotonic_time(),
+    Meta = #{
+        method => post,
+        code => 200,
+        operation_id => <<"/audit_probe">>,
+        headers => #{<<"content-type">> => ContentType},
+        bindings => #{},
+        body => Body,
+        req_start => Now,
+        req_end => Now
+    },
+    Req = #{headers => #{}, peer => {{127, 0, 0, 1}, 18083}},
+    emqx_dashboard_audit:log_meta(60, Meta, Req).
+
+%% Return the first line of the audit log files that holds `Marker'.
+%% The handler rotates its file, so the lines are in `File.1', `File.2', ...
+wait_for_audit_file_line(Marker, RemainMs) ->
+    {ok, #{config := #{file := File}}} = logger:get_handler_config(emqx_audit),
+    wait_for_audit_file_line(File, Marker, RemainMs).
+
+wait_for_audit_file_line(File, _Marker, RemainMs) when RemainMs =< 0 ->
+    ct:fail({audit_file_line_not_found_in_time, File});
+wait_for_audit_file_line(File, Marker, RemainMs) ->
+    Lines = lists:flatmap(
+        fun(Path) ->
+            case file:read_file(Path) of
+                {ok, Bin} -> binary:split(Bin, <<"\n">>, [global]);
+                {error, _} -> []
+            end
+        end,
+        [File | filelib:wildcard(File ++ ".[0-9]*")]
+    ),
+    case [L || L <- Lines, binary:match(L, Marker) =/= nomatch] of
+        [Line | _] ->
+            Line;
+        [] ->
+            ct:sleep(100),
+            wait_for_audit_file_line(File, Marker, RemainMs - 100)
+    end.
 
 %% Fetch the newest audit record matching `Filter', created no earlier than
 %% `StartAt' (microseconds).
