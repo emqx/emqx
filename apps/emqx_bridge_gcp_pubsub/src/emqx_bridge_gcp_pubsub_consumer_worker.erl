@@ -148,6 +148,10 @@ reply_delegator(WorkerPid, pull_async = _Action, SourceResId, Result) ->
                 #{status_code := 404} ->
                     %% the subscription was not found; deleted?!
                     ?MODULE:ensure_subscription(WorkerPid);
+                #{status_code := 403} ->
+                    %% permissions changed while pulling; this'll make the worker mark
+                    %% itself as unhealthy
+                    ?MODULE:ensure_subscription(WorkerPid);
                 _ ->
                     ?MODULE:pull_async(WorkerPid)
             end;

@@ -506,6 +506,10 @@ stop_control_client(Client) ->
     ok = emqx_bridge_gcp_pubsub_client:stop(Client),
     ok.
 
+pubsub_publish(TCConfig, Messages) ->
+    Topic = get_config(pubsub_topic, TCConfig),
+    pubsub_publish(TCConfig, Topic, Messages).
+
 pubsub_publish(TCConfig, Topic, Messages0) ->
     pubsub_publish(TCConfig, get_config(project_id, TCConfig), Topic, Messages0).
 
@@ -2088,6 +2092,53 @@ t_permission_denied_worker(TCConfig) ->
         end,
         []
     ),
+    ok.
+
+-doc """
+Verifies that we attempt to recreate the subscription if we get a 403 error during async
+pull.
+""".
+t_permission_denied_during_pull(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    {201, #{~"status" := ~"connected"}} = create_source_api(TCConfig, #{}),
+    emqx_common_test_helpers:with_mocks(
+        #{
+            emqx_bridge_gcp_pubsub_consumer_worker =>
+                #{
+                    reply_delegator =>
+                        fun(WorkerPid, pull_async = Action, SourceResId, _Result) ->
+                            meck:passthrough([
+                                WorkerPid, Action, SourceResId, permission_denied_response()
+                            ])
+                        end
+                },
+            emqx_bridge_gcp_pubsub_client =>
+                #{
+                    query_sync =>
+                        fun(PreparedRequest = ?PREPARED_REQUEST_PAT(Method, _Path, _Body), Client) ->
+                            case Method =:= put of
+                                true ->
+                                    permission_denied_response();
+                                false ->
+                                    meck:passthrough([PreparedRequest, Client])
+                            end
+                        end
+                }
+        },
+
+        fun() ->
+            pubsub_publish(TCConfig, [#{~"data" => #{~"value" => ~"ping"}}]),
+            ?retry(
+                200,
+                10,
+                ?assertMatch(
+                    {200, #{<<"status">> := <<"disconnected">>}},
+                    get_source_api(TCConfig)
+                )
+            )
+        end
+    ),
+    ok.
     ok.
 
 t_unauthenticated_worker(TCConfig) ->
