@@ -337,7 +337,9 @@ format_timestamp(ObservedAt) ->
             emqx_utils_calendar:epoch_to_rfc3339(ObservedAt, millisecond);
         Offset ->
             iolist_to_binary(
-                emqx_utils_calendar:format(ObservedAt, millisecond, Offset, <<"%Y-%m-%dT%H:%M:%S">>)
+                emqx_utils_calendar:format(
+                    ObservedAt, millisecond, Offset, <<"%Y-%m-%dT%H:%M:%S.%3N%:z">>
+                )
             )
     end.
 
