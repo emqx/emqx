@@ -203,15 +203,20 @@ login(
     {redirect, Redirect}.
 
 callback(Req = #{body := Body}, #{sp := SP, dashboard_addr := DashboardAddr} = State) ->
-    PostVals = cow_qs:parse_qs(Body),
-    RelayState = proplists:get_value(<<"RelayState">>, PostVals),
-    %% Check the browser binding first, so an unsolicited cross-site POST never
-    %% reaches the XML parser or the replay cache.
-    case emqx_dashboard_sso_browser_binding:check(saml, State, Req, RelayState) of
-        {error, browser_binding_mismatch} ->
-            {error, ?BINDING_ERROR_MESSAGE};
-        ok ->
-            clear_binding(RelayState, do_callback(SP, DashboardAddr, PostVals))
+    try cow_qs:parse_qs(Body) of
+        PostVals ->
+            RelayState = proplists:get_value(<<"RelayState">>, PostVals),
+            %% Check the browser binding first, so an unsolicited cross-site POST never
+            %% reaches the XML parser or the replay cache.
+            case emqx_dashboard_sso_browser_binding:check(saml, State, Req, RelayState) of
+                {error, browser_binding_mismatch} ->
+                    {error, ?BINDING_ERROR_MESSAGE};
+                ok ->
+                    clear_binding(RelayState, do_callback(SP, DashboardAddr, PostVals))
+            end
+    catch
+        _:Reason ->
+            assertion_failed({bad_decode, Reason})
     end.
 
 %% The round-trip is over, drop the binding cookie of this login. With the check
@@ -231,9 +236,12 @@ do_callback(SP, DashboardAddr, PostVals) ->
             Username = iolist_to_binary(Subject#esaml_subject.name),
             gen_redirect_response(DashboardAddr, Username);
         {error, Reason} ->
-            ?SLOG(error, #{msg => "failed_to_validate_assertion", reason => Reason}),
-            {error, <<"Access denied, assertion failed validation">>}
+            assertion_failed(Reason)
     end.
+
+assertion_failed(Reason) ->
+    ?SLOG(error, #{msg => "failed_to_validate_assertion", reason => Reason}),
+    {error, <<"Access denied, assertion failed validation">>}.
 
 convert_certs(
     Dir,
@@ -393,12 +401,19 @@ validate_signature_config(IdpSignsEnvelopes, IdpSignsAssertions, TrustedFingerpr
 do_validate_assertion(SP, DuplicateFun, PostVals) ->
     SAMLEncoding = proplists:get_value(<<"SAMLEncoding">>, PostVals),
     SAMLResponse = proplists:get_value(<<"SAMLResponse">>, PostVals),
+    try esaml_binding:decode_response(SAMLEncoding, SAMLResponse) of
+        Xml -> validate_assertion(Xml, DuplicateFun, SP)
+    catch
+        _:Reason ->
+            {error, {bad_decode, Reason}}
+    end.
+
+validate_assertion(Xml, DuplicateFun, SP) ->
     try
-        Xml = esaml_binding:decode_response(SAMLEncoding, SAMLResponse),
         esaml_sp:validate_assertion(Xml, DuplicateFun, SP)
     catch
-        exit:Reason ->
-            {error, {bad_decode, Reason}}
+        _:Reason ->
+            {error, {bad_assertion, Reason}}
     end.
 
 gen_redirect_response(DashboardAddr, Username) ->
