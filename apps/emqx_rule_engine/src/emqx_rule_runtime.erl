@@ -14,7 +14,7 @@
 
 -export([
     apply_rule/3,
-    apply_rules/3,
+    apply_rules/4,
     eval_action_reply_to/2,
     rule_namespace/0
 ]).
@@ -54,6 +54,14 @@
 %%------------------------------------------------------------------------------
 %% Apply rules
 %%------------------------------------------------------------------------------
+-doc """
+Apply the rules to a message or an event from namespace `MsgNamespace`.
+
+Return `consumed` when an enabled rule with `consume_message` produces output,
+whatever its actions return. Only a global rule or a rule in `MsgNamespace`
+can mark the message. Only the `message.publish` hook uses the result; event
+callers ignore it.
+""".
 -spec apply_rules(
     list(#{
         rule => rule(),
@@ -61,21 +69,43 @@
         matched := binary()
     }),
     columns(),
-    envs()
-) -> ok.
-apply_rules([], _Columns, _Envs) ->
-    ?tp("rule_engine_applied_all_rules", #{}),
-    ok;
-apply_rules([#{rule := #{enable := false, id := RuleId}} | More], Columns, Envs) ->
-    ?TRACE("RULE", "skip_apply_disabled_rule", #{rule_id => RuleId}),
-    apply_rules(More, Columns, Envs);
-apply_rules([RichedRule | More], Columns, Envs) ->
-    apply_rule_discard_result(RichedRule, Columns, Envs),
-    apply_rules(More, Columns, Envs).
+    envs(),
+    ?global_ns | binary()
+) -> ok | consumed.
+apply_rules(RichedRules, Columns, Envs, MsgNamespace) ->
+    apply_rules(RichedRules, Columns, Envs, MsgNamespace, ok).
 
-apply_rule_discard_result(RichedRule, Columns, Envs) ->
+apply_rules([], _Columns, _Envs, _MsgNamespace, Result) ->
+    ?tp("rule_engine_applied_all_rules", #{}),
+    Result;
+apply_rules(
+    [#{rule := #{enable := false, id := RuleId}} | More], Columns, Envs, MsgNamespace, Result
+) ->
+    ?TRACE("RULE", "skip_apply_disabled_rule", #{rule_id => RuleId}),
+    apply_rules(More, Columns, Envs, MsgNamespace, Result);
+apply_rules([RichedRule | More], Columns, Envs, MsgNamespace, Result0) ->
+    Result = apply_rule_check_consumed(RichedRule, Columns, Envs, MsgNamespace, Result0),
+    apply_rules(More, Columns, Envs, MsgNamespace, Result).
+
+apply_rule_check_consumed(
+    #{rule := #{consume_message := true, namespace := RuleNamespace} = Rule} = RichedRule,
+    Columns,
+    Envs,
+    MsgNamespace,
+    Result
+) when RuleNamespace =:= ?global_ns; RuleNamespace =:= MsgNamespace ->
+    case is_output_produced(Rule, apply_rule(RichedRule, Columns, Envs)) of
+        true -> consumed;
+        false -> Result
+    end;
+apply_rule_check_consumed(RichedRule, Columns, Envs, _MsgNamespace, Result) ->
     _ = apply_rule(RichedRule, Columns, Envs),
-    ok.
+    Result.
+
+%% Same condition as the `passed' rule metric in `do_apply_rule2/3'.
+is_output_produced(#{is_foreach := true}, {ok, [_ | _]}) -> true;
+is_output_produced(#{is_foreach := false}, {ok, _}) -> true;
+is_output_produced(_Rule, _Result) -> false.
 
 apply_rule(
     #{rule := #{id := RuleId, namespace := Namespace}} = RichedRule,
