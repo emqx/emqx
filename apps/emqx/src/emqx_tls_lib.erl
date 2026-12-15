@@ -14,6 +14,7 @@
     selected_ciphers/1,
     integral_ciphers/2,
     all_ciphers_set_cached/0,
+    all_signature_schemes/0,
     cipher_to_rfc/1,
     convert_ciphers_to_rfc/2
 ]).
@@ -42,7 +43,9 @@
     ensure_default_certs/1,
     is_cert_configured/1,
     default_certs_if_present/1,
-    hostname_check_opts/1
+    hostname_check_opts/1,
+    resolve_signature_algs/1,
+    to_disabled_client_signature_opts/1
 ]).
 
 %% ssl:tls_version/0 is not exported.
@@ -180,6 +183,22 @@ all_ciphers_set_cached() ->
             S;
         Set ->
             Set
+    end.
+
+-doc """
+Returns the names of the signature schemes that the `signature_algs` option
+of `ssl` accepts. TLS 1.2 `{Hash, Sign}` pairs are not included.
+""".
+-spec all_signature_schemes() -> [atom()].
+all_signature_schemes() ->
+    Key = {?MODULE, ?FUNCTION_NAME},
+    case persistent_term:get(Key, undefined) of
+        undefined ->
+            Schemes = [S || S <- ssl:signature_algs(all, 'tlsv1.3'), is_atom(S)],
+            persistent_term:put(Key, Schemes),
+            Schemes;
+        Schemes ->
+            Schemes
     end.
 
 %% @doc Convert an OpenSSL cipher name to RFC/IANA format.
@@ -770,11 +789,115 @@ to_server_opts(Type, Opts) ->
         emqx_tls_lib_auth_ext:opt_partial_chain(Opts),
         emqx_tls_lib_auth_ext:opt_verify_fun(Opts)
     ),
+    SignatureOpts = signature_algs_opts(Versions, Opts),
     ensure_no_early_data(
         session_tickets(
-            ensure_valid_options(TLSServerOptsWithSeed ++ CertsOpts ++ TLSAuthExt)
+            ensure_valid_options(TLSServerOptsWithSeed ++ CertsOpts ++ TLSAuthExt ++ SignatureOpts)
         )
     ).
+
+%% Returns the `ssl' options `signature_algs' and `signature_algs_cert'.
+%%
+%% * Not set: the default lists of `ssl', plus the SLH-DSA schemes that `crypto'
+%%   supports, when TLS 1.3 is enabled. Otherwise no option, so `ssl' applies its
+%%   defaults.
+%% * `[default]': no option, so `ssl' applies its defaults.
+%% * Other lists: `signature_algs' only, which replaces the default list of `ssl'.
+%%   `default' in the list is replaced with that default list.
+signature_algs_opts(Versions, Opts) ->
+    case conf_get_opt(signature_algs, Opts) of
+        [default] ->
+            [];
+        [_ | _] = Schemes ->
+            configured_signature_algs_opts(Versions, Schemes);
+        _ ->
+            default_signature_algs_opts(Versions)
+    end.
+
+configured_signature_algs_opts(Versions, Schemes) ->
+    case lists:any(fun is_signature_algs_version/1, Versions) of
+        true ->
+            Expanded = lists:flatmap(
+                fun
+                    (default) -> ssl_default_signature_algs(Versions);
+                    (Scheme) -> [Scheme]
+                end,
+                Schemes
+            ),
+            Translated =
+                case lists:member('tlsv1.3', Versions) of
+                    true -> Expanded;
+                    false -> lists:map(fun tls12_signature_scheme/1, Expanded)
+                end,
+            [{signature_algs, dedup(Translated)}];
+        false ->
+            ?SLOG(warning, #{
+                msg => "drop_incompatible_tls_option",
+                option => signature_algs,
+                versions => Versions
+            }),
+            []
+    end.
+
+%% Without TLS 1.3, `ssl' takes the RSA PKCS#1 and ECDSA schemes only in the
+%% `{Hash, Sign}' form of TLS 1.2, and rejects their TLS 1.3 names. With TLS 1.3
+%% enabled, it takes the TLS 1.3 names for TLS 1.2 handshakes too.
+tls12_signature_scheme(rsa_pkcs1_sha512) -> {sha512, rsa};
+tls12_signature_scheme(rsa_pkcs1_sha384) -> {sha384, rsa};
+tls12_signature_scheme(rsa_pkcs1_sha256) -> {sha256, rsa};
+tls12_signature_scheme(rsa_pkcs1_sha1) -> {sha, rsa};
+tls12_signature_scheme(ecdsa_secp521r1_sha512) -> {sha512, ecdsa};
+tls12_signature_scheme(ecdsa_secp384r1_sha384) -> {sha384, ecdsa};
+tls12_signature_scheme(ecdsa_secp256r1_sha256) -> {sha256, ecdsa};
+tls12_signature_scheme(ecdsa_sha1) -> {sha, ecdsa};
+tls12_signature_scheme(Scheme) -> Scheme.
+
+%% `ssl' adds `rsa_pkcs1_sha1' to its default `signature_algs_cert' list, so that
+%% peers with a SHA-1 RSA certificate chain can still connect. Keep that.
+default_signature_algs_opts(Versions) ->
+    case lists:member('tlsv1.3', Versions) andalso supported_slh_dsa_schemes() of
+        [_ | _] = SlhDsa ->
+            Base = ssl_default_signature_algs(Versions),
+            [
+                {signature_algs, Base ++ SlhDsa},
+                {signature_algs_cert, Base ++ SlhDsa ++ [rsa_pkcs1_sha1]}
+            ];
+        _ ->
+            []
+    end.
+
+%% The default `signature_algs' list of `ssl' for the enabled versions. The TLS 1.2
+%% `{Hash, Sign}' pairs are in the list only when TLS 1.2 is enabled too.
+ssl_default_signature_algs(Versions) ->
+    case {lists:member('tlsv1.3', Versions), lists:member('tlsv1.2', Versions)} of
+        {true, true} ->
+            ssl:signature_algs(default, 'tlsv1.3');
+        {true, false} ->
+            [S || S <- ssl:signature_algs(default, 'tlsv1.3'), is_atom(S)];
+        {false, _} ->
+            ssl:signature_algs(default, 'tlsv1.2')
+    end.
+
+%% The SLH-DSA schemes of `ssl' that the linked `crypto' library can verify.
+supported_slh_dsa_schemes() ->
+    Key = {?MODULE, ?FUNCTION_NAME},
+    case persistent_term:get(Key, undefined) of
+        undefined ->
+            PubKeys = proplists:get_value(public_keys, crypto:supports(), []),
+            Schemes = [
+                S
+             || S <- all_signature_schemes(),
+                lists:prefix("slh_dsa_", atom_to_list(S)),
+                lists:member(S, PubKeys)
+            ],
+            persistent_term:put(Key, Schemes),
+            Schemes;
+        Schemes ->
+            Schemes
+    end.
+
+is_signature_algs_version(V) ->
+    lists:member(V, tls_option_compatible_versions(signature_algs)).
 
 conf_crl_check(#{enable_crl_check := true}) ->
     %% `{crl_check, true}' doesn't work
@@ -828,8 +951,9 @@ to_client_opts(Type, Opts = #{enable := true}) ->
             )
         ],
     CertsOpts = resolve_managed_certs(conf_get_opt(managed_certs, Opts), Opts),
+    SignatureOpts = signature_algs_opts(Versions, Opts),
     TLSClientOpts = ensure_trusted_certs(
-        Verify, CertsOpts ++ TLSClientOpts0 ++ hostname_check_opts(Opts)
+        Verify, CertsOpts ++ TLSClientOpts0 ++ SignatureOpts ++ hostname_check_opts(Opts)
     ),
     ensure_valid_options(TLSClientOpts);
 to_client_opts(_Type, #{}) ->
@@ -1014,12 +1138,16 @@ options change:
 * CA options follow the node trust settings, including an explicit `system_default'.
 * `middlebox_comp_mode' is left out when TLS 1.3 is not enabled, because `ssl'
   accepts it only together with TLS 1.3.
+* `signature_algs' is replaced with the `ssl' options that it stands for. See
+  `resolve_signature_algs/1'.
 """.
 -spec to_emqtt_client_opts(emqx_config:maybe_namespace(), map()) ->
     {ok, [ssl:tls_client_option()]} | {error, map()}.
 to_emqtt_client_opts(Namespace, #{enable := true} = Opts0) ->
-    Opts = drop_middlebox_comp_mode_without_tls13(
-        maps:without([enable, managed_certs, hostname_check], Opts0)
+    Opts = resolve_signature_algs(
+        drop_middlebox_comp_mode_without_tls13(
+            maps:without([enable, managed_certs, hostname_check], Opts0)
+        )
     ),
     HostnameOpts = hostname_check_opts(Opts0),
     case conf_get_opt(managed_certs, Opts0) of
@@ -1063,6 +1191,34 @@ resolve_owned_managed_certs(OwnerNamespace, Ref) ->
                 bundle => conf_get_opt(bundle_name, Ref)
             }}
     end.
+
+-doc """
+Replaces `signature_algs` in a map of hocon-checked TLS client options with the
+`ssl` options `signature_algs` and `signature_algs_cert`, as `to_client_opts/2`
+sets them. For code that passes the options on to `ssl` as they are, instead of
+with `to_client_opts/2`.
+""".
+-spec resolve_signature_algs(map()) -> map().
+resolve_signature_algs(Opts) ->
+    Versions = integral_versions(tls, conf_get_opt(versions, Opts)),
+    SignatureOpts = signature_algs_opts(Versions, Opts),
+    maps:merge(maps:remove(signature_algs, Opts), maps:from_list(SignatureOpts)).
+
+-doc """
+Returns the `ssl` options `signature_algs` and `signature_algs_cert` for a TLS
+client whose SSL options are disabled or not set, but that still uses TLS, for
+example for an `https` URL. Only the `signature_algs` field of the options is
+used: `["default"]` turns off the SLH-DSA default there too. The `ssl` versions
+are not set for such a client, so the schemes are resolved for the versions that
+`ssl` uses by default: the `supported` versions of `ssl:versions/0`, which follow
+the `protocol_version` setting of the `ssl` application.
+""".
+-spec to_disabled_client_signature_opts(undefined | map()) -> [ssl:tls_client_option()].
+to_disabled_client_signature_opts(undefined) ->
+    to_disabled_client_signature_opts(#{});
+to_disabled_client_signature_opts(Opts) ->
+    Versions = proplists:get_value(supported, ssl:versions()),
+    signature_algs_opts(Versions, maps:with([signature_algs], Opts)).
 
 drop_middlebox_comp_mode_without_tls13(#{versions := Versions} = Opts) when is_list(Versions) ->
     case lists:member('tlsv1.3', Versions) of
@@ -1358,6 +1514,10 @@ tls_option_compatible_versions(supported_groups) ->
     ['tlsv1.3'];
 tls_option_compatible_versions(use_ticket) ->
     ['tlsv1.3'];
+tls_option_compatible_versions(signature_algs) ->
+    ['dtlsv1.2', 'tlsv1.2', 'tlsv1.3'];
+tls_option_compatible_versions(signature_algs_cert) ->
+    ['tlsv1.2', 'tlsv1.3'];
 tls_option_compatible_versions(_) ->
     all.
 

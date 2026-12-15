@@ -1368,7 +1368,8 @@ fields("listener_wss_opts") ->
 fields("listener_quic_ssl_opts") ->
     %% Mark unsupported TLS options deprecated.
     Schema0 = server_ssl_opts_schema(#{}, false),
-    Schema1 = lists:keydelete("ocsp", 1, Schema0),
+    %% msquic does not take `signature_algs': reject it instead of ignoring it.
+    Schema1 = lists:keydelete("signature_algs", 1, lists:keydelete("ocsp", 1, Schema0)),
     lists:map(
         fun({Name, Schema}) ->
             case is_quic_ssl_opts(Name) of
@@ -2750,6 +2751,7 @@ common_ssl_opts_schema(Defaults, Type) ->
             )},
         {"versions", tls_versions_schema(Collection)},
         {"ciphers", ciphers_schema(D(ciphers))},
+        {"signature_algs", signature_algs_schema()},
         {"secure_renegotiate",
             sc(
                 boolean(),
@@ -3040,7 +3042,8 @@ client_ssl_opts_schema(Defaults) ->
                     #{
                         required => false,
                         example => disable,
-                        validator => fun emqx_schema:non_empty_string/1,
+                        converter => fun sni_converter/2,
+                        validator => fun sni_validator/1,
                         desc => ?DESC(client_ssl_opts_schema_server_name_indication)
                     }
                 )},
@@ -3114,6 +3117,29 @@ ciphers_schema(Default) ->
             desc => Desc
         }
     ).
+
+-spec signature_algs_schema() -> hocon_schema:field_schema().
+signature_algs_schema() ->
+    sc(
+        hoconsc:array(hoconsc:enum([default | emqx_tls_lib:all_signature_schemes()])),
+        #{
+            required => false,
+            converter => fun converter_signature_algs/2,
+            importance => ?IMPORTANCE_HIDDEN,
+            desc => ?DESC(common_ssl_opts_schema_signature_algs)
+        }
+    ).
+
+%% An empty value means unset. See `emqx_tls_lib:to_server_opts/2'.
+converter_signature_algs(<<>>, _Opts) ->
+    undefined;
+converter_signature_algs([], _Opts) ->
+    undefined;
+converter_signature_algs(Schemes, Opts) when is_binary(Schemes) ->
+    {ok, List} = to_comma_separated_binary(binary_to_list(Schemes)),
+    converter_signature_algs(List, Opts);
+converter_signature_algs(Schemes, _Opts) ->
+    Schemes.
 
 converter_ciphers(undefined, _Opts) ->
     [];
@@ -3714,6 +3740,15 @@ non_empty_string(<<>>) -> {error, empty_string_not_allowed};
 non_empty_string("") -> {error, empty_string_not_allowed};
 non_empty_string(S) when is_binary(S); is_list(S) -> ok;
 non_empty_string(_) -> {error, invalid_string}.
+
+%% The raw value of `disable` is the string "disable", which the union would
+%% otherwise keep as a server name.
+sni_converter(<<"disable">>, _Opts) -> disable;
+sni_converter("disable", _Opts) -> disable;
+sni_converter(SNI, _Opts) -> SNI.
+
+sni_validator(disable) -> ok;
+sni_validator(SNI) -> non_empty_string(SNI).
 
 non_empty_array([]) ->
     {error, empty_array_not_allowed};
