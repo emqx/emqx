@@ -139,7 +139,7 @@ http_request(Meta) ->
             #{body := Body} = Request when is_binary(Body) ->
                 Request#{body => <<"******">>};
             #{body := Body} = Request ->
-                Request#{body => redact_request_body(Meta, Body)};
+                Request#{body => redact_request_body(Meta, redact_uploaded_files(Meta, Body))};
             Request ->
                 Request
         end,
@@ -163,6 +163,40 @@ maybe_put(Key, Value, Map) -> Map#{Key => Value}.
 
 non_empty_map(Map) when is_map(Map), map_size(Map) > 0 -> Map;
 non_empty_map(_) -> undefined.
+
+%% minirest decodes a `multipart/form-data' body into a map. A data part
+%% becomes `Field => Value'. A file part becomes
+%% `Field => #{type => ContentType, FileName => Content}'.
+%% Replace the content of each file, keep the field name, the content type
+%% and the file name. A data part stays, so the key-name redaction applies.
+%% The decision comes from the request content type, not from the body
+%% shape, because a JSON body can also hold a map with a `type' key.
+redact_uploaded_files(#{headers := Headers}, Body) when is_map(Headers), is_map(Body) ->
+    case is_multipart_form_data(maps:get(<<"content-type">>, Headers, undefined)) of
+        true -> maps:map(fun redact_form_part/2, Body);
+        false -> Body
+    end;
+redact_uploaded_files(_Meta, Body) ->
+    Body.
+
+is_multipart_form_data(ContentType) when is_binary(ContentType) ->
+    case string:lowercase(ContentType) of
+        <<"multipart/form-data", _/binary>> -> true;
+        _ -> false
+    end;
+is_multipart_form_data(_) ->
+    false.
+
+redact_form_part(_Field, #{type := _} = Files) ->
+    maps:map(
+        fun
+            (type, Type) -> Type;
+            (_FileName, _Content) -> <<"******">>
+        end,
+        Files
+    );
+redact_form_part(_Field, Value) ->
+    Value.
 
 %% Some endpoints carry credentials under names that the generic redactor
 %% cannot safely infer. Redact by the credential-bearing operation boundary
