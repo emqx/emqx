@@ -779,6 +779,38 @@ auth_connect(
             {error, Reason}
     end.
 
+%% Checks the credentials of a connection request that a connected channel
+%% receives. The channel keeps its client, so the result is not kept. The
+%% check does not use the attributes that the connected client got from its
+%% own authentication.
+authenticate_connection_request(
+    ReqClientId, Queries, #channel{ctx = Ctx, clientinfo = ClientInfo0}
+) ->
+    ClientInfo = (maps:without([client_attrs, auth_expire_at], ClientInfo0))#{
+        clientid => ReqClientId,
+        username => maps:get(<<"username">>, Queries, undefined),
+        password => maps:get(<<"password">>, Queries, undefined),
+        is_superuser => false
+    },
+    case emqx_gateway_ctx:authenticate(Ctx, ClientInfo) of
+        {ok, _} ->
+            ok;
+        {error, Reason} ->
+            ?SLOG(warning, #{
+                msg => "client_login_failed",
+                username => maps:get(username, ClientInfo),
+                clientid => ReqClientId,
+                reason => Reason
+            }),
+            {error, Reason}
+    end.
+
+login_failed_payload(ReasonCode) ->
+    <<"Login Failed: ", (emqx_gateway_utils:reason_text(ReasonCode))/binary>>.
+
+bad_request_payload(Msg) ->
+    iolist_to_binary(io_lib:format("Bad Request: ~ts", [Msg])).
+
 process_connect(
     #channel{
         ctx = Ctx,
@@ -1020,7 +1052,7 @@ process_connection(
         {ok, _Input, NChannel} ->
             process_connect(ensure_connected(NChannel), Req, Result, Iter);
         {error, ReasonCode, NChannel} ->
-            Payload = <<"Login Failed: ", (emqx_gateway_utils:reason_text(ReasonCode))/binary>>,
+            Payload = login_failed_payload(ReasonCode),
             Reply = emqx_coap_message:piggyback({error, bad_request}, Payload, Req),
             process_shutdown(Reply, Result, NChannel, Iter)
     end;
@@ -1037,17 +1069,22 @@ process_connection(
 ->
     %% TODO should take over the session here
     Queries = emqx_coap_message:extract_uri_query(Req),
-    ErrMsg0 =
+    Payload =
         case Queries of
-            #{<<"clientid">> := ClientId} ->
-                "client has connected";
             #{<<"clientid">> := ReqClientId} ->
-                ["channel has registered by: ", ReqClientId];
+                %% Without valid credentials the request gets the answer that
+                %% a connection request for a client that is not connected gets.
+                case authenticate_connection_request(ReqClientId, Queries, Channel) of
+                    ok when ReqClientId =:= ClientId ->
+                        bad_request_payload("client has connected");
+                    ok ->
+                        bad_request_payload(["channel has registered by: ", ReqClientId]);
+                    {error, ReasonCode} ->
+                        login_failed_payload(ReasonCode)
+                end;
             _ ->
-                "invalid queries"
+                bad_request_payload("invalid queries")
         end,
-    ErrMsg = io_lib:format("Bad Request: ~ts", [ErrMsg0]),
-    Payload = iolist_to_binary(ErrMsg),
     iter(
         Iter,
         reply({error, bad_request}, Payload, Req, Result),
