@@ -147,10 +147,11 @@ on_message_publish(Msg) ->
 pre_config_update([retainer], Update, OldConf) when is_map(Update), is_map(OldConf) ->
     %% Normalize before merging so a legacy-only request can still update a
     %% previously configured canonical value.
-    {ok, maps:merge(
-        emqx_retainer_schema:normalize_delivery_rate(OldConf),
-        emqx_retainer_schema:normalize_delivery_rate(Update)
-    )};
+    {ok,
+        maps:merge(
+            emqx_retainer_schema:normalize_delivery_rate(OldConf),
+            emqx_retainer_schema:normalize_delivery_rate(Update)
+        )};
 pre_config_update([retainer], Update, _OldConf) ->
     {ok, Update}.
 

@@ -1122,7 +1122,9 @@ t_delivery_rate_alias_update(_) ->
         fun({Update, Rate, Capacity}) ->
             {ok, _} = emqx_retainer:update_config(Update),
             Raw = emqx_config:get_raw([retainer]),
-            ?assertMatch(#{capacity := Capacity}, emqx_limiter_registry:get_limiter_options(Limiter)),
+            ?assertMatch(
+                #{capacity := Capacity}, emqx_limiter_registry:get_limiter_options(Limiter)
+            ),
             ?assertEqual(Rate, maps:get(Canonical, Raw)),
             ?assertNot(maps:is_key(Legacy, Raw))
         end,
