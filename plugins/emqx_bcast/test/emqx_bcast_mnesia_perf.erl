@@ -113,15 +113,16 @@ traced_functions() ->
     ].
 
 %% These are the BatchPub/Ack bookkeeping functions that contain the Mnesia
-%% operations under comparison. Missing functions in an older release are
-%% harmless: trace_pattern/3 simply reports no module or function.
+%% operations under comparison, plus send_delivery_acks/3 for counting
+%% non-empty retry sends. Missing functions in an older release are harmless:
+%% trace_pattern/3 simply reports no module or function.
 traced_hot_paths() ->
     [
         {emqx_bcast_index_owner, create_delivery, 6},
         {emqx_bcast_index_owner, ack_one_index, 2},
         {emqx_bcast_index_owner, add_delivery_acks, 3},
-        {emqx_bcast_index_owner, flush_delivery_ack, 3},
-        {emqx_bcast_index_owner, flush_delivery_acks, 2},
+        {emqx_bcast_storage, flush_delivery_acks, 3},
+        {emqx_bcast_index_owner, send_delivery_acks, 3},
         {emqx_bcast_storage, promote_entry_tx, 1},
         {emqx_bcast_storage, get_device_deliveries, 1}
     ].
@@ -151,6 +152,14 @@ trace_hot_path(MFA) ->
     _ = ets:update_counter(?STATS, Key, 1, {Key, 0}),
     ok.
 
+on_hot_path(
+    {emqx_bcast_index_owner, send_delivery_acks, [_Source, Pairs, retry]},
+    State
+) when is_list(Pairs), Pairs =/= [] ->
+    trace_hot_path({emqx_bcast_index_owner, send_delivery_acks, 3}),
+    State;
+on_hot_path({emqx_bcast_index_owner, send_delivery_acks, _Args}, State) ->
+    State;
 on_hot_path(MFA, State) ->
     trace_hot_path(hot_path_mfa(MFA)),
     State.

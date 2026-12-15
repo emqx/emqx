@@ -33,7 +33,7 @@
 %% Routing:
 %%   * per-device index state -> shard_of({PK, DN})
 %%   * delivery ACK aggregation -> shard_of_delivery(Did), a map of names not
-%%     yet persisted through emqx_bcast_storage:flush_delivery_acks/2.
+%%     yet persisted through emqx_bcast_storage:flush_delivery_acks/3.
 %%     The device shard keeps the ACK until the delivery owner confirms the
 %%     durable set; a confirmation only drops that retry name and never
 %%     recreates an index entry or touches quota.
@@ -198,7 +198,11 @@
 %% coalesces them within this short window, so a 1000-device delivery does
 %% not rewrite its acknowledged history for every ACK. The window is
 %% deliberately small: it is the normal durable completion latency, while
-%% batching still happens in the owner mailbox.
+%% batching still happens in the owner mailbox. A batch whose names came
+%% from a fresh local initial send and whose expected marker-row count and
+%% anchor still match a multi-row history only appends its delta; old casts,
+%% retries, cross-node sends, one-row histories, histories without an anchor,
+%% completion candidates and changed marker state run a full verification.
 %% A failed write keeps those names for retry and sends no confirmation; the
 %% owner retries them on the slower failure cadence below, while other ACKs
 %% keep the short window. The device shard retries the same pairs on the
@@ -215,9 +219,16 @@
 %% canonical row transaction.
 -define(DELIVERY_ACK_LOCAL_MISS_MS, 100).
 
-%% Source-side retry cadence for an ACK whose durable confirmation has not
-%% arrived yet. This is independent of the owner flush window above.
+%% Source-side retry delay for each ACK whose durable confirmation has not
+%% arrived yet. Every name keeps its own due time, so a late ACK is not pulled
+%% into an earlier timer. This is independent of the owner flush window above.
 -define(PENDING_ACK_RETRY_MS, 500).
+
+%% Bound on per-owner remaining-target and marker-row hints. A hint only
+%% selects incremental persistence versus a full verification and an
+%% unexpected marker-row count falls back to full; it never completes a
+%% delivery. When the map is full, a delivery without a hint uses the full path.
+-define(DELIVERY_ACK_PROGRESS_MAX, 4096).
 
 -spec start_link(integer()) -> gen_server:start_ret().
 start_link(Shard) ->
@@ -309,10 +320,21 @@ init([Shard]) ->
         quota_recount_running => false,
         %% Delivery-owned ACKs not yet persisted, with the device shard to
         %% confirm once they are:
-        %% #{Did => #{DeviceName => SourceShard | undefined}}.
+        %% #{Did => #{DeviceName => SourceShard | undefined | {fresh, SourceShard}}}.
+        %% Only {fresh, SourceShard} came from a new source's local initial
+        %% send; retries, cross-node sends and old-format casts are uncertain
+        %% and use the full path.
         %% A name leaves this set only after a successful canonical flush.
         delivery_acks => #{},
+        %% Delivery owner only: {RemainingTargets, ExpectedMarkerRows, Anchor}
+        %% after a persisted full flush, bounded by
+        %% ?DELIVERY_ACK_PROGRESS_MAX. Only a locally fresh batch matching a
+        %% multi-row count and retaining the anchor row takes the incremental
+        %% path; a hint never proves completion.
+        delivery_ack_progress => #{},
         delivery_ack_flush_ref => undefined,
+        %% At most one async normal ACK flush worker, holding its batch Dids.
+        delivery_ack_worker => undefined,
         %% Dids awaiting a retry, with the local monotonic due time:
         %% #{Did => DueMs}. They stay in delivery_acks; a local miss uses a
         %% short due so the canonical row can confirm the deletion.
@@ -323,7 +345,8 @@ init([Shard]) ->
         %% decides whether the delivery was deleted once this grace expires.
         delivery_ack_missing => #{},
         %% Device shard only: ACKs removed from the index but not yet
-        %% confirmed durable. #{Did => {ProductKey, #{DeviceName => Attempt}}}.
+        %% confirmed durable.
+        %% #{Did => {ProductKey, #{DeviceName => {Attempt, DueMs}}}}.
         pending_delivery_acks => #{},
         pending_ack_retry_ref => undefined,
         %% leader only: #{Shard => BackoffUntilMs} for the peers whose probe
@@ -393,19 +416,27 @@ ensure_quota_row() ->
     ets:insert_new(?TAB_QUOTA_ETS, {global, 0}).
 
 %% Node-local quota shadow table: every shard's hot-path quota_update(Delta)
-%% bumps this row (no cross-node RPC). Exists on every core node; shard 0's
-%% reconcile timer ships the accumulated delta to the owner authoritative row.
-%% The row holds the CUMULATIVE net delta since this node started (never
-%% reset by the hot path); shard 0 tracks last_synced in its state and sends
-%% only the increment, which is race-free against concurrent shard updates.
+%% bumps this row (no cross-node RPC). {inflight, Pid} rows mark admissions
+%% that have reserved globally but have not finished reserving device shards.
 ensure_quota_local_table() ->
     try ets:new(?TAB_QUOTA_LOCAL, [named_table, set, public, {write_concurrency, true}]) of
         _ -> ok
     catch
         error:badarg -> ok
     end,
-    try ets:insert_new(?TAB_QUOTA_LOCAL, {global, 0}) of
-        _ -> ok
+    try ets:insert_new(?TAB_QUOTA_LOCAL, {global, 0, 0}) of
+        true ->
+            ok;
+        false ->
+            upgrade_quota_local_row()
+    catch
+        error:badarg -> ok
+    end.
+
+upgrade_quota_local_row() ->
+    try
+        _ = ets:select_replace(?TAB_QUOTA_LOCAL, [{{global, '$1'}, [], [{{global, '$1', 0}}]}]),
+        ok
     catch
         error:badarg -> ok
     end.
@@ -414,13 +445,13 @@ ensure_quota_local_table() ->
 quota_local_update(Delta) when Delta =:= 0 ->
     ok;
 quota_local_update(Delta) ->
-    try ets:update_counter(?TAB_QUOTA_LOCAL, global, {2, Delta}) of
+    try ets:update_counter(?TAB_QUOTA_LOCAL, global, [{2, Delta}, {3, 1}]) of
         _ -> ok
     catch
         error:badarg ->
             %% Table missing (dormant shard before first ensure): create and retry.
             ensure_quota_local_table(),
-            _ = ets:update_counter(?TAB_QUOTA_LOCAL, global, {2, Delta}),
+            _ = ets:update_counter(?TAB_QUOTA_LOCAL, global, [{2, Delta}, {3, 1}]),
             ok
     end.
 
@@ -505,10 +536,67 @@ local_quota_total() ->
         _:_ -> 0
     end.
 
+local_quota_revision() ->
+    try
+        ets:lookup_element(?TAB_QUOTA_LOCAL, global, 3)
+    catch
+        _:_ -> 0
+    end.
+
+local_quota_snapshot() ->
+    Inflight = inflight_count(),
+    try ets:lookup(?TAB_QUOTA_LOCAL, global) of
+        [{global, Total, Revision}] -> {Total, Revision, Inflight};
+        [{global, Total}] -> {Total, 0, Inflight};
+        _ -> {0, 0, Inflight}
+    catch
+        _:_ -> {0, 0, 0}
+    end.
+
+bump_local_quota_revision() ->
+    try
+        _ = ets:update_counter(?TAB_QUOTA_LOCAL, global, {3, 1}),
+        ok
+    catch
+        error:badarg ->
+            ensure_quota_local_table(),
+            _ = ets:update_counter(?TAB_QUOTA_LOCAL, global, {3, 1}),
+            ok
+    end.
+
+mark_admit_inflight() ->
+    try
+        true = ets:insert(?TAB_QUOTA_LOCAL, {{inflight, self()}, true}),
+        ok
+    catch
+        error:badarg ->
+            ensure_quota_local_table(),
+            true = ets:insert(?TAB_QUOTA_LOCAL, {{inflight, self()}, true}),
+            ok
+    end.
+
+clear_admit_inflight() ->
+    try
+        ets:delete(?TAB_QUOTA_LOCAL, {inflight, self()})
+    catch
+        error:badarg -> ok
+    end.
+
+inflight_count() ->
+    try ets:match(?TAB_QUOTA_LOCAL, {{inflight, '$1'}, '_'}) of
+        Pids ->
+            {Alive, Dead} = lists:partition(fun([Pid]) -> is_process_alive(Pid) end, Pids),
+            [ets:delete(?TAB_QUOTA_LOCAL, {inflight, Pid}) || [Pid] <- Dead],
+            length(Alive)
+    catch
+        error:badarg -> 0
+    end.
+
 %% Zero this node's local quota shadow (used by reset and takeover so stale
 %% cumulative deltas are never re-shipped to a freshly zeroed owner row).
 reset_quota_local() ->
-    try ets:insert(?TAB_QUOTA_LOCAL, {global, 0}) of
+    Revision = local_quota_revision() + 1,
+    try ets:insert(?TAB_QUOTA_LOCAL, {global, 0, Revision}) of
         _ ->
             ok
     catch
@@ -735,6 +823,14 @@ check_quota(PK, DNs) ->
 %% request used to take up to 9 sequential gen_server calls through shard
 %% 0: 1 admit + 4 check + 4 reserve).
 admit(PK, DNs) ->
+    mark_admit_inflight(),
+    try
+        do_admit(PK, DNs)
+    after
+        clear_admit_inflight()
+    end.
+
+do_admit(PK, DNs) ->
     GlobalMax = emqx_bcast_config:get(max_pending_deliveries),
     PerDeviceMax = emqx_bcast_config:get(max_pending_deliveries_per_device),
     Len = length(DNs),
@@ -1396,6 +1492,9 @@ local_handle(Shard, Req, Timeout) ->
 %% gen_server callbacks
 %%--------------------------------------------------------------------
 
+handle_call({quota_sync_state}, _From, State = #{shard := 0}) ->
+    {Total, Revision, Inflight} = local_quota_snapshot(),
+    {reply, {ok, {Total, Revision, maps:get(quota_last_synced, State, 0), Inflight}}, State};
 handle_call({append_batch, Entries}, _From, State = #{active := true}) ->
     try
         {State2, Delta} = fold_append(Entries, State),
@@ -1492,7 +1591,13 @@ handle_call({release_client_claims_batch, Entries}, _From, State = #{active := t
     ),
     {reply, ok, State2};
 handle_call({admit, PK, DNs}, _From, State = #{active := true}) ->
-    {Reply, State2} = safe_state(fun() -> admit_local(PK, DNs, State) end, State),
+    mark_admit_inflight(),
+    {Reply, State2} =
+        try
+            safe_state(fun() -> admit_local(PK, DNs, State) end, State)
+        after
+            clear_admit_inflight()
+        end,
     {reply, Reply, State2};
 handle_call({release_admit, PK, DNs}, _From, State = #{active := true}) ->
     {Reply, State2} = safe_state(fun() -> {ok, dispatch_release(PK, DNs, State)} end, State),
@@ -1716,6 +1821,23 @@ handle_info({drive_result, Pid, Result}, State = #{shard := 0}) ->
         error ->
             {noreply, State}
     end;
+handle_info({delivery_ack_flush_done, Pid, Results}, State) ->
+    case maps:get(delivery_ack_worker, State, undefined) of
+        #{pid := Pid, ref := Ref} ->
+            _ = erlang:demonitor(Ref, [flush]),
+            State1 = apply_delivery_ack_results(
+                Results, State#{delivery_ack_worker => undefined}
+            ),
+            {noreply, schedule_delivery_ack_flushes(State1)};
+        _ ->
+            {noreply, State}
+    end;
+handle_info(
+    {'DOWN', Ref, process, Pid, Reason},
+    State = #{delivery_ack_worker := #{pid := Pid, ref := Ref, dids := Dids}}
+) ->
+    State1 = delivery_ack_worker_exited(Dids, Reason, State#{delivery_ack_worker => undefined}),
+    {noreply, schedule_delivery_ack_flushes(State1)};
 handle_info({'DOWN', Ref, process, Pid, Reason}, State = #{shard := 0}) ->
     %% A coordinator that exited without reporting (it crashed, or it was
     %% killed) is a failed pass. The result arrives before this monitor message
@@ -1811,8 +1933,8 @@ handle_info(maybe_activate, State) ->
             %% clauses above re-activate this shard if the node becomes the
             %% owner again.
             erlang:send_after(?ACTIVATE_POLL_MS, self(), maybe_activate),
-            _ = flush_delivery_acks(State),
-            {noreply, (drop_activation_mark(reset_state(State)))#{active => false}}
+            State1 = flush_delivery_acks(State),
+            {noreply, (drop_activation_mark(reset_state(State1)))#{active => false}}
     end;
 handle_info(
     quota_sync, State = #{shard := 0, quota_last_synced := Last, quota_epoch := Epoch}
@@ -1829,23 +1951,28 @@ handle_info(
     %% gen_server calls that can queue behind a busy shard's mailbox, and
     %% shard 0 must not stall its own claim/ack partition for them. At most
     %% one recount is in flight so a slow probe round cannot pile up.
-    case is_owner() andalso not Running of
+    DriveIdle = maps:get(drive_in_flight, State, undefined) =:= undefined,
+    case is_owner() andalso not Running andalso DriveIdle of
         true ->
             Parent = self(),
             _ = spawn(fun() ->
-                _ = safe(fun() -> periodic_recount() end),
-                Parent ! quota_recount_done
+                Parent ! {quota_recount_done, safe(fun() -> periodic_recount() end)}
             end),
             {noreply, State#{quota_recount_running => true}};
         false ->
             {noreply, State}
     end;
-handle_info(quota_recount_done, State = #{shard := 0}) ->
-    {noreply, State#{quota_recount_running => false}};
+handle_info({quota_recount_done, Result}, State = #{shard := 0}) ->
+    {noreply, (maybe_apply_quota_recount(Result, State))#{quota_recount_running => false}};
 handle_info({timeout, Ref, flush_delivery_acks}, State = #{delivery_ack_flush_ref := Ref}) ->
-    {noreply, flush_delivery_acks(State#{delivery_ack_flush_ref => undefined}, normal)};
+    {noreply, start_delivery_ack_flush(State#{delivery_ack_flush_ref => undefined}, normal)};
 handle_info({timeout, Ref, retry_delivery_acks}, State = #{delivery_ack_retry_ref := Ref}) ->
-    {noreply, flush_delivery_acks(State#{delivery_ack_retry_ref => undefined}, backoff)};
+    {noreply, start_delivery_ack_flush(State#{delivery_ack_retry_ref => undefined}, backoff)};
+handle_info(
+    {timeout, Ref, retry_pending_delivery_acks},
+    State = #{pending_ack_retry_ref := Ref}
+) ->
+    {noreply, retry_pending_delivery_acks(State#{pending_ack_retry_ref => undefined})};
 handle_info(retry_pending_delivery_acks, State) ->
     {noreply, retry_pending_delivery_acks(State#{pending_ack_retry_ref => undefined})};
 handle_info(maybe_gc, State) ->
@@ -2585,25 +2712,131 @@ probe_shard(Shard) ->
         _:_ -> {error, sibling_unavailable}
     end.
 
-%% Owner shard 0 only, run in a spawned process. Self-healing recount: the
-%% same probe + recount + baseline-sync as a drive, on a timer so quota drift
-%% caused by increments racing a recount is bounded instead of permanent.
-%% Read-only probes and two ETS writes; no mnesia transaction, so it does not
-%% touch the ack hot path, and shard 0 is not blocked by the probes.
+%% Owner shard 0 only, run in a spawned process. Correct drift by delta only
+%% when the quota snapshot is unchanged across the scan; a global reservation
+%% whose device shards have not been reserved yet blocks a downward correction.
 periodic_recount() ->
+    case capture_quota_snapshot(start) of
+        {ok, Before} -> run_periodic_recount(Before);
+        {error, Reason} -> skip_quota_recount(Reason)
+    end.
+
+run_periodic_recount(Before) ->
     case probe_all_shards() of
         {ok, Counts} ->
-            Epoch = recount_quota(Counts),
-            sync_quota_baselines(Epoch),
-            ok;
+            case capture_quota_snapshot(done) of
+                {ok, {Global, _Rev, _Epoch, _Inflight, Remotes} = Before} ->
+                    Expected = Global + unshipped_remote_delta(Remotes),
+                    correction_result(lists:sum(Counts) - Expected, Before);
+                {ok, _} ->
+                    skip_quota_recount(busy);
+                {error, Reason} ->
+                    skip_quota_recount(Reason)
+            end;
         {error, {shard_unavailable, Shard}} ->
-            %% A shard that cannot be probed (timeout, restart, not yet
-            %% activated) has an unknown pending + reserved count. Recounting
-            %% from a partial sum would understate the global cap until the
-            %% next successful round, so skip this one and retry next tick.
-            ?SLOG(debug, #{msg => "bcast_quota_recount_skipped", shard => Shard}),
-            ok
+            skip_quota_recount({shard_unavailable, Shard})
     end.
+
+correction_result(0, _Snapshot) ->
+    ok;
+correction_result(Correction, {_Global, _Rev, Epoch, Inflight, _Remotes}) when Correction < 0 ->
+    case Inflight of
+        0 -> {correction, Correction, Epoch};
+        _ -> skip_quota_recount(inflight_admission)
+    end;
+correction_result(Correction, {_Global, _Rev, Epoch, _Inflight, _Remotes}) ->
+    {correction, Correction, Epoch}.
+
+skip_quota_recount({shard_unavailable, Shard}) ->
+    ?SLOG(debug, #{msg => "bcast_quota_recount_skipped", shard => Shard});
+skip_quota_recount(Reason) ->
+    ?SLOG(debug, #{msg => "bcast_quota_recount_skipped", reason => Reason}).
+
+maybe_apply_quota_recount(
+    {correction, Correction, Epoch}, State = #{drive_in_flight := undefined}
+) ->
+    case is_owner() andalso quota_epoch() =:= Epoch of
+        true ->
+            ?SLOG(debug, #{msg => "bcast_quota_recount_applied", correction => Correction}),
+            quota_update_local(Correction);
+        false ->
+            ok
+    end,
+    State;
+maybe_apply_quota_recount(_Result, State) ->
+    State.
+
+capture_quota_snapshot(start) ->
+    Revision = local_quota_revision(),
+    capture_quota_snapshot(Revision, owner_quota_total());
+capture_quota_snapshot(done) ->
+    Global = owner_quota_total(),
+    capture_quota_snapshot(local_quota_revision(), Global).
+
+capture_quota_snapshot(Revision, {ok, Global}) ->
+    Nodes = lists:usort([node() | emqx_bcast:core_nodes()]),
+    case remote_quota_snapshots(Nodes) of
+        {ok, Remotes, RemoteInflight} ->
+            Inflight = inflight_count() + RemoteInflight,
+            {ok, {Global, Revision, quota_epoch(), Inflight, Remotes}};
+        error ->
+            {error, remote_node_unavailable}
+    end;
+capture_quota_snapshot(_Revision, error) ->
+    {error, owner_quota_unavailable}.
+
+owner_quota_total() ->
+    try ets:lookup_element(?TAB_QUOTA_ETS, global, 2) of
+        Total when is_integer(Total) -> {ok, Total};
+        _ -> error
+    catch
+        _:_ -> error
+    end.
+
+remote_quota_snapshots(Nodes) ->
+    lists:foldl(
+        fun
+            (Node, {ok, Acc, Inflight}) when Node =/= node() ->
+                case remote_quota_snapshot(Node) of
+                    {ok, {_, _, _, NodeInflight} = Snapshot} ->
+                        {ok, Acc#{Node => Snapshot}, Inflight + NodeInflight};
+                    error ->
+                        error
+                end;
+            (_Node, Acc) ->
+                Acc
+        end,
+        {ok, #{}, 0},
+        Nodes
+    ).
+
+remote_quota_snapshot(Node) ->
+    try
+        emqx_rpc:call(
+            ?MODULE,
+            Node,
+            ?MODULE,
+            local_handle,
+            [0, {quota_sync_state}, ?PROBE_TIMEOUT_MS],
+            ?PROBE_TIMEOUT_MS
+        )
+    of
+        {ok, {Total, Revision, LastSynced, Inflight}} ->
+            {ok, {Total, Revision, LastSynced, Inflight}};
+        _ ->
+            error
+    catch
+        _:_ -> error
+    end.
+
+unshipped_remote_delta(Remotes) ->
+    maps:fold(
+        fun(_Node, {Total, _Rev, LastSynced, _Inflight}, Acc) ->
+            Acc + Total - LastSynced
+        end,
+        0,
+        Remotes
+    ).
 
 %% Probe every shard for its pending + reserved device counts. Any shard that
 %% is not active makes the whole round unusable: counting it as 0 would
@@ -2804,7 +3037,7 @@ reset_state(State) ->
     ok = emqx_bcast_utils:cancel_timer(maps:get(delivery_ack_flush_ref, State, undefined)),
     ok = emqx_bcast_utils:cancel_timer(maps:get(delivery_ack_retry_ref, State, undefined)),
     ok = emqx_bcast_utils:cancel_timer(maps:get(pending_ack_retry_ref, State, undefined)),
-    empty_partition(State).
+    empty_partition(stop_delivery_ack_worker(State)).
 
 empty_partition(State) ->
     State#{
@@ -2817,7 +3050,9 @@ empty_partition(State) ->
         peak => 0,
         orphan_cursor => 0,
         delivery_acks => #{},
+        delivery_ack_progress => #{},
         delivery_ack_flush_ref => undefined,
+        delivery_ack_worker => undefined,
         delivery_ack_backoff => #{},
         delivery_ack_retry_ref => undefined,
         delivery_ack_missing => #{},
@@ -3105,6 +3340,7 @@ quota_update(Delta) ->
 quota_update_local(Delta) ->
     try
         New = ets:update_counter(?TAB_QUOTA_ETS, global, {2, Delta}),
+        bump_local_quota_revision(),
         case New < 0 of
             true ->
                 %% Diagnostic: the pending quota must never be negative. A
@@ -3597,17 +3833,25 @@ add_delivery_ack_pair(Pair, Pairs) ->
     [Pair | Pairs].
 
 %% Distinct ACKs of one index batch are cached on the source shard and grouped
-%% by delivery owner; one cast per target shard. The cache is retried on the
-%% ACK timer until the owner confirms. Casting itself is fire-and-forget, so a
-%% lost cast or a dead owner is repaired by the next retry.
+%% by delivery owner; one cast per target shard. A local initial send carries
+%% {fresh, Source}; retries, cross-node sends and old-format casts use the
+%% plain source shard and run full verification. Casting itself is
+%% fire-and-forget, so a lost cast or a dead owner is repaired by the next
+%% retry.
 route_delivery_acks(_Source, [], State) ->
     State;
 route_delivery_acks(Source, Pairs, State) ->
     State1 = add_pending_delivery_acks(Pairs, State),
-    send_delivery_acks(Source, Pairs),
+    send_initial_delivery_acks(Source, Pairs),
     arm_pending_ack_retry(State1).
 
+send_initial_delivery_acks(Source, Pairs) ->
+    send_delivery_acks(Source, Pairs, initial).
+
 send_delivery_acks(Source, Pairs) ->
+    send_delivery_acks(Source, Pairs, retry).
+
+send_delivery_acks(Source, Pairs, Kind) ->
     Groups = lists:foldl(
         fun({Did, _PK, DN}, Acc) ->
             Shard = shard_of_delivery(Did),
@@ -3620,11 +3864,20 @@ send_delivery_acks(Source, Pairs) ->
         Pairs
     ),
     lists:foreach(
-        fun({Shard, Sub}) -> cast_shard(Shard, {delivery_acks, Source, Sub}) end,
+        fun({Shard, Sub}) ->
+            Target = shard_owner(Shard),
+            Sender =
+                case Kind =:= initial andalso Target =:= node() of
+                    true -> {fresh, Source};
+                    false -> Source
+                end,
+            cast_shard_to(Target, Shard, {delivery_acks, Sender, Sub})
+        end,
         Groups
     ).
 
 add_pending_delivery_acks(Pairs, State = #{pending_delivery_acks := Pending0}) ->
+    Due = ack_now_ms() + ?PENDING_ACK_RETRY_MS,
     Pending = lists:foldl(
         fun({Did, PK, DN}, Acc) ->
             {StoredPK, DNs} =
@@ -3634,8 +3887,8 @@ add_pending_delivery_acks(Pairs, State = #{pending_delivery_acks := Pending0}) -
                 end,
             DNs1 =
                 case maps:find(DN, DNs) of
-                    {ok, _Attempt} -> DNs;
-                    error -> maps:put(DN, 0, DNs)
+                    {ok, _Entry} -> DNs;
+                    error -> maps:put(DN, {0, Due}, DNs)
                 end,
             maps:put(Did, {StoredPK, DNs1}, Acc)
         end,
@@ -3644,53 +3897,62 @@ add_pending_delivery_acks(Pairs, State = #{pending_delivery_acks := Pending0}) -
     ),
     State#{pending_delivery_acks => Pending}.
 
-arm_pending_ack_retry(
-    State = #{pending_ack_retry_ref := undefined, pending_delivery_acks := P}
-) when
-    map_size(P) > 0
-->
-    Ref = erlang:send_after(?PENDING_ACK_RETRY_MS, self(), retry_pending_delivery_acks),
-    State#{pending_ack_retry_ref => Ref};
+%% A newly added name is due after every name already covered by an armed
+%% timer, so an armed timer needs no rescan. Only an idle timer scans for the
+%% earliest deadline.
+arm_pending_ack_retry(State = #{pending_ack_retry_ref := undefined}) ->
+    arm_pending_ack_retry_for(
+        maps:get(pending_delivery_acks, State, #{}),
+        State
+    );
 arm_pending_ack_retry(State) ->
     State.
+
+arm_pending_ack_retry_for(Pending, State) when map_size(Pending) =:= 0 ->
+    State#{pending_ack_retry_ref => undefined};
+arm_pending_ack_retry_for(Pending, State) ->
+    case earliest_pending_ack_due(Pending) of
+        undefined ->
+            State#{pending_ack_retry_ref => undefined};
+        Due ->
+            Delay = max(0, Due - ack_now_ms()),
+            Ref = erlang:start_timer(Delay, self(), retry_pending_delivery_acks),
+            State#{pending_ack_retry_ref => Ref}
+    end.
+
+%% A retry tick re-arms from scratch: due names moved to a new deadline and
+%% some names may have been restored, so the earliest remaining deadline can
+%% be later than the expired timer.
+reschedule_pending_ack_retry(State) ->
+    Ref0 = maps:get(pending_ack_retry_ref, State, undefined),
+    ok = emqx_bcast_utils:cancel_timer(Ref0),
+    arm_pending_ack_retry(State#{pending_ack_retry_ref => undefined}).
+
+%% Removing names never postpones a retry. Keeping an early timer is safe:
+%% the tick skips names that are not due and re-arms for the new earliest.
+maybe_update_pending_ack_retry(State = #{pending_delivery_acks := Pending}) ->
+    case map_size(Pending) of
+        0 ->
+            Ref = maps:get(pending_ack_retry_ref, State, undefined),
+            ok = emqx_bcast_utils:cancel_timer(Ref),
+            State#{pending_ack_retry_ref => undefined};
+        _ ->
+            arm_pending_ack_retry(State)
+    end.
 
 retry_pending_delivery_acks(State = #{pending_delivery_acks := Pending}) when
     map_size(Pending) =:= 0
 ->
     State;
 retry_pending_delivery_acks(State = #{pending_delivery_acks := Pending, shard := Source}) ->
-    %% No durable confirmation after three retries means the owner path is
-    %% gone, so restore the index and let at-least-once redelivery/ACK repair
-    %% it instead of retrying this name forever.
-    {Pending1, Restore} = maps:fold(
-        fun(Did, {PK, DNs}, {PendingAcc, RestoreAcc}) ->
-            {Kept, Restore1} = maps:fold(
-                fun(DN, StoredAttempt, {KeptAcc, RestoreAcc0}) ->
-                    Attempt =
-                        case StoredAttempt of
-                            true -> 0;
-                            _ -> StoredAttempt
-                        end,
-                    case Attempt of
-                        N when N < 2 ->
-                            {maps:put(DN, N + 1, KeptAcc), RestoreAcc0};
-                        _ ->
-                            {KeptAcc, [{PK, DN, Did} | RestoreAcc0]}
-                    end
-                end,
-                {#{}, []},
-                DNs
-            ),
-            PendingAcc1 =
-                case map_size(Kept) of
-                    0 -> maps:remove(Did, PendingAcc);
-                    _ -> maps:put(Did, {PK, Kept}, PendingAcc)
-                end,
-            {PendingAcc1, Restore1 ++ RestoreAcc}
-        end,
-        {#{}, []},
-        Pending
-    ),
+    %% A name is retried only after its own 500 ms due time. On the third due
+    %% it is removed and its index entry restored. Names that are not due keep
+    %% their deadline and are not resent.
+    Now = ack_now_ms(),
+    NextDue = Now + ?PENDING_ACK_RETRY_MS,
+    {Pending1, RetryLists, RestoreLists} = due_pending_delivery_acks(Pending, Now, NextDue),
+    RetryPairs = lists:append(lists:reverse(RetryLists)),
+    Restore = lists:append(lists:reverse(RestoreLists)),
     State1 = State#{pending_delivery_acks => Pending1},
     {State2, Delta, Restored} = fold_restore(Restore, State1),
     quota_update(Delta),
@@ -3700,17 +3962,70 @@ retry_pending_delivery_acks(State = #{pending_delivery_acks := Pending, shard :=
         end,
         Restored
     ),
-    send_delivery_acks(Source, pending_ack_pairs(Pending1)),
-    arm_pending_ack_retry(State2).
+    send_delivery_acks(Source, RetryPairs),
+    reschedule_pending_ack_retry(State2).
 
-pending_ack_pairs(Pending) ->
+due_pending_delivery_acks(Pending, Now, NextDue) ->
     maps:fold(
-        fun(Did, {PK, DNs}, Acc) ->
-            [{Did, PK, DN} || DN <- maps:keys(DNs)] ++ Acc
+        fun(Did, {PK, DNs}, {PendingAcc, RetryLists, RestoreLists}) ->
+            {Kept, Retry1, Restore1} = maps:fold(
+                fun(DN, Stored, {KeptAcc, RetryAcc, RestoreAcc}) ->
+                    {Attempt, Due} = pending_ack_entry(Stored, Now),
+                    case Due =< Now of
+                        true when Attempt < 2 ->
+                            {
+                                KeptAcc#{DN => {Attempt + 1, NextDue}},
+                                [{Did, PK, DN} | RetryAcc],
+                                RestoreAcc
+                            };
+                        true ->
+                            {KeptAcc, RetryAcc, [{PK, DN, Did} | RestoreAcc]};
+                        false ->
+                            {KeptAcc#{DN => {Attempt, Due}}, RetryAcc, RestoreAcc}
+                    end
+                end,
+                {#{}, [], []},
+                DNs
+            ),
+            PendingAcc1 =
+                case map_size(Kept) of
+                    0 -> maps:remove(Did, PendingAcc);
+                    _ -> maps:put(Did, {PK, Kept}, PendingAcc)
+                end,
+            {PendingAcc1, [Retry1 | RetryLists], [Restore1 | RestoreLists]}
         end,
-        [],
+        {#{}, [], []},
         Pending
     ).
+
+pending_ack_entry({Attempt, Due}, _Now) when is_integer(Attempt), is_integer(Due) ->
+    {Attempt, Due};
+pending_ack_entry(true, Now) ->
+    {0, Now};
+pending_ack_entry(Attempt, Now) when is_integer(Attempt) ->
+    {Attempt, Now};
+pending_ack_entry(_Other, Now) ->
+    {2, Now}.
+
+earliest_pending_ack_due(Pending) ->
+    Now = ack_now_ms(),
+    maps:fold(
+        fun(_Did, {_PK, DNs}, Earliest) ->
+            maps:fold(
+                fun(_DN, Stored, Acc) ->
+                    {_Attempt, Due} = pending_ack_entry(Stored, Now),
+                    min_pending_ack_due(Due, Acc)
+                end,
+                Earliest,
+                DNs
+            )
+        end,
+        undefined,
+        Pending
+    ).
+
+min_pending_ack_due(Due, undefined) -> Due;
+min_pending_ack_due(Due, Earliest) -> min(Due, Earliest).
 
 %% Owner confirmation. It removes only the named ACK triples; a name already
 %% removed (duplicate confirmation, or a cleanup already dropped it) is a
@@ -3731,7 +4046,7 @@ confirm_delivery_acks(Did, Pairs, State = #{pending_delivery_acks := Pending}) -
                     DNs1 when map_size(DNs1) =:= 0 -> maps:remove(Did, Pending);
                     DNs1 -> maps:put(Did, {PK, DNs1}, Pending)
                 end,
-            maybe_stop_pending_ack_retry(State#{pending_delivery_acks => Pending1})
+            maybe_update_pending_ack_retry(State#{pending_delivery_acks => Pending1})
     end.
 
 ack_pair_dn(Did, {Did, DN}) -> DN;
@@ -3754,18 +4069,10 @@ drop_pending_delivery_ack({PK, DN, Did}, State = #{pending_delivery_acks := Pend
                     DNs1 when map_size(DNs1) =:= 0 -> maps:remove(Did, Pending);
                     DNs1 -> maps:put(Did, {PK, DNs1}, Pending)
                 end,
-            maybe_stop_pending_ack_retry(State#{pending_delivery_acks => Pending1});
+            maybe_update_pending_ack_retry(State#{pending_delivery_acks => Pending1});
         _ ->
             State
     end.
-
-maybe_stop_pending_ack_retry(State = #{pending_delivery_acks := Pending}) when
-    map_size(Pending) =:= 0
-->
-    ok = emqx_bcast_utils:cancel_timer(maps:get(pending_ack_retry_ref, State, undefined)),
-    State#{pending_ack_retry_ref => undefined};
-maybe_stop_pending_ack_retry(State) ->
-    State.
 
 %% Merge one ACK batch into the delivery owner's pending names. Only names
 %% that are still unconfirmed are new work: a successful flush removes them,
@@ -3774,17 +4081,41 @@ add_delivery_acks(Source, Pairs, State = #{delivery_acks := Cache}) ->
     Pending = lists:foldl(
         fun({Did, DN}, Acc) ->
             Names = maps:get(Did, Acc, #{}),
-            Sender =
-                case Source of
-                    undefined -> maps:get(DN, Names, undefined);
-                    _ -> Source
-                end,
+            Sender = merge_ack_sender(Source, maps:find(DN, Names)),
             Acc#{Did => Names#{DN => Sender}}
         end,
         Cache,
         Pairs
     ),
     arm_delivery_ack_flush(State#{delivery_acks => Pending}).
+
+%% A fresh local initial send stays eligible for incremental append only while
+%% the cached name has no uncertain arrival. A retry, cross-node or old-format
+%% cast downgrades the name to a plain source shard (or undefined), which
+%% forces full verification. A later fresh send keeps the shard when the
+%% cached entry has no source, so durable confirmation still reaches it.
+merge_ack_sender({fresh, Shard}, Existing) when is_integer(Shard) ->
+    case Existing of
+        error ->
+            {fresh, Shard};
+        {ok, Cached} when Cached =:= {fresh, Shard} ->
+            {fresh, Shard};
+        {ok, Other} ->
+            case ack_source(Other) of
+                undefined -> Shard;
+                Source -> Source
+            end
+    end;
+merge_ack_sender(Source, _Existing) when is_integer(Source) ->
+    Source;
+merge_ack_sender(_Source, {ok, Existing}) ->
+    ack_source(Existing);
+merge_ack_sender(_Source, error) ->
+    undefined.
+
+ack_source({fresh, Source}) when is_integer(Source) -> Source;
+ack_source(Source) when is_integer(Source) -> Source;
+ack_source(_) -> undefined.
 
 arm_delivery_ack_flush(#{delivery_acks := Pending, delivery_ack_backoff := Backoff} = State) when
     map_size(Pending) =:= map_size(Backoff)
@@ -3798,103 +4129,307 @@ arm_delivery_ack_flush(State) ->
 
 flush_delivery_acks(State) ->
     ok = emqx_bcast_utils:cancel_timer(maps:get(delivery_ack_flush_ref, State)),
-    flush_delivery_acks(State#{delivery_ack_flush_ref => undefined}, all).
+    State0 = wait_delivery_ack_worker(State#{delivery_ack_flush_ref => undefined}),
+    {Items, State1} = prepare_delivery_ack_flush(State0, all),
+    Results = [flush_delivery_ack_item(Item) || Item <- Items],
+    schedule_delivery_ack_flushes(apply_delivery_ack_results(Results, State1)).
 
-flush_delivery_acks(State, Scope) ->
-    Cache0 = maps:get(delivery_acks, State),
-    Backoff0 = maps:get(delivery_ack_backoff, State),
-    Missing0 = maps:get(delivery_ack_missing, State),
-    Dids = delivery_ack_flush_dids(Scope, Cache0, Backoff0),
-    {Cache1, Backoff1, Missing1, Failed} = lists:foldl(
-        fun(Did, {CacheAcc, BackoffAcc, MissingAcc, FailedAcc}) ->
-            Names = maps:get(Did, CacheAcc),
-            case flush_delivery_ack(Did, Names, MissingAcc) of
-                {ok, _Result, MissingAcc1} ->
-                    send_durable_confirmation(Did, Names),
+start_delivery_ack_flush(State, Scope) ->
+    case maps:get(delivery_ack_worker, State, undefined) of
+        undefined ->
+            {Items, State1} = prepare_delivery_ack_flush(State, Scope),
+            case Items of
+                [] ->
+                    schedule_delivery_ack_flushes(State1);
+                _ ->
+                    Parent = self(),
+                    {Pid, Ref} = spawn_monitor(fun() ->
+                        Results = [flush_delivery_ack_item(Item) || Item <- Items],
+                        Parent ! {delivery_ack_flush_done, self(), Results}
+                    end),
+                    State1#{
+                        delivery_ack_worker => #{
+                            pid => Pid,
+                            ref => Ref,
+                            dids => [Did || {Did, _Names, _Progress} <- Items]
+                        }
+                    }
+            end;
+        _ ->
+            State
+    end.
+
+prepare_delivery_ack_flush(State, Scope) ->
+    Cache = maps:get(delivery_acks, State),
+    Backoff = maps:get(delivery_ack_backoff, State),
+    Dids = delivery_ack_flush_dids(Scope, Cache, Backoff),
+    {Items, Missing, Failed} = prepare_delivery_ack_items(
+        Dids,
+        Cache,
+        maps:get(delivery_ack_missing, State),
+        maps:get(delivery_ack_progress, State, #{})
+    ),
+    State1 = apply_delivery_ack_failures(Failed, State#{delivery_ack_missing => Missing}),
+    log_delivery_ack_failures(Failed, State1),
+    {Items, State1}.
+
+prepare_delivery_ack_items(Dids, Cache, Missing0, Progress0) ->
+    lists:foldl(
+        fun(Did, {ItemsAcc, MissingAcc, FailedAcc}) ->
+            Names = maps:get(Did, Cache),
+            ProgressEntry = maps:find(Did, Progress0),
+            case preflight_delivery_ack(Did, MissingAcc) of
+                {flush, MissingAcc1} ->
                     {
-                        maps:remove(Did, CacheAcc),
-                        maps:remove(Did, BackoffAcc),
-                        maps:remove(Did, MissingAcc1),
+                        [{Did, Names, ProgressEntry} | ItemsAcc],
+                        MissingAcc1,
                         FailedAcc
                     };
                 {retry, Reason, MissingAcc1} ->
-                    Due =
-                        case Reason of
-                            local_delivery_missing ->
-                                %% Keep the original deadline so another
-                                %% force flush cannot postpone the check.
-                                maps:get(Did, MissingAcc1) + ?DELIVERY_ACK_LOCAL_MISS_MS;
-                            _ ->
-                                ack_now_ms() + ?DELIVERY_ACK_FLUSH_RETRY_MS
-                        end,
                     {
-                        CacheAcc,
-                        maps:put(Did, Due, BackoffAcc),
+                        ItemsAcc,
                         MissingAcc1,
                         [{Did, Reason} | FailedAcc]
                     }
             end
         end,
-        {Cache0, Backoff0, Missing0, []},
+        {[], Missing0, []},
         Dids
-    ),
-    case Failed of
-        [] ->
-            ok;
-        _ ->
-            ?SLOG(warning, #{
-                msg => "bcast_delivery_ack_flush_failed_retry",
-                shard => maps:get(shard, State),
-                failed => length(Failed),
-                sample => lists:sublist(lists:reverse(Failed), 5)
-            })
-    end,
-    State1 = State#{
-        delivery_acks => Cache1,
-        delivery_ack_backoff => Backoff1,
-        delivery_ack_missing => Missing1
-    },
-    case Scope =:= normal andalso Failed =:= [] of
-        true -> State1;
-        false -> reschedule_delivery_ack_retry(State1)
+    ).
+
+flush_delivery_ack_item({Did, Names, ProgressEntry}) ->
+    {Did, call_storage_flush(Did, Names, ProgressEntry)}.
+
+wait_delivery_ack_worker(State) ->
+    case maps:get(delivery_ack_worker, State, undefined) of
+        undefined ->
+            State;
+        #{pid := Pid, ref := Ref, dids := Dids} ->
+            receive
+                {delivery_ack_flush_done, Pid, Results} ->
+                    _ = erlang:demonitor(Ref, [flush]),
+                    apply_delivery_ack_results(
+                        Results, State#{delivery_ack_worker => undefined}
+                    );
+                {'DOWN', Ref, process, Pid, Reason} ->
+                    delivery_ack_worker_exited(
+                        Dids, Reason, State#{delivery_ack_worker => undefined}
+                    )
+            end
     end.
 
-delivery_ack_flush_dids(all, Cache, _Backoff) ->
-    maps:keys(Cache);
+stop_delivery_ack_worker(State) ->
+    case maps:get(delivery_ack_worker, State, undefined) of
+        undefined ->
+            State;
+        #{pid := Pid, ref := Ref} ->
+            _ = erlang:demonitor(Ref, [flush]),
+            exit(Pid, kill),
+            Ref1 = erlang:monitor(process, Pid),
+            receive
+                {'DOWN', Ref1, process, Pid, _} -> ok
+            end,
+            receive
+                {delivery_ack_flush_done, Pid, _} -> ok
+            after 0 ->
+                ok
+            end,
+            State#{delivery_ack_worker => undefined}
+    end.
+
+delivery_ack_worker_exited(Dids, Reason, State) ->
+    ?SLOG(warning, #{
+        msg => "bcast_delivery_ack_worker_exited",
+        shard => maps:get(shard, State),
+        reason => Reason
+    }),
+    Cache = maps:get(delivery_acks, State),
+    Failed = [
+        {Did, ack_flush_worker_exited}
+     || Did <- Dids,
+        maps:is_key(Did, Cache)
+    ],
+    State1 = apply_delivery_ack_failures(Failed, State),
+    log_delivery_ack_failures(Failed, State1),
+    State1.
+
+apply_delivery_ack_results(Results, State) ->
+    {State1, Failed} = lists:foldl(
+        fun
+            ({Did, {ok, Confirm, Action}}, {St, FailedAcc}) ->
+                {apply_delivery_ack_success(Did, Confirm, Action, St), FailedAcc};
+            ({Did, {retry, Reason}}, {St, FailedAcc}) ->
+                case maps:is_key(Did, maps:get(delivery_acks, St)) of
+                    true ->
+                        {set_delivery_ack_backoff(Did, Reason, St), [{Did, Reason} | FailedAcc]};
+                    false ->
+                        {St, FailedAcc}
+                end
+        end,
+        {State, []},
+        Results
+    ),
+    log_delivery_ack_failures(Failed, State1),
+    State1.
+
+apply_delivery_ack_success(Did, Confirm, Action, State) ->
+    Cache = maps:get(delivery_acks, State),
+    case maps:find(Did, Cache) of
+        error ->
+            State;
+        {ok, Current} ->
+            {Confirmed, Rest} = delivery_ack_success_names(Confirm, Current),
+            send_durable_confirmation(Did, Confirmed),
+            Cache1 =
+                case map_size(Rest) of
+                    0 -> maps:remove(Did, Cache);
+                    _ -> Cache#{Did => Rest}
+                end,
+            Progress0 = maps:get(delivery_ack_progress, State, #{}),
+            State#{
+                delivery_acks => Cache1,
+                delivery_ack_backoff => maps:remove(Did, maps:get(delivery_ack_backoff, State)),
+                delivery_ack_missing => maps:remove(Did, maps:get(delivery_ack_missing, State)),
+                delivery_ack_progress => update_delivery_ack_progress(Did, Action, Progress0)
+            }
+    end.
+
+delivery_ack_success_names(clear, Current) ->
+    {Current, #{}};
+delivery_ack_success_names({persisted, DNs}, Current) ->
+    Rest = maps:without(DNs, Current),
+    case map_size(Rest) of
+        0 -> {Current, #{}};
+        _ -> {maps:with(DNs, Current), Rest}
+    end.
+
+apply_delivery_ack_failures(Failed, State) ->
+    lists:foldl(
+        fun({Did, Reason}, St) ->
+            case maps:is_key(Did, maps:get(delivery_acks, St)) of
+                true -> set_delivery_ack_backoff(Did, Reason, St);
+                false -> St
+            end
+        end,
+        State,
+        Failed
+    ).
+
+set_delivery_ack_backoff(Did, Reason, State) ->
+    Missing = maps:get(delivery_ack_missing, State),
+    Due = delivery_ack_failure_due(Reason, Did, Missing),
+    Backoff = maps:get(delivery_ack_backoff, State),
+    State#{delivery_ack_backoff => maps:put(Did, Due, Backoff)}.
+
+delivery_ack_failure_due(local_delivery_missing, Did, Missing) ->
+    maps:get(Did, Missing, ack_now_ms()) + ?DELIVERY_ACK_LOCAL_MISS_MS;
+delivery_ack_failure_due(_Reason, _Did, _Missing) ->
+    ack_now_ms() + ?DELIVERY_ACK_FLUSH_RETRY_MS.
+
+schedule_delivery_ack_flushes(State) ->
+    reschedule_delivery_ack_retry(arm_delivery_ack_flush(State)).
+
+log_delivery_ack_failures([], _State) ->
+    ok;
+log_delivery_ack_failures(Failed, State) ->
+    ?SLOG(warning, #{
+        msg => "bcast_delivery_ack_flush_failed_retry",
+        shard => maps:get(shard, State),
+        failed => length(Failed),
+        sample => lists:sublist(lists:reverse(Failed), 5)
+    }).
+
 delivery_ack_flush_dids(normal, Cache, Backoff) when map_size(Backoff) =:= 0 ->
     maps:keys(Cache);
 delivery_ack_flush_dids(normal, Cache, Backoff) ->
     [Did || Did := _ <- Cache, not is_map_key(Did, Backoff)];
+delivery_ack_flush_dids(all, Cache, _Backoff) ->
+    maps:keys(Cache);
 delivery_ack_flush_dids(backoff, _Cache, Backoff) ->
     Now = ack_now_ms(),
     [Did || Did := Due <- Backoff, Due =< Now].
 
-flush_delivery_ack(Did, Names, Missing) ->
+preflight_delivery_ack(Did, Missing) ->
     case local_delivery_exists(Did) of
         true ->
-            call_storage_flush(Did, Names, maps:remove(Did, Missing));
+            {flush, maps:remove(Did, Missing)};
         false ->
             Observed = ack_now_ms(),
             First = maps:get(Did, Missing, Observed),
             Missing1 = maps:put(Did, First, Missing),
             case Observed - First >= ?DELIVERY_ACK_LOCAL_MISS_MS of
-                true -> call_storage_flush(Did, Names, Missing1);
+                true -> {flush, Missing1};
                 false -> {retry, local_delivery_missing, Missing1}
             end;
         unavailable ->
             {retry, table_unavailable, Missing}
     end.
 
-call_storage_flush(Did, Names, Missing) ->
-    NamesSet = sets:from_list(maps:keys(Names)),
-    try emqx_bcast_storage:flush_delivery_acks(Did, NamesSet) of
-        complete -> {ok, complete, Missing};
-        pending -> {ok, pending, Missing};
-        {error, not_found} -> {ok, not_found, Missing};
-        {error, StorageReason} -> {retry, StorageReason, Missing};
-        Other -> {retry, {unexpected_result, Other}, Missing}
+call_storage_flush(Did, Names, ProgressEntry) ->
+    DNs = maps:keys(Names),
+    BatchSize = map_size(Names),
+    Mode = delivery_ack_flush_mode(Names, BatchSize, ProgressEntry),
+    try emqx_bcast_storage:flush_delivery_acks(Did, DNs, Mode) of
+        complete ->
+            {ok, clear, remove};
+        pending when Mode =/= full ->
+            {ok, {persisted, DNs}, {incremental, BatchSize}};
+        {pending, Remaining, MarkerProgress} ->
+            {ok, {persisted, DNs}, {put, Remaining, MarkerProgress}};
+        {error, not_found} ->
+            {ok, clear, remove};
+        {error, StorageReason} ->
+            {retry, StorageReason};
+        Other ->
+            {retry, {unexpected_result, Other}}
     catch
-        Class:Exception -> {retry, {Class, Exception}, Missing}
+        Class:Exception -> {retry, {Class, Exception}}
+    end.
+
+delivery_ack_flush_mode(Names, BatchSize, {ok, {Remaining, ExpectedMarkerRows, Anchor}}) when
+    BatchSize > 0, BatchSize < Remaining, ExpectedMarkerRows > 1, is_binary(Anchor)
+->
+    case all_delivery_acks_fresh(Names) of
+        true -> {incremental, ExpectedMarkerRows, Anchor};
+        false -> full
+    end;
+delivery_ack_flush_mode(_Names, _BatchSize, _ProgressEntry) ->
+    full.
+
+all_delivery_acks_fresh(Names) ->
+    maps:fold(
+        fun
+            (_DN, {fresh, Source}, true) when is_integer(Source) -> true;
+            (_DN, _Sender, _Acc) -> false
+        end,
+        true,
+        Names
+    ).
+
+update_delivery_ack_progress(Did, remove, Progress) ->
+    maps:remove(Did, Progress);
+update_delivery_ack_progress(Did, {incremental, BatchSize}, Progress) ->
+    case maps:find(Did, Progress) of
+        {ok, {Remaining, ExpectedMarkerRows, Anchor}} when
+            Remaining > BatchSize, ExpectedMarkerRows > 1, is_binary(Anchor)
+        ->
+            Progress#{Did => {Remaining - BatchSize, ExpectedMarkerRows + 1, Anchor}};
+        _ ->
+            maps:remove(Did, Progress)
+    end;
+update_delivery_ack_progress(Did, {put, Remaining, {MarkerRows, Anchor}}, Progress) when
+    Remaining > 0
+->
+    put_delivery_ack_progress(Did, {Remaining, MarkerRows, Anchor}, Progress);
+update_delivery_ack_progress(Did, {put, _Remaining, _MarkerProgress}, Progress) ->
+    maps:remove(Did, Progress).
+
+put_delivery_ack_progress(Did, Entry, Progress) ->
+    case maps:is_key(Did, Progress) orelse map_size(Progress) < ?DELIVERY_ACK_PROGRESS_MAX of
+        true ->
+            Progress#{Did => Entry};
+        false ->
+            Progress
     end.
 
 %% Normal path only needs existence: an ets:lookup would copy the canonical
@@ -3936,11 +4471,13 @@ send_durable_confirmation(_Did, Names) when map_size(Names) =:= 0 ->
     ok;
 send_durable_confirmation(Did, Names) ->
     Groups = maps:fold(
-        fun
-            (DN, Source, Acc) when is_integer(Source) ->
-                maps:update_with(Source, fun(DNs) -> [DN | DNs] end, [DN], Acc);
-            (_DN, _Source, Acc) ->
-                Acc
+        fun(DN, Sender, Acc) ->
+            case ack_source(Sender) of
+                undefined ->
+                    Acc;
+                Source ->
+                    maps:update_with(Source, fun(DNs) -> [DN | DNs] end, [DN], Acc)
+            end
         end,
         #{},
         Names
@@ -3961,7 +4498,10 @@ forget_delivery_acks(Did, State) ->
     State#{
         delivery_acks => maps:remove(Did, maps:get(delivery_acks, State)),
         delivery_ack_backoff => maps:remove(Did, maps:get(delivery_ack_backoff, State)),
-        delivery_ack_missing => maps:remove(Did, maps:get(delivery_ack_missing, State))
+        delivery_ack_missing => maps:remove(Did, maps:get(delivery_ack_missing, State)),
+        delivery_ack_progress => maps:remove(
+            Did, maps:get(delivery_ack_progress, State, #{})
+        )
     }.
 
 %% Queued (not in-flight) entries left for the device after an ack.
@@ -4067,7 +4607,9 @@ local_cast(Shard, Msg) ->
     ok.
 
 cast_shard(Shard, Msg) ->
-    Target = shard_owner(Shard),
+    cast_shard_to(shard_owner(Shard), Shard, Msg).
+
+cast_shard_to(Target, Shard, Msg) ->
     case Target =:= node() of
         true ->
             gen_server:cast(shard_name(Shard), Msg);
@@ -4087,6 +4629,7 @@ admit_local(PK, DNs, State) ->
     PerDeviceMax = emqx_bcast_config:get(max_pending_deliveries_per_device),
     Len = length(DNs),
     NewGlobal = ets:update_counter(?TAB_QUOTA_ETS, global, {2, Len}),
+    bump_local_quota_revision(),
     case NewGlobal > GlobalMax of
         true ->
             _ = ets:update_counter(?TAB_QUOTA_ETS, global, {2, -Len}),

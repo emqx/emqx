@@ -397,13 +397,11 @@ validate_device_names(DeviceNames) ->
         false ->
             {error, <<"InvalidDeviceName">>, <<"DeviceName entries must be strings">>};
         true ->
+            Patterns = binary:compile_pattern([<<"/">>, <<"+">>, <<"#">>, <<"$">>]),
             case
                 lists:all(
                     fun(DN) ->
-                        case contains_any(DN, [<<"/">>, <<"+">>, <<"#">>, <<"$">>]) of
-                            false -> true;
-                            true -> false
-                        end
+                        not contains_any(DN, Patterns)
                     end,
                     DeviceNames
                 )

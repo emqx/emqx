@@ -1198,7 +1198,96 @@ t_ack_flush_appends_only_new_names(_Config) ->
     ok = force_delivery_ack_flush(DeliveryId),
     ok = wait_delivery_rows_gone(DeliveryId),
     lists:foreach(fun wait_pending_acks_empty/1, SourceShards),
+    ?assertNot(owner_has_ack_progress(DeliveryId)),
     ?assertEqual([], mnesia:dirty_read(bcast_msg_acked, DeliveryId)).
+
+-doc "External marker progress after two owner rows forces the next flush to verify completion.".
+t_ack_external_progress_after_two_rows(_Config) ->
+    PK = <<"PACKEXTLATER">>,
+    [Early, Next, Other, Last] = DNs = same_shard_dns(PK, 4, 4),
+    {_ApiMsgId, MsgGuid} = create_test_msg(<<"external progress after two rows">>),
+    Did = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, DNs),
+    lists:foreach(
+        fun(DN) ->
+            counted = emqx_bcast_storage:process_ack(PK, DN, Did),
+            ok = wait_pending_acks_empty(4)
+        end,
+        [Early, Next]
+    ),
+    ?assertEqual(lists:sort([[Early], [Next]]), marker_device_lists(Did)),
+    pending = emqx_bcast_storage:flush_delivery_acks(Did, sets:from_list([Other])),
+    ?assertEqual(lists:sort([[Early], [Next], [Other]]), marker_device_lists(Did)),
+    counted = emqx_bcast_storage:process_ack(PK, Last, Did),
+    ok = wait_pending_acks_empty(4),
+    ok = wait_delivery_rows_gone(Did).
+
+-doc "Legacy consolidation plus an append keeps the row count but forces full verification.".
+t_ack_legacy_consolidation_same_row_count(_Config) ->
+    PK = <<"PACKLEGACYSAME">>,
+    [Early, Next, Other, Last] = same_shard_dns(PK, 4, 4),
+    [Legacy] = same_shard_dns(PK, 5, 1),
+    DNs = [Early, Next, Other, Last, Legacy],
+    {_ApiMsgId, MsgGuid} = create_test_msg(<<"legacy consolidation same row count">>),
+    Did = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, DNs),
+    lists:foreach(
+        fun(DN) ->
+            counted = emqx_bcast_storage:process_ack(PK, DN, Did),
+            ok = wait_pending_acks_empty(4)
+        end,
+        [Early, Next]
+    ),
+    ?assertEqual(lists:sort([[Early], [Next]]), marker_device_lists(Did)),
+    ok = mnesia:dirty_write(#bcast_msg_part_accounted{
+        delivery_id = Did,
+        shard = emqx_bcast_index_owner:shard_of({PK, Legacy}),
+        acked = 1
+    }),
+    %% The legacy consolidation rewrites both rows into one; a separate append
+    %% restores the expected row count with different durable history.
+    pending = emqx_bcast_storage:flush_delivery_acks(Did, sets:new()),
+    ?assertEqual(1, length(marker_device_lists(Did))),
+    pending = emqx_bcast_storage:flush_delivery_acks(Did, sets:from_list([Other])),
+    ?assertEqual(2, length(marker_device_lists(Did))),
+    counted = emqx_bcast_storage:process_ack(PK, Last, Did),
+    ok = wait_pending_acks_empty(4),
+    ok = wait_delivery_rows_gone(Did).
+
+-doc "Mixed retries after two rows append only new names for sourced and legacy casts.".
+t_ack_mixed_retry_appends_only_new_names(_Config) ->
+    PK = <<"PACKMIXEDRETRY">>,
+    [Early, Other, FreshSrc, FreshOld, LastA, LastB] = DNs = same_shard_dns(PK, 4, 6),
+    {_ApiMsgId, MsgGuid} = create_test_msg(<<"mixed retry append only new names">>),
+    Did = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, DNs),
+    {_, _, Owner} = delivery_owner(Did),
+    lists:foreach(
+        fun(DN) ->
+            counted = emqx_bcast_storage:process_ack(PK, DN, Did),
+            ok = wait_pending_acks_empty(4)
+        end,
+        [Early, Other]
+    ),
+    ?assertEqual(lists:sort([[Early], [Other]]), marker_device_lists(Did)),
+    ok = gen_server:cast(Owner, {delivery_acks, 4, [{Did, Early}, {Did, FreshSrc}]}),
+    ok = force_delivery_ack_flush(Did),
+    ?assertEqual(
+        lists:sort([[Early], [Other], [FreshSrc]]),
+        marker_device_lists(Did)
+    ),
+    ok = gen_server:cast(Owner, {delivery_acks, [{Did, Other}, {Did, FreshOld}]}),
+    ok = force_delivery_ack_flush(Did),
+    ?assertEqual(
+        lists:sort([[Early], [Other], [FreshSrc], [FreshOld]]),
+        marker_device_lists(Did)
+    ),
+    ?assertEqual(
+        [counted, counted],
+        emqx_bcast_storage:process_ack_batch([{PK, DN, Did} || DN <- [LastA, LastB]])
+    ),
+    ok = wait_pending_acks_empty(4),
+    ok = wait_delivery_rows_gone(Did).
 
 -doc "Legacy account evidence added after owner load joins the next flush instead of being deleted.".
 t_ack_flush_preserves_legacy_account_added_after_owner_load(_Config) ->
@@ -1287,12 +1376,12 @@ t_ack_recovery_read_failure_keeps_state_and_retries(_Config) ->
     Attempts = atomics:new(1, []),
     meck:new(emqx_bcast_storage, [passthrough, no_link]),
     try
-        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did0, Names) ->
-            case self() =:= DeliveryPid andalso atomics:add_get(Attempts, 1, 1) =:= 1 of
+        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did0, Names, Mode) ->
+            case Did0 =:= DeliveryId andalso atomics:add_get(Attempts, 1, 1) =:= 1 of
                 true ->
                     {error, injected_ack_recovery_failure};
                 false ->
-                    meck:passthrough([Did0, Names])
+                    meck:passthrough([Did0, Names, Mode])
             end
         end),
         counted = emqx_bcast_storage:process_ack(PK, B, DeliveryId),
@@ -1330,17 +1419,16 @@ t_part_report_retries_when_reporter_unavailable(_Config) ->
     DeliveryId = emqx_bcast_utils:gen_guid(),
     {ok, _} = create_tpl_delivery(DeliveryId, MsgGuid, PK, [A, B]),
     ok = emqx_bcast_index_owner:rebuild_index(),
-    {_, _, DeliveryPid} = delivery_owner(DeliveryId),
     Attempts = atomics:new(1, []),
     meck:new(emqx_bcast_storage, [passthrough, no_link]),
     try
-        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did, Names) ->
-            case self() =:= DeliveryPid of
+        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did, Names, Mode) ->
+            case Did =:= DeliveryId of
                 true ->
                     _ = atomics:add_get(Attempts, 1, 1),
                     {error, injected_ack_flush_failure};
                 false ->
-                    meck:passthrough([Did, Names])
+                    meck:passthrough([Did, Names, Mode])
             end
         end),
         counted = emqx_bcast_storage:process_ack(PK, A, DeliveryId),
@@ -1522,14 +1610,13 @@ t_reporter_counter_write_does_not_survive_delete_race(_Config) ->
     {_ApiMsgId, MsgGuid} = create_test_msg(<<"reporter delete race">>),
     DeliveryId = delivery_id_off_device_shards(PK, [A, B]),
     {ok, _} = create_tpl_delivery(DeliveryId, MsgGuid, PK, [A, B]),
-    {_, _, DeliveryPid} = delivery_owner(DeliveryId),
     Parent = self(),
     meck:new(mnesia, [passthrough, no_link]),
     try
         meck:expect(mnesia, write, fun(Record) ->
             case Record of
                 #bcast_msg_acked{delivery_id = Did} when Did =:= DeliveryId ->
-                    case self() =:= DeliveryPid of
+                    case self() =/= Parent of
                         true ->
                             Parent ! {ack_snapshot_blocked, self()},
                             receive
@@ -1548,28 +1635,32 @@ t_reporter_counter_write_does_not_survive_delete_race(_Config) ->
         Flusher = spawn(fun() ->
             Parent ! {flush_result, self(), force_delivery_ack_flush(DeliveryId)}
         end),
-        receive
-            {ack_snapshot_blocked, DeliveryPid} -> ok
-        after 5000 ->
-            ?assert(false)
-        end,
-        Deleter = spawn(fun() ->
-            Parent ! {delete_result, self(), emqx_bcast_storage:delete_delivery(DeliveryId)}
-        end),
-        timer:sleep(50),
-        DeliveryPid ! continue_ack_snapshot,
-        receive
-            {flush_result, Flusher, ok} -> ok
-        after 5000 ->
-            ?assert(false)
-        end,
-        receive
-            {delete_result, Deleter, DeleteResult} -> ?assertMatch(ok, DeleteResult)
-        after 5000 ->
-            ?assert(false)
+        Blocker =
+            receive
+                {ack_snapshot_blocked, Pid} -> Pid
+            after 5000 ->
+                ?assert(false)
+            end,
+        try
+            Deleter = spawn(fun() ->
+                Parent ! {delete_result, self(), emqx_bcast_storage:delete_delivery(DeliveryId)}
+            end),
+            timer:sleep(50),
+            Blocker ! continue_ack_snapshot,
+            receive
+                {flush_result, Flusher, ok} -> ok
+            after 5000 ->
+                ?assert(false)
+            end,
+            receive
+                {delete_result, Deleter, DeleteResult} -> ?assertMatch(ok, DeleteResult)
+            after 5000 ->
+                ?assert(false)
+            end
+        after
+            Blocker ! continue_ack_snapshot
         end
     after
-        DeliveryPid ! continue_ack_snapshot,
         meck:unload(mnesia)
     end,
     ok = wait_delivery_rows_gone(DeliveryId),
@@ -1715,6 +1806,36 @@ t_unconfirmed_delivery_ack_requeues_source_entry(_Config) ->
     ok = emqx_bcast_storage:delete_delivery(Did),
     ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, A})),
     ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, B})).
+
+-doc """
+A late ACK on the same source shard keeps its own 500 ms retry deadline.
+An earlier ACK retrying must not resend a name that has not waited yet.
+""".
+t_staggered_ack_retries_follow_arrival_time(_Config) ->
+    PK = <<"PACKSTAGGER">>,
+    SourceShard = 4,
+    [Early, Late] = DNs = same_shard_dns(PK, SourceShard, 2),
+    {_ApiMsgId, MsgGuid} = create_test_msg(<<"staggered ack retries">>),
+    Did = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, DNs),
+    ?assert(wait_until(fun() -> shard_active(SourceShard) end, 200)),
+    {_, OwnerName, Owner} = delivery_owner(Did),
+    ok = sys:suspend(Owner),
+    try
+        counted = emqx_bcast_storage:process_ack(PK, Early, Did),
+        timer:sleep(330),
+        Started = mono_ms(),
+        counted = emqx_bcast_storage:process_ack(PK, Late, Did),
+        ?assert(wait_until_soon(fun() -> pending_ack_casts(Owner, Did, Early) >= 2 end, 500)),
+        ?assertEqual(1, pending_ack_casts(Owner, Did, Late)),
+        ?assert(wait_until_soon(fun() -> pending_ack_casts(Owner, Did, Late) >= 2 end, 500)),
+        ?assert(mono_ms() - Started >= 490)
+    after
+        ok = sys:resume(Owner)
+    end,
+    ok = wait_delivery_rows_gone(Did),
+    ok = wait_pending_acks_empty(SourceShard),
+    ?assertEqual(Owner, whereis(OwnerName)).
 
 -doc "Restore is not admission: it keeps reservations and merges old entries by {created_at, Did}.".
 t_ack_retry_restore_keeps_reservation_and_fifo(_Config) ->
@@ -1904,19 +2025,18 @@ t_part_account_write_failure_retries_automatically(_Config) ->
     {_ApiMsgId, MsgGuid} = create_test_msg(<<"reporter account write failure">>),
     DeliveryId = emqx_bcast_utils:gen_guid(),
     {ok, _} = create_tpl_delivery(DeliveryId, MsgGuid, PK, [A]),
-    {_, _, DeliveryPid} = delivery_owner(DeliveryId),
     Attempts = atomics:new(1, []),
     meck:new(emqx_bcast_storage, [passthrough, no_link]),
     try
-        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did, Names) ->
-            case self() =:= DeliveryPid of
+        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did, Names, Mode) ->
+            case Did =:= DeliveryId of
                 true ->
                     case atomics:add_get(Attempts, 1, 1) of
                         1 -> {error, injected_ack_flush_failure};
-                        _ -> meck:passthrough([Did, Names])
+                        _ -> meck:passthrough([Did, Names, Mode])
                     end;
                 false ->
-                    meck:passthrough([Did, Names])
+                    meck:passthrough([Did, Names, Mode])
             end
         end),
         counted = emqx_bcast_storage:process_ack(PK, A, DeliveryId),
@@ -1933,13 +2053,12 @@ t_missing_source_account_retries_with_backoff(_Config) ->
     {_ApiMsgId, MsgGuid} = create_test_msg(<<"reporter missing source backoff">>),
     DeliveryId = delivery_id_off_device_shards(PK, [A, B]),
     {ok, _} = create_tpl_delivery(DeliveryId, MsgGuid, PK, [A, B]),
-    {_, _, DeliveryPid} = delivery_owner(DeliveryId),
     Attempts = atomics:new(1, []),
     AttemptTimes = atomics:new(3, []),
     meck:new(emqx_bcast_storage, [passthrough, no_link]),
     try
-        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did, Names) ->
-            case self() =:= DeliveryPid of
+        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did, Names, Mode) ->
+            case Did =:= DeliveryId of
                 true ->
                     N = atomics:add_get(Attempts, 1, 1),
                     case N =< 3 of
@@ -1948,7 +2067,7 @@ t_missing_source_account_retries_with_backoff(_Config) ->
                     end,
                     {error, injected_ack_flush_failure};
                 false ->
-                    meck:passthrough([Did, Names])
+                    meck:passthrough([Did, Names, Mode])
             end
         end),
         counted = emqx_bcast_storage:process_ack(PK, A, DeliveryId),
@@ -1988,7 +2107,7 @@ t_ack_flush_normal_window_independent_of_backoff(_Config) ->
     {ok, _} = create_tpl_delivery(GoodDid, MsgGuid, PK, [A, B]),
     {ok, _} = create_tpl_delivery(BadDid, MsgGuid, PK, [C]),
     ok = emqx_bcast_index_owner:rebuild_index(),
-    {_, DeliveryName, DeliveryPid} = delivery_owner(GoodDid),
+    {_, DeliveryName, _} = delivery_owner(GoodDid),
     ?assertEqual(
         DeliveryName,
         index_shard_name(emqx_bcast_index_owner:shard_of_delivery(BadDid))
@@ -1996,7 +2115,7 @@ t_ack_flush_normal_window_independent_of_backoff(_Config) ->
     ok = hold_owner_ack_flush(GoodDid),
     meck:new(mnesia, [passthrough, no_link]),
     try
-        ok = fail_delivery_flush(DeliveryPid, BadDid),
+        ok = fail_delivery_flush(BadDid),
         counted = emqx_bcast_storage:process_ack(PK, A, GoodDid),
         counted = emqx_bcast_storage:process_ack(PK, C, BadDid),
         ?assert(
@@ -2029,6 +2148,145 @@ t_ack_flush_normal_window_independent_of_backoff(_Config) ->
     ok = wait_delivery_rows_gone(BadDid),
     ok = wait_pending_acks_empty(SourceShard).
 
+-doc "A blocked durable ACK flush runs off the owner process and does not block admission.".
+t_ack_flush_worker_does_not_block_admission(_Config) ->
+    PK = <<"PACKASYNCADMIT">>,
+    DeliveryId = emqx_bcast_utils:gen_guid(),
+    DeliveryShard = emqx_bcast_index_owner:shard_of_delivery(DeliveryId),
+    [DN, AdmitDN] = same_shard_dns(PK, DeliveryShard, 2),
+    {_ApiMsgId, MsgGuid} = create_test_msg(<<"async ack admission">>),
+    {ok, _} = create_tpl_delivery(DeliveryId, MsgGuid, PK, [DN]),
+    {_, DeliveryName, DeliveryPid} = delivery_owner(DeliveryId),
+    Parent = self(),
+    meck:new(emqx_bcast_storage, [passthrough, no_link]),
+    try
+        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did0, Names, Mode) ->
+            case Did0 =:= DeliveryId andalso self() =/= Parent of
+                true ->
+                    Parent ! {ack_flush_blocked, self()},
+                    receive
+                        continue_ack_flush -> meck:passthrough([Did0, Names, Mode])
+                    after 5000 ->
+                        {error, flush_block_timeout}
+                    end;
+                false ->
+                    meck:passthrough([Did0, Names, Mode])
+            end
+        end),
+        counted = emqx_bcast_storage:process_ack(PK, DN, DeliveryId),
+        Blocker =
+            receive
+                {ack_flush_blocked, Pid} -> Pid
+            after 5000 ->
+                ct:fail(ack_flush_not_started)
+            end,
+        try
+            ?assertNotEqual(DeliveryPid, Blocker),
+            Admitter = spawn(fun() ->
+                Parent !
+                    {
+                        admit_result,
+                        self(),
+                        emqx_bcast_index_owner:admit(PK, [AdmitDN])
+                    }
+            end),
+            receive
+                {admit_result, Admitter, ok} -> ok
+            after 1000 ->
+                ct:fail(ack_flush_blocked_admission)
+            end
+        after
+            Blocker ! continue_ack_flush
+        end,
+        ok = emqx_bcast_index_owner:release_admit(PK, [AdmitDN]),
+        ok = wait_delivery_rows_gone(DeliveryId),
+        ok = wait_pending_acks_empty(DeliveryShard)
+    after
+        meck:unload(emqx_bcast_storage)
+    end,
+    ?assertEqual(DeliveryPid, whereis(DeliveryName)).
+
+-doc "A new ACK for a delivery during an async flush survives the older snapshot.".
+t_ack_flush_worker_keeps_concurrent_ack(_Config) ->
+    PK = <<"PACKASYNCACK">>,
+    [A] = same_shard_dns(PK, 4, 1),
+    [B] = same_shard_dns(PK, 5, 1),
+    ShardA = emqx_bcast_index_owner:shard_of({PK, A}),
+    ShardB = emqx_bcast_index_owner:shard_of({PK, B}),
+    DeliveryId = delivery_id_off_device_shards(PK, [A, B]),
+    {_ApiMsgId, MsgGuid} = create_test_msg(<<"async concurrent ack">>),
+    {ok, _} = create_tpl_delivery(DeliveryId, MsgGuid, PK, [A, B]),
+    DeliveryShard = emqx_bcast_index_owner:shard_of_delivery(DeliveryId),
+    ?assert(wait_until(fun() -> shard_active(DeliveryShard) end, 200)),
+    DeliveryPid = whereis(index_shard_name(DeliveryShard)),
+    Parent = self(),
+    Attempts = atomics:new(1, []),
+    meck:new(emqx_bcast_storage, [passthrough, no_link]),
+    try
+        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did0, Names, Mode) ->
+            case Did0 =:= DeliveryId andalso atomics:add_get(Attempts, 1, 1) =< 2 of
+                true ->
+                    Round = atomics:get(Attempts, 1),
+                    Parent ! {ack_flush_blocked, self(), Round, Names},
+                    receive
+                        continue_ack_flush -> meck:passthrough([Did0, Names, Mode])
+                    after 5000 ->
+                        {error, flush_block_timeout}
+                    end;
+                false ->
+                    meck:passthrough([Did0, Names, Mode])
+            end
+        end),
+        counted = emqx_bcast_storage:process_ack(PK, A, DeliveryId),
+        {Blocker1, Names1} =
+            receive
+                {ack_flush_blocked, Pid1, 1, N1} -> {Pid1, N1}
+            after 5000 ->
+                ct:fail(ack_flush_not_started)
+            end,
+        try
+            ?assertNotEqual(DeliveryPid, Blocker1),
+            ?assertEqual([A], lists:sort(Names1)),
+            counted = emqx_bcast_storage:process_ack(PK, B, DeliveryId),
+            ?assert(
+                wait_until(
+                    fun() ->
+                        case delivery_acks(DeliveryId) of
+                            undefined ->
+                                false;
+                            Cached ->
+                                sets:is_element(A, Cached) andalso sets:is_element(B, Cached)
+                        end
+                    end,
+                    100
+                )
+            ),
+            Blocker1 ! continue_ack_flush,
+            {Blocker2, Names2} =
+                receive
+                    {ack_flush_blocked, Pid2, 2, N2} -> {Pid2, N2}
+                after 5000 ->
+                    ct:fail(ack_flush_retry_not_started)
+                end,
+            try
+                ?assertNotEqual(DeliveryPid, Blocker2),
+                ?assertEqual([B], lists:sort(Names2)),
+                ?assertEqual([A], acked_devices(DeliveryId)),
+                ?assertEqual([B], lists:sort(sets:to_list(delivery_acks(DeliveryId)))),
+                ok = wait_pending_acks_empty(ShardA),
+                ?assert(ack_pending(DeliveryId, B))
+            after
+                Blocker2 ! continue_ack_flush
+            end,
+            ok = wait_delivery_rows_gone(DeliveryId),
+            ok = wait_pending_acks_empty(ShardB)
+        after
+            Blocker1 ! continue_ack_flush
+        end
+    after
+        meck:unload(emqx_bcast_storage)
+    end.
+
 -doc "A failed ACK snapshot retries every pending name, including ACKs that arrived after it.".
 t_part_report_retries_until_reporter_ack(_Config) ->
     PK = <<"PREPACKRETRY">>,
@@ -2036,19 +2294,18 @@ t_part_report_retries_until_reporter_ack(_Config) ->
     {_ApiMsgId, MsgGuid} = create_test_msg(<<"reporter ack retry">>),
     DeliveryId = delivery_id_off_device_shards(PK, [A, B]),
     {ok, _} = create_tpl_delivery(DeliveryId, MsgGuid, PK, [A, B]),
-    {_, _, DeliveryPid} = delivery_owner(DeliveryId),
     Attempts = atomics:new(1, []),
     meck:new(emqx_bcast_storage, [passthrough, no_link]),
     try
-        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did, Names) ->
-            case self() =:= DeliveryPid of
+        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did, Names, Mode) ->
+            case Did =:= DeliveryId of
                 true ->
                     case atomics:add_get(Attempts, 1, 1) of
                         1 -> {error, injected_ack_flush_failure};
-                        _ -> meck:passthrough([Did, Names])
+                        _ -> meck:passthrough([Did, Names, Mode])
                     end;
                 false ->
-                    meck:passthrough([Did, Names])
+                    meck:passthrough([Did, Names, Mode])
             end
         end),
         counted = emqx_bcast_storage:process_ack(PK, A, DeliveryId),
@@ -2281,6 +2538,7 @@ t_ack_flush_uses_no_transaction(_Config) ->
     DeviceShard = emqx_bcast_index_owner:shard_of({PK, A}),
     DevicePid = whereis(index_shard_name(DeviceShard)),
     {_, _, DeliveryPid} = delivery_owner(DeliveryId),
+    ok = hold_owner_ack_flush(DeliveryId),
     DeviceTx = atomics:new(1, []),
     DeliveryTx = atomics:new(1, []),
     meck:new(mnesia, [passthrough, no_link]),
@@ -3016,6 +3274,17 @@ wait_until(F, N) ->
         false ->
             timer:sleep(50),
             wait_until(F, N - 1)
+    end.
+
+wait_until_soon(F, N) ->
+    case F() of
+        true ->
+            true;
+        false when N > 0 ->
+            timer:sleep(2),
+            wait_until_soon(F, N - 1);
+        false ->
+            false
     end.
 
 flush_mailbox() ->
@@ -3848,10 +4117,10 @@ ack_pending(Did, DN) ->
         Names -> sets:is_element(DN, Names)
     end.
 
-fail_delivery_flush(Owner, FailedDid) ->
+fail_delivery_flush(FailedDid) ->
     Parent = self(),
     meck:expect(mnesia, read, fun
-        (bcast_msg, Did, write) when self() =:= Owner ->
+        (bcast_msg, Did, write) ->
             Parent ! {ack_flush_attempt, Did, mono_ms()},
             case Did of
                 FailedDid -> mnesia:abort(injected_ack_flush_failure);
@@ -3956,9 +4225,25 @@ pending_ack_keys(Shard) ->
     maps:keys(maps:get(pending_delivery_acks, owner_state(Shard), #{})).
 
 pending_ack_attempt(Shard, Did, DN) ->
+    case pending_ack_entry(Shard, Did, DN) of
+        {Attempt, _Due} -> Attempt;
+        true -> 0;
+        Attempt when is_integer(Attempt) -> Attempt;
+        undefined -> 0
+    end.
+
+pending_ack_entry(Shard, Did, DN) ->
     Pending = maps:get(pending_delivery_acks, owner_state(Shard), #{}),
     {_PK, DNs} = maps:get(Did, Pending, {undefined, #{}}),
-    maps:get(DN, DNs, 0).
+    maps:get(DN, DNs, undefined).
+
+pending_ack_casts(Owner, Did, DN) ->
+    {messages, Messages} = process_info(Owner, messages),
+    length([
+        ok
+     || {'$gen_cast', {delivery_acks, _, Pairs}} <- Messages,
+        lists:member({Did, DN}, Pairs)
+    ]).
 
 pending_ack_count(Shard) ->
     length(pending_ack_keys(Shard)).
@@ -3973,6 +4258,11 @@ owner_has_ack_state(Did) ->
     Shard = emqx_bcast_index_owner:shard_of_delivery(Did),
     State = owner_state(Shard),
     maps:is_key(Did, maps:get(delivery_acks, State, #{})).
+
+owner_has_ack_progress(Did) ->
+    Shard = emqx_bcast_index_owner:shard_of_delivery(Did),
+    State = owner_state(Shard),
+    maps:is_key(Did, maps:get(delivery_ack_progress, State, #{})).
 
 device_order(PK, DN) ->
     {ok, Entries} = emqx_bcast_storage:get_device_delivery_entries({PK, DN}),
@@ -5627,7 +5917,7 @@ t_rebuild_flushes_buffered_acks(_Config) ->
     {ok, _} = create_tpl_delivery(DidFail, MsgGuid, PK, [DN2]),
     Owner = emqx_bcast_index_owner:shard_of_delivery(DidOk),
     ?assertEqual(Owner, emqx_bcast_index_owner:shard_of_delivery(DidFail)),
-    {Owner, DeliveryName, DeliveryPid} = delivery_owner(DidOk),
+    {Owner, DeliveryName, _} = delivery_owner(DidOk),
     %% Hold the normal 10 ms timer so both ACKs are still volatile when the
     %% explicit activation runs.
     ok = hold_owner_ack_flush(DidOk),
@@ -5637,7 +5927,7 @@ t_rebuild_flushes_buffered_acks(_Config) ->
     ok = wait_delivery_cache(DidFail),
     meck:new(mnesia, [passthrough, no_link]),
     try
-        ok = fail_delivery_flush(DeliveryPid, DidFail),
+        ok = fail_delivery_flush(DidFail),
         ?assertEqual(
             {error, ack_flush_pending},
             gen_server:call(DeliveryName, {activate, [], normal}, 30000)
@@ -5662,15 +5952,15 @@ t_activate_retries_without_losing_cached_ack(_Config) ->
     {_ApiMsgId, MsgGuid} = create_test_msg(<<"activation flush">>),
     Did = delivery_id_off_device_shards(PK, [DN1, DN2]),
     {ok, _} = emqx_bcast_storage:create_delivery(Did, MsgGuid, PK, <<"tpl">>, [DN1, DN2], 2),
-    {_, DeliveryName, DeliveryPid} = delivery_owner(Did),
+    {_, DeliveryName, _} = delivery_owner(Did),
     buffer_one_ack(PK, DN1, Did),
     Attempts = atomics:new(1, []),
     meck:new(emqx_bcast_storage, [passthrough, no_link]),
     try
-        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did0, Names) ->
-            case self() =:= DeliveryPid andalso atomics:add_get(Attempts, 1, 1) =:= 1 of
+        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did0, Names, Mode) ->
+            case Did0 =:= Did andalso atomics:add_get(Attempts, 1, 1) =:= 1 of
                 true -> {error, injected};
-                false -> meck:passthrough([Did0, Names])
+                false -> meck:passthrough([Did0, Names, Mode])
             end
         end),
         ?assertEqual(
@@ -5746,22 +6036,21 @@ t_ack_flush_failure_keeps_pending_until_retry(_Config) ->
     Did = delivery_id_off_device_shards(PK, [A, B]),
     {ok, _} = emqx_bcast_storage:create_delivery(Did, MsgGuid, PK, <<"tpl">>, [A, B], 2),
     ok = emqx_bcast_index_owner:rebuild_index(),
-    DeliveryPid = whereis(index_shard_name(emqx_bcast_index_owner:shard_of_delivery(Did))),
     Attempts = atomics:new(1, []),
     Fail = atomics:new(1, []),
     atomics:put(Fail, 1, 1),
     meck:new(emqx_bcast_storage, [passthrough, no_link]),
     try
-        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did0, Names) ->
-            case self() =:= DeliveryPid of
+        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did0, Names, Mode) ->
+            case Did0 =:= Did of
                 true ->
                     _ = atomics:add_get(Attempts, 1, 1),
                     case atomics:get(Fail, 1) of
                         1 -> {error, injected_ack_flush_failure};
-                        0 -> meck:passthrough([Did0, Names])
+                        0 -> meck:passthrough([Did0, Names, Mode])
                     end;
                 false ->
-                    meck:passthrough([Did0, Names])
+                    meck:passthrough([Did0, Names, Mode])
             end
         end),
         counted = emqx_bcast_storage:process_ack(PK, A, Did),
@@ -6916,13 +7205,13 @@ t_rebuild_completion_abort_leaves_no_ghost(_Config) ->
     meck:new(emqx_bcast_storage, [passthrough, no_link]),
     try
         meck:expect(emqx_bcast_storage, flush_delivery_acks, fun
-            (Did, _Names) when
-                Did =:= DeliveryId, self() =:= DeliveryPid
+            (Did, _Names, _Mode) when
+                Did =:= DeliveryId
             ->
                 _ = atomics:add(Attempts, 1, 1),
                 {error, injected_completion_abort};
-            (Did, Names) ->
-                meck:passthrough([Did, Names])
+            (Did, Names, Mode) ->
+                meck:passthrough([Did, Names, Mode])
         end),
         ok = emqx_bcast_index_owner:rebuild_index(),
         ?assert(wait_until(fun() -> atomics:get(Attempts, 1) >= 1 end, 100)),
@@ -7321,6 +7610,28 @@ resume_quota_recount() ->
     ),
     ok.
 
+wait_quota_recount_idle() ->
+    wait_until_soon(
+        fun() ->
+            not maps:get(quota_recount_running, sys:get_state(index_shard_name(0)))
+        end,
+        500
+    ).
+
+shard_status_pending(Pid) ->
+    case process_info(Pid, messages) of
+        {messages, Messages} ->
+            lists:any(
+                fun
+                    ({'$gen_call', _From, {shard_status}}) -> true;
+                    (_) -> false
+                end,
+                Messages
+            );
+        _ ->
+            false
+    end.
+
 rebuild_once() ->
     _ = emqx_bcast_index_owner:rebuild_index(),
     ok.
@@ -7415,12 +7726,12 @@ t_ack_part_report_failure_retries_instead_of_killing_shard(_Config) ->
     atomics:put(Gate, 1, 1),
     meck:new(emqx_bcast_storage, [passthrough, no_link]),
     try
-        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did0, Names) ->
-            case self() =:= PrePid andalso atomics:get(Gate, 1) =:= 1 of
+        meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did0, Names, Mode) ->
+            case Did0 =:= PoisonDid andalso atomics:get(Gate, 1) =:= 1 of
                 true ->
                     {error, injected_ack_flush_failure};
                 false ->
-                    meck:passthrough([Did0, Names])
+                    meck:passthrough([Did0, Names, Mode])
             end
         end),
         counted = emqx_bcast_storage:process_ack(PK, DN, PoisonDid),
@@ -8304,8 +8615,9 @@ part_held(Shard, Did) ->
         maps:to_list(maps:get(entries, State))
     ),
     HasAckSet = maps:is_key(Did, maps:get(delivery_acks, State, #{})),
-    HasPendingAck = map_size(maps:get(pending_delivery_acks, State, #{})) > 0,
-    HasEntry orelse HasAckSet orelse HasPendingAck.
+    HasProgress = maps:is_key(Did, maps:get(delivery_ack_progress, State, #{})),
+    HasPendingAck = maps:is_key(Did, maps:get(pending_delivery_acks, State, #{})),
+    HasEntry orelse HasAckSet orelse HasProgress orelse HasPendingAck.
 
 -doc "A durable aggregate ACK marker is completion evidence even when a legacy\n"
 "remaining-ack counter was never decremented. The next device ACK completes\n"
@@ -8579,6 +8891,56 @@ t_quota_recount_skips_when_shard_unavailable(_Config) ->
     list_to_atom("emqx_bcast_index_owner_0") ! quota_recount,
     ?assert(
         wait_until(fun() -> emqx_bcast_index_owner:pending_count() =:= Before end, 200)
+    ).
+
+-doc """
+A periodic recount that overlaps a concurrent admission must discard its
+snapshot. The admission's global reservation and shard reserve are not
+overwritten by the older shard sum; releasing the reservation returns the
+counter to its previous value.
+""".
+t_quota_recount_skips_concurrent_admission(_Config) ->
+    ?assert(emqx_bcast_index_owner:is_owner()),
+    PK = <<"PQRACE">>,
+    [DN] = same_shard_dns(PK, 0, 1),
+    ?assertEqual(0, emqx_bcast_index_owner:shard_of({PK, DN})),
+    Before = emqx_bcast_index_owner:pending_count(),
+    LastShard = emqx_bcast_index_owner:shard_count() - 1,
+    LastName = index_shard_name(LastShard),
+    LastPid = whereis(LastName),
+    ?assert(is_pid(LastPid)),
+    ?assert(wait_quota_recount_idle()),
+    ok = sys:suspend(LastPid),
+    try
+        index_shard_name(0) ! quota_recount,
+        %% The scan reaches the last shard only after probing shard 0, so an
+        %% admission on shard 0 now runs after that shard's count was taken.
+        ?assert(wait_until_soon(fun() -> shard_status_pending(LastPid) end, 500)),
+        ?assert(maps:get(quota_recount_running, sys:get_state(index_shard_name(0)))),
+        ?assertEqual(ok, emqx_bcast_index_owner:admit(PK, [DN])),
+        ?assertEqual(Before + 1, emqx_bcast_index_owner:pending_count()),
+        ok = sys:resume(LastPid),
+        ?assert(
+            wait_until(
+                fun() ->
+                    not maps:get(
+                        quota_recount_running,
+                        sys:get_state(index_shard_name(0))
+                    )
+                end,
+                100
+            )
+        ),
+        ?assertEqual(Before + 1, emqx_bcast_index_owner:pending_count())
+    after
+        catch sys:resume(LastPid),
+        _ = emqx_bcast_index_owner:release_admit(PK, [DN])
+    end,
+    ?assert(
+        wait_until(
+            fun() -> emqx_bcast_index_owner:pending_count() =:= Before end,
+            100
+        )
     ).
 
 -doc "A Delete Message that already returned success must not be undone by an\n"

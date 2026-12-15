@@ -47,7 +47,12 @@
 ]).
 
 %% Durable delivery ACK state.
--export([recovered_acked_devices/1, all_targets_acked/2, flush_delivery_acks/2]).
+-export([
+    recovered_acked_devices/1,
+    all_targets_acked/2,
+    flush_delivery_acks/2,
+    flush_delivery_acks/3
+]).
 
 %% Management and cleanup.
 -export([
@@ -69,6 +74,9 @@
 -type delivery_id() :: binary().
 -type product_key() :: binary().
 -type device_name() :: binary().
+-type flush_mode() :: full | {incremental, non_neg_integer(), binary()}.
+-type marker_progress() :: {non_neg_integer(), binary() | undefined}.
+-type ack_names() :: sets:set(binary()) | [binary()].
 
 -define(PART_ACCOUNTING_SCAN_BUDGET, 1000).
 
@@ -613,47 +621,191 @@ recovered_acked_devices(#bcast_msg{delivery_id = DeliveryId} = Delivery) ->
         mnesia:dirty_read(?TAB_MSG_PART_ACCOUNTED, DeliveryId)
     ).
 
-%% Persist the ACK set known to the delivery owner. The transaction merges the
-%% durable markers and legacy accounting before deciding completion, so a
-%% restarted owner cannot drop evidence written before its reset. Legacy
-%% accounting is folded into one full marker once; afterwards only the
-%% difference between Acks and the durable markers is appended. An empty Acks
-%% set still runs the completion check.
--spec flush_delivery_acks(delivery_id(), sets:set(binary())) ->
+%% Persist the ACK set known to the delivery owner. The two-argument form
+%% always runs the full completion check and maps pending details to pending.
+%% The three-argument form separates normal batch persistence from completion
+%% verification:
+%%
+%%   * full: read the canonical target list, durable markers and legacy
+%%     accounting, then complete or return {pending, RemainingTargets,
+%%     {MarkerRows, Anchor}} with the exact remaining target count,
+%%     marker-row count and optional anchor;
+%%   * {incremental, ExpectedMarkerRows, Anchor}: under the existing locks,
+%%     count this delivery's marker rows and verify that one marker row still
+%%     starts with Anchor without copying device names. Append the named ACK
+%%     delta only when the count and anchor still match a multi-row history,
+%%     no legacy rows exist and the batch is non-empty; otherwise fall back to
+%%     full. It never decides completion.
+-spec flush_delivery_acks(delivery_id(), ack_names()) ->
     complete | pending | {error, term()}.
 flush_delivery_acks(DeliveryId, Acks) ->
-    case transaction(fun() -> flush_delivery_acks_tx(DeliveryId, Acks) end) of
+    case flush_delivery_acks(DeliveryId, Acks, full) of
+        {pending, _Remaining, _MarkerProgress} -> pending;
+        Result -> Result
+    end.
+
+-spec flush_delivery_acks(delivery_id(), ack_names(), flush_mode()) ->
+    complete
+    | pending
+    | {pending, non_neg_integer(), marker_progress()}
+    | {error, term()}.
+flush_delivery_acks(DeliveryId, Acks, Mode) ->
+    case transaction(fun() -> flush_delivery_acks_tx(DeliveryId, Acks, Mode) end) of
         {atomic, Result} -> Result;
         {aborted, Reason} -> {error, Reason}
     end.
 
-flush_delivery_acks_tx(DeliveryId, Acks) ->
+flush_delivery_acks_tx(DeliveryId, Acks, Mode) ->
+    lock_delivery_acks_tx(DeliveryId),
+    case Mode of
+        {incremental, ExpectedMarkerRows, Anchor} when
+            is_integer(ExpectedMarkerRows), ExpectedMarkerRows > 1, is_binary(Anchor)
+        ->
+            incremental_flush_delivery_tx(DeliveryId, Acks, ExpectedMarkerRows, Anchor);
+        _ ->
+            full_flush_delivery_tx(DeliveryId, ack_names_set(Acks))
+    end.
+
+incremental_flush_delivery_tx(DeliveryId, Acks, ExpectedMarkerRows, Anchor) ->
+    case can_incremental_flush_tx(DeliveryId, Acks, ExpectedMarkerRows, Anchor) of
+        true ->
+            write_ack_delta(DeliveryId, Acks),
+            pending;
+        false ->
+            full_flush_delivery_tx(DeliveryId, ack_names_set(Acks))
+    end.
+
+can_incremental_flush_tx(DeliveryId, Acks, ExpectedMarkerRows, Anchor) ->
+    ExpectedMarkerRows > 1 andalso
+        local_delivery_row_present(DeliveryId) andalso
+        ack_names_nonempty(Acks) andalso
+        local_marker_row_count(DeliveryId) =:= {ok, ExpectedMarkerRows} andalso
+        local_marker_anchor_present(DeliveryId, Anchor) andalso
+        not has_legacy_ack_rows_tx(DeliveryId).
+
+%% ACK, accounting, legacy meta and the canonical row follow the same order as
+%% every delete path, with bcast_msg last. The incremental path still locks the
+%% canonical row even though it does not copy it: without that lock a delete
+%% could remove the row between the existence check and the delta write.
+lock_delivery_acks_tx(DeliveryId) ->
     _ = mnesia:lock({record, ?TAB_MSG_ACKED, DeliveryId}, write),
     _ = mnesia:lock({record, ?TAB_MSG_PART_ACCOUNTED, DeliveryId}, write),
     _ = mnesia:lock({record, ?TAB_MSG_META, DeliveryId}, write),
     _ = mnesia:lock({record, ?TAB_MSG_META_CNT, DeliveryId}, write),
+    _ = mnesia:lock({record, ?TAB_MSG_REC, DeliveryId}, write),
+    ok.
+
+%% Only a local ETS hit can skip the full path. A miss delegates to the full
+%% transaction, whose canonical mnesia:read/3 is the sole not_found authority.
+local_delivery_row_present(DeliveryId) ->
+    try
+        ets:member(?TAB_MSG_REC, DeliveryId)
+    catch
+        error:badarg -> false
+    end.
+
+%% Legacy accounting and meta rows are rare and must be folded into the named
+%% evidence under the same locks. Checking local presence avoids three extra
+%% reads on the normal incremental path.
+has_legacy_ack_rows_tx(DeliveryId) ->
+    try
+        ets:member(?TAB_MSG_PART_ACCOUNTED, DeliveryId) orelse
+            ets:member(?TAB_MSG_META, DeliveryId) orelse
+            ets:member(?TAB_MSG_META_CNT, DeliveryId)
+    catch
+        error:badarg ->
+            true
+    end.
+
+%% Count only this delivery's marker rows without copying device names.
+%% A changed count, unavailable local table or legacy rows forces full.
+local_marker_row_count(DeliveryId) ->
+    MatchSpec = [
+        {
+            #bcast_msg_acked{delivery_id = DeliveryId, _ = '_'},
+            [],
+            [true]
+        }
+    ],
+    try
+        {ok, ets:select_count(?TAB_MSG_ACKED, MatchSpec)}
+    catch
+        error:badarg ->
+            unavailable
+    end.
+
+%% Verify that one marker row for this delivery still starts with Anchor
+%% without copying its device names.
+local_marker_anchor_present(DeliveryId, Anchor) ->
+    MatchSpec = [
+        {
+            #bcast_msg_acked{delivery_id = DeliveryId, device_names = [Anchor | '_']},
+            [],
+            [true]
+        }
+    ],
+    try
+        ets:select_count(?TAB_MSG_ACKED, MatchSpec) > 0
+    catch
+        error:badarg ->
+            false
+    end.
+
+full_flush_delivery_tx(DeliveryId, Acks) ->
     case mnesia:read(?TAB_MSG_REC, DeliveryId, write) of
         [] ->
             {error, not_found};
         [#bcast_msg{} = Delivery] ->
             Accounts = mnesia:read(?TAB_MSG_PART_ACCOUNTED, DeliveryId, write),
             OldMarkers = mnesia:read(?TAB_MSG_ACKED, DeliveryId, write),
+            OldRows = length(OldMarkers),
             Durable = recovered_acked_devices(Delivery, OldMarkers, Accounts),
             Effective = sets:union(Acks, Durable),
             case all_targets_acked(Delivery, Effective) of
                 true ->
                     complete_delivery_tx(DeliveryId);
                 false when Accounts =:= [] ->
-                    write_ack_delta(DeliveryId, sets:subtract(Acks, Durable)),
-                    pending;
+                    Delta = sets:subtract(Acks, Durable),
+                    {MarkerRowCount, FinalMarkers} =
+                        case sets:size(Delta) of
+                            0 ->
+                                {OldRows, OldMarkers};
+                            _ ->
+                                Marker = ack_marker(DeliveryId, Delta),
+                                mnesia:write(Marker),
+                                {OldRows + 1, [Marker | OldMarkers]}
+                        end,
+                    Remaining = remaining_targets(Delivery, Effective),
+                    Anchor = marker_anchor(FinalMarkers),
+                    {pending, Remaining, {MarkerRowCount, Anchor}};
                 false ->
                     consolidate_legacy_acks_tx(DeliveryId, Effective, OldMarkers),
                     mnesia:delete({?TAB_MSG_PART_ACCOUNTED, DeliveryId}),
                     mnesia:delete({?TAB_MSG_META, DeliveryId}),
                     mnesia:delete({?TAB_MSG_META_CNT, DeliveryId}),
-                    pending
+                    %% Consolidation leaves one aggregate marker row, so there
+                    %% is no anchor and the next flush runs full.
+                    Remaining = remaining_targets(Delivery, Effective),
+                    {pending, Remaining, {1, undefined}}
             end
     end.
+
+%% Anchor at the larger of two distinct first names from non-empty marker
+%% rows. Consolidation rewrites every row into one sorted row whose first name
+%% is smaller, so the anchor stops being any row's first name and forces full.
+marker_anchor(MarkerRows) ->
+    FirstNames = lists:usort([
+        First
+     || #bcast_msg_acked{device_names = [First | _]} <- MarkerRows,
+        is_binary(First)
+    ]),
+    case FirstNames of
+        [_, _ | _] -> lists:max(FirstNames);
+        _ -> undefined
+    end.
+
+remaining_targets(Delivery, Acked) ->
+    sets:size(sets:subtract(target_devices(Delivery), Acked)).
 
 -spec all_targets_acked(#bcast_msg{}, sets:set(binary())) -> boolean().
 all_targets_acked(#bcast_msg{device_names = Names}, Acked) ->
@@ -668,26 +820,39 @@ complete_delivery_tx(DeliveryId) ->
     complete.
 
 consolidate_legacy_acks_tx(DeliveryId, Effective, OldMarkers) ->
-    Marker = #bcast_msg_acked{
-        delivery_id = DeliveryId,
-        device_names = lists:sort(sets:to_list(Effective))
-    },
+    Marker = ack_marker(DeliveryId, Effective),
     mnesia:write(Marker),
     lists:foreach(
         fun mnesia:delete_object/1,
         [OldMarker || OldMarker <- OldMarkers, OldMarker =/= Marker]
     ).
 
-write_ack_delta(DeliveryId, Delta) ->
-    case sets:size(Delta) of
-        0 ->
+ack_marker(DeliveryId, DeviceNames) ->
+    #bcast_msg_acked{
+        delivery_id = DeliveryId,
+        device_names = lists:sort(sets:to_list(DeviceNames))
+    }.
+
+write_ack_delta(DeliveryId, AckNames) ->
+    case ack_names_list(AckNames) of
+        [] ->
             ok;
-        _ ->
+        DeviceNames ->
             mnesia:write(#bcast_msg_acked{
                 delivery_id = DeliveryId,
-                device_names = lists:sort(sets:to_list(Delta))
+                device_names = lists:sort(DeviceNames)
             })
     end.
+
+ack_names_set(Names) when is_list(Names) -> sets:from_list(Names);
+ack_names_set(Names) -> Names.
+
+ack_names_list(Names) when is_list(Names) -> Names;
+ack_names_list(Names) -> sets:to_list(Names).
+
+ack_names_nonempty([]) -> false;
+ack_names_nonempty([_ | _]) -> true;
+ack_names_nonempty(Names) -> sets:size(Names) > 0.
 
 %% With no legacy accounting rows the markers are the complete durable
 %% evidence, so returning them must not hash the target list into partitions.
@@ -724,12 +889,11 @@ recovered_acked_devices(Delivery, MarkerRows, AccountRows) ->
     ).
 
 marker_acked_devices(MarkerRows) ->
-    lists:foldl(
-        fun(#bcast_msg_acked{device_names = DeviceNames}, Acc) ->
-            sets:union(Acc, sets:from_list(DeviceNames))
-        end,
-        sets:new(),
-        MarkerRows
+    sets:from_list(
+        lists:append([
+            DeviceNames
+         || #bcast_msg_acked{device_names = DeviceNames} <- MarkerRows
+        ])
     ).
 
 canonical_device_partitions(#bcast_msg{product_key = ProductKey, device_names = DeviceNames}) ->
