@@ -21,7 +21,14 @@
     delete_message/1
 ]).
 
--elvis([{elvis_style, invalid_dynamic_call, disable}]).
+%% The publisher calls the configured retainer backend. Its size/1 callback
+%% reads the message count.
+-elvis([
+    {elvis_style, no_invalid_dynamic_calls, disable},
+    {elvis_style, no_common_caveats_call, #{
+        ignore => [{emqx_retainer_publisher, is_table_full_now, 3}]
+    }}
+]).
 
 %%--------------------------------------------------------------------
 %% Constants
