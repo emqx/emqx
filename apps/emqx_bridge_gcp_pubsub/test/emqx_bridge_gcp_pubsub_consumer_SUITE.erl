@@ -2139,6 +2139,36 @@ t_permission_denied_during_pull(TCConfig) ->
         end
     ),
     ok.
+
+-doc """
+Checks that we throttle pull async retries when a 429, 500, 502, 503 or 504 error is
+returned.
+""".
+t_server_errors_during_pull(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    {201, #{~"status" := ~"connected"}} = create_source_api(TCConfig, #{}),
+    lists:foreach(
+        fun(StatusCode) ->
+            emqx_common_test_helpers:with_mock(
+                emqx_bridge_gcp_pubsub_consumer_worker,
+                reply_delegator,
+                fun(WorkerPid, pull_async = Action, SourceResId, _Result) ->
+                    FakeResult = {error, #{status_code => StatusCode, body => ~"mocked_error"}},
+                    meck:passthrough([WorkerPid, Action, SourceResId, FakeResult])
+                end,
+                fun() ->
+                    ct:pal("testing with status code ~b", [StatusCode]),
+                    {_, {ok, _}} =
+                        ?wait_async_action(
+                            pubsub_publish(TCConfig, [#{~"data" => #{~"value" => ~"ping"}}]),
+                            #{?snk_kind := "gcp_consumer_worker_throttled_pull_async"},
+                            5_000
+                        )
+                end
+            )
+        end,
+        [429, 500, 502, 503, 504]
+    ),
     ok.
 
 t_unauthenticated_worker(TCConfig) ->
