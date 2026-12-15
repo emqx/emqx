@@ -31,7 +31,7 @@
 ]).
 
 -ifdef(TEST).
--export([hk2func/1]).
+-export([hk2func/1, channel_opts/1]).
 -endif.
 
 -type service() :: #{
@@ -129,9 +129,10 @@ channel_opts(Opts = #{url := URL, socket_options := SockOpts}) ->
             SslOpts =
                 case maps:get(ssl, Opts, undefined) of
                     undefined ->
-                        [];
-                    #{enable := false} ->
-                        [];
+                        emqx_tls_lib:to_disabled_client_signature_opts(undefined);
+                    #{enable := false} = MapOpts ->
+                        %% `gun' verifies the server with the CA certificates of the OS.
+                        emqx_tls_lib:to_disabled_client_signature_opts(MapOpts);
                     MapOpts ->
                         emqx_tls_lib:to_client_opts(MapOpts)
                 end,

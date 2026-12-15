@@ -344,6 +344,28 @@ redact_nats_authentication_material_test() ->
         })
     ).
 
+redact_password_hash_and_salt_test() ->
+    ?assertEqual(
+        [
+            #{
+                <<"user_id">> => <<"alice">>,
+                <<"password_hash">> => <<"******">>,
+                <<"salt">> => <<"******">>,
+                <<"password_hash_algorithm">> => #{<<"salt_position">> => <<"prefix">>}
+            },
+            #{password_hash => <<"******">>, salt => <<"******">>}
+        ],
+        redact([
+            #{
+                <<"user_id">> => <<"alice">>,
+                <<"password_hash">> => <<"b6c743545a78">>,
+                <<"salt">> => <<"de1024f462fb">>,
+                <<"password_hash_algorithm">> => #{<<"salt_position">> => <<"prefix">>}
+            },
+            #{password_hash => <<"b6c743545a78">>, salt => <<"de1024f462fb">>}
+        ])
+    ).
+
 deobfuscate_file_path_secrets_test_() ->
     Original1 = #{foo => #{bar => #{headers => #{"authorization" => "file://a"}}}},
     Original2 = #{foo => #{bar => #{headers => #{"authorization" => "a"}}}},

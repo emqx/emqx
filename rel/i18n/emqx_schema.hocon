@@ -1390,6 +1390,24 @@ Hibernating and waking up too often can cause CPU utilization to increase, as th
 common_ssl_opts_schema_hibernate_after.label:
 """Hibernate After"""
 
+common_ssl_opts_schema_signature_algs.desc:
+"""The signature schemes that this side of the TLS connection accepts and offers, in order of preference.
+Give an array of names, or one string with names separated by commas, for example
+<code>["default", "rsa_pss_rsae_sha256"]</code> or <code>"default,rsa_pss_rsae_sha256"</code>.
+
+When this field is not set and TLS 1.3 is enabled, EMQX uses the default list of the Erlang/OTP <code>ssl</code> application,
+and adds the SLH-DSA schemes that the linked OpenSSL library supports.
+
+Set this field to <code>["default"]</code> to use only the default list of the <code>ssl</code> application, without the SLH-DSA schemes.
+
+Any other list replaces the default list. The name <code>default</code> in the list stands for the default list of the <code>ssl</code> application.
+A list without <code>default</code> can stop a peer from connecting.
+
+This option has an effect only with TLS 1.2 or TLS 1.3 (and DTLS 1.2)."""
+
+common_ssl_opts_schema_signature_algs.label:
+"""Signature Algorithms"""
+
 quic_ssl_opts_hibernate_after.desc:
 """Deprecated. This setting has no effect on a QUIC listener.
 A QUIC connection uses `mqtt.hibernate_after` of the listener's zone."""

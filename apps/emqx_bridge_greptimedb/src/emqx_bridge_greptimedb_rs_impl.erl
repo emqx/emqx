@@ -1035,6 +1035,7 @@ maybe_put_optional_keys(Keys, Source, Target) ->
     ).
 
 ensure_consistent_ssl_opts(#{ssl := #{enable := true} = SSLOpts} = _ConnConfig) ->
+    ok = ensure_no_signature_algs(SSLOpts),
     case normalize_tls_verify(get_ssl_verify_opt(SSLOpts, verify_peer)) of
         verify_none ->
             ok;
@@ -1056,6 +1057,18 @@ ensure_consistent_ssl_opts(#{ssl := #{enable := true} = SSLOpts} = _ConnConfig) 
     end;
 ensure_consistent_ssl_opts(_ConnConfig) ->
     ok.
+
+%% The gRPC driver has its own TLS implementation, which does not take this option.
+%% `[default]' asks for the default list of the TLS implementation, so it is accepted.
+ensure_no_signature_algs(SSLOpts) ->
+    case find_opt([signature_algs, <<"signature_algs">>], SSLOpts) of
+        {ok, [default]} ->
+            ok;
+        {ok, [_ | _]} ->
+            throw(<<"The signature_algs SSL option is not supported by the gRPC driver.">>);
+        _ ->
+            ok
+    end.
 
 get_ssl_verify_opt(SSLOpts, Default) ->
     case maps:find(verify, SSLOpts) of
@@ -1152,5 +1165,26 @@ client_opts_tls_system_default_cacertfile_test() ->
     after
         application:unset_env(emqx, trusted_certs_path)
     end.
+
+ensure_consistent_ssl_opts_rejects_signature_algs_test() ->
+    SSL = #{
+        enable => true,
+        verify => verify_peer,
+        cacertfile => <<"/tmp/ca.crt">>,
+        certfile => <<"/tmp/client.crt">>,
+        keyfile => <<"/tmp/client.key">>
+    },
+    ?assertEqual(ok, ensure_consistent_ssl_opts(#{ssl => SSL})),
+    ?assertThrow(
+        <<"The signature_algs SSL option is not supported by the gRPC driver.">>,
+        ensure_consistent_ssl_opts(#{ssl => SSL#{signature_algs => [default, mldsa65]}})
+    ),
+    ?assertEqual(ok, ensure_consistent_ssl_opts(#{ssl => SSL#{signature_algs => [default]}})),
+    ?assertThrow(
+        <<"The signature_algs SSL option is not supported by the gRPC driver.">>,
+        ensure_consistent_ssl_opts(#{
+            ssl => #{enable => true, verify => verify_none, signature_algs => [mldsa65]}
+        })
+    ).
 
 -endif.

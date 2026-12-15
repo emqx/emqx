@@ -2113,7 +2113,10 @@ cluster_options(etcd, Conf) ->
     Namespace = "cluster.etcd.ssl_options",
     SslOpts = fun(C) ->
         Options = keys(Namespace, C),
-        lists:map(fun(Key) -> {to_atom(Key), conf_get([Namespace, Key], Conf)} end, Options)
+        Opts = maps:from_list(
+            lists:map(fun(Key) -> {to_atom(Key), conf_get([Namespace, Key], Conf)} end, Options)
+        ),
+        maps:to_list(emqx_tls_lib:resolve_signature_algs(Opts))
     end,
     [
         {server, conf_get("cluster.etcd.server", Conf)},
