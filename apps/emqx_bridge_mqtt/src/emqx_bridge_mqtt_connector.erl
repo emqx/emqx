@@ -142,7 +142,6 @@ do_on_start(ConnResId, #{server := Server} = Conf) ->
         connector => ConnResId,
         config => emqx_utils:redact(Conf)
     }),
-    check_password(Conf),
     maybe_warn_bridge_mode_v5(ConnResId, Conf),
     TopicToHandlerIndex = emqx_topic_index:new(),
     ok = emqx_resource:allocate_resource(
