@@ -75,7 +75,8 @@ if_enabled(Fn) ->
     case emqx_a2a_registry_config:is_enabled() of
         false ->
             Error = mk_error(<<"A2A Registry is not enabled">>),
-            print_json(Error);
+            print_json(Error),
+            {error, registry_disabled};
         true ->
             Fn()
     end.

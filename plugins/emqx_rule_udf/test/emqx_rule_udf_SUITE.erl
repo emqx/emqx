@@ -413,7 +413,36 @@ t_config_update_while_stopped(Config) ->
     ?assertMatch({204, _}, plugin_config_request(put, NameVsn, plugin_config(Config))),
     ?assertMatch(
         {400, #{<<"code">> := <<"BAD_CONFIG">>}},
-        plugin_config_request(put, NameVsn, #{<<"server">> => #{<<"url">> => <<"ftp://x">>}})
+        set_server(Config, #{<<"url">> => <<"ftp://x">>})
+    ).
+
+-doc "An empty token reads back as an empty string, and the read config saves it unchanged.".
+t_empty_token_round_trip(Config) ->
+    NameVsn = ?config(plugin_name_vsn, Config),
+    {204, _} = set_server(Config, #{<<"token">> => <<>>}),
+    {200, Read} = plugin_config_request(get, NameVsn, ""),
+    ?assertMatch(#{<<"server">> := #{<<"token">> := <<>>}}, Read),
+    ?assertMatch({204, _}, plugin_config_request(put, NameVsn, Read)),
+    ?assertMatch(
+        {ok, #{<<"server">> := #{<<"token">> := <<>>}}},
+        emqx_plugins_local_config:read(NameVsn)
+    ).
+
+-doc "A config without `token` or without `cacertfile` is rejected: neither field has a default.".
+t_config_requires_token_and_cacertfile(Config) ->
+    NameVsn = ?config(plugin_name_vsn, Config),
+    #{<<"server">> := Server} = Conf = plugin_config(Config),
+    lists:foreach(
+        fun(Field) ->
+            ?assertMatch(
+                {400, #{<<"code">> := <<"BAD_CONFIG">>}},
+                plugin_config_request(put, NameVsn, Conf#{
+                    <<"server">> := maps:remove(Field, Server)
+                }),
+                Field
+            )
+        end,
+        [<<"token">>, <<"cacertfile">>]
     ).
 
 %%--------------------------------------------------------------------
@@ -462,6 +491,7 @@ plugin_config(Config) ->
         <<"server">> => #{
             <<"url">> => list_to_binary(server_url(Config)),
             <<"token">> => ?SERVER_TOKEN,
+            <<"cacertfile">> => <<>>,
             <<"pool_size">> => 4,
             <<"connect_timeout_ms">> => 5000,
             <<"request_timeout_ms">> => 5000
