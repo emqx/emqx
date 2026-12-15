@@ -166,7 +166,8 @@ start_apps(Group, Config) ->
     Apps = emqx_cth_suite:start(
         [
             mria,
-            emqx,
+            %% Periodic retained $SYS messages would change the table size during a case.
+            {emqx, <<"sys_topics.sys_msg_interval = disabled">>},
             emqx_conf_app_spec(Group),
             emqx_retainer_app_spec(Group)
         ],
