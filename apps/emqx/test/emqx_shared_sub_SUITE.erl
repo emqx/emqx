@@ -32,9 +32,6 @@
     end)()
 ).
 
--define(ack, shared_sub_ack).
--define(no_ack, no_ack).
-
 -define(CLIENTID(I), iolist_to_binary([atom_to_list(?FUNCTION_NAME), "-", integer_to_list(I)])).
 
 suite() ->
@@ -122,48 +119,6 @@ forward_messages(Owner) ->
             forward_messages(Owner)
     end.
 
-t_is_ack_required(Config) when is_list(Config) ->
-    ?assertEqual(false, emqx_shared_sub:is_ack_required(#message{headers = #{}})).
-
-t_nack_message_dropped(Config) when is_list(Config) ->
-    ?assertEqual(false, emqx_shared_sub:nack_message_dropped(#message{headers = #{}})),
-    Msg = #message{headers = #{shared_dispatch_ack => {<<"group">>, self(), for_test}}},
-    ?assertEqual(true, emqx_shared_sub:nack_message_dropped(Msg)),
-    ?assertEqual(
-        ok,
-        receive
-            {for_test, {shared_sub_nack, dropped}} -> ok
-        after 100 -> timeout
-        end
-    ).
-
-t_nack_message_no_connection(Config) when is_list(Config) ->
-    ?assertEqual(false, emqx_shared_sub:nack_message_no_connection(#message{headers = #{}})),
-    Msg = #message{headers = #{shared_dispatch_ack => {<<"group">>, self(), for_test}}},
-    ?assertEqual(true, emqx_shared_sub:nack_message_no_connection(Msg)),
-    ?assertEqual(
-        ok,
-        receive
-            {for_test, {shared_sub_nack, no_connection}} -> ok
-        after 100 -> timeout
-        end
-    ).
-
-t_maybe_ack(Config) when is_list(Config) ->
-    ?assertEqual(#message{headers = #{}}, emqx_shared_sub:maybe_ack(#message{headers = #{}})),
-    Msg = #message{headers = #{shared_dispatch_ack => {<<"group">>, self(), for_test}}},
-    ?assertEqual(
-        #message{headers = #{shared_dispatch_ack => ?no_ack}},
-        emqx_shared_sub:maybe_ack(Msg)
-    ),
-    ?assertEqual(
-        ok,
-        receive
-            {for_test, ?ack} -> ok
-        after 100 -> timeout
-        end
-    ).
-
 t_random_basic(Config) when is_list(Config) ->
     ok = ensure_config(random),
     ClientId = ?CLIENTID(1),
@@ -189,63 +144,21 @@ t_random_basic(Config) when is_list(Config) ->
     end,
     ok.
 
-%% Start two subscribers share subscribe to "$share/g1/foo/bar"
-%% Set 'sticky' dispatch strategy, send 1st message to find
-%% out which member it picked, then close its connection
-%% send the second message, the message should be 'nack'ed
-%% by the sticky session and delivered to the 2nd session.
-%% After the connection for the 2nd session is also closed,
-%% i.e. when all clients are offline, the following message(s)
-%% should be delivered randomly.
-t_no_connection_nack(Config) when is_list(Config) ->
-    ok = ensure_config(sticky),
-    Publisher = <<"publisher">>,
-    Subscriber1 = ?CLIENTID(1),
-    Subscriber2 = ?CLIENTID(2),
-    QoS = 1,
-    Group = <<"g1">>,
-    Topic = <<"foo/bar">>,
-    ShareTopic = <<"$share/", Group/binary, $/, Topic/binary>>,
-
-    ExpProp = [{properties, #{'Session-Expiry-Interval' => timer:seconds(30)}}],
-    {ok, SubConnPid1} = emqtt:start_link([{clientid, Subscriber1}] ++ ExpProp),
-    {ok, _Props1} = emqtt:connect(SubConnPid1),
-    {ok, SubConnPid2} = emqtt:start_link([{clientid, Subscriber2}] ++ ExpProp),
-    {ok, _Props2} = emqtt:connect(SubConnPid2),
-    emqtt:subscribe(SubConnPid1, ShareTopic, QoS),
-    emqtt:subscribe(SubConnPid1, ShareTopic, QoS),
-
-    %% wait for the subscriptions to show up
-    ct:sleep(200),
-    MkPayload = fun(PacketId) ->
-        iolist_to_binary(["hello-", integer_to_list(PacketId)])
-    end,
-    SendF = fun(PacketId) ->
-        M = emqx_message:make(Publisher, QoS, Topic, MkPayload(PacketId)),
-        emqx:publish(M#message{id = PacketId})
-    end,
-    SendF(1),
-    timer:sleep(200),
-    %% This is the connection which was picked by broker to dispatch (sticky) for 1st message
-
-    ?assertMatch([#{packet_id := 1}], recv_msgs(1)),
-    ok.
-
 t_random(Config) when is_list(Config) ->
-    ok = ensure_config(random, true),
+    ok = ensure_config(random),
     test_two_messages(random).
 
 t_round_robin(Config) when is_list(Config) ->
-    ok = ensure_config(round_robin, true),
+    ok = ensure_config(round_robin),
     test_two_messages(round_robin).
 
 t_round_robin_per_group(Config) when is_list(Config) ->
-    ok = ensure_config(round_robin_per_group, true),
+    ok = ensure_config(round_robin_per_group),
     test_two_messages(round_robin_per_group).
 
 %% this would fail if executed with the standard round_robin strategy
 t_round_robin_per_group_even_distribution_one_group(Config) when is_list(Config) ->
-    ok = ensure_config(round_robin_per_group, true),
+    ok = ensure_config(round_robin_per_group),
     Topic = <<"foo/bar">>,
     Group = <<"group2">>,
     ClientId1 = ?CLIENTID(1),
@@ -311,7 +224,7 @@ t_round_robin_per_group_even_distribution_one_group(Config) when is_list(Config)
     ok.
 
 t_round_robin_per_group_even_distribution_two_groups(Config) when is_list(Config) ->
-    ok = ensure_config(round_robin_per_group, true),
+    ok = ensure_config(round_robin_per_group),
     Topic = <<"foo/bar">>,
     {ok, ConnPid1} = emqtt:start_link([{clientid, ?CLIENTID(1)}]),
     {ok, ConnPid2} = emqtt:start_link([{clientid, ?CLIENTID(2)}]),
@@ -327,7 +240,16 @@ t_round_robin_per_group_even_distribution_two_groups(Config) when is_list(Config
     emqtt:subscribe(ConnPid3, {<<"$share/group2/", Topic/binary>>, 0}),
     emqtt:subscribe(ConnPid4, {<<"$share/group2/", Topic/binary>>, 0}),
 
-    publish_fire_and_forget(10, Topic),
+    lists:foreach(
+        fun(I) ->
+            Message = erlang:integer_to_binary(I),
+            {ok, PublisherPid} = emqtt:start_link(),
+            {ok, _} = emqtt:connect(PublisherPid),
+            emqtt:publish(PublisherPid, Topic, Message),
+            emqtt:stop(PublisherPid)
+        end,
+        lists:seq(0, 9)
+    ),
 
     AllReceivedMessages = lists:map(
         fun(#{client_pid := SubscriberPid, payload := Payload}) -> {SubscriberPid, Payload} end,
@@ -397,22 +319,22 @@ t_round_robin_per_group_even_distribution_two_groups(Config) when is_list(Config
     ok.
 
 t_sticky(Config) when is_list(Config) ->
-    ok = ensure_config(sticky, true),
+    ok = ensure_config(sticky),
     test_two_messages(sticky).
 
 t_sticky_initial_pick_hash_clientid(Config) when is_list(Config) ->
-    ok = ensure_config(sticky, hash_clientid, false),
+    ok = ensure_config(sticky, hash_clientid),
     test_two_messages(sticky).
 
 t_sticky_initial_pick_hash_topic(Config) when is_list(Config) ->
-    ok = ensure_config(sticky, hash_topic, false),
+    ok = ensure_config(sticky, hash_topic),
     test_two_messages(sticky).
 
 %% two subscribers in one shared group
 %% one unsubscribe after receiving a message
 %% the other one in the group should receive the next message
 t_sticky_unsubscribe(Config) when is_list(Config) ->
-    ok = ensure_config(sticky, false),
+    ok = ensure_config(sticky),
     Topic = <<"foo/bar/sticky-unsub">>,
     ClientId1 = ?CLIENTID(1),
     ClientId2 = ?CLIENTID(2),
@@ -442,15 +364,15 @@ t_sticky_unsubscribe(Config) when is_list(Config) ->
     ok.
 
 t_hash(Config) when is_list(Config) ->
-    ok = ensure_config(hash_clientid, false),
+    ok = ensure_config(hash_clientid),
     test_two_messages(hash_clientid).
 
 t_hash_clientid(Config) when is_list(Config) ->
-    ok = ensure_config(hash_clientid, false),
+    ok = ensure_config(hash_clientid),
     test_two_messages(hash_clientid).
 
 t_hash_topic(Config) when is_list(Config) ->
-    ok = ensure_config(hash_topic, false),
+    ok = ensure_config(hash_topic),
     ClientId1 = ?CLIENTID(1),
     ClientId2 = ?CLIENTID(2),
     {ok, ConnPid1} = emqtt:start_link([{clientid, ClientId1}]),
@@ -708,7 +630,7 @@ t_remote(Config) when is_list(Config) ->
     %% A subscriber connects to the remote node.
     %% A publisher connects to the local node and sends three messages with different QoS.
     %% The test verifies that the remote side received all three messages.
-    ok = ensure_config(sticky, true),
+    ok = ensure_config(sticky),
     GroupConfig = #{
         <<"local_group">> => local,
         <<"round_robin_group">> => round_robin,
@@ -838,14 +760,8 @@ t_000_stats(Config) when is_list(Config) ->
 
 %% This one tests that broker tries to select another shared subscriber
 %% If the first one doesn't return an ACK
-t_redispatch_qos1_with_ack(Config) when is_list(Config) ->
-    test_redispatch_qos1(Config, true).
-
-t_redispatch_qos1_no_ack(Config) when is_list(Config) ->
-    test_redispatch_qos1(Config, false).
-
-test_redispatch_qos1(_Config, AckEnabled) ->
-    ok = ensure_config(sticky, AckEnabled),
+t_redispatch_qos1(Config) when is_list(Config) ->
+    ok = ensure_config(sticky),
     Group = <<"group1">>,
     Topic = <<"foo/bar">>,
     ClientId1 = ?CLIENTID(1),
@@ -872,8 +788,8 @@ test_redispatch_qos1(_Config, AckEnabled) ->
     emqtt:stop(UsedSubPid2),
     ok.
 
-t_qos1_random_dispatch_if_all_members_are_down(Config) when is_list(Config) ->
-    ok = ensure_config(sticky, true),
+t_qos1_queued_when_all_members_offline(Config) when is_list(Config) ->
+    ok = ensure_config(sticky),
     Group = iolist_to_binary(["group-", integer_to_list(?LINE)]),
     Topic = <<"foo/bar">>,
     ClientId1 = ?CLIENTID(1),
@@ -892,50 +808,38 @@ t_qos1_random_dispatch_if_all_members_are_down(Config) when is_list(Config) ->
 
     ok = emqtt:stop(ConnPid1),
     ok = emqtt:stop(ConnPid2),
-    [Pid1, Pid2] = emqx_shared_sub:subscribers(Group, Topic),
-    ?retry(
-        100,
-        10,
-        begin
-            false = emqx_cm:is_channel_connected(Pid1),
-            false = emqx_cm:is_channel_connected(Pid2)
-        end
-    ),
-    ?assert(is_process_alive(Pid1)),
-    ?assert(is_process_alive(Pid2)),
     ?retry(100, 10, ?assertEqual(disconnected, get_channel_info(conn_state, ClientId1))),
     ?retry(100, 10, ?assertEqual(disconnected, get_channel_info(conn_state, ClientId2))),
 
     {ok, _} = emqtt:publish(ConnPub, Topic, <<"hello11">>, 1),
-    ?retry(
-        100,
-        10,
-        begin
-            Msgs1 = emqx_mqueue:to_list(get_mqueue(ClientId1)),
-            Msgs2 = emqx_mqueue:to_list(get_mqueue(ClientId2)),
-            %% assert the message is in mqueue (because socket is closed)
-            ?assertMatch([#message{payload = <<"hello11">>}], Msgs1 ++ Msgs2)
-        end
-    ),
-    emqtt:stop(ConnPub),
-    exit(Pid1, kill),
-    exit(Pid2, kill),
-    wait_for_unsub(Group),
-    ok.
 
-get_mqueue(Client) ->
-    get_channel_info({session, mqueue}, Client).
+    {ok, NewConnPid1} = emqtt:start_link([{clientid, ClientId1} | SubOpts]),
+    {ok, NewConnPid2} = emqtt:start_link([{clientid, ClientId2} | SubOpts]),
+    {ok, _} = emqtt:connect(NewConnPid1),
+    {ok, _} = emqtt:connect(NewConnPid2),
+
+    {true, _} = last_message(<<"hello11">>, [NewConnPid1, NewConnPid2]),
+    %% Let both clients process any queued deliveries before checking for duplicates.
+    pong = emqtt:ping(NewConnPid1),
+    pong = emqtt:ping(NewConnPid2),
+    ?assertEqual([], [Msg || {publish, _} = Msg <- collect_msgs(0)]),
+
+    ok = emqtt:stop(NewConnPid1),
+    ok = emqtt:stop(NewConnPid2),
+    ok = emqx_cm:try_kick_session(ClientId1),
+    ok = emqx_cm:try_kick_session(ClientId2),
+    ok = emqtt:stop(ConnPub).
 
 get_channel_info(Info, Client) ->
     emqx_cth_broker:connection_info({channel, Info}, Client).
 
-%% No ack, QoS 2 subscriptions,
+%% QoS 2 subscriptions,
 %% client1 receives one message, send pubrec, then suspend
 %% client2 acts normal (auto_ack=true)
 %% Expected behaviour:
 %% the messages sent to client1's inflight and mq are re-dispatched after client1 is down
 t_dispatch_qos2({init, Config}) when is_list(Config) ->
-    ok = ensure_config(round_robin, _AckEnabled = false),
+    ok = ensure_config(round_robin),
     emqx_config:put_zone_conf(default, [mqtt, max_inflight], 1),
     Config;
 t_dispatch_qos2({'end', Config}) when is_list(Config) ->
@@ -1005,7 +909,7 @@ t_dispatch_qos0({init, Config}) when is_list(Config) ->
 t_dispatch_qos0({'end', Config}) when is_list(Config) ->
     ok;
 t_dispatch_qos0(Config) when is_list(Config) ->
-    ok = ensure_config(round_robin, _AckEnabled = false),
+    ok = ensure_config(round_robin),
     Topic = <<"foo/bar/1">>,
     ClientId1 = ?CLIENTID(1),
     ClientId2 = ?CLIENTID(2),
@@ -1117,7 +1021,7 @@ t_session_takeover(Config) when is_list(Config) ->
     ok.
 
 t_session_kicked({init, Config}) when is_list(Config) ->
-    ok = ensure_config(round_robin, _AckEnabled = false),
+    ok = ensure_config(round_robin),
     emqx_config:put_zone_conf(default, [mqtt, max_inflight], 1),
     Config;
 t_session_kicked({'end', Config}) when is_list(Config) ->
@@ -1377,15 +1281,11 @@ collect_msgs(Acc, Timeout) ->
     end.
 
 ensure_config(Strategy) ->
-    ensure_config(Strategy, _InitialStickyPick = random, _AckEnabled = true).
+    ensure_config(Strategy, random).
 
-ensure_config(Strategy, AckEnabled) when is_boolean(AckEnabled) ->
-    ensure_config(Strategy, _InitialStickyPick = random, AckEnabled).
-
-ensure_config(Strategy, InitialStickyPick, AckEnabled) ->
+ensure_config(Strategy, InitialStickyPick) ->
     emqx_config:put([mqtt, shared_subscription_strategy], Strategy),
     emqx_config:put([mqtt, shared_subscription_initial_sticky_pick], InitialStickyPick),
-    emqx_config:put([broker, shared_dispatch_ack_enabled], AckEnabled),
     ok.
 
 ensure_node_config(Node, Strategy) ->
@@ -1427,19 +1327,6 @@ ensure_group_config(Node, Group2Strategy) ->
             )
         end,
         maps:to_list(Group2Strategy)
-    ).
-
-publish_fire_and_forget(Count, Topic) when Count > 1 ->
-    lists:foreach(
-        fun(I) ->
-            Message = erlang:integer_to_binary(I),
-            {ok, PublisherPid} = emqtt:start_link(),
-            {ok, _} = emqtt:connect(PublisherPid),
-            emqtt:publish(PublisherPid, Topic, Message),
-            emqtt:stop(PublisherPid),
-            ct:sleep(50)
-        end,
-        lists:seq(0, Count - 1)
     ).
 
 subscribed(Group, Topic, Pid) ->
