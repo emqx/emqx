@@ -133,10 +133,7 @@ reply_delegator(WorkerPid, pull_async = _Action, SourceResId, Result) ->
         {error, {_, timeout}} ->
             ?MODULE:pull_async(WorkerPid);
         {error, {_, econnrefused}} ->
-            %% throttle retries to avoid burning too much cpu
-            SleepMS = 500 + rand:uniform(500),
-            timer:sleep(SleepMS),
-            ?MODULE:pull_async(WorkerPid);
+            throttled_pull_async(WorkerPid);
         {error, Reason} ->
             ?tp(
                 gcp_pubsub_consumer_worker_pull_error,
@@ -159,12 +156,31 @@ reply_delegator(WorkerPid, pull_async = _Action, SourceResId, Result) ->
                 #{status_code := 404} ->
                     %% the subscription was not found; deleted?!
                     ?MODULE:ensure_subscription(WorkerPid);
+                #{status_code := 403} ->
+                    %% permissions changed while pulling; this'll make the worker mark
+                    %% itself as unhealthy
+                    ?MODULE:ensure_subscription(WorkerPid);
+                #{status_code := StatusCode} when
+                    StatusCode == 429;
+                    StatusCode == 500;
+                    StatusCode == 502;
+                    StatusCode == 503;
+                    StatusCode == 504
+                ->
+                    throttled_pull_async(WorkerPid);
                 _ ->
                     ?MODULE:pull_async(WorkerPid)
             end;
         {ok, #{status_code := 200, body := RespBody}} ->
             ?MODULE:process_pull_response(WorkerPid, RespBody)
     end.
+
+%% throttle retries to avoid burning too much cpu
+throttled_pull_async(WorkerPid) ->
+    ?tp("gcp_consumer_worker_throttled_pull_async", #{worker_pid => WorkerPid}),
+    SleepMS = 500 + rand:uniform(500),
+    timer:sleep(SleepMS),
+    ?MODULE:pull_async(WorkerPid).
 
 stream_ref(StreamRef, ClientPid, Ctx) ->
     #{worker := WorkerPid} = Ctx,

@@ -1453,6 +1453,34 @@ t_repeated_ns_uses_first_value(TCConfig0) when is_list(TCConfig0) ->
     ?assertMatch({403, _}, ListNs(AuthHeaderNS1, [NS2, NS1])),
     ok.
 
+-doc """
+The `enable` filter of `GET /rules` accepts only `true` and `false`.
+Any other value returns 400 and does not create an atom.
+""".
+t_filter_by_enable(_Config) ->
+    {201, #{<<"id">> := Id1}} = create_rule(#{<<"enable">> => true}),
+    {201, #{<<"id">> := Id2}} = create_rule(#{<<"enable">> => false}),
+    ?assertEqual({200, [Id1]}, list_rules_just_ids([{<<"enable">>, <<"true">>}])),
+    ?assertEqual({200, [Id2]}, list_rules_just_ids([{<<"enable">>, <<"false">>}])),
+    Unknown = <<"t_filter_by_enable_never_exists">>,
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
+    lists:foreach(
+        fun(QS) ->
+            ?assertMatch(
+                {400, #{<<"code">> := <<"BAD_REQUEST">>}},
+                list_rules(QS),
+                #{query => QS}
+            )
+        end,
+        [
+            [{<<"enable">>, Unknown}],
+            [{<<"enable">>, <<"ok">>}],
+            [{<<"enable">>, <<"TRUE">>}]
+        ]
+    ),
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
+    ok.
+
 %% Checks that creating a rule with a `null' JSON value id is forbidden.
 t_create_rule_with_null_id(_Config) ->
     ?assertMatch(

@@ -6,12 +6,32 @@
 
 -include("logger.hrl").
 
+-doc """
+Return `stop` to end a notification chain.
+Any other term continues the chain.
+""".
 -type callback_result() :: stop | any().
+
+-doc """
+Return:
+* `{ok, NewAcc}` to continue with `NewAcc`,
+* or `{stop, NewAcc}` to end with it,
+* or `stop` to end with the current accumulator.
+Any other term continues with the current accumulator.
+""".
 -type fold_callback_result(Acc) :: {stop, Acc} | {ok, Acc} | stop | any().
+
+%% See `emqx_channel:info/2`.
+-type chan_info_fn() :: fun((atom() | [atom()] | tuple()) -> term()).
+
+%% See `emqx_session:info/2`.
+-type session_info_fn() :: fun((atom() | [atom()] | {atom(), term()}) -> term()).
 
 -export_type([
     fold_callback_result/1,
-    callback_result/0
+    callback_result/0,
+    chan_info_fn/0,
+    session_info_fn/0
 ]).
 
 -export([
@@ -93,14 +113,14 @@
 ]).
 
 -type alarm_activated_context() :: #{
-    name := binary(),
-    details := map(),
+    name := emqx_alarm:name(),
+    details := map() | list(),
     message := binary(),
     activated_at := integer()
 }.
 -type alarm_deactivated_context() :: #{
-    name := binary(),
-    details := map(),
+    name := emqx_alarm:name(),
+    details := map() | list() | no_details,
     message := binary(),
     activated_at := integer(),
     deactivated_at := integer()
@@ -112,9 +132,18 @@
 %% Callbacks
 %%-----------------------------------------------------------------------------
 
-%% Callback definitions are given for documentation purposes.
-%% Each hook callback implementation can also accept any number of custom arguments
-%% after the mandatory ones.
+%% These declarations document the arguments and results of one registered callback.
+%% See the "Named hooks" section in `emqx_hooks` for the corresponding hook dispatch.
+%%
+%% * When adding a built-in hookpoint, add its name to the registry above and add
+%%   its callback declaration and named hook function in the same change.
+%% * When changing a hookpoint, review both specs against the actual callers and
+%%   registered callbacks.
+%% * For folds, check the initial accumulator, what later callbacks may receive, and
+%%   which results end the chain.
+%%
+%% Each callback can accept extra arguments from `{Module, Function, ExtraArgs}`
+%% after the arguments listed here.
 %%
 %% By default, callbacks are executed in the channel process context.
 
@@ -124,6 +153,7 @@
 -callback 'alarm.deactivated'(alarm_deactivated_context()) ->
     callback_result().
 
+%% Return {stop, {error, Reason}} to reject the connection.
 -callback 'client.connect'(emqx_types:conninfo(), Props) ->
     fold_callback_result(Props | {error, term()})
 when
@@ -143,15 +173,17 @@ when
     emqx_authz_context:t(),
     emqx_types:pubsub(),
     emqx_types:topic(),
-    emqx_access_control:authorize_hook_result()
+    AuthzResult
 ) ->
-    fold_callback_result(emqx_access_control:authorize_hook_result()).
+    fold_callback_result(AuthzResult)
+when
+    AuthzResult :: emqx_access_control:authorize_hook_result().
 
--callback 'message.ingress'(
-    emqx_message_ingress:context(),
-    emqx_types:message()
-) ->
-    fold_callback_result(emqx_types:message() | {error, term()}).
+%% Return {stop, {error, Reason}} to reject the message.
+-callback 'message.ingress'(emqx_message_ingress:context(), Msg) ->
+    fold_callback_result(Msg | {error, term()})
+when
+    Msg :: emqx_types:message().
 
 -callback 'client.check_authz_complete'(
     emqx_authz_context:t(),
@@ -162,10 +194,13 @@ when
 ) ->
     callback_result().
 
--callback 'client.authenticate'(
-    emqx_types:clientinfo(), emqx_access_control:authenticate_hook_result()
-) ->
-    fold_callback_result(emqx_access_control:authenticate_hook_result()).
+-callback 'client.check_authn_complete'(emqx_types:clientinfo(), map()) ->
+    callback_result().
+
+-callback 'client.authenticate'(emqx_types:clientinfo(), AuthnResult) ->
+    fold_callback_result(AuthnResult)
+when
+    AuthnResult :: emqx_access_control:authenticate_hook_result().
 
 -type post_authn_context() :: #{
     client_info := emqx_types:clientinfo()
@@ -176,26 +211,33 @@ when
 
 -export_type([post_authn_context/0]).
 
--callback 'client.post_authn'(post_authn_context()) ->
-    fold_callback_result(post_authn_context() | {error, term()}).
+%% Return {stop, {error, Reason}} to reject the connection.
+-callback 'client.post_authn'(Ctx) ->
+    fold_callback_result(Ctx | {error, term()})
+when
+    Ctx :: post_authn_context().
 
 -callback 'client.subscribe'(emqx_types:clientinfo(), emqx_types:properties(), TopicFilters) ->
     fold_callback_result(TopicFilters)
 when
-    TopicFilters :: list({emqx_types:topic(), map()}).
+    TopicFilters :: list({emqx_types:topic() | emqx_types:share(), map()}).
 
 -callback 'client.unsubscribe'(emqx_types:clientinfo(), emqx_types:properties(), TopicFilters) ->
     fold_callback_result(TopicFilters)
 when
-    TopicFilters :: list({emqx_types:topic(), map()}).
+    TopicFilters :: list({emqx_types:topic() | emqx_types:share(), map()}).
 
+%% Channel and session info functions are available in `emqx_hooks:context('client.timeout')`.
 -callback 'client.timeout'(
-    _TimerReference :: reference(), _Msg :: term(), Replies
+    _TimerReference :: reference(),
+    _Msg :: term(),
+    Replies
 ) ->
     fold_callback_result(Replies)
 when
     Replies :: emqx_channel:replies().
 
+%% Channel and session info functions are available in `emqx_hooks:context('client.handle_info')`.
 -callback 'client.handle_info'(emqx_types:clientinfo(), _Msg :: term(), Replies) ->
     fold_callback_result(Replies)
 when
@@ -206,18 +248,28 @@ when
 when
     Acc :: term().
 
+%% Connection info is available in `conninfo` field of `emqx_hooks:context('session.created')`.
 -callback 'session.created'(emqx_types:clientinfo(), _SessionInfo :: emqx_types:infos()) ->
     callback_result().
 
--callback 'session.subscribed'(emqx_types:clientinfo(), emqx_types:topic(), emqx_types:subopts()) ->
+-callback 'session.subscribed'(
+    emqx_types:clientinfo(),
+    emqx_types:topic() | emqx_types:share(),
+    emqx_types:subopts()
+) ->
     callback_result().
 
--callback 'session.unsubscribed'(emqx_types:clientinfo(), emqx_types:topic(), emqx_types:subopts()) ->
+-callback 'session.unsubscribed'(
+    emqx_types:clientinfo(),
+    emqx_types:topic() | emqx_types:share(),
+    emqx_types:subopts()
+) ->
     callback_result().
 
 -callback 'session.disconnected'(emqx_types:clientinfo(), _SessionInfo :: emqx_types:infos()) ->
     callback_result().
 
+%% Connection info is available in the `conninfo` field of `emqx_hooks:context('session.resumed')`.
 -callback 'session.resumed'(emqx_types:clientinfo(), _SessionInfo :: emqx_types:infos()) ->
     callback_result().
 
@@ -242,23 +294,26 @@ when
         rap => _,
         nl => _,
         qos => _,
-        rap => _,
         subid => _,
         _ => _
     }.
 
+%%  Return {stop, Messages} to publish a list and end the chain.
 -callback 'message.publish'(Msg) ->
-    fold_callback_result(Msg)
+    fold_callback_result(Msg) | {stop, [emqx_types:message()]}
 when
     Msg :: emqx_types:message().
 
+%% Return {stop, undefined} to skip the automatic QoS 1 PUBACK.
 -callback 'message.puback'(
     emqx_types:packet_id(),
     emqx_types:message(),
     emqx_types:publish_routes(),
-    emqx_types:reason_code()
+    ReasonCode
 ) ->
-    fold_callback_result(undefined | emqx_types:reason_code()).
+    fold_callback_result(undefined | ReasonCode)
+when
+    ReasonCode :: emqx_types:reason_code().
 
 -callback 'message.dropped'(emqx_types:message(), #{node => node()}, _Reason :: atom()) ->
     callback_result().
@@ -283,8 +338,7 @@ when
 -callback 'message.acked'(emqx_types:clientinfo(), emqx_types:message()) -> callback_result().
 
 %% `emqx_hooks:context('message.nack')' returns
-%% `#{clientinfo := ClientInfo, session_info_fn := fun((atom()) -> term())}'.
-%% Every caller stashes this context around the hook call.
+%% `#{clientinfo := ClientInfo, session_info_fn := session_info_fn()}'.
 -callback 'message.nack'(emqx_types:message(), boolean()) ->
     fold_callback_result(boolean()).
 
@@ -292,19 +346,21 @@ when
     callback_result().
 
 -callback 'delivery.completed'(emqx_types:message(), #{
-    session_birth_time := emqx_utils_calendar:epoch_millisecond(), clientid := emqx_types:clientid()
+    session_birth_time := emqx_utils_calendar:epoch_millisecond(),
+    clientid := emqx_types:clientid(),
+    reason_code => emqx_types:reason_code()
 }) ->
     callback_result().
 
--callback 'channel.limiter_adjustment'(
-    emqx_types:clientinfo(), undefined | emqx_limiter_client:t()
-) ->
-    fold_callback_result(undefined | emqx_limiter_client:t()).
+-callback 'channel.limiter_adjustment'(emqx_types:clientinfo(), Limiter) ->
+    fold_callback_result(Limiter)
+when
+    Limiter :: undefined | emqx_limiter_client:t().
 
--callback 'session.limiter_adjustment'(
-    emqx_types:clientinfo(), emqx_limiter_client:t() | {lazy, emqx_limiter:listener_id()}
-) ->
-    fold_callback_result(emqx_limiter_client:t() | {lazy, emqx_limiter:listener_id()}).
+-callback 'session.limiter_adjustment'(emqx_types:clientinfo(), Limiter) ->
+    fold_callback_result(Limiter)
+when
+    Limiter :: emqx_limiter_client:t() | {lazy, emqx_limiter:listener_id()}.
 
 %% NOTE
 %% Executed out of channel process context
@@ -326,10 +382,10 @@ when
 
 %% NOTE
 %% Executed out of channel process context
--callback 'api_actor.pre_create'(
-    emqx_config:maybe_namespace(), emqx_dashboard_admin:actor_props()
-) ->
-    fold_callback_result(ok | {error, term()}).
+-callback 'api_actor.pre_create'(emqx_dashboard_admin:actor_props(), Result) ->
+    fold_callback_result(Result)
+when
+    Result :: ok | {error, term()}.
 
 %% NOTE
 %% Executed out of channel process context
@@ -338,12 +394,11 @@ when
 
 %% NOTE
 %% Executed out of channel process context
-%% Called before create a namespaced resource (e.g.: mnesia authz rules) as a way for
-%% initial applications to check if a namespace exists, since that information lives in
-%% the terminal `emqx_mt` application.
-%% Should return `true` if managed namespace exists, `false` otherwise.
--callback 'namespace.resource_pre_create'(#{namespace => emqx_config:namespace()}) ->
-    fold_callback_result(#{exists := boolean()}).
+%% Set the `exists` field to indicate whether the managed namespace exists.
+-callback 'namespace.resource_pre_create'(#{namespace := emqx_config:namespace()}, Acc) ->
+    fold_callback_result(Acc)
+when
+    Acc :: #{exists := boolean()}.
 
 %%-----------------------------------------------------------------------------
 %% API

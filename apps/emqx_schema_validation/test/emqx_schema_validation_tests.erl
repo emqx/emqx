@@ -93,6 +93,49 @@ message(Opts) ->
 %% Test cases
 %%------------------------------------------------------------------------------
 
+%% Config import serializes the raw fields before validating them.
+topics_after_serialization_test() ->
+    Root = <<"schema_validation">>,
+    Inner = <<"validations">>,
+    Topics = <<"topics">>,
+    Normalize = fun(Input, Opts) ->
+        Field = validation(<<"foo">>, [sql_check()], #{Topics => Input}),
+        Raw = #{Root => #{Inner => [Field]}},
+        #{Root := #{Inner := [Normalized]}} = hocon_tconf:check_plain(
+            emqx_schema_validation_schema, Raw, Opts, [Root]
+        ),
+        Normalized
+    end,
+    Modes = [
+        #{partial => true, make_serializable => true},
+        #{required => false, make_serializable => true}
+    ],
+    lists:foreach(
+        fun(Opts) ->
+            Empty = Normalize([], Opts),
+            ?assertEqual([], maps:get(Topics, Empty)),
+            ?assertThrow(
+                {_Schema, [
+                    #{
+                        reason := <<"at least one topic filter must be defined">>,
+                        value := [],
+                        kind := validation_error
+                    }
+                ]},
+                parse_and_check([Empty])
+            ),
+            ?assertMatch(
+                [#{Topics := [<<"t/+">>]}],
+                parse_and_check([Normalize(<<"t/+">>, Opts)])
+            ),
+            ?assertMatch(
+                [#{Topics := [<<"t/+">>, <<"x/#">>]}],
+                parse_and_check([Normalize([<<"t/+">>, <<"x/#">>], Opts)])
+            )
+        end,
+        Modes
+    ).
+
 schema_test_() ->
     [
         {"topics is always a list 1",

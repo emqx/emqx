@@ -3671,6 +3671,56 @@ t_retransmission_from_new_source_answered_from_cache(_) ->
         gen_udp:close(SockA)
     end.
 
+-doc """
+A connection request for a connected client gets the same answer as one for an
+unknown client, unless it has valid credentials. The connected client keeps its
+downlink.
+""".
+t_connection_request_for_connected_client_checks_credentials(_) ->
+    ok = require_password(<<"public">>),
+    {ok, SockA} = gen_udp:open(0, [binary, {active, false}]),
+    {ok, SockB} = gen_udp:open(0, [binary, {active, false}]),
+    %% A UDP source stays bound to its first client ID until its proxy exits.
+    %% The failed login reply can arrive before that proxy has exited.
+    {ok, UnknownSock} = gen_udp:open(0, [binary, {active, false}]),
+    ConnURI = fun(ClientId, Password) ->
+        compose_uri(
+            ?MQTT_PREFIX ++ "/connection",
+            #{"clientid" => ClientId, "username" => <<"admin">>, "password" => Password},
+            false
+        )
+    end,
+    ConnReq = fun(MsgId, ClientId, Password) ->
+        raw_req(post, MsgId, <<"tok-b">>, ConnURI(ClientId, Password))
+    end,
+    try
+        {ok, created, _Token} = raw_udp_exchange(
+            SockA, raw_req(post, 16#6B00, <<"tok-a">>, connection_uri(<<"client1">>))
+        ),
+        [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+        ProxyA = current_udp_proxy_id(Pid),
+
+        Unknown = raw_udp_exchange(
+            UnknownSock, ConnReq(16#6B01, <<"client-unknown">>, <<"wrong">>)
+        ),
+        ?assertMatch({error, bad_request, <<"Login Failed: ", _/binary>>}, Unknown),
+        ?assertEqual(
+            Unknown, raw_udp_exchange(SockB, ConnReq(16#6B02, <<"client1">>, <<"wrong">>))
+        ),
+        ?assertEqual(
+            {error, bad_request, <<"Bad Request: client has connected">>},
+            raw_udp_exchange(SockB, ConnReq(16#6B03, <<"client1">>, <<"public">>))
+        ),
+
+        ?assertEqual([Pid], emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>)),
+        ?assertEqual(ProxyA, current_udp_proxy_id(Pid))
+    after
+        _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        gen_udp:close(UnknownSock),
+        gen_udp:close(SockB),
+        gen_udp:close(SockA)
+    end.
+
 t_proxy_conn_reuse_bound_clientid_when_missing(_) ->
     Peer = {{127, 0, 0, 1}, 12345},
     State0 = emqx_coap_proxy_conn:initialize([]),

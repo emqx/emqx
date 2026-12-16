@@ -95,8 +95,6 @@
 ]).
 
 -export_type([
-    callback_result/0,
-    fold_callback_result/1,
     post_authn_context/0,
     hookpoint/0,
     action/0,
@@ -115,9 +113,12 @@
 -type hookpoint() :: atom() | binary().
 -type action() :: {module(), atom(), [term()] | undefined}.
 -type filter() :: {module(), atom(), [term()] | undefined}.
--type context() :: term().
--type callback_result() :: stop | any().
--type fold_callback_result(Acc) :: {stop, Acc} | {ok, Acc} | stop | any().
+
+%% Callbacks can read the supplied context through `context/1`.
+-type context(T) :: T.
+-type context() :: context(term()).
+
+-type post_authn_context() :: emqx_hookpoints:post_authn_context().
 
 -include("emqx_hooks_internal.hrl").
 
@@ -189,7 +190,9 @@ do_put(HookPoint, Callback) ->
 del(HookPoint, Action) ->
     gen_server:call(?SERVER, {del, HookPoint, Action}, infinity).
 
-%% @doc Run hooks.
+-doc """
+Run notification callbacks and return `ok`.
+""".
 -spec run(hookpoint(), list(Arg :: term())) -> ok.
 run(HookPoint, Args) ->
     ?VERIFY_RUN_HOOKPOINT(HookPoint),
@@ -202,7 +205,11 @@ run(HookPoint, Ctx, Args) ->
     do_run(lookup(HookPoint), Args),
     ok = unstash_context(HookPoint).
 
-%% @doc Run hooks with Accumulator.
+-doc """
+Run the callbacks with an initial accumulator and return the final accumulator.
+Each callback receives the current accumulator, while return value controls whether
+to update the accumulator and whether to continue the chain.
+""".
 -spec run_fold(hookpoint(), list(_Arg :: term()), Acc) -> Acc when Acc :: term().
 run_fold(HookPoint, Args, Acc) ->
     ?VERIFY_RUN_HOOKPOINT(HookPoint),
@@ -216,6 +223,10 @@ run_fold(HookPoint, Ctx, Args, Acc) ->
     ok = unstash_context(HookPoint),
     Result.
 
+-doc """
+Run a fold and return `{ok, Acc}` with the final accumulator.
+If a callback crashes, stop the chain and return `{error, Reason}`.
+""".
 -spec run_fold_strict(hookpoint(), list(_Arg :: term()), Acc) -> {ok, Acc} | {error, term()} when
     Acc :: term().
 run_fold_strict(HookPoint, Args, Acc) ->
@@ -354,16 +365,19 @@ unstash_context(Name) ->
 -type validation_context() :: #{name := binary()}.
 
 %%-----------------------------------------------------------------------------
-%% Hookpoints
+%% Named hooks
 %%-----------------------------------------------------------------------------
 
-%% Named functions dispatch callbacks registered with add/put.
-%% Notification hooks return ok; fold hooks return the accumulated value.
-%% Callbacks may return stop, {stop, Acc}, or {ok, Acc} to control folding.
-%% Strict folds additionally return {error, Reason} when a callback crashes.
-%% Metrics and interpretation of hook results remain the caller's responsibility.
-%% Each hook callback implementation can also accept any number of custom arguments
-%% after the mandatory ones.
+%% The specs below describe what callers should expect from named hook functions.
+%% See `emqx_hookpoints` for the set of known hookpoints, the arguments and results
+%% of the callbacks they invoke.
+%%
+%% * When adding or changing a named hook function, check its callback declaration
+%%   and the other entry points for the same hookpoint, including strict and context
+%%   variants.
+%% * For a new built-in hookpoint, add its registry entry and callback declaration
+%%   in the same change.
+%% * Metrics and interpretation of hook results remain the caller's responsibility.
 %%
 %% By default, callbacks are executed in the channel process context.
 
@@ -393,7 +407,17 @@ when
 'client.connack'(ConnInfo, Reason, Props) ->
     do_run_fold(lookup('client.connack'), [ConnInfo, Reason], Props).
 
--spec 'client.connack'(context(), emqx_types:conninfo(), _Reason :: atom(), Props) ->
+-spec 'client.connack'(
+    context(#{
+        namespace := emqx_config:namespace() | undefined,
+        chan_info_fn := emqx_hookpoints:chan_info_fn(),
+        session_info_fn := emqx_hookpoints:session_info_fn(),
+        _ => _
+    }),
+    emqx_types:conninfo(),
+    _Reason :: atom(),
+    Props
+) ->
     Props
 when
     Props :: emqx_types:properties().
@@ -469,13 +493,6 @@ when
 'client.authenticate_strict'(ClientInfo, Result) ->
     do_run_fold_strict(lookup('client.authenticate'), [ClientInfo], Result).
 
--type post_authn_context() :: #{
-    client_info := emqx_types:clientinfo()
-    %% Future-proofing: more input fields (e.g. conninfo) and/or extra output
-    %% fields (e.g. log_metadata) may be added without breaking callbacks that
-    %% ignore unknown keys.
-}.
-
 -spec 'client.post_authn'(post_authn_context()) ->
     post_authn_context() | {error, term()}.
 'client.post_authn'(Context) ->
@@ -502,7 +519,16 @@ when
 'client.timeout'(TimerRef, Message, Replies) ->
     do_run_fold(lookup('client.timeout'), [TimerRef, Message], Replies).
 
--spec 'client.timeout'(context(), _TimerRef :: reference(), _Msg :: term(), Replies) ->
+-spec 'client.timeout'(
+    context(#{
+        chan_info_fn := emqx_hookpoints:chan_info_fn(),
+        session_info_fn => emqx_hookpoints:session_info_fn(),
+        _ => _
+    }),
+    _TimerRef :: reference(),
+    _Msg :: term(),
+    Replies
+) ->
     Replies
 when
     Replies :: emqx_channel:replies().
@@ -518,7 +544,16 @@ when
 'client.handle_info'(ClientInfo, Message, Replies) ->
     do_run_fold(lookup('client.handle_info'), [ClientInfo, Message], Replies).
 
--spec 'client.handle_info'(context(), emqx_types:clientinfo(), _Msg :: term(), Replies) ->
+-spec 'client.handle_info'(
+    context(#{
+        chan_info_fn := emqx_hookpoints:chan_info_fn(),
+        session_info_fn := emqx_hookpoints:session_info_fn(),
+        _ => _
+    }),
+    emqx_types:clientinfo(),
+    _Msg :: term(),
+    Replies
+) ->
     Replies
 when
     Replies :: #{deliver := list(emqx_types:deliver()), replies := emqx_channel:replies()}.
@@ -537,7 +572,11 @@ when
 'session.created'(ClientInfo, SessionInfo) ->
     do_run(lookup('session.created'), [ClientInfo, SessionInfo]).
 
--spec 'session.created'(context(), emqx_types:clientinfo(), _SessionInfo :: emqx_types:infos()) ->
+-spec 'session.created'(
+    context(#{conninfo := emqx_types:conninfo(), _ => _}),
+    emqx_types:clientinfo(),
+    _SessionInfo :: emqx_types:infos()
+) ->
     ok.
 'session.created'(HookContext, ClientInfo, SessionInfo) ->
     with_context('session.created', HookContext, fun() ->
@@ -568,7 +607,11 @@ when
 'session.resumed'(ClientInfo, SessionInfo) ->
     do_run(lookup('session.resumed'), [ClientInfo, SessionInfo]).
 
--spec 'session.resumed'(context(), emqx_types:clientinfo(), _SessionInfo :: emqx_types:infos()) ->
+-spec 'session.resumed'(
+    context(#{conninfo := emqx_types:conninfo(), _ => _}),
+    emqx_types:clientinfo(),
+    _SessionInfo :: emqx_types:infos()
+) ->
     ok.
 'session.resumed'(HookContext, ClientInfo, SessionInfo) ->
     with_context('session.resumed', HookContext, fun() ->
@@ -653,6 +696,7 @@ when
 'message.acked'(ClientInfo, Message) ->
     do_run(lookup('message.acked'), [ClientInfo, Message]).
 
+%% Callbacks expect `context('message.nack')` to expose `clientinfo` and a session info function.
 -spec 'message.nack'(emqx_types:message(), boolean()) ->
     boolean().
 'message.nack'(Message, Nacked) ->
@@ -735,7 +779,7 @@ when
 %% The accumulated exists field indicates whether the managed namespace exists.
 
 -spec 'namespace.resource_pre_create'(
-    #{namespace => emqx_config:namespace()},
+    #{namespace := emqx_config:namespace()},
     #{exists := boolean()}
 ) ->
     #{exists := boolean()}.
