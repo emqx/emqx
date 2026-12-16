@@ -204,9 +204,81 @@ service_account_json_file_secret_test() ->
         })
     ),
     %% A value that is not a file is still checked.
-    ?assertEqual(
-        {error, "not a json"},
+    ValidateValue = fun(Value, Opts) ->
         emqx_bridge_gcp_pubsub_schema_lib:service_account_json_validator(
-            emqx_schema_secret:convert_secret(<<"not a json">>, #{}), #{}
+            emqx_schema_secret:convert_secret(Value, #{}), Opts
         )
-    ).
+    end,
+    ?assertEqual({error, "not a json"}, ValidateValue(<<"not a json">>, #{})),
+    Redacted = emqx_utils_redact:redacted_value(),
+    ?assertEqual({error, "not a json"}, ValidateValue(Redacted, #{})),
+    ?assertEqual(ok, ValidateValue(Redacted, #{maybe_obfuscated => true})).
+
+-doc """
+The client checks the service account JSON when it starts, with the rules of the config
+check. This is the only check for the value of a `file://` secret. The PubSub and the
+BigQuery connectors start with this function.
+""".
+service_account_json_at_start_test_() ->
+    ServiceAccount = emqx_bridge_gcp_pubsub_utils:generate_service_account_json(),
+    Start = fun(Content) ->
+        File = filename:join("/tmp", ?MODULE_STRING ++ "-start-" ++ os:getpid()),
+        ok = file:write_file(File, Content),
+        Secret = emqx_schema_secret:convert_secret(iolist_to_binary(["file://", File]), #{}),
+        try
+            emqx_bridge_gcp_pubsub_client:maybe_initialize_auth_resources(<<"res">>, #{
+                jwt_opts => #{aud => <<"aud">>},
+                authentication => #{
+                    type => service_account_json,
+                    service_account_json => Secret
+                }
+            })
+        after
+            file:delete(File)
+        end
+    end,
+    Encode = fun emqx_utils_json:encode/1,
+    [
+        {"a service account",
+            ?_assertMatch(
+                {ok, #{project_id := <<"myproject">>, auth_config := #{jwt_config := #{}}}},
+                Start(Encode(ServiceAccount))
+            )},
+        {"not a json",
+            ?_assertEqual(
+                {error, {invalid_service_account_json, "not a json"}},
+                Start(<<"not a json">>)
+            )},
+        {"not an object",
+            ?_assertEqual(
+                {error, {invalid_service_account_json, "not a json"}},
+                Start(<<"[]">>)
+            )},
+        {"wrong type",
+            ?_assertEqual(
+                {error, {invalid_service_account_json, #{wrong_type => <<"user">>}}},
+                Start(Encode(ServiceAccount#{<<"type">> := <<"user">>}))
+            )},
+        {"missing type",
+            ?_assertEqual(
+                {error, {invalid_service_account_json, #{missing_keys => [<<"type">>]}}},
+                Start(Encode(maps:remove(<<"type">>, ServiceAccount)))
+            )},
+        {"missing project_id",
+            ?_assertEqual(
+                {error, {invalid_service_account_json, #{missing_keys => [<<"project_id">>]}}},
+                Start(Encode(maps:remove(<<"project_id">>, ServiceAccount)))
+            )},
+        {"a file that is not read",
+            ?_assertThrow(
+                #{msg := secret_file_rejected, reason := not_in_allow_list},
+                begin
+                    ok = application:set_env(emqx_utils, secret_file_allow_list, []),
+                    try
+                        Start(Encode(ServiceAccount))
+                    after
+                        application:unset_env(emqx_utils, secret_file_allow_list)
+                    end
+                end
+            )}
+    ].

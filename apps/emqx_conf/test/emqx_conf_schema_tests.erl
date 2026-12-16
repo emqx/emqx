@@ -1159,6 +1159,7 @@ secret_file_allow_list_test_() ->
 %% The checked value of `node.secret_file_allow_list' for the config `Conf'.
 %% The secret loader reads the same value from the application environment.
 check_secret_file_allow_list(Conf) ->
+    ensure_acl_conf(),
     {ok, ConfMap} = hocon:binary(Conf, #{format => richmap}),
     {AppEnvs, Checked} = hocon_tconf:map_translate(emqx_conf_schema, ConfMap, #{format => richmap}),
     Patterns = hocon_maps:get("node.secret_file_allow_list", hocon_maps:ensure_plain(Checked)),

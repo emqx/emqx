@@ -216,7 +216,7 @@ check_real_file(Filename, AllowList) ->
     Real = real_components(Components),
     case denied_reason(Filename, Real, AllowList) of
         false ->
-            {ok, real_name(Filename, Real)};
+            real_name(Filename, Real);
         Reason ->
             Denied = #{path => Filename, reason => Reason},
             {error, {denied, with_real_path(Denied, Components, Real)}}
@@ -234,9 +234,17 @@ denied_reason(Filename, Real, AllowList) ->
             end
     end.
 
-real_name(_Filename, {ok, Real}) -> join(Real);
-%% The path cannot be resolved. Reading it fails with the usual error.
-real_name(Filename, error) -> Filename.
+%% The lookup of the path as it is written must succeed before the resolved name is
+%% read. The resolved name hides a part of the path that the operating system does
+%% not accept, for example `file/..' or `file/.' where `file' is not a directory.
+real_name(Filename, {ok, Real}) ->
+    case file:read_file_info(Filename, [raw]) of
+        {ok, _} -> {ok, join(Real)};
+        {error, Reason} -> {error, {io, Reason}}
+    end;
+real_name(Filename, error) ->
+    %% The path cannot be resolved. Reading it fails with the usual error.
+    {ok, Filename}.
 
 %% The file that the path leads to, when it is not the path itself.
 with_real_path(Denied, Components, {ok, Real}) when Real =/= Components ->

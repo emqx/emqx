@@ -172,6 +172,35 @@ load_test_() ->
             end}
         end,
         fun(#{dir := Dir, file := File}) ->
+            {"a path that the operating system does not accept", fun() ->
+                %% The resolved name of each path is the file. The error of the lookup
+                %% of the path as it is written is kept, with any allow list.
+                Paths = [
+                    {File ++ "/", "Not a directory"},
+                    {File ++ "/.", "Not a directory"},
+                    {File ++ "/../secret", "Not a directory"},
+                    {Dir ++ "/missing/../secret", "No such file or directory"}
+                ],
+                Errors = fun() ->
+                    [
+                        try load(Path) of
+                            Secret -> {loaded, Secret}
+                        catch
+                            throw:#{msg := failed_to_read_secret_file, path := Path, reason := R} ->
+                                R
+                        end
+                     || {Path, _} <- Paths
+                    ]
+                end,
+                Expected = [Reason || {_, Reason} <- Paths],
+                ?assertEqual(Expected, Errors()),
+                set_allow_list([bin([Dir, "/*"])]),
+                ?assertEqual(Expected, Errors()),
+                set_allow_list([bin(File)]),
+                ?assertEqual(Expected, Errors())
+            end}
+        end,
+        fun(#{dir := Dir, file := File}) ->
             {"the other rules for the file still apply", fun() ->
                 set_allow_list([bin([Dir, "/**"])]),
                 ?assertMatch(#{reason := not_regular_file, max_size := _}, rejected(Dir)),

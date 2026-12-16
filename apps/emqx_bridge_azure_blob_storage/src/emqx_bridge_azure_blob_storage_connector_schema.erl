@@ -145,8 +145,11 @@ connector_example(put) ->
 %%------------------------------------------------------------------------------
 
 validate_account_key(Val) ->
+    %% Unwrap before the `try': an error from the secret loader, for example for a
+    %% file that it does not read, must reach the caller as it is.
+    Key = emqx_secret:unwrap(Val),
     try
-        _ = base64:decode(emqx_secret:unwrap(Val)),
+        _ = base64:decode(Key),
         ok
     catch
         _:_ ->

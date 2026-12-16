@@ -9,7 +9,8 @@
 ]).
 -export([
     legacy_service_account_json_root_converter/2,
-    service_account_json_validator/2
+    service_account_json_validator/2,
+    decode_service_account_json/1
 ]).
 
 %% `hocon_schema` API
@@ -59,18 +60,34 @@ service_account_json_validator(Val0, Opts) ->
 
 service_account_json_validator_unwrapped(Val, Opts) ->
     MaybeObfuscated = maps:get(maybe_obfuscated, Opts, false),
-    Redacted = emqx_utils_redact:redacted_value(),
-    case Val of
-        Redacted when MaybeObfuscated ->
+    Redacted = Val =:= emqx_utils_redact:redacted_value(),
+    case Redacted andalso MaybeObfuscated of
+        true ->
             %% we'll deobfuscate in the http api handler
             ok;
-        _ ->
+        false ->
             do_service_account_json_validator(Val)
     end.
 
 do_service_account_json_validator(Val) ->
+    case decode_service_account_json(Val) of
+        {ok, _Map} -> ok;
+        {error, _} = Error -> Error
+    end.
+
+-doc """
+Decode a service account JSON and check that it has the fields of a service account.
+
+The config check uses it for a value that is set directly. The value of a `file://`
+secret is not read in a config check, so the client uses it when it starts.
+The error has no content of the value other than its `type` field.
+""".
+-spec decode_service_account_json(binary()) ->
+    {ok, map()}
+    | {error, string() | #{wrong_type := term()} | #{missing_keys := [binary()]}}.
+decode_service_account_json(Val) ->
     case emqx_utils_json:safe_decode(Val) of
-        {ok, Map} ->
+        {ok, Map} when is_map(Map) ->
             ExpectedKeys = [
                 <<"type">>,
                 <<"project_id">>,
@@ -86,13 +103,13 @@ do_service_account_json_validator(Val) ->
             Type = maps:get(<<"type">>, Map, null),
             case {MissingKeys, Type} of
                 {[], <<"service_account">>} ->
-                    ok;
+                    {ok, Map};
                 {[], Type} ->
                     {error, #{wrong_type => Type}};
                 {_, _} ->
                     {error, #{missing_keys => MissingKeys}}
             end;
-        {error, _} ->
+        _NotAnObject ->
             {error, "not a json"}
     end.
 
