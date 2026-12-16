@@ -46,6 +46,7 @@ groups() ->
 persistent_only_tcs() ->
     [
         t_mixed_persistent_sessions,
+        t_mixed_persistent_sessions_node_down,
         t_many_persistent_sessions
     ].
 
@@ -199,6 +200,41 @@ t_mixed_persistent_sessions(Config) ->
 
     ok.
 
+%% When the in-memory query fails after the count, the merged query returns NODE_DOWN.
+t_mixed_persistent_sessions_node_down(Config) ->
+    ClientConfig = ?config(client_config, Config),
+    PersistentClient = ?config(client, Config),
+    {ok, MemClient} = emqtt:start_link(ClientConfig#{clientid => <<"mem">>, properties => #{}}),
+    {ok, _} = emqtt:connect(MemClient),
+    {ok, _, [?RC_GRANTED_QOS_1]} = emqtt:subscribe(PersistentClient, <<"t/1">>, 1),
+    {ok, _, [?RC_GRANTED_QOS_1]} = emqtt:subscribe(MemClient, <<"t/1">>, 1),
+    emqx_persistent_session_ds:sync(PersistentClient),
+    ct:sleep(1000),
+    Calls = atomics:new(1, []),
+    ok = meck:new(emqx_mgmt_api, [passthrough, no_history, no_link]),
+    try
+        %% The first call counts the rows; the second reads the page.
+        ok = meck:expect(
+            emqx_mgmt_api,
+            node_query,
+            fun(Node, Tab, QString, QSchema, MsFun, FmtFun, Opts) ->
+                case atomics:add_get(Calls, 1, 1) of
+                    1 -> meck:passthrough([Node, Tab, QString, QSchema, MsFun, FmtFun, Opts]);
+                    _ -> {error, Node, {badrpc, nodedown}}
+                end
+            end
+        ),
+        ?assertMatch(
+            {error, {{_, 500, _}, _, #{<<"code">> := <<"NODE_DOWN">>}}},
+            get_subs(#{page => "1", limit => "1", node => atom_to_list(node())})
+        ),
+        ?assertEqual(2, atomics:get(Calls, 1))
+    after
+        meck:unload(emqx_mgmt_api),
+        emqtt:disconnect(MemClient)
+    end,
+    ok.
+
 t_many_persistent_sessions(Config) ->
     ClientConfig = ?config(client_config, Config),
     Clients = lists:map(
@@ -338,10 +374,9 @@ t_list_unknown_node(_Config) ->
 t_list_node_down(_Config) ->
     %% `invalid_query_string_param' is an existing atom, and also the error tag of the
     %% query helper.
-    NotRunning = <<"not_running@127.0.0.1">>,
-    _ = binary_to_atom(NotRunning),
     lists:foreach(
-        fun(Node) ->
+        fun(NodeAtom) ->
+            Node = atom_to_binary(NodeAtom),
             ?assertMatch(
                 {500, #{<<"code">> := <<"NODE_DOWN">>}}, list_subs([{<<"node">>, Node}])
             ),
@@ -350,7 +385,7 @@ t_list_node_down(_Config) ->
                 list_subs([{<<"node">>, Node}, {<<"durable">>, <<"false">>}])
             )
         end,
-        [<<"invalid_query_string_param">>, NotRunning]
+        [invalid_query_string_param, 'not_running@127.0.0.1']
     ).
 
 list_subs(QS) ->

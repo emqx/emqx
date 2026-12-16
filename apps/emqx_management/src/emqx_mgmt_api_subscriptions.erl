@@ -449,16 +449,19 @@ merge_queries(QString0, Q1, Q2, C1, C2) ->
             Q2Page = ceil(C1 / Limit),
             case Page =< Q2Page of
                 true ->
-                    #{data := Data1, meta := #{hasnext := HN1}} = Q1(QString0),
-                    maybe_fetch_from_second_query(#{
-                        rows1 => Data1,
-                        limit => Limit,
-                        hasnext1 => HN1,
-                        meta => Meta,
-                        count2 => C2,
-                        query2 => Q2,
-                        query_string => QString0
-                    });
+                    %% `Q1' can return an RPC error; it is returned as is.
+                    maybe
+                        #{data := Data1, meta := #{hasnext := HN1}} ?= Q1(QString0),
+                        maybe_fetch_from_second_query(#{
+                            rows1 => Data1,
+                            limit => Limit,
+                            hasnext1 => HN1,
+                            meta => Meta,
+                            count2 => C2,
+                            query2 => Q2,
+                            query_string => QString0
+                        })
+                    end;
                 false ->
                     QString = QString0#{<<"page">> => Page - Q2Page},
                     #{data := Data, meta := #{hasnext := HN}} = Q2(QString),
@@ -471,12 +474,14 @@ merge_queries(QString0, Q1, Q2, C1, C2) ->
             %% to interleave the queries. This may produce less
             %% results per page than `Limit'.
             QString = QString0#{<<"limit">> => ceil(Limit / 2)},
-            #{data := D1, meta := #{hasnext := HN1}} = Q1(QString),
-            #{data := D2, meta := #{hasnext := HN2}} = Q2(QString),
-            #{
-                meta => Meta#{hasnext => HN1 or HN2},
-                data => D1 ++ D2
-            }
+            maybe
+                #{data := D1, meta := #{hasnext := HN1}} ?= Q1(QString),
+                #{data := D2, meta := #{hasnext := HN2}} = Q2(QString),
+                #{
+                    meta => Meta#{hasnext => HN1 or HN2},
+                    data => D1 ++ D2
+                }
+            end
     end.
 
 maybe_fetch_from_second_query(Params) ->
