@@ -149,7 +149,6 @@ subscriptions(get, #{query_string := QString}) ->
     Response =
         maybe
             ok ?= check_match_topic(QString),
-            ok ?= check_node(QString),
             do_subscriptions_query(QString)
         end,
     case Response of
@@ -157,7 +156,7 @@ subscriptions(get, #{query_string := QString}) ->
             {400, #{code => <<"INVALID_PARAMETER">>, message => <<"match_topic_invalid">>}};
         {error, page_limit_invalid} ->
             {400, #{code => <<"INVALID_PARAMETER">>, message => <<"page_limit_invalid">>}};
-        {error, invalid_query_string_param, Reason} ->
+        {error, invalid_query_string_param, {_Key, _Type, _Value} = Reason} ->
             Message = emqx_mgmt_api:format_bad_value_type(Reason),
             {400, #{code => <<"INVALID_PARAMETER">>, message => Message}};
         {error, Node, {badrpc, R}} ->
@@ -217,15 +216,24 @@ do_subscriptions_query(QString0) ->
     {IsDurable, QString} = maps:take(
         <<"durable">>, maps:merge(#{<<"durable">> => undefined}, QString0)
     ),
+    %% Only the in-memory query reads the `node' filter, so only its paths check it.
     case emqx_persistent_message:is_persistence_enabled() andalso IsDurable of
         false ->
-            do_subscriptions_query_mem(QString);
+            maybe
+                ok ?= check_node(QString),
+                do_subscriptions_query_mem(QString)
+            end;
         true ->
             do_subscriptions_query_persistent(QString);
         undefined ->
-            merge_queries(
-                QString, fun do_subscriptions_query_mem/1, fun do_subscriptions_query_persistent/1
-            )
+            maybe
+                ok ?= check_node(QString),
+                merge_queries(
+                    QString,
+                    fun do_subscriptions_query_mem/1,
+                    fun do_subscriptions_query_persistent/1
+                )
+            end
     end.
 
 do_subscriptions_query_mem(QString) ->
@@ -400,9 +408,14 @@ consume_n(N, S0, Acc) ->
 %% Ideally, the dashboard must be split between durable and mem
 %% subscriptions, and this function should be removed for good.
 merge_queries(QString0, Q1, Q2) ->
+    maybe
+        {ok, C1} ?= resp_count(QString0, Q1),
+        {ok, C2} ?= resp_count(QString0, Q2),
+        merge_queries(QString0, Q1, Q2, C1, C2)
+    end.
+
+merge_queries(QString0, Q1, Q2, C1, C2) ->
     #{<<"limit">> := Limit, <<"page">> := Page} = QString0,
-    C1 = resp_count(QString0, Q1),
-    C2 = resp_count(QString0, Q2),
     Meta =
         case is_number(C1) andalso is_number(C2) of
             true ->
@@ -491,9 +504,12 @@ maybe_fetch_from_second_query(Params) ->
         meta => Meta#{hasnext => HN}
     }.
 
+%% Returns the error of the query, such as an RPC error, as is.
 resp_count(Query, QFun) ->
-    #{meta := Meta} = QFun(Query#{<<"limit">> => 1, <<"page">> => 1}),
-    maps:get(count, Meta, undefined).
+    case QFun(Query#{<<"limit">> => 1, <<"page">> => 1}) of
+        #{meta := Meta} -> {ok, maps:get(count, Meta, undefined)};
+        Error -> Error
+    end.
 
 %%--------------------------------------------------------------------
 %% QueryString to MatchSpec (mem sessions)

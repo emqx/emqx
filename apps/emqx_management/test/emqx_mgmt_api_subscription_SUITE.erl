@@ -315,17 +315,55 @@ t_list_with_shared_sub(_Config) ->
 
     ok.
 
-%% An unknown node name in the `node' filter returns 400 and creates no atom.
+%% A node name that is not an existing atom returns 400 and creates no atom, on every path
+%% that reads the `node' filter. A durable-only query does not read it.
 t_list_unknown_node(_Config) ->
     Unknown = <<"t_list_unknown_node_never_exists@127.0.1.2">>,
     ?assertError(badarg, binary_to_existing_atom(Unknown)),
-    QS = uri_string:compose_query([{<<"node">>, Unknown}]),
-    Headers = emqx_mgmt_api_test_util:auth_header_(),
-    {error, {{_, 400, _}, _, Body}} = emqx_mgmt_api_test_util:request_api(
-        get, path(), QS, Headers, [], #{return_all => true}
+    ?assertMatch(
+        {400, #{<<"code">> := <<"INVALID_PARAMETER">>}}, list_subs([{<<"node">>, Unknown}])
     ),
-    ?assertMatch(#{<<"code">> := <<"INVALID_PARAMETER">>}, emqx_utils_json:decode(Body)),
+    ?assertMatch(
+        {400, #{<<"code">> := <<"INVALID_PARAMETER">>}},
+        list_subs([{<<"node">>, Unknown}, {<<"durable">>, <<"false">>}])
+    ),
+    DurableOnly = list_subs([{<<"node">>, Unknown}, {<<"durable">>, <<"true">>}]),
+    case emqx_persistent_message:is_persistence_enabled() of
+        true -> ?assertMatch({200, _}, DurableOnly);
+        false -> ?assertMatch({400, #{<<"code">> := <<"INVALID_PARAMETER">>}}, DurableOnly)
+    end,
     ?assertError(badarg, binary_to_existing_atom(Unknown)).
+
+%% A node name that is an existing atom but not a running node returns NODE_DOWN.
+t_list_node_down(_Config) ->
+    %% `invalid_query_string_param' is an existing atom, and also the error tag of the
+    %% query helper.
+    NotRunning = <<"not_running@127.0.0.1">>,
+    _ = binary_to_atom(NotRunning),
+    lists:foreach(
+        fun(Node) ->
+            ?assertMatch(
+                {500, #{<<"code">> := <<"NODE_DOWN">>}}, list_subs([{<<"node">>, Node}])
+            ),
+            ?assertMatch(
+                {500, #{<<"code">> := <<"NODE_DOWN">>}},
+                list_subs([{<<"node">>, Node}, {<<"durable">>, <<"false">>}])
+            )
+        end,
+        [<<"invalid_query_string_param">>, NotRunning]
+    ).
+
+list_subs(QS) ->
+    Headers = emqx_mgmt_api_test_util:auth_header_(),
+    Opts = #{return_all => true},
+    case
+        emqx_mgmt_api_test_util:request_api(
+            get, path(), uri_string:compose_query(QS), Headers, [], Opts
+        )
+    of
+        {ok, {{_, Status, _}, _, Body}} -> {Status, emqx_utils_json:decode(Body)};
+        {error, {{_, Status, _}, _, Body}} -> {Status, emqx_utils_json:decode(Body)}
+    end.
 
 t_list_with_invalid_match_topic(Config) ->
     Client = proplists:get_value(client, Config),

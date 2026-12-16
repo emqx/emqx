@@ -124,7 +124,7 @@ clients(get, #{
         case Result of
             {error, page_limit_invalid} ->
                 {400, #{code => <<"INVALID_PARAMETER">>, message => <<"page_limit_invalid">>}};
-            {error, invalid_query_string_param, Reason} ->
+            {error, invalid_query_string_param, {_Key, _Type, _Value} = Reason} ->
                 Message = emqx_mgmt_api:format_bad_value_type(Reason),
                 {400, #{code => ?BAD_REQUEST, message => Message}};
             {error, Node, Error} ->

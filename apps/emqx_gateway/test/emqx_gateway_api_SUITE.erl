@@ -1433,6 +1433,12 @@ t_clients_unknown_conn_state(_) ->
     ),
     ?assertError(badarg, binary_to_existing_atom(Unknown)),
     ?assertError(badarg, binary_to_existing_atom(UnknownNode)),
+    %% An existing atom that names no running node, and is also the error tag of the
+    %% query helper.
+    ?assertMatch(
+        {500, #{code := <<"NODE_DOWN">>}},
+        request(get, Path, [{<<"node">>, <<"invalid_query_string_param">>}])
+    ),
     ?assertMatch({200, #{data := []}}, request(get, Path, [{<<"conn_state">>, <<"connected">>}])),
     ?assertMatch(
         {200, #{data := []}},
