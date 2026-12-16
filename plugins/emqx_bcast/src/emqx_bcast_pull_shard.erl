@@ -168,7 +168,8 @@
     %% order of the row table. Rotating the batch keeps a cap-saturated shard
     %% from retrying the same head of the set on every pass, which would
     %% starve every marked client behind ?REARM_SWEEP_MAX.
-    rearm_cursor = 0
+    rearm_cursor = 0,
+    capped = #{}
 }).
 
 %%--------------------------------------------------------------------
@@ -1051,6 +1052,30 @@ handle_info({'DOWN', Ref, process, Pid, _Reason}, State) ->
         error ->
             {noreply, State}
     end;
+handle_info(retry_capped, State = #state{shard = Shard, capped = Capped}) ->
+    Slots = ?CLAIM_ROUND_CAP - claim_round_count(Shard),
+    case Slots > 0 andalso not State#state.pools_restarting of
+        false ->
+            erlang:send_after(?FLUSH_FAIL_BACKOFF_MS, self(), retry_capped),
+            {noreply, State};
+        true ->
+            Batch = lists:sublist(maps:keys(Capped), min(Slots, ?FLUSH_MAX_ENTRIES)),
+            State1 = lists:foldl(
+                fun({PK, DN} = Key, St) ->
+                    case row_rearm_at(?TAB_STATE(Shard), Key) of
+                        {_, Origin} when Origin =:= cap; Origin =:= restage ->
+                            reclaim_online(PK, DN, Shard, St);
+                        _ ->
+                            St
+                    end
+                end,
+                State,
+                Batch
+            ),
+            Rest = maps:without(Batch, Capped),
+            map_size(Rest) > 0 andalso erlang:send_after(?FLUSH_MS, self(), retry_capped),
+            {noreply, State1#state{capped = Rest}}
+    end;
 handle_info(sweep_stale_claims, State = #state{pools_restarting = false}) ->
     %% Release claim rounds whose async result never came back (dropped
     %% emqx_rpc cast, core node down, claim worker killed between submit
@@ -1555,12 +1580,6 @@ local_channel(DeviceName) ->
 claim_row(Shard, Row, State) ->
     case claim_round_count(Shard) >= ?CLAIM_ROUND_CAP of
         true ->
-            %% Claim-round cap reached (core server pool backpressure): this
-            %% round cannot be submitted now. Remember the client so the sweep
-            %% retries it once the cap has headroom - leaving it idle with no
-            %% follow-up is a lost wakeup, because the promoter trigger is
-            %% one-shot and an idle row (empty window) is never re-armed by
-            %% the stale-claim sweep.
             _ = note_claim_deferred(
                 Shard,
                 Row#bcast_client_state.product_key,
@@ -1568,7 +1587,15 @@ claim_row(Shard, Row, State) ->
                 cap,
                 Row
             ),
-            State;
+            Capped = State#state.capped,
+            case map_size(Capped) < ?CLAIM_ROUND_CAP of
+                true ->
+                    map_size(Capped) =:= 0 andalso
+                        erlang:send_after(?FLUSH_MS, self(), retry_capped),
+                    State#state{capped = Capped#{Row#bcast_client_state.key => true}};
+                false ->
+                    State
+            end;
         false ->
             Tag = next_claim_tag(),
             Restage = row_restage(Row),
@@ -2455,11 +2482,6 @@ sweep_stale_marks(State) ->
                         _ -> C + 1
                     end,
                 RAcc1 =
-                    %% Idle rows carrying a deferred-claim mark: the sweep is
-                    %% the only thing that revisits them, so it hands the
-                    %% whole set to drain_deferred_claims/3 below. Rows with a
-                    %% round in flight are skipped - their own path re-arms
-                    %% them.
                     case {Row#bcast_client_state.rearm_at, Row#bcast_client_state.claim} of
                         {{RearmTs, _Origin}, undefined} when is_integer(RearmTs) ->
                             [

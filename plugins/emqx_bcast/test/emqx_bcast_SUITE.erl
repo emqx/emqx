@@ -5024,14 +5024,8 @@ t_ping_does_not_claim_idle_client(_Config) ->
     ?assertEqual([], ets:lookup(state_tab(PK, DN), {PK, DN})),
     emqx_bcast:unregister_device(PK, DN, self()).
 
--doc "A claim refused by the per-shard round cap must not become a lost\n"
-"wakeup: the promoter trigger is one-shot and the stale-claim sweep only\n"
-"revisits rows that still hold a claim, so a refused round that is dropped\n"
-"leaves the client idle (claim = undefined, empty window) with its backlog\n"
-"stranded until TTL. The refused client is marked on its own row instead, so\n"
-"the mark cannot be dropped when the backpressure episode is large, and the\n"
-"periodic sweep retries it.".
-t_pull_claim_refused_at_cap_is_retried_by_sweep(_Config) ->
+-doc "A capped claim resumes when capacity returns, before the five-second sweep.".
+t_pull_claim_resumes_below_cap(_Config) ->
     PK = <<"PCAPRETRY">>,
     DN = <<"DCAPRETRY">>,
     Shard = emqx_bcast_pull_shard:shard_of(PK, DN),
@@ -5053,11 +5047,8 @@ t_pull_claim_refused_at_cap_is_retried_by_sweep(_Config) ->
     ?assert(is_integer(rearm_at_of(PK, DN))),
     ?assertEqual(undefined, row_claim_of(PK, DN)),
     ?assert(row_window_empty(PK, DN)),
-    %% Headroom returns; the next sweep retries the marked claim, which opens a
-    %% round and clears the mark. With the refusal dropped instead, the mark
-    %% would never appear and the client would stay idle until TTL.
     true = ets:insert(Cnt, {claim, 0}),
-    ?assert(wait_until(fun() -> rearm_at_of(PK, DN) =:= undefined end, 240)),
+    ?assert(wait_until_soon(fun() -> rearm_at_of(PK, DN) =:= undefined end, 200)),
     _ = sys:get_state(emqx_bcast_pull_shard:shard_name(Shard)),
     ?assertEqual(PrePid, whereis(emqx_bcast_pull_shard:shard_name(Shard))),
     cleanup_row(PK, DN),

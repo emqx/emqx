@@ -86,6 +86,10 @@ Key contracts:
 - **Device limits are approximate.** Each shard reports threshold crossings.
   Recounts, activation and limit changes refresh the full-device set. A burst
   can exceed the limit while a batch waits for indexing or a remote update.
+- **Pull shards limit concurrent claims.** Each shard can have 2,000 claims
+  in progress. It remembers up to 2,000 additional device keys for a quick
+  retry when slots open. The five-second sweep picks up any remaining
+  requests from the device rows.
 - **Full activation and the 60-second recount share one correction.** The
   owner tries up to three times to get a stable snapshot covering all shards.
   It adds the correction to the live total to preserve concurrent updates.
