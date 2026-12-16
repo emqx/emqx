@@ -1662,7 +1662,7 @@ validator_string_re(Val, RE, Error) ->
     end.
 
 node_array() ->
-    hoconsc:union([emqx_schema:comma_separated_atoms(), hoconsc:array(atom())]).
+    hoconsc:union([hoconsc:array(atom()), emqx_schema:comma_separated_atoms()]).
 
 -doc """
 Normalize `node.pinned_plugins` to a list of name-vsn binaries.
