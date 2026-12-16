@@ -2091,6 +2091,22 @@ t_live_batch_over_demand(Config) ->
         delivery_delta(Config, Metrics0)
     ).
 
+-doc "Ignore a delayed live batch after replay has passed its last offset.".
+t_stale_live_batch(Config) ->
+    Topic = <<"offline/stale-batch">>,
+    Batch = [<<"1">>, <<"2">>],
+    {Identity, 1} = store_batch(Config, Topic, Batch),
+    {Identity, 3} = store_batch(Config, Topic, [<<"3">>]),
+    Sub = client(Config, <<"stale-batch">>, []),
+    {ok, _, [1]} = emqtt:subscribe(Sub, Topic, 1),
+    ?assertEqual(Batch ++ [<<"3">>], payloads(receive_messages(3))),
+    %% Dispatch the stale batch before the next live message on the same channel.
+    ok = emqx_omp_store:dispatch(live_messages(Topic, Batch), Identity, 1),
+    {Identity, 4} = store_batch(Config, Topic, [<<"4">>]),
+    ok = emqx_omp_store:dispatch(live_messages(Topic, [<<"4">>]), Identity, 4),
+    ?assertEqual([<<"4">>], payloads(receive_messages(1))),
+    ?assertEqual([], ?of_kind("hook_callback_exception", snabbkaffe:collect_trace())).
+
 -doc "Keep a live batch from another node that arrives early and deliver both batches live.".
 t_live_batch_reorder(Config) ->
     %% A window of three batches, as on three nodes.

@@ -275,13 +275,19 @@ failed(page, Handler) -> Handler#h{dirty = true}.
 Deliver a live batch that follows the cursor, keep an early one in the reorder buffer and
 recover the copies from storage when the batch is too far ahead or there is no ExtSub demand.
 """.
+live_batch(
+    #batch{first = First, count = Count}, _HasDemand, #h{offset_cursor = Cursor} = Handler
+) when
+    First + Count - 1 =< Cursor
+->
+    {Handler, []};
 live_batch(#batch{first = First0, count = Count0} = Batch0, HasDemand, Handler0) ->
     #h{offset_cursor = Cursor, reorder_buffer = ReorderBuffer, config = Config} = Handler0,
     Last = First0 + Count0 - 1,
     Handler1 = Handler0#h{recent_batch = recent_batch(Count0, Handler0)},
     %% Skip the copies at or below the cursor.
     #batch{first = First, count = Count} = Batch1 = skip_to(Cursor + 1, Batch0),
-    case Last =< Cursor orelse is_map_key(First, ReorderBuffer) of
+    case is_map_key(First, ReorderBuffer) of
         true ->
             {Handler1, []};
         false ->
