@@ -39,13 +39,6 @@
     redispatch/1
 ]).
 
--export([
-    maybe_ack/1,
-    nack_message_dropped/1,
-    nack_message_no_connection/1,
-    is_ack_required/1
-]).
-
 %% Legacy (v1) membership cleanup / recovery
 -export([
     post_start/0,
@@ -103,10 +96,6 @@
 
 -define(SERVER, ?MODULE).
 
--define(SHARED_SUB_QOS1_DISPATCH_TIMEOUT_SECONDS, 5).
--define(ACK, shared_sub_ack).
--define(NACK(Reason), {shared_sub_nack, Reason}).
--define(NO_ACK, no_ack).
 -define(SUBSCRIBER_DOWN, noproc).
 
 -type redispatch_to() :: ?REDISPATCH_TO(emqx_types:group(), emqx_types:topic()).
@@ -305,20 +294,17 @@ has_members_on_v1(Node) ->
 dispatch(Group, Topic, Delivery) ->
     dispatch(Group, Topic, Delivery, _FailedSubs = #{}).
 
-dispatch(Group, Topic, Delivery = #delivery{message = Msg}, FailedSubs) ->
+dispatch(Group, Topic, #delivery{message = Msg}, FailedSubs) ->
     #message{from = ClientId, topic = SourceTopic} = Msg,
     case pick(strategy(Group), ClientId, SourceTopic, Group, Topic, FailedSubs) of
         false ->
             {error, no_subscribers};
-        {Type, SubPid} ->
-            Msg1 = with_redispatch_to(Msg, Group, Topic),
-            case do_dispatch(SubPid, Group, Topic, Msg1, Type) of
-                ok ->
-                    {ok, 1};
-                {error, Reason} ->
-                    %% Failed to dispatch to this sub, try next.
-                    dispatch(Group, Topic, Delivery, FailedSubs#{SubPid => Reason})
-            end
+        SubPid ->
+            ok = send(SubPid, Topic, #deliver{
+                topic = Topic,
+                message = with_redispatch_to(Msg, Group, Topic)
+            }),
+            {ok, 1}
     end.
 
 -spec strategy(emqx_types:group()) -> strategy().
@@ -349,68 +335,10 @@ initial_sticky_pick(Group) ->
             get_default_shared_subscription_initial_sticky_pick()
     end.
 
--spec ack_enabled() -> boolean().
-ack_enabled() ->
-    emqx:get_config([broker, shared_dispatch_ack_enabled], false).
-
-do_dispatch(SubPid, _Group, Topic, Msg, _Type) when SubPid =:= self() ->
-    %% Deadlock otherwise
-    SubPid ! {deliver, Topic, Msg},
-    ok;
-%% return either 'ok' (when everything is fine) or 'error'
-do_dispatch(SubPid, _Group, Topic, #message{qos = ?QOS_0} = Msg, _Type) ->
-    %% For QoS 0 message, send it as regular dispatch
-    send(SubPid, Topic, {deliver, Topic, Msg});
-do_dispatch(SubPid, _Group, Topic, Msg, retry) ->
-    %% Retry implies all subscribers nack:ed, send again without ack
-    send(SubPid, Topic, {deliver, Topic, Msg});
-do_dispatch(SubPid, Group, Topic, Msg, fresh) ->
-    case ack_enabled() of
-        true ->
-            %% TODO: delete this case after 5.1.0
-            do_dispatch_with_ack(SubPid, Group, Topic, Msg);
-        false ->
-            send(SubPid, Topic, {deliver, Topic, Msg})
-    end.
-
 -spec do_dispatch_with_ack(pid(), emqx_types:group(), emqx_types:topic(), emqx_types:message()) ->
     ok | {error, _}.
-do_dispatch_with_ack(SubPid, Group, Topic, Msg) ->
-    %% For QoS 1/2 message, expect an ack
-    Ref = erlang:monitor(process, SubPid),
-    Sender = self(),
-    %% FIXME: replace with regular send in 5.2
-    send(SubPid, Topic, {deliver, Topic, with_group_ack(Msg, Group, Sender, Ref)}),
-    Timeout =
-        case Msg#message.qos of
-            ?QOS_2 -> infinity;
-            _ -> timer:seconds(?SHARED_SUB_QOS1_DISPATCH_TIMEOUT_SECONDS)
-        end,
-    try
-        receive
-            {Ref, ?ACK} ->
-                ok;
-            {Ref, ?NACK(Reason)} ->
-                %% the receive session may nack this message when its queue is full
-                {error, Reason};
-            {'DOWN', Ref, process, SubPid, Reason} ->
-                {error, Reason}
-        after Timeout ->
-            {error, timeout}
-        end
-    after
-        erlang:demonitor(Ref, [flush])
-    end.
-
-with_group_ack(Msg, Group, Sender, Ref) ->
-    emqx_message:set_headers(#{shared_dispatch_ack => {Group, Sender, Ref}}, Msg).
-
--spec without_group_ack(emqx_types:message()) -> emqx_types:message().
-without_group_ack(Msg) ->
-    emqx_message:set_headers(#{shared_dispatch_ack => ?NO_ACK}, Msg).
-
-get_group_ack(Msg) ->
-    emqx_message:get_header(shared_dispatch_ack, Msg, ?NO_ACK).
+do_dispatch_with_ack(_SubPid, _Group, _Topic, _Msg) ->
+    {error, unsupported}.
 
 %% The session needs the group and topic filter to look up shared
 %% subscription options for all QoS levels, including QoS 0.
@@ -457,40 +385,6 @@ redispatch_shared_message(#message{} = Msg) ->
 get_redispatch_to(Msg) ->
     emqx_message:get_header(redispatch_to, Msg, false).
 
--spec is_ack_required(emqx_types:message()) -> boolean().
-is_ack_required(Msg) ->
-    ?NO_ACK =/= get_group_ack(Msg).
-
-%% @doc Negative ack dropped message due to inflight window or message queue being full.
--spec nack_message_dropped(emqx_types:message()) -> boolean().
-nack_message_dropped(Msg) ->
-    nack_message(Msg, dropped).
-
-%% @doc Negative ack a message when the connection is down.
--spec nack_message_no_connection(emqx_types:message()) -> boolean().
-nack_message_no_connection(Msg) ->
-    nack_message(Msg, no_connection).
-
--spec nack_message(emqx_types:message(), dropped | no_connection) -> boolean().
-nack_message(Msg, Reason) ->
-    case get_group_ack(Msg) of
-        ?NO_ACK ->
-            false;
-        {_Group, Sender, Ref} ->
-            Sender ! {Ref, ?NACK(Reason)},
-            true
-    end.
-
--spec maybe_ack(emqx_types:message()) -> emqx_types:message().
-maybe_ack(Msg) ->
-    case get_group_ack(Msg) of
-        ?NO_ACK ->
-            Msg;
-        {_Group, Sender, Ref} ->
-            Sender ! {Ref, ?ACK},
-            without_group_ack(Msg)
-    end.
-
 pick(sticky, ClientId, SourceTopic, Group, Topic, FailedSubs) ->
     Sub0 = erlang:get({shared_sub_sticky, Group, Topic}),
     All = subscribers(Group, Topic, FailedSubs),
@@ -498,14 +392,14 @@ pick(sticky, ClientId, SourceTopic, Group, Topic, FailedSubs) ->
         true ->
             %% the old subscriber is still alive
             %% keep using it for sticky strategy
-            {fresh, Sub0};
+            Sub0;
         false ->
             %% pick the initial subscriber by the configured strategy
             InitialStrategy = initial_sticky_pick(Group),
             FailedSubs1 = FailedSubs#{Sub0 => ?SUBSCRIBER_DOWN},
             Res = do_pick(All, InitialStrategy, ClientId, SourceTopic, Group, Topic, FailedSubs1),
             case Res of
-                {_, Sub} ->
+                Sub when is_pid(Sub) ->
                     %% stick to whatever pick result
                     erlang:put({shared_sub_sticky, Group, Topic}, Sub);
                 _ ->
@@ -529,10 +423,10 @@ do_pick(All, Strategy, ClientId, SourceTopic, Group, Topic, FailedSubs) ->
     case lists:filter(fun(Sub) -> not maps:is_key(Sub, FailedSubs) end, All) of
         [] ->
             %% All offline? pick one anyway
-            {retry, pick_subscriber(Group, Topic, Strategy, ClientId, SourceTopic, All)};
+            pick_subscriber(Group, Topic, Strategy, ClientId, SourceTopic, All);
         Subs ->
             %% More than one available
-            {fresh, pick_subscriber(Group, Topic, Strategy, ClientId, SourceTopic, Subs)}
+            pick_subscriber(Group, Topic, Strategy, ClientId, SourceTopic, Subs)
     end.
 
 pick_subscriber(_Group, _Topic, _Strategy, _ClientId, _SourceTopic, [Sub]) ->
