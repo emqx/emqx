@@ -270,6 +270,9 @@ create_connector_api(TCConfig, Overrides) ->
         emqx_bridge_v2_testlib:create_connector_api(TCConfig, Overrides)
     ).
 
+delete_connector_api(TCConfig) ->
+    emqx_bridge_v2_testlib:delete_connector_api(TCConfig).
+
 update_connector_api(TCConfig, Overrides) ->
     #{
         connector_type := Type,
@@ -2198,7 +2201,7 @@ t_connector_server_scheme(TCConfig) ->
                 create_connector_api(TCConfig, #{<<"server">> => Server}),
                 #{server => Server}
             ),
-            {204, _} = emqx_bridge_v2_testlib:delete_connector_api(TCConfig)
+            {204, _} = delete_connector_api(TCConfig)
         end,
         [
             <<"mqtt://[::1]:1883">>,
@@ -2698,6 +2701,50 @@ t_missing_secret_file(TCConfig) ->
         }},
         create_connector_api(TCConfig, #{
             ~"password" => ~"file:///tmp/i/dont/exist"
+        }),
+        #{expected => ExpectedMsg}
+    ),
+    {204, _} = delete_connector_api(TCConfig),
+    %% static clientid overrides set custom passwords
+    NodeBin = atom_to_binary(node()),
+    ?assertMatch(
+        {201, #{
+            ~"status" := ~"disconnected",
+            ~"status_reason" := ExpectedMsg
+        }},
+        create_connector_api(TCConfig, #{
+            ~"static_clientids" => [
+                #{
+                    ~"node" => NodeBin,
+                    ~"ids" => [
+                        #{
+                            ~"clientid" => "someid",
+                            ~"password" => ~"file:///tmp/i/dont/exist"
+                        }
+                    ]
+                }
+            ]
+        }),
+        #{expected => ExpectedMsg}
+    ),
+    {204, _} = delete_connector_api(TCConfig),
+    %% If the root password is missing, but we customize it for a clientid, it should
+    %% work.
+    ?assertMatch(
+        {201, #{~"status" := ~"connected"}},
+        create_connector_api(TCConfig, #{
+            ~"password" => ~"file:///tmp/i/dont/exist",
+            ~"static_clientids" => [
+                #{
+                    ~"node" => NodeBin,
+                    ~"ids" => [
+                        #{
+                            ~"clientid" => "someid",
+                            ~"password" => ~"i_am_a_custom_secret"
+                        }
+                    ]
+                }
+            ]
         }),
         #{expected => ExpectedMsg}
     ),

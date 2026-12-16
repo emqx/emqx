@@ -229,8 +229,14 @@ ensure_hooks(HookSpecs) ->
                 false ->
                     ?SLOG(error, #{msg => "skipped_unknown_hookpoint", hookpoint => Hookpoint});
                 {Hookpoint, {M, F, A}} ->
-                    emqx_hooks:put(Hookpoint, {M, F, A}, ?HP_EXHOOK),
-                    ets:update_counter(?HOOKS_REF_COUNTER, Hookpoint, {2, 1}, {Hookpoint, 0})
+                    case emqx_hooks:add(Hookpoint, {M, F, A}, ?HP_EXHOOK) of
+                        ok ->
+                            ets:update_counter(
+                                ?HOOKS_REF_COUNTER, Hookpoint, {2, 1}, {Hookpoint, 0}
+                            );
+                        {error, already_exists} ->
+                            ok
+                    end
             end
         end,
         maps:keys(HookSpecs)

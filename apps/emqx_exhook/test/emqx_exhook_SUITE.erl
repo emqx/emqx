@@ -13,6 +13,9 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("emqx/include/emqx_hooks.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
+-include_lib("emqx_exhook/include/emqx_exhook.hrl").
+
+-import(emqx_common_test_helpers, [on_exit/1]).
 
 -define(OTHER_CLUSTER_NAME_STRING, "test_emqx_cluster").
 
@@ -75,11 +78,15 @@ init_per_testcase(TC, Config) ->
 
 end_per_testcase(t_health_check, Config) ->
     common_stop(Config);
+end_per_testcase(t_health_check_reload_timer, Config) ->
+    ok = emqx_exhook_demo_svr:stop(),
+    common_stop(Config);
 end_per_testcase(t_update_order_with_unhealthy_server, Config) ->
     common_stop(Config),
     ok = emqx_exhook_demo_svr:stop(<<"test1">>),
     ok = emqx_exhook_demo_svr:stop();
 end_per_testcase(_, Config) ->
+    emqx_common_test_helpers:call_janitor(),
     common_stop(Config),
     ok = emqx_exhook_demo_svr:stop().
 
@@ -92,6 +99,7 @@ common_init(TC, Config) ->
     ExHookConf =
         case TC of
             t_update_order_with_unhealthy_server -> ?CONF_TWO_SERVERS;
+            t_health_check_reload_timer -> #{};
             _ -> ?CONF_DEFAULT
         end,
     Apps = emqx_cth_suite:start(
@@ -105,6 +113,7 @@ common_init(TC, Config) ->
     emqx_common_test_helpers:init_per_testcase(?MODULE, TC, [{tc_apps, Apps} | Config]).
 
 common_stop(Config) ->
+    ok = snabbkaffe:stop(),
     ok = emqx_cth_suite:stop(?config(tc_apps, Config)).
 
 %%--------------------------------------------------------------------
@@ -306,6 +315,48 @@ t_health_check(_Config) ->
     erlang:send(erlang:whereis(emqx_exhook_mgr), refresh_tick),
     ?assertMatch(#{status := disconnected}, emqx_exhook_mgr:lookup(Name)),
 
+    ok.
+
+-doc """
+Attempts to reproduce the scenario in https://github.com/emqx/emqx/issues/20458
+
+Previously, each the reload timer fired, it would reload the servers, and that would
+blindly update the hookpoint counter, leaking it.
+""".
+t_health_check_reload_timer(_TCConfig) ->
+    %% sanity checks: no hooks nor servers configured
+    ?assertMatch([], emqx_hooks:lookup('message.publish')),
+    ?assertMatch([], emqx_exhook_mgr:list()),
+
+    Name = ~"to_be_removed",
+    Cfg = #{~"name" => Name, ~"url" => "http://127.0.0.1:9000"},
+    {ok, _} = emqx_exhook_mgr:update_config([exhook, servers], {add, Cfg}),
+    ?retry(200, 10, ?assertMatch(#{status := connected}, emqx_exhook_mgr:lookup(Name))),
+
+    %% stop server
+    _ = emqx_exhook_demo_svr:stop(),
+    erlang:send(erlang:whereis(emqx_exhook_mgr), refresh_tick),
+    ?assertMatch(#{status := connecting}, emqx_exhook_mgr:lookup(Name)),
+
+    %% let a reload timer "fire"
+    erlang:send(erlang:whereis(emqx_exhook_mgr), {timeout, mocked, {reload, Name}}),
+    ?assertMatch(#{status := connecting}, emqx_exhook_mgr:lookup(Name)),
+
+    %% restart
+    _ = emqx_exhook_demo_svr:start(),
+    erlang:send(erlang:whereis(emqx_exhook_mgr), {timeout, mocked, {reload, Name}}),
+    ?assertMatch(#{status := connected}, emqx_exhook_mgr:lookup(Name)),
+
+    %% remove server
+    {ok, _} = emqx_exhook_mgr:update_config(
+        [exhook, servers],
+        {delete, Name}
+    ),
+
+    %% should have correctly removed hooks
+    ?assertMatch(not_found, emqx_exhook_mgr:lookup(Name)),
+    ?assertMatch([], emqx_exhook_mgr:list()),
+    ?assertMatch([], emqx_hooks:lookup('message.publish')),
     ok.
 
 t_error_update_conf(_) ->
@@ -584,17 +635,10 @@ t_cluster_name(_) ->
     ),
     emqx_exhook_mgr:disable(<<"default">>).
 
-t_stop_timeout('init', Config) ->
-    ok = snabbkaffe:start_trace(),
-    ok = meck:new(emqx_exhook_demo_svr, [passthrough, no_history]),
-    Config;
-t_stop_timeout('end', _Config) ->
-    %% ensure started for other tests
-    {ok, _} = application:ensure_all_started(emqx_exhook),
-    ok = snabbkaffe:stop(),
-    ok = meck:unload(emqx_exhook_demo_svr).
-
 t_stop_timeout(_) ->
+    ok = snabbkaffe:start_trace(),
+    on_exit(fun() -> meck:unload() end),
+    ok = meck:new(emqx_exhook_demo_svr, [passthrough, no_history]),
     meck:expect(
         emqx_exhook_demo_svr,
         on_provider_unloaded,
@@ -607,7 +651,7 @@ t_stop_timeout(_) ->
 
     %% stop application
     ok = application:stop(emqx_exhook),
-    ?block_until(#{?snk_kind := exhook_mgr_terminated}, 20000),
+    {ok, _} = ?block_until(#{?snk_kind := exhook_mgr_terminated}, 20000),
 
     %% all exhook hooked point should be unloaded
     Hooks = lists:flatmap(
@@ -617,7 +661,10 @@ t_stop_timeout(_) ->
     ?assertEqual(
         [],
         [H || H = {callback, {emqx_exhook_handler, _, _}, _, _} <- Hooks]
-    ).
+    ),
+    meck:unload(),
+    emqx_exhook_demo_svr:stop(),
+    ok.
 
 t_ssl_clear(_) ->
     SvrName = <<"ssl_test">>,
