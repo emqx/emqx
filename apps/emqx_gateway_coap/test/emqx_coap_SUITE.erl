@@ -2829,6 +2829,9 @@ t_connection_request_for_connected_client_checks_credentials(_) ->
     ok = require_password(<<"public">>),
     {ok, SockA} = gen_udp:open(0, [binary, {active, false}]),
     {ok, SockB} = gen_udp:open(0, [binary, {active, false}]),
+    %% A UDP source stays bound to its first client ID until its proxy exits.
+    %% The failed login reply can arrive before that proxy has exited.
+    {ok, UnknownSock} = gen_udp:open(0, [binary, {active, false}]),
     ConnURI = fun(ClientId, Password) ->
         compose_uri(
             ?MQTT_PREFIX ++ "/connection",
@@ -2846,7 +2849,9 @@ t_connection_request_for_connected_client_checks_credentials(_) ->
         [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
         ProxyA = current_udp_proxy_id(Pid),
 
-        Unknown = raw_udp_exchange(SockB, ConnReq(16#6B01, <<"client-unknown">>, <<"wrong">>)),
+        Unknown = raw_udp_exchange(
+            UnknownSock, ConnReq(16#6B01, <<"client-unknown">>, <<"wrong">>)
+        ),
         ?assertMatch({error, bad_request, <<"Login Failed: ", _/binary>>}, Unknown),
         ?assertEqual(
             Unknown, raw_udp_exchange(SockB, ConnReq(16#6B02, <<"client1">>, <<"wrong">>))
@@ -2860,6 +2865,7 @@ t_connection_request_for_connected_client_checks_credentials(_) ->
         ?assertEqual(ProxyA, current_udp_proxy_id(Pid))
     after
         _ = catch emqx_gateway_cm:kick_session(coap, <<"client1">>),
+        gen_udp:close(UnknownSock),
         gen_udp:close(SockB),
         gen_udp:close(SockA)
     end.
