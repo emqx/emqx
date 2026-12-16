@@ -16,7 +16,8 @@
 -export([
     charge/2,
     charge_scope/1,
-    retain_charge/3,
+    charged_ids/0,
+    retain_charge/2,
     uncharge/1,
     pending_charges/1,
     reset_charges/0,
@@ -117,8 +118,25 @@ charge(Did, Count) ->
 charge_scope(Did) ->
     ets:lookup_element(?TAB_INT_SEQ, {admission, Did}, 4, undefined).
 
-retain_charge(Did, Count, Shards) ->
-    ets:update_element(?TAB_INT_SEQ, {admission, Did}, [{2, Count}, {4, Shards}]).
+charged_ids() ->
+    ets:select(?TAB_INT_SEQ, [{{{admission, '$1'}, '$2', '_', '_'}, [{'>', '$2', 0}], ['$1']}]).
+
+retain_charge(Did, Counts) ->
+    case ets:lookup(?TAB_INT_SEQ, {admission, Did}) of
+        [] ->
+            ok;
+        [{Key, _, Holder, Scope} = Row] ->
+            Remaining =
+                case Scope of
+                    all -> Counts;
+                    _ -> maps:with(maps:keys(Scope), Counts)
+                end,
+            New = {Key, lists:sum(maps:values(Remaining)), Holder, Remaining},
+            case ets:select_replace(?TAB_INT_SEQ, [{Row, [], [{const, New}]}]) of
+                1 -> ok;
+                0 -> retain_charge(Did, Counts)
+            end
+    end.
 
 uncharge(Did) ->
     case ets:take(?TAB_INT_SEQ, {admission, Did}) of
@@ -137,21 +155,18 @@ set_holder(_, _) ->
 pending_charges(Round) ->
     ets:foldl(
         fun
-            ({{admission, Did}, Count, _, Scope} = Row, {Total, Committed} = Acc) ->
+            ({{admission, _}, Count, _, _} = Row, Total) ->
                 case charge_live(Row, Round) of
                     false ->
                         ets:delete_object(?TAB_INT_SEQ, Row),
-                        Acc;
+                        Total;
                     true ->
-                        case Count > 0 andalso ets:member(?TAB_MSG_REC, Did) of
-                            true -> {Total + Count, [{Did, Scope} | Committed]};
-                            false -> {Total + Count, Committed}
-                        end
+                        Total + Count
                 end;
             (_, Acc) ->
                 Acc
         end,
-        {0, []},
+        0,
         ?TAB_INT_SEQ
     ).
 

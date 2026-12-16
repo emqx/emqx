@@ -168,13 +168,17 @@ t_quota_remote_handoff(Config) ->
     end),
     ok = erpc:call(Leader, fun() ->
         ok = meck:new(emqx_rpc, [passthrough, no_link]),
+        ok = Owner:quota_update_local(100),
         Once = atomics:new(1, []),
         meck:expect(emqx_rpc, call, fun(Key, Node, Module, Function, Args, Timeout) ->
             Reply = meck:passthrough([Key, Node, Module, Function, Args, Timeout]),
             case Args of
                 [0, {quota_sync_state, _, _}, _] ->
                     atomics:add_get(Once, 1, 1) =:= 1 andalso
-                        erpc:call(Peer, Owner, append_batch, [[{PK, DN, Did}]]);
+                        erpc:call(Peer, Owner, append_batch, [[{PK, DN, Did}]]),
+                    Local = emqx_bcast_utils:gen_guid(),
+                    ok = Owner:admit(PK, [DN], Local),
+                    ok = Owner:release_admit(PK, [DN], Local);
                 _ ->
                     ok
             end,

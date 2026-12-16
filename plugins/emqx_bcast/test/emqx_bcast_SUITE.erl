@@ -4078,17 +4078,7 @@ t_quota_device_config_and_rebuild(_Config) ->
         ?assertEqual(ok, Check()),
         ok = emqx_bcast_index_owner:rebuild_index(),
         ?assertEqual(Full, Check()),
-        Leader = index_shard_name(0),
-        Old = whereis(Leader),
-        exit(Old, kill),
-        ?assert(
-            wait_until(
-                fun() ->
-                    is_pid(whereis(Leader)) andalso whereis(Leader) =/= Old andalso shard_active(0)
-                end,
-                150
-            )
-        ),
+        restart_index_shard(0),
         ?assertEqual(Full, Check()),
         ok = set_device_limit(11),
         ?assert(wait_until(fun() -> Check() =:= ok end, 100))
@@ -9177,17 +9167,7 @@ t_quota_partial_handoff(_Config) ->
     counted = emqx_bcast_storage:process_ack(PK, First, Did),
     ok = flush_and_wait_acked(Did, [First]),
     assert_quota_recount(1),
-    Name = index_shard_name(5),
-    Old = whereis(Name),
-    exit(Old, kill),
-    ?assert(
-        wait_until(
-            fun() ->
-                is_pid(whereis(Name)) andalso whereis(Name) =/= Old andalso shard_active(5)
-            end,
-            150
-        )
-    ),
+    restart_index_shard(5),
     ?assertEqual([Did], device_order(PK, Second)),
     ?assertEqual(1, emqx_bcast_index_owner:pending_count()),
     ok = emqx_bcast_index_owner:append_batch(Entries),
@@ -9196,13 +9176,38 @@ t_quota_partial_handoff(_Config) ->
     counted = emqx_bcast_storage:process_ack(PK, Second, Did),
     ?assertEqual(0, emqx_bcast_index_owner:pending_count()).
 
+-doc "An ACK on a restored shard stays effective when the promoter retries its batch.".
+t_quota_ack_on_restored_shard(_Config) ->
+    {PK, First, Second, Did, Entries} = partial_handoff(),
+    restart_index_shard(5),
+    counted = emqx_bcast_storage:process_ack(PK, Second, Did),
+    ok = flush_and_wait_acked(Did, [Second]),
+    assert_quota_recount(1),
+    ok = emqx_bcast_index_owner:append_batch(Entries),
+    ?assertEqual([], device_order(PK, Second)),
+    counted = emqx_bcast_storage:process_ack(PK, First, Did),
+    ?assertEqual(0, emqx_bcast_index_owner:pending_count()).
+
+restart_index_shard(Shard) ->
+    Child = {emqx_bcast_index_owner, Shard},
+    ok = supervisor:terminate_child(emqx_bcast_sup, Child),
+    {ok, _} = supervisor:restart_child(emqx_bcast_sup, Child),
+    ?assert(wait_until(fun() -> shard_active(Shard) end, 150)).
+
 -doc "Deleting a partially indexed batch releases only its unindexed targets at intake.".
 t_quota_partial_delete(_Config) ->
+    check_partial_delete(false),
+    check_partial_delete(true).
+
+check_partial_delete(Restart) ->
     {PK, First, Second, Did, _} = partial_handoff(),
-    ok = emqx_bcast_index_owner:admit(PK, [First], emqx_bcast_utils:gen_guid()),
+    Restart andalso restart_index_shard(5),
+    Other = emqx_bcast_utils:gen_guid(),
+    ok = emqx_bcast_index_owner:admit(PK, [First], Other),
     ok = emqx_bcast_storage:delete_delivery(Did),
     ok = emqx_bcast_index_owner:release_admit(PK, [First, Second], Did),
-    ?assertEqual(1, emqx_bcast_index_owner:pending_count()).
+    ?assertEqual(1, emqx_bcast_index_owner:pending_count()),
+    ok = emqx_bcast_index_owner:release_admit(PK, [First], Other).
 
 partial_handoff() ->
     PK = <<"PPARTIAL">>,

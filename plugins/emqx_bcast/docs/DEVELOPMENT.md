@@ -91,15 +91,18 @@ Key contracts:
   retry when slots open. The five-second sweep picks up any remaining
   requests from the device rows.
 - **Activation and the 60-second recount share one correction.** The owner
-  compares two snapshots of the quota bases and intake charges on all cores.
-  For committed batches still in intake, it subtracts targets already in
-  the index, including those restored by a shard restart.
+  samples peer balances before and after reading its local counters. Remote
+  calls stay outside the interval where local admissions invalidate a sample.
+  On recovery, the coordinator transfers intake charges for the deliveries
+  in the snapshot to the shards that completed their rebuild.
   It adds the correction to the live total to preserve concurrent updates.
   If quota accounting is busy or the membership snapshot changes, the owner
   schedules a recount in 501–1000 ms.
 - **ACK ownership is split.** The device shard removes the index entry and
   sends the device name to `shard_of_delivery(Did)`. The delivery owner
-  batches ACKs for 10 ms and retries failed deliveries after 500 ms. Normal
+  normally batches ACKs for 10 ms. When the only pending delivery already
+  has two or more persisted ACK rows, the next window lasts 20 ms to reduce
+  writes during a burst. Failed deliveries retry after 500 ms. Normal
   flushes and periodic cleanup share one monitored worker per owner.
   Explicit flushes and activation wait for it. Reset stops it. A local
   delivery miss gets 100 ms to replicate before a transactional check.

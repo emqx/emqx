@@ -561,15 +561,15 @@ append_groups(Groups, Mode, Charges) ->
             ),
             maps:foreach(
                 fun(Did, _) ->
-                    Shards = maps:get(Did, Retry, []),
-                    emqx_bcast_intake:retain_charge(
-                        Did, length(Shards), maps:from_keys(Shards, true)
-                    )
+                    emqx_bcast_intake:retain_charge(Did, shard_counts(maps:get(Did, Retry, [])))
                 end,
                 Charges
             ),
             {error, append_failed}
     end.
+
+shard_counts(Shards) ->
+    lists:foldl(fun(Shard, Acc) -> Acc#{Shard => maps:get(Shard, Acc, 0) + 1} end, #{}, Shards).
 
 remove_batch(Entries) ->
     lists:sum([
@@ -1278,8 +1278,11 @@ handle_call(
     {quota_sync_state, Nodes, Round}, _From, State = #{shard := 0, quota_last_synced := Last}
 ) ->
     {reply, stable_quota_base(Nodes, Last, Round), State};
-handle_call({indexed_charges, Keys}, _From, State = #{active := true, entries := Entries}) ->
-    {reply, length([ok || Key <- Keys, is_map_key(Key, Entries)]), State};
+handle_call(charged_ids, _From, State) ->
+    {reply, emqx_bcast_intake:charged_ids(), State};
+handle_call({recovered_charges, Charges}, _From, State) ->
+    lists:foreach(fun({Did, Counts}) -> emqx_bcast_intake:retain_charge(Did, Counts) end, Charges),
+    {reply, ok, State};
 handle_call({append_batch, Entries}, From, State) ->
     handle_call({append_batch, Entries, new}, From, State);
 handle_call({append_batch, Entries, Mode}, _From, State = #{active := true}) ->
@@ -2142,8 +2145,11 @@ coordinator_drive(#{mode := Mode, shard := MyShard, bad_peers := BadPeers} = Sna
             {false, Unreachable} ->
                 Unreachable;
             {true, _} ->
-                Groups = group_projection_by_shard(scan_sorted_deliveries_projection()),
-                dispatch_partitions(Groups, Mode, Snapshot, Probes)
+                Proj = scan_sorted_deliveries_projection(),
+                Groups = group_projection_by_shard(Proj),
+                Results = dispatch_partitions(Groups, Mode, Snapshot, Probes),
+                recover_charges(Nodes, Proj, [Shard || {Shard, loaded} <- Results]),
+                [Shard || {Shard, {error, _}} <- Results]
         end,
     case Missing of
         [] -> #{probes => Probes, correction => quota_correction(Nodes, 3)};
@@ -2160,8 +2166,10 @@ targeted_drive(#{shard := MyShard, target := Target, bad_peers := BadPeers}) ->
             Base#{loaded => false};
         Status when Status =:= dormant orelse Status =:= undefined ->
             Groups = group_projection_by_shard(scan_sorted_deliveries_projection()),
-            case load_partition(Target, maps:get(Target, Groups, []), targeted) of
-                Count when is_integer(Count) ->
+            Slice = maps:get(Target, Groups, []),
+            case load_partition(Target, Slice) of
+                loaded ->
+                    recover_charges(Nodes, Slice, [Target]),
                     Base#{loaded => true, correction => quota_correction(Nodes, 3)};
                 {error, _} ->
                     Base#{loaded => false}
@@ -2176,11 +2184,11 @@ targeted_drive(#{shard := MyShard, target := Target, bad_peers := BadPeers}) ->
 dispatch_partitions(Groups, Mode, Snapshot, Probes) ->
     MyShard = maps:get(shard, Snapshot),
     SelfUp = maps:get(active, Snapshot),
-    lists:filter(
+    lists:map(
         fun(Shard) ->
             Slice = maps:get(Shard, Groups, []),
             Own = Shard =:= MyShard andalso SelfUp,
-            not is_integer(dispatch_partition(Shard, Slice, Mode, Own, Probes))
+            {Shard, dispatch_partition(Shard, Slice, Mode, Own, Probes)}
         end,
         lists:seq(0, ?SHARD_COUNT - 1)
     ).
@@ -2198,11 +2206,11 @@ dispatch_partition(Shard, Slice, ensure, _SelfUp, Probes) ->
         undefined ->
             %% Our own partition while the drive started dormant (it was not
             %% probed): it needs loading like any other dormant partition.
-            load_partition(Shard, Slice, normal);
+            load_partition(Shard, Slice);
         {active, Pending, Reserves} ->
             Pending + Reserves;
         dormant ->
-            load_partition(Shard, Slice, normal);
+            load_partition(Shard, Slice);
         {error, _} = Error ->
             Error
     end;
@@ -2214,25 +2222,38 @@ dispatch_partition(Shard, Slice, force, _SelfUp, Probes) ->
     %% activation request rebuilds it once it is up.
     case maps:get(Shard, Probes, undefined) of
         {error, _} = Error -> Error;
-        _ -> load_partition(Shard, Slice, normal)
+        _ -> load_partition(Shard, Slice)
     end.
 
-%% Hand one partition its slice: it loads it in its own process and answers with
-%% the count for the closing recount. `targeted` marks the dormant-to-active
-%% recovery of a restarted (or ownership-lost) partition: the volatile
-%% pending-ACK names are gone, so it rebuilds every local device that has no
-%% durable ACK evidence, exactly like a normal rebuild.
-load_partition(Shard, Slice, Mode) ->
-    try route(Shard, {activate, Slice, Mode}, ?SYNC_TIMEOUT_MS) of
+load_partition(Shard, Slice) ->
+    try route(Shard, {activate, Slice}, ?SYNC_TIMEOUT_MS) of
         Count when is_integer(Count) ->
-            Count;
-        {error, _} ->
-            {error, sibling_unavailable};
+            loaded;
         _ ->
             {error, sibling_unavailable}
     catch
         _:_ -> {error, sibling_unavailable}
     end.
+
+recover_charges(_, [], _) ->
+    ok;
+recover_charges(_, _, []) ->
+    ok;
+recover_charges(Nodes, Proj, Shards) ->
+    Read = fun(Node) -> call_shard_on(Node, 0, charged_ids, ?PROBE_TIMEOUT_MS) end,
+    Replies = lists:zip(Nodes, parallel_map(Read, Nodes)),
+    Owners = #{Did => Node || {Node, Ids} <- Replies, is_list(Ids), Did <- Ids},
+    Pending = [
+        {Did, maps:without(Shards, shard_counts([shard_of({PK, DN}) || DN <- DNs]))}
+     || {Did, _, PK, _, _, _, DNs, _} <- Proj, is_map_key(Did, Owners)
+    ],
+    ByNode = maps:groups_from_list(fun({Did, _}) -> maps:get(Did, Owners) end, Pending),
+    maps:foreach(
+        fun(Node, Charges) ->
+            call_shard_on(Node, 0, {recovered_charges, Charges}, ?SYNC_TIMEOUT_MS)
+        end,
+        ByNode
+    ).
 
 %% What our own partition holds: pending deliveries, as the closing
 %% recount needs it. Read with the sync budget rather than the probe budget,
@@ -2440,15 +2461,14 @@ periodic_recount(Nodes) ->
 quota_correction(_Nodes, 0) ->
     busy;
 quota_correction(Nodes, Attempts) ->
-    Snapshot = {Expected, _} = quota_baseline(),
     maybe
-        {ok, Bases} ?= quota_bases(Nodes),
-        Dids = lists:append([Ids || {ok, _, Ids, _} <- Bases]),
-        {ok, Overlap} ?= indexed_charges(Dids, 0),
-        {ok, Bases} ?= quota_bases(Nodes),
+        {ok, Peers} ?= peer_quota_bases(Nodes),
+        Snapshot = {Expected, _} = quota_baseline(),
+        {ok, Local, _} ?= stable_quota_base(Nodes, 0, self()),
         Snapshot ?= quota_baseline(),
-        Total = lists:sum([Base || {ok, Base, _, _} <- Bases]),
-        {correction, Total - Overlap - Expected, Nodes}
+        {ok, Peers} ?= peer_quota_bases(Nodes),
+        Total = Local + lists:sum([Base || {ok, Base, _} <- Peers]),
+        {correction, Total - Expected, Nodes}
     else
         unavailable ->
             unavailable;
@@ -2461,14 +2481,13 @@ quota_baseline() ->
     [Row] = ets:lookup(?TAB_QUOTA_ETS, global),
     {element(2, Row) - element(3, Row), element(4, Row)}.
 
-quota_bases(Nodes) ->
+peer_quota_bases(Nodes) ->
     Round = self(),
     Read = fun(Node) ->
         call_shard_on(Node, 0, {quota_sync_state, Nodes, Round}, ?PROBE_TIMEOUT_MS)
     end,
-    Remote = parallel_map(Read, Nodes -- [node()]),
-    Bases = [stable_quota_base(Nodes, 0, Round) | Remote],
-    case [Base || Base = {ok, _, _, _} <- Bases] of
+    Bases = parallel_map(Read, Nodes -- [node()]),
+    case [Base || Base = {ok, _, _} <- Bases] of
         Bases -> {ok, Bases};
         _ -> busy
     end.
@@ -2478,11 +2497,11 @@ stable_quota_base(Nodes, Last, Round) ->
     maybe
         true ?= Nodes =:= quota_nodes(),
         0 ?= inflight_count(),
-        {Pending, Dids} = emqx_bcast_intake:pending_charges(Round),
+        Pending = emqx_bcast_intake:pending_charges(Round),
         Local = local_quota_base(Nodes),
         0 ?= inflight_count(),
         Handoffs ?= ets:lookup(?TAB_QUOTA_LOCAL, handoffs),
-        {ok, Last + Pending + Local, Dids, Handoffs}
+        {ok, Last + Pending + Local, Handoffs}
     else
         _ -> busy
     end.
@@ -2503,21 +2522,6 @@ local_quota_base(Nodes) ->
         end
      || Shard <- lists:seq(0, ?SHARD_COUNT - 1)
     ]) - Released.
-
-indexed_charges([], Acc) ->
-    {ok, Acc};
-indexed_charges(Dids, Acc) ->
-    {Batch, Rest} = lists:split(min(length(Dids), ?MGMT_DELETE_CHUNK), Dids),
-    Deliveries = [Delivery || {Did, _} <- Batch, Delivery <- ets:lookup(?TAB_MSG_REC, Did)],
-    Count = fun({Shard, Keys}) ->
-        route(Shard, {indexed_charges, Keys}, ?PROBE_TIMEOUT_MS)
-    end,
-    Groups = charged_groups(delivery_index_entries(Deliveries), maps:from_list(Batch)),
-    Results = parallel_map(Count, Groups),
-    case lists:all(fun is_integer/1, Results) of
-        true -> indexed_charges(Rest, Acc + lists:sum(Results));
-        false -> unavailable
-    end.
 
 activate_with_quota(Proj, State) ->
     case run_activation(Proj, State) of
@@ -3857,10 +3861,21 @@ arm_delivery_ack_flush(#{delivery_acks := Pending, delivery_ack_backoff := Backo
 ->
     State;
 arm_delivery_ack_flush(State = #{delivery_ack_flush_ref := undefined}) ->
-    Ref = erlang:start_timer(?DELIVERY_ACK_FLUSH_MS, self(), flush_delivery_acks),
+    Ref = erlang:start_timer(ack_window(State), self(), flush_delivery_acks),
     State#{delivery_ack_flush_ref => Ref};
 arm_delivery_ack_flush(State) ->
     State.
+
+ack_window(#{delivery_acks := Pending, delivery_ack_progress := Progress}) when
+    map_size(Pending) =:= 1
+->
+    [Did] = maps:keys(Pending),
+    case maps:get(Did, Progress, undefined) of
+        {_, Rows, _} when Rows >= 2 -> 2 * ?DELIVERY_ACK_FLUSH_MS;
+        _ -> ?DELIVERY_ACK_FLUSH_MS
+    end;
+ack_window(_) ->
+    ?DELIVERY_ACK_FLUSH_MS.
 
 flush_delivery_acks(State) ->
     ok = emqx_bcast_utils:cancel_timer(maps:get(delivery_ack_flush_ref, State)),
