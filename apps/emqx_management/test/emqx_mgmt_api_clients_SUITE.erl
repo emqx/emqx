@@ -2701,8 +2701,25 @@ t_list_clients_v2_exact_filters(Config) ->
                 {"limit", "100"},
                 {"node", BogusNode}
             ],
-            Res5 = list_all_v2(QueryParams5, Config),
-            ?assertContainsClientids(Res5, []),
+            %% A node name that is not an existing atom is rejected, and no atom is created.
+            ?assertMatch(
+                {400, #{<<"code">> := <<"INVALID_PARAMETER">>}},
+                simplify_result(list_v2_request(QueryParams5, Config))
+            ),
+            %% A request that continues from a durable session cursor also returns 400
+            %% for this node value.
+            DSCursor = erpc:call(N1, emqx_mgmt_cursor, store, [
+                clients_v2, [_Vsn = 1, _TypeDS = 2, '$end_of_table']
+            ]),
+            ?assertMatch(
+                {400, #{<<"code">> := <<"INVALID_PARAMETER">>}},
+                simplify_result(
+                    list_v2_request(QueryParams5 ++ [{"cursor", DSCursor}], Config)
+                )
+            ),
+            ?assertMatch(
+                {error, _}, erpc:call(N1, emqx_utils, safe_to_existing_atom, [BogusNode])
+            ),
 
             C3B = connect_client(#{port => Port1, clientid => ClientId3}),
             C4B = connect_client(#{port => Port2, clientid => ClientId4}),
