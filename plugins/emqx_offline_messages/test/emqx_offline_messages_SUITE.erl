@@ -590,6 +590,34 @@ t_topic_lease(Config) ->
         ]
     ).
 
+-doc "Keep messages of a recreated topic when a cleanup worker trims the old topic.".
+t_stale_trim(Config) ->
+    {Backend, Conn, Topic, OldRef, _NewRef} = recreate_topic(Config),
+    ?assertEqual({ok, 0}, Backend:trim(Conn, OldRef, 2, 10)),
+    ?assertEqual([{1, <<"new">>}], messages(Config, Topic)).
+
+-doc "Keep an empty recreated topic when a cleanup worker drops the old topic.".
+t_stale_drop_topic(Config) ->
+    {Backend, Conn, Topic, OldRef, NewRef} = recreate_topic(Config),
+    {ok, 1} = Backend:trim(Conn, NewRef, 2, 10),
+    expire_topics(Config, [Topic]),
+    ?assertEqual({ok, 0}, Backend:drop_topic(Conn, OldRef)),
+    ?assertEqual({ok, 1}, Backend:drop_topic(Conn, NewRef)).
+
+recreate_topic(Config) ->
+    Backend = ?config(backend, Config),
+    Conn = ?config(db, Config),
+    Namespace = ?config(namespace, Config),
+    Topic = <<"offline/recreated">>,
+    {ok, {Id0, 1}} = store_append(Conn, Config, Topic, [<<"old">>]),
+    OldRef = {Namespace, Topic, Id0},
+    {ok, 1} = Backend:trim(Conn, OldRef, 2, 10),
+    expire_topics(Config, [Topic]),
+    {ok, 1} = Backend:drop_topic(Conn, OldRef),
+    {ok, {Id1, 1}} = store_append(Conn, Config, Topic, [<<"new">>]),
+    ?assertNotEqual(Id0, Id1),
+    {Backend, Conn, Topic, OldRef, {Namespace, Topic, Id1}}.
+
 -doc "Check that the cleanup job deletes an unused topic row after its lease ends.".
 t_topic_cleanup(Config) ->
     Backend = ?config(backend, Config),

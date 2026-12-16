@@ -202,14 +202,30 @@ return {0, entries[#entries][1]}
 """
 ).
 
+%% Trim only the stream that cleanup scanned.
+%% KEYS: meta, log. ARGV: topic, topic ID, first entry ID to keep.
+-define(TRIM,
+    ~"""
+local meta_key, log_key = KEYS[1], KEYS[2]
+local topic, id, cutoff = ARGV[1], ARGV[2], ARGV[3]
+if redis.call('HGET', meta_key, 'id:' .. topic) ~= id then
+  return 0
+end
+return redis.call('XTRIM', log_key, 'MINID', cutoff)
+"""
+).
+
 %% Deletes the keys and the slab fields of a topic without messages and subscriptions.
-%% Returns 1 when the topic was deleted, 0 when it is still used.
-%% KEYS: meta, log, subs, opts, acks. ARGV: topic.
+%% Returns 1 when the topic was deleted, 0 otherwise.
+%% KEYS: meta, log, subs, opts, acks. ARGV: topic, topic ID.
 -define(DROP_TOPIC,
     ~"""
 local meta_key, log_key = KEYS[1], KEYS[2]
 local subs_key, opts_key, acks_key = KEYS[3], KEYS[4], KEYS[5]
-local topic = ARGV[1]
+local topic, id = ARGV[1], ARGV[2]
+if redis.call('HGET', meta_key, 'id:' .. topic) ~= id then
+  return 0
+end
 if redis.call('HLEN', subs_key) > 0 or redis.call('XLEN', log_key) > 0 then
   return 0
 end
@@ -456,12 +472,12 @@ topics(Conn, Namespace, {Slab, ScanCursor}, Limit) ->
 
 -doc "Delete the keys and slab fields of a topic that has no messages and no subscriptions.".
 -spec drop_topic(connection(), topic_ref()) -> {ok, non_neg_integer()}.
-drop_topic(Conn, {Namespace, Topic, _Id}) ->
+drop_topic(Conn, {Namespace, Topic, Id}) ->
     Keys = [
         meta_key(Conn, Namespace, Topic)
         | [topic_key(Conn, Namespace, Topic, S) || S <- [log, subs, opts, acks]]
     ],
-    {ok, to_int(eval(Conn, drop_topic, Keys, [Topic]))}.
+    {ok, to_int(eval(Conn, drop_topic, Keys, [Topic, Id]))}.
 
 -doc """
 Return the first offset that is not older than `Oldest`, or `Next` when all are older.
@@ -488,10 +504,9 @@ consumed_cutoff(Conn, {Namespace, Topic, _Id}, Next) ->
 
 -doc "Delete the messages below `Cutoff`.".
 -spec trim(connection(), topic_ref(), offset(), pos_integer()) -> {ok, non_neg_integer()}.
-trim(Conn, {Namespace, Topic, _Id}, Cutoff, _Batch) ->
-    Key = topic_key(Conn, Namespace, Topic, log),
-    {ok, Removed} = query(Conn, [<<"XTRIM">>, Key, <<"MINID">>, entry_id(Cutoff)]),
-    {ok, to_int(Removed)}.
+trim(Conn, {Namespace, Topic, Id}, Cutoff, _Batch) ->
+    Keys = [meta_key(Conn, Namespace, Topic), topic_key(Conn, Namespace, Topic, log)],
+    {ok, to_int(eval(Conn, trim, Keys, [Topic, Id, entry_id(Cutoff)]))}.
 
 -doc "Return `infinity`, because Redis keys have no practical length limit.".
 -spec max_client_id_length() -> infinity.
@@ -546,6 +561,7 @@ scripts() ->
         {unsubscribe, ?UNSUBSCRIBE},
         {page, ?PAGE},
         {age_cutoff, ?AGE_CUTOFF},
+        {trim, ?TRIM},
         {drop_topic, ?DROP_TOPIC}
     ].
 
