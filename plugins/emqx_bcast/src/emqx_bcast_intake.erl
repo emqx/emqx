@@ -14,6 +14,11 @@
 
 -export([start_link/0]).
 -export([
+    charge/2,
+    charged/1,
+    uncharge/1,
+    unindexed_count/1,
+    reset_charges/0,
     enqueue/1,
     requeue/1,
     backoff_ms/1,
@@ -104,6 +109,47 @@ init([]) ->
     true = ets:insert(?TAB_INT_SEQ, {seq, 0}),
     {ok, #{}}.
 
+charge(Did, Count) ->
+    true = ets:insert(?TAB_INT_SEQ, {{admission, Did}, Count, self()}),
+    ok.
+
+charged(Did) ->
+    ets:member(?TAB_INT_SEQ, {admission, Did}).
+
+uncharge(Did) ->
+    case ets:take(?TAB_INT_SEQ, {admission, Did}) of
+        [{_, Count, _}] -> Count;
+        [] -> 0
+    end.
+
+reset_charges() ->
+    ets:match_delete(?TAB_INT_SEQ, {{admission, '_'}, '_', '_'}).
+
+set_holder(#{delivery_id := Did}, Holder) ->
+    ets:update_element(?TAB_INT_SEQ, {admission, Did}, {3, Holder});
+set_holder(_, _) ->
+    ok.
+
+unindexed_count(Mode) ->
+    ets:foldl(
+        fun
+            ({{admission, Did}, Count, Holder} = Row, Acc) ->
+                Dropped = Holder =/= queued andalso not is_process_alive(Holder),
+                Rebuilt = Mode =:= force andalso ets:member(?TAB_MSG_REC, Did),
+                case Dropped orelse Rebuilt of
+                    true ->
+                        ets:delete_object(?TAB_INT_SEQ, Row),
+                        Acc;
+                    false ->
+                        Acc + Count
+                end;
+            (_, Acc) ->
+                Acc
+        end,
+        0,
+        ?TAB_INT_SEQ
+    ).
+
 %% Insert one request. Returns {ok, Seq} or `full` when the bounded queue
 %% is at capacity; the caller turns `full` into HTTP 429 backpressure. The
 %% queue never grows unboundedly.
@@ -123,6 +169,7 @@ enqueue(Entry) ->
             full;
         false ->
             Seq = ets:update_counter(?TAB_INT_SEQ, seq, 1),
+            set_holder(Entry, queued),
             true = ets:insert(?TAB_INT_Q, {Seq, Entry}),
             emqx_bcast_metrics:intake_enqueued(),
             {ok, Seq}
@@ -165,6 +212,7 @@ requeue(Entries) ->
             Attempts = maps:get(defer_attempts, Entry, 0) + 1,
             NotBefore = Now + backoff_ms(Attempts),
             Seq = ets:update_counter(?TAB_INT_SEQ, seq, 1),
+            set_holder(Entry, queued),
             true = ets:insert(
                 ?TAB_INT_DEFER,
                 {{NotBefore, Seq}, Entry#{not_before => NotBefore, defer_attempts => Attempts}}
@@ -234,6 +282,7 @@ take_from(Key, MaxEntries, MaxKeys, Keys, Acc) ->
                     true = ets:insert(?TAB_INT_Q, {Key, Entry}),
                     lists:reverse(Acc);
                 false ->
+                    set_holder(Entry, self()),
                     take_from(
                         ets:next(?TAB_INT_Q, Key), MaxEntries, MaxKeys, NKeys, [{Key, Entry} | Acc]
                     )

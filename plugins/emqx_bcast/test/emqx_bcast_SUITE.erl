@@ -1989,7 +1989,7 @@ t_staggered_ack_retries_follow_arrival_time(_Config) ->
     ok = wait_pending_acks_empty(SourceShard),
     ?assertEqual(Owner, whereis(OwnerName)).
 
--doc "Restore is not admission: it keeps reservations and merges old entries by {created_at, Did}.".
+-doc "ACK retries preserve the global admission and restore entries in {created_at, Did} order.".
 t_ack_retry_restore_keeps_reservation_and_fifo(_Config) ->
     ?assert(emqx_bcast_index_owner:is_owner()),
     PK = <<"PACKRESTORE">>,
@@ -2014,7 +2014,7 @@ t_ack_retry_restore_keeps_reservation_and_fifo(_Config) ->
     ok = set_created_at([{A1, 10}, {A2, 20}, {B1, 30}, {B2, 40}, {B3, 50}]),
     ?assertEqual(Base + 5, emqx_bcast_index_owner:pending_count()),
     ReserveDid = emqx_bcast_utils:gen_guid(),
-    ok = emqx_bcast_index_owner:admit(PK, [DNB]),
+    ok = emqx_bcast_index_owner:admit(PK, [DNB], ReserveDid),
     ?assertEqual(Base + 6, emqx_bcast_index_owner:pending_count()),
     {_, OwnerName, OwnerPid} = delivery_owner(A1),
     try
@@ -2045,21 +2045,20 @@ t_ack_retry_restore_keeps_reservation_and_fifo(_Config) ->
         ?assertEqual([B1, B2, B3], device_order(PK, DNB)),
         %% Restore added one unit per entry and kept the reservation.
         ?assertEqual(Base + 6, emqx_bcast_index_owner:pending_count()),
-        ?assertEqual(1, owner_reserve_count(DeviceShard, {PK, DNB})),
         ok = set_pending_limit(Base + 6),
-        ?assertMatch({error, {quota_exceeded, _}}, emqx_bcast_index_owner:admit(PK, [DNA])),
+        ?assertEqual(
+            {error, {quota_exceeded, []}},
+            emqx_bcast_index_owner:admit(PK, [DNA], emqx_bcast_utils:gen_guid())
+        ),
         ?assertEqual(Base + 6, emqx_bcast_index_owner:pending_count()),
-        %% Promotion consumes the reservation once; releasing another is exact.
         ok = emqx_bcast_index_owner:append_batch([{PK, DNB, ReserveDid}]),
         ?assertEqual(Base + 6, emqx_bcast_index_owner:pending_count()),
-        ?assertEqual(0, owner_reserve_count(DeviceShard, {PK, DNB})),
         ok = set_pending_limit(Base + 7),
-        ok = emqx_bcast_index_owner:admit(PK, [DNB]),
+        Other = emqx_bcast_utils:gen_guid(),
+        ok = emqx_bcast_index_owner:admit(PK, [DNB], Other),
         ?assertEqual(Base + 7, emqx_bcast_index_owner:pending_count()),
-        ?assertEqual(1, owner_reserve_count(DeviceShard, {PK, DNB})),
-        ok = emqx_bcast_index_owner:release_admit(PK, [DNB]),
-        ?assertEqual(Base + 6, emqx_bcast_index_owner:pending_count()),
-        ?assertEqual(0, owner_reserve_count(DeviceShard, {PK, DNB}))
+        ok = emqx_bcast_index_owner:release_admit(PK, [DNB], Other),
+        ?assertEqual(Base + 6, emqx_bcast_index_owner:pending_count())
     after
         catch sys:resume(OwnerPid),
         init_test_config()
@@ -2361,15 +2360,14 @@ assert_ack_admission(PK, DN, Shard, WhileBlocked) ->
     try
         ?assertNotEqual(whereis(index_shard_name(Shard)), Worker),
         WhileBlocked(),
-        Parent = self(),
-        _ = spawn(fun() -> Parent ! {admitted, emqx_bcast_index_owner:admit(PK, [DN])} end),
-        receive
-            {admitted, ok} -> ok
-        after 1000 -> ct:fail(ack_blocked_admission)
-        end,
-        ?assertEqual(1, owner_reserve_count(Shard, {PK, DN})),
-        ok = emqx_bcast_index_owner:release_admit(PK, [DN]),
-        ?assertEqual(0, owner_reserve_count(Shard, {PK, DN}))
+        Did = emqx_bcast_utils:gen_guid(),
+        Before = emqx_bcast_index_owner:pending_count_local(),
+        Start = mono_ms(),
+        ok = emqx_bcast_index_owner:admit(PK, [DN], Did),
+        ?assert(mono_ms() - Start < 1000),
+        ?assertEqual(Before + 1, emqx_bcast_index_owner:pending_count_local()),
+        ok = emqx_bcast_index_owner:release_admit(PK, [DN], Did),
+        ?assertEqual(Before, emqx_bcast_index_owner:pending_count_local())
     after
         Worker ! resume_ack_worker
     end.
@@ -4013,120 +4011,115 @@ t_register_message_id_wrong_type(_Config) ->
 %% Pending delivery quota tests
 %%--------------------------------------------------------------------
 
--doc "BatchPub QoS=1 rejects devices that would exceed the per-device pending quota.".
+-doc "One full device rejects the whole batch across shards. The response lists only full devices.".
 t_quota_per_device_exceeded(_Config) ->
-    Cfg = persistent_term:get({?APP, config}),
-    persistent_term:put(
-        {?APP, config}, Cfg#{max_pending_deliveries_per_device => 10}
-    ),
-    {ApiMsgId, MsgGuid} = emqx_bcast_id:generate_message_id(),
-    emqx_bcast_storage:create_message(ApiMsgId, MsgGuid, <<"h">>, <<"p">>),
-    %% Pre-fill 10 pending deliveries for D1 so a new one would exceed 10.
-    lists:foreach(
-        fun(_) ->
-            {ok, _} = emqx_bcast_storage:create_delivery(
-                emqx_bcast_utils:gen_guid(), MsgGuid, <<"PQ">>, <<"tpl">>, [<<"D1">>], 1
-            )
-        end,
-        lists:seq(1, 10)
-    ),
-    Body = #{
-        <<"Action">> => <<"BatchPub">>,
-        <<"ProductKey">> => <<"PQ">>,
-        <<"DeviceName">> => [<<"D1">>, <<"D2">>],
-        <<"MessageContent">> => <<"aGVsbG8=">>,
-        <<"Qos">> => 1
-    },
-    ok = emqx_bcast_log_throttle:init(),
-    Reports = emqx_cth_log_capture:capture(debug, fun() ->
-        put(
-            rate_limit_result,
-            emqx_bcast_api:handle(post, [<<"pub">>], #{body => Body})
+    PK = <<"PQ">>,
+    {Full, Free} = two_different_shards(PK),
+    {ApiMsgId, MsgGuid} = create_test_msg(<<"device quota">>),
+    ok = set_device_limit(10),
+    try
+        seed_device_quota(MsgGuid, PK, Full, 10),
+        ?assertEqual(
+            {error, {quota_exceeded, [Full]}}, emqx_bcast_index_owner:check_quota(PK, [Free, Full])
         ),
-        ok
-    end),
-    {ok, 429, _, Resp} = erase(rate_limit_result),
-    ?assertEqual(<<"QuotaExceeded">>, maps:get(<<"Code">>, Resp)),
-    ?assertEqual([<<"D1">>], maps:get(<<"Devices">>, Resp)),
-    [RateLimitReport | _] = [
-        R
-     || R <- Reports,
-        maps:get(msg, R, undefined) =:= bcast_batch_pub_device_quota_exceeded
-    ],
-    ?assert(maps:is_key(request_id, RateLimitReport)),
-    ?assertEqual(<<"PQ">>, maps:get(product_key, RateLimitReport)),
-    ?assertEqual(2, maps:get(devices, RateLimitReport)),
-    ?assertEqual(1, maps:get(over_limit_devices, RateLimitReport)),
-    ?assertEqual(0, maps:get(suppressed_since_last_log, RateLimitReport)),
-    persistent_term:put({?APP, config}, Cfg).
+        {Resp, Report} = quota_rejection(
+            ApiMsgId, PK, [Free, Full], bcast_batch_pub_device_quota_exceeded
+        ),
+        ?assertEqual([Full], maps:get(<<"Devices">>, Resp)),
+        ?assert(maps:is_key(request_id, Report)),
+        ?assertEqual(PK, maps:get(product_key, Report)),
+        ?assertEqual(2, maps:get(devices, Report)),
+        ?assertEqual(1, maps:get(over_limit_devices, Report)),
+        ?assertEqual(0, maps:get(suppressed_since_last_log, Report)),
+        ?assertEqual(10, emqx_bcast_index_owner:pending_count()),
+        ?assertEqual(ok, emqx_bcast_index_owner:check_quota(PK, [Free]))
+    after
+        init_test_config()
+    end.
 
--doc "BatchPub QoS=1 passes when the per-device pending count is within quota.".
+-doc "BatchPub fills the last slot. ACK and deletion each reopen the device.".
 t_quota_per_device_within(_Config) ->
-    Cfg = persistent_term:get({?APP, config}),
-    persistent_term:put(
-        {?APP, config}, Cfg#{max_pending_deliveries_per_device => 10}
-    ),
-    {ApiMsgId, MsgGuid} = emqx_bcast_id:generate_message_id(),
-    emqx_bcast_storage:create_message(ApiMsgId, MsgGuid, <<"h">>, <<"p">>),
-    lists:foreach(
-        fun(_) ->
-            {ok, _} = emqx_bcast_storage:create_delivery(
-                emqx_bcast_utils:gen_guid(), MsgGuid, <<"PQ">>, <<"tpl">>, [<<"D1">>], 1
-            )
-        end,
-        lists:seq(1, 9)
-    ),
-    Body = #{
-        <<"Action">> => <<"BatchPub">>,
-        <<"ProductKey">> => <<"PQ">>,
-        <<"DeviceName">> => [<<"D1">>],
-        <<"MessageContent">> => <<"aGVsbG8=">>,
-        <<"Qos">> => 1
-    },
-    {ok, 200, _, Resp} = emqx_bcast_api:handle(post, [<<"pub">>], #{body => Body}),
-    ?assert(maps:get(<<"Success">>, Resp)),
-    persistent_term:put({?APP, config}, Cfg).
+    PK = <<"PQ">>,
+    DN = <<"D1">>,
+    {ApiMsgId, MsgGuid} = create_test_msg(<<"device quota release">>),
+    Check = fun() -> emqx_bcast_index_owner:check_quota(PK, [DN]) end,
+    Full = {error, {quota_exceeded, [DN]}},
+    ok = set_device_limit(10),
+    try
+        [Ack, Delete | _] = seed_device_quota(MsgGuid, PK, DN, 10),
+        ?assertEqual(Full, Check()),
+        counted = emqx_bcast_storage:process_ack(PK, DN, Ack),
+        ?assertEqual(ok, Check()),
+        {ok, 200, _, Resp} = reuse_batch_pub_api(ApiMsgId, PK, [DN]),
+        ?assert(maps:get(<<"Success">>, Resp)),
+        ?assert(wait_until(fun() -> length(device_order(PK, DN)) =:= 10 end, 100)),
+        ?assertEqual(Full, Check()),
+        ok = emqx_bcast_storage:delete_delivery(Delete),
+        ?assertEqual(ok, Check())
+    after
+        init_test_config()
+    end.
 
--doc "BatchPub QoS=1 rejects when the global pending delivery quota would be exceeded.".
+-doc "Changing the limit and rebuilding the index refresh the quota for existing devices.".
+t_quota_device_config_and_rebuild(_Config) ->
+    PK = <<"PQUOTACFG">>,
+    DN = <<"D1">>,
+    {_, MsgGuid} = create_test_msg(<<"device quota rebuild">>),
+    Check = fun() -> emqx_bcast_index_owner:check_quota(PK, [DN]) end,
+    Full = {error, {quota_exceeded, [DN]}},
+    [Delete | _] = seed_device_quota(MsgGuid, PK, DN, 11),
+    try
+        ?assertEqual(ok, Check()),
+        ok = set_device_limit(10),
+        ?assert(wait_until(fun() -> Check() =:= Full end, 100)),
+        ok = emqx_bcast_storage:delete_delivery(Delete),
+        ?assertEqual(Full, Check()),
+        ok = emqx_bcast_index_owner:reset(),
+        ?assertEqual(ok, Check()),
+        ok = emqx_bcast_index_owner:rebuild_index(),
+        ?assertEqual(Full, Check()),
+        ok = set_device_limit(11),
+        ?assert(wait_until(fun() -> Check() =:= ok end, 100))
+    after
+        init_test_config()
+    end.
+
+set_device_limit(Max) ->
+    emqx_bcast_config:update(#{<<"max_pending_deliveries_per_device">> => Max}).
+
+seed_device_quota(MsgGuid, PK, DN, Count) ->
+    Dids = [emqx_bcast_utils:gen_guid() || _ <- lists:seq(1, Count)],
+    [{ok, _} = create_tpl_delivery(Did, MsgGuid, PK, [DN]) || Did <- Dids],
+    Dids.
+
+-doc "BatchPub admits a batch across the global limit and rejects the next request at the limit.".
 t_quota_global_exceeded(_Config) ->
-    Cfg = persistent_term:get({?APP, config}),
-    persistent_term:put({?APP, config}, Cfg#{max_pending_deliveries => 2}),
-    {ApiMsgId, MsgGuid} = emqx_bcast_id:generate_message_id(),
-    emqx_bcast_storage:create_message(ApiMsgId, MsgGuid, <<"h">>, <<"p">>),
-    lists:foreach(
-        fun(DN) ->
-            {ok, _} = emqx_bcast_storage:create_delivery(
-                emqx_bcast_utils:gen_guid(), MsgGuid, <<"PQ">>, <<"tpl">>, [DN], 1
-            )
-        end,
-        [<<"D1">>, <<"D2">>]
-    ),
-    Body = #{
-        <<"Action">> => <<"BatchPub">>,
-        <<"ProductKey">> => <<"PQ">>,
-        <<"DeviceName">> => [<<"D3">>],
-        <<"MessageContent">> => <<"aGVsbG8=">>,
-        <<"Qos">> => 1
-    },
-    ok = emqx_bcast_log_throttle:init(),
+    PK = <<"PQ">>,
+    DNs = [<<"D2">>, <<"D3">>],
+    {ApiMsgId, MsgGuid} = create_test_msg(<<"global quota">>),
+    ok = set_pending_limit(2),
+    try
+        [Did] = seed_device_quota(MsgGuid, PK, <<"D1">>, 1),
+        ?assertEqual(ok, emqx_bcast_index_owner:check_quota(PK, DNs)),
+        {ok, 200, _, _} = reuse_batch_pub_api(ApiMsgId, PK, DNs),
+        ?assertEqual(3, emqx_bcast_index_owner:pending_count()),
+        ok = emqx_bcast_storage:delete_delivery(Did),
+        ?assertEqual(2, emqx_bcast_index_owner:pending_count()),
+        _ = quota_rejection(ApiMsgId, PK, [<<"D4">>], bcast_batch_pub_global_quota_exceeded),
+        ?assertEqual(2, emqx_bcast_index_owner:pending_count())
+    after
+        init_test_config()
+    end.
+
+quota_rejection(ApiMsgId, PK, DNs, Msg) ->
     Reports = emqx_cth_log_capture:capture(debug, fun() ->
-        put(
-            rate_limit_result,
-            emqx_bcast_api:handle(post, [<<"pub">>], #{body => Body})
-        ),
+        put(rate_limit_result, reuse_batch_pub_api(ApiMsgId, PK, DNs)),
         ok
     end),
     {ok, 429, _, Resp} = erase(rate_limit_result),
     ?assertEqual(<<"QuotaExceeded">>, maps:get(<<"Code">>, Resp)),
-    ?assert(
-        lists:any(
-            fun(R) ->
-                maps:get(msg, R, undefined) =:= bcast_batch_pub_global_quota_exceeded
-            end,
-            Reports
-        )
-    ),
-    persistent_term:put({?APP, config}, Cfg).
+    [Report | _] = [Log || Log <- Reports, maps:get(msg, Log, undefined) =:= Msg],
+    {Resp, Report}.
 
 %%--------------------------------------------------------------------
 %% PubBroadcast API tests
@@ -4477,9 +4470,6 @@ pending_ack_casts(Owner, Did, DN) ->
 
 pending_ack_count(Shard) ->
     length(pending_ack_keys(Shard)).
-
-owner_reserve_count(Shard, Key) ->
-    length(maps:get(Key, maps:get(reserves, owner_state(Shard)), [])).
 
 owner_has_ack_state(Did) ->
     Shard = emqx_bcast_index_owner:shard_of_delivery(Did),
@@ -5429,39 +5419,23 @@ t_metrics_acked_second_copy_after_confirm_not_counted(_Config) ->
     ?assert(wait_until(fun() -> row_window_empty(PK, DN) end, 100)),
     ?assertEqual(Before + 1, metric(<<"batch_pub_qos1_acked">>)).
 
--doc "Concurrent BatchPub calls cannot pass the global quota through races.".
+-doc "Exactly one concurrent batch can cross the global limit.".
 t_quota_concurrent_atomic(_Config) ->
-    Cfg = persistent_term:get({?APP, config}),
-    persistent_term:put({?APP, config}, Cfg#{max_pending_deliveries => 5}),
+    PK = <<"PCONCURRENT">>,
+    {ApiMsgId, _} = create_test_msg(<<"concurrent quota">>),
+    ok = set_pending_limit(5),
     try
-        Parent = self(),
-        Pids = [
-            spawn(fun() ->
-                Body = #{
-                    <<"Action">> => <<"BatchPub">>,
-                    <<"ProductKey">> => <<"PCONCURRENT">>,
-                    <<"DeviceName">> => [<<"DCONCURRENT_", (integer_to_binary(N))/binary>>],
-                    <<"MessageContent">> => base64:encode(crypto:strong_rand_bytes(8)),
-                    <<"Qos">> => 1
-                },
-                Result = emqx_bcast_api:handle(post, [<<"pub">>], #{body => Body}),
-                Parent ! {quota_result, self(), Result}
-            end)
-         || N <- lists:seq(1, 12)
-        ],
-        Results = [
-            receive
-                {quota_result, P, R} -> R
-            end
-         || P <- Pids
-        ],
-        OkCount = length([ok || {ok, 200, _, _} <- Results]),
-        QuotaCount = length([ok || {ok, 429, _, _} <- Results]),
-        ?assertEqual(5, OkCount),
-        ?assertEqual(7, QuotaCount),
-        ?assertEqual(5, emqx_bcast_storage:pending_delivery_count())
+        Results = run_concurrent_reuse_batch_pub(ApiMsgId, PK, 12, 2),
+        ?assertEqual(3, length([ok || {ok, 200, _, _} <- Results])),
+        ?assertEqual(
+            9, length([ok || {ok, 429, _, #{<<"Code">> := <<"QuotaExceeded">>}} <- Results])
+        ),
+        ?assertEqual(6, emqx_bcast_storage:pending_delivery_count()),
+        ?assertEqual(
+            {error, {quota_exceeded, []}}, emqx_bcast_index_owner:check_quota(PK, [<<"D">>])
+        )
     after
-        persistent_term:put({?APP, config}, Cfg)
+        init_test_config()
     end.
 
 -doc "QoS=0 BatchPub increments the targeted counter by device count.".
@@ -7494,7 +7468,7 @@ t_orphan_scan_keeps_fresh_entry_with_invisible_row(_Config) ->
     %% An entry with no delivery/message row behind it, which is what a claim
     %% sees while a peer core's promotion is still replicating.
     Did = emqx_bcast_utils:gen_guid(),
-    ok = gen_server:call(Name, {append_batch, [{PK, DN, Did}]}, 5000),
+    ok = emqx_bcast_index_owner:append_batch([{PK, DN, Did}]),
     ?assertEqual(1, orphan_queue_len(Name, PK, DN)),
     ok = gen_server:call(Name, {cleanup_local}, 5000),
     ?assertEqual(1, orphan_queue_len(Name, PK, DN)),
@@ -9046,18 +9020,8 @@ t_quota_recount_self_heals(_Config) ->
     PK = <<"PQH">>,
     [DN] = same_shard_dns(PK, 7, 1),
     {_ApiMsgId, MsgGuid} = create_test_msg(<<"quota heal">>),
-    DeliveryId = emqx_bcast_utils:gen_guid(),
-    {ok, _} = emqx_bcast_storage:create_delivery(DeliveryId, MsgGuid, PK, <<"tpl">>, [DN], 1),
-    Before = emqx_bcast_index_owner:pending_count(),
-    ?assert(Before >= 1),
-    true = ets:update_element(bcast_quota_ets, global, {2, Before + 12345}),
-    ?assertEqual(Before + 12345, emqx_bcast_index_owner:pending_count()),
-    list_to_atom("emqx_bcast_index_owner_0") ! quota_recount,
-    ?assert(
-        wait_until(
-            fun() -> emqx_bcast_index_owner:pending_count() =:= Before end, 200
-        )
-    ).
+    seed_device_quota(MsgGuid, PK, DN, 1),
+    assert_quota_recount(1).
 
 -doc "Delete Message closes the enumerate/delete window: a delivery committed\n"
 "after the enumeration but before the delete transaction is caught by the\n"
@@ -9089,33 +9053,6 @@ t_delete_message_catches_straggler(_Config) ->
     ?assertEqual([], mnesia:dirty_read(bcast_message_api_id, ApiMsgId)),
     ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, DN})).
 
--doc "Legacy admission calls and append retries leave other delivery IDs reserved.".
-t_legacy_admit_reservations(_Config) ->
-    PK = <<"PLEGACYRES">>,
-    [DN] = same_shard_dns(PK, 7, 1),
-    Name = index_shard_name(7),
-    Base = emqx_bcast_index_owner:pending_count(),
-    Did = emqx_bcast_utils:gen_guid(),
-    Other = emqx_bcast_utils:gen_guid(),
-    Legacy = emqx_bcast_utils:gen_guid(),
-    ok = emqx_bcast_index_owner:admit(PK, [DN], Did),
-    {ok, 1} = gen_server:call(Name, {admit_devices, PK, [DN], 10}),
-    ok = gen_server:call(Name, {rollback_devices, PK, [DN]}),
-    ?assertEqual(1, owner_reserve_count(7, {PK, DN})),
-    ok = emqx_bcast_index_owner:admit(PK, [DN]),
-    ok = emqx_bcast_index_owner:append_batch([{PK, DN, Did}]),
-    ok = emqx_bcast_index_owner:append_batch([{PK, DN, Did}]),
-    ?assertEqual(1, owner_reserve_count(7, {PK, DN})),
-    ok = gen_server:call(Name, {release_devices, PK, [DN]}),
-    ?assertEqual(0, owner_reserve_count(7, {PK, DN})),
-    ok = emqx_bcast_index_owner:admit(PK, [DN]),
-    ok = emqx_bcast_index_owner:admit(PK, [DN], Other),
-    ok = emqx_bcast_index_owner:append_batch([{PK, DN, Legacy}]),
-    ok = emqx_bcast_index_owner:release_admit(PK, [DN], Other),
-    ?assertEqual(0, owner_reserve_count(7, {PK, DN})),
-    ?assertEqual(2, emqx_bcast_index_owner:remove_batch([{PK, DN, Did}, {PK, DN, Legacy}])),
-    ?assertEqual(Base, emqx_bcast_index_owner:pending_count()).
-
 -doc "Rebuilding between commit and append consumes only the committed request's reservation.".
 t_rebuild_committed_before_append(_Config) ->
     PK = <<"PREBUILDRES">>,
@@ -9143,33 +9080,90 @@ t_rebuild_committed_before_append(_Config) ->
         {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter)
     end.
 
--doc "The periodic recount must keep the admission reservations of requests\n"
-"still waiting in an intake queue; recomputing from index pendings only\n"
-"would erase them from the global cap permanently.".
+-doc "A recount keeps a committed batch charged until the index takes over.".
+t_quota_recount_committed_before_append(_Config) ->
+    PK = <<"PQCOMMIT">>,
+    Payload = <<"committed before recount">>,
+    {ApiMsgId, MsgGuid} = create_test_msg(Payload),
+    Hash = crypto:hash(sha256, Payload),
+    Entry = reuse_promotion_entry(ApiMsgId, MsgGuid, Hash, Payload, PK, 1, 2),
+    #{delivery_id := Did, devices := DNs} = Entry,
+    ok = emqx_bcast_index_owner:admit(PK, DNs, Did),
+    {ok, [ok]} = emqx_bcast_storage:promote_batch([Entry]),
+    assert_quota_recount(2),
+    ok = emqx_bcast_index_owner:append_batch([{PK, DN, Did} || DN <- DNs]),
+    assert_quota_recount(2),
+    ok = emqx_bcast_storage:delete_delivery(Did),
+    ?assertEqual(0, emqx_bcast_index_owner:pending_count()).
+
+-doc "Recount cannot charge the same batch in both intake and the device index.".
+t_quota_recount_during_append(_Config) ->
+    PK = <<"PHANDOFF">>,
+    DN = <<"device">>,
+    Did = emqx_bcast_utils:gen_guid(),
+    Parent = self(),
+    meck:new(emqx_bcast_intake, [passthrough, no_link]),
+    try
+        meck:expect(emqx_bcast_intake, uncharge, fun(Id) ->
+            Parent ! {appended, self()},
+            receive
+                release -> ok
+            after 5000 -> error(release_timeout)
+            end,
+            meck:passthrough([Id])
+        end),
+        ok = emqx_bcast_index_owner:admit(PK, [DN], Did),
+        Worker = spawn(fun() ->
+            ok = emqx_bcast_index_owner:append_batch([{PK, DN, Did}]),
+            Parent ! released
+        end),
+        receive
+            {appended, Worker} -> ok
+        after 5000 -> ct:fail(no_append)
+        end,
+        try
+            index_shard_name(0) ! quota_recount,
+            ?assert(wait_quota_recount_idle()),
+            ?assertEqual(1, emqx_bcast_index_owner:pending_count())
+        after
+            Worker ! release,
+            receive
+                released -> ok
+            after 5000 -> ct:fail(no_release)
+            end
+        end,
+        assert_quota_recount(1)
+    after
+        meck:unload(emqx_bcast_intake)
+    end.
+
+-doc "Recount and append retries count each indexed or unpromoted batch once.".
 t_quota_recount_keeps_unpromoted_reservations(_Config) ->
     ?assert(emqx_bcast_index_owner:is_owner()),
     PK = <<"PQRES">>,
-    [DN] = same_shard_dns(PK, 7, 1),
-    Before = emqx_bcast_index_owner:pending_count(),
-    %% Reserve without promoting: exactly the state of an accepted request
-    %% that is still sitting in an intake queue.
-    ok = emqx_bcast_index_owner:admit(PK, [DN]),
-    try
-        %% Drift the authoritative row, so the assertion below cannot pass
-        %% unless the recount really ran.
-        true = ets:update_element(bcast_quota_ets, global, {2, Before + 999}),
-        list_to_atom("emqx_bcast_index_owner_0") ! quota_recount,
-        ?assert(
-            wait_until(
-                fun() -> emqx_bcast_index_owner:pending_count() =:= Before + 1 end, 200
-            )
-        )
-    after
-        _ = emqx_bcast_index_owner:release_admit(PK, [DN])
-    end,
-    ?assert(
-        wait_until(fun() -> emqx_bcast_index_owner:pending_count() =:= Before end, 200)
-    ).
+    {First, Second} = two_different_shards(PK),
+    DNs = [First, Second],
+    Did = emqx_bcast_utils:gen_guid(),
+    Other = emqx_bcast_utils:gen_guid(),
+    Entries = [{PK, DN, Did} || DN <- DNs],
+    ok = emqx_bcast_index_owner:admit(PK, DNs, Did),
+    ok = emqx_bcast_index_owner:admit(PK, DNs, Other),
+    ?assertEqual(4, emqx_bcast_index_owner:pending_count()),
+    ok = emqx_bcast_index_owner:append_batch(Entries),
+    ok = emqx_bcast_index_owner:append_batch(Entries),
+    assert_quota_recount(4),
+    ok = emqx_bcast_index_owner:release_admit(PK, DNs, Other),
+    ?assertEqual(2, emqx_bcast_index_owner:pending_count()),
+    ?assertEqual(2, emqx_bcast_index_owner:remove_batch(Entries)),
+    ?assertEqual(0, emqx_bcast_index_owner:pending_count()).
+
+assert_quota_recount(Expected) ->
+    ?assertEqual(Expected, emqx_bcast_index_owner:pending_count()),
+    ok = emqx_bcast_index_owner:quota_update_local(999),
+    ?assertEqual(Expected + 999, emqx_bcast_index_owner:pending_count()),
+    index_shard_name(0) ! quota_recount,
+    ?assert(wait_quota_recount_idle()),
+    ?assertEqual(Expected, emqx_bcast_index_owner:pending_count()).
 
 -doc "A recount round must be abandoned when any shard cannot be probed: a\n"
 "partial sum would understate the global cap until the next good round.".
@@ -9209,6 +9203,8 @@ t_quota_drive_during_ack_and_admit(_Config) ->
     [Second] = same_shard_dns(PK, Last, 1),
     {_, MsgGuid} = create_test_msg(<<"drive during ack">>),
     Did = delivery_id_off_shards(PK, [First, Second], [0]),
+    FirstDid = emqx_bcast_utils:gen_guid(),
+    LateDid = emqx_bcast_utils:gen_guid(),
     {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, [First, Second]),
     LastPid = whereis(index_shard_name(Last)),
     Parent = self(),
@@ -9227,7 +9223,7 @@ t_quota_drive_during_ack_and_admit(_Config) ->
             end,
             meck:passthrough([Delivery])
         end),
-        ok = emqx_bcast_index_owner:admit(PK, [First]),
+        ok = emqx_bcast_index_owner:admit(PK, [First], FirstDid),
         {stale, Epoch} = emqx_bcast_index_owner:quota_update_remote(0, -1),
         ?assert(is_integer(Epoch)),
         _ = ets:update_counter(bcast_quota_ets, global, {2, 10}),
@@ -9237,7 +9233,7 @@ t_quota_drive_during_ack_and_admit(_Config) ->
         after 5000 -> error(no_load)
         end,
         counted = emqx_bcast_storage:process_ack(PK, First, Did),
-        ok = emqx_bcast_index_owner:admit(PK, [LateA, LateB]),
+        ok = emqx_bcast_index_owner:admit(PK, [LateA, LateB], LateDid),
         ?assertEqual(14, emqx_bcast_index_owner:pending_count()),
         LastPid ! resume_load,
         receive
@@ -9252,7 +9248,8 @@ t_quota_drive_during_ack_and_admit(_Config) ->
     after
         LastPid ! resume_load,
         meck:unload(emqx_bcast_storage),
-        ok = emqx_bcast_index_owner:release_admit(PK, [First, LateA, LateB])
+        ok = emqx_bcast_index_owner:release_admit(PK, [First], FirstDid),
+        ok = emqx_bcast_index_owner:release_admit(PK, [LateA, LateB], LateDid)
     end,
     ?assertEqual(1, emqx_bcast_index_owner:pending_count()).
 
@@ -9400,6 +9397,7 @@ t_quota_targeted_before_ack_commit(_Config) ->
 t_quota_recount_skips_concurrent_admission(_Config) ->
     ?assert(emqx_bcast_index_owner:is_owner()),
     PK = <<"PQRACE">>,
+    Did = emqx_bcast_utils:gen_guid(),
     [DN] = same_shard_dns(PK, 0, 1),
     ?assertEqual(0, emqx_bcast_index_owner:shard_of({PK, DN})),
     Before = emqx_bcast_index_owner:pending_count(),
@@ -9412,29 +9410,17 @@ t_quota_recount_skips_concurrent_admission(_Config) ->
     ok = sys:suspend(LastPid),
     try
         index_shard_name(0) ! quota_recount,
-        %% The scan reaches the last shard only after probing shard 0, so an
-        %% admission on shard 0 now runs after that shard's count was taken.
         ?assert(wait_until_soon(fun() -> shard_status_pending(LastPid) end, 500)),
         ?assert(maps:get(quota_recount_running, sys:get_state(index_shard_name(0)))),
         ?assertEqual({error, quota_exceeded}, emqx_bcast_index_owner:reserve_global_local(1, 0)),
-        ?assertEqual(ok, emqx_bcast_index_owner:admit(PK, [DN])),
+        ?assertEqual(ok, emqx_bcast_index_owner:admit(PK, [DN], Did)),
         ?assertEqual(Before + 11, emqx_bcast_index_owner:pending_count()),
         ok = sys:resume(LastPid),
-        ?assert(
-            wait_until(
-                fun() ->
-                    not maps:get(
-                        quota_recount_running,
-                        sys:get_state(index_shard_name(0))
-                    )
-                end,
-                100
-            )
-        ),
+        ?assert(wait_quota_recount_idle()),
         ?assertEqual(Before + 1, emqx_bcast_index_owner:pending_count())
     after
         catch sys:resume(LastPid),
-        _ = emqx_bcast_index_owner:release_admit(PK, [DN])
+        _ = emqx_bcast_index_owner:release_admit(PK, [DN], Did)
     end,
     ?assert(
         wait_until(
@@ -9883,97 +9869,45 @@ t_delete_message_chunk_retry_absorbs_transient_abort(_Config) ->
         application:unset_env(emqx_bcast, mgmt_delete_chunk)
     end.
 
--doc "Concurrent admission of the same device cannot exceed the per-device cap:\n"
-"an active shard checks and reserves in one call, so the requests cannot all\n"
-"pass a stale check.".
-t_admit_same_device_concurrent_respects_cap(_Config) ->
+-doc "Unindexed batches count towards the global limit only.".
+t_quota_unindexed_batches(_Config) ->
     PK = <<"PADMITSAME">>,
-    [DN] = same_shard_dns(PK, 7, 1),
-    Max = emqx_bcast_config:get(max_pending_deliveries_per_device),
-    Attempts = Max + 20,
-    Parent = self(),
-    [
-        spawn(fun() -> Parent ! {admitted, emqx_bcast_index_owner:admit(PK, [DN])} end)
-     || _ <- lists:seq(1, Attempts)
-    ],
-    Outcomes = [
-        receive
-            {admitted, R} -> R
-        end
-     || _ <- lists:seq(1, Attempts)
-    ],
-    Accepted = length([ok || ok <- Outcomes]),
-    ?assertEqual(Max, Accepted),
-    lists:foreach(
-        fun(_) -> _ = emqx_bcast_index_owner:release_admit(PK, [DN]) end,
-        lists:seq(1, Accepted)
-    ).
-
--doc "An unavailable shard keeps the degrade-to-accept behaviour: the request is\n"
-"admitted without per-device accounting on that shard instead of failing.".
-t_admit_unavailable_shard_still_accepts(_Config) ->
-    PK = <<"PADMITDEGRADE">>,
-    [DN] = same_shard_dns(PK, 8, 1),
-    Suspended = list_to_atom("emqx_bcast_index_owner_8"),
-    ?assert(is_pid(whereis(Suspended))),
-    ok = sys:suspend(Suspended),
+    DNs = same_shard_dns(PK, 7, 2),
+    Dids = [emqx_bcast_utils:gen_guid() || _ <- lists:seq(1, 11)],
+    ok = set_device_limit(10),
     try
-        ?assertEqual(ok, emqx_bcast_index_owner:admit(PK, [DN]))
+        [ok = emqx_bcast_index_owner:admit(PK, DNs, Did) || Did <- Dids],
+        ?assertEqual(ok, emqx_bcast_index_owner:check_quota(PK, DNs)),
+        ?assertEqual(22, emqx_bcast_index_owner:pending_count()),
+        [ok = emqx_bcast_index_owner:release_admit(PK, DNs, Did) || Did <- Dids],
+        ?assertEqual(0, emqx_bcast_index_owner:pending_count())
     after
-        ok = sys:resume(Suspended)
-    end,
-    %% The shard answers again after the resume.
-    ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, DN})).
-
--doc "Admission has to answer before the plugin framework's own budget expires\n"
-"(plugins.api_endpoint.timeout, 5s by default): past it the framework kills the\n"
-"callback and answers 503, while a reservation the plugin already took is only\n"
-"reclaimed by the 60s stale-reservation sweep. The per-shard legs have to fit\n"
-"that budget, which is a lot less than the 5s a hot-path leg may use.".
-t_admission_fits_the_endpoint_budget(_Config) ->
-    PK = <<"PADMITBUDGET">>,
-    [DN] = same_shard_dns(PK, 5, 1),
-    ok = sys:suspend(index_shard_name(5)),
-    try
-        T0 = mono_us(),
-        Result = emqx_bcast_index_owner:admit(PK, [DN]),
-        ElapsedMs = (mono_us() - T0) div 1000,
-        ct:pal("BCAST_ADMIT_MS ~p", [ElapsedMs]),
-        %% An unreachable shard still degrades to acceptance, as before.
-        ?assertEqual(ok, Result),
-        ?assert(ElapsedMs < emqx_bcast_utils:api_budget_ms())
-    after
-        ok = sys:resume(index_shard_name(5))
+        init_test_config()
     end.
 
--doc "A definite over-limit leg is reported as a quota error and the reservation\n"
-"made by the other, confirmed leg is rolled back.".
-t_admit_over_limit_rolls_back_other_legs(_Config) ->
-    PK = <<"PADMITRB">>,
-    [Full] = same_shard_dns(PK, 7, 1),
-    [Free] = same_shard_dns(PK, 8, 1),
-    Max = emqx_bcast_config:get(max_pending_deliveries_per_device),
-    lists:foreach(
-        fun(_) -> ok = emqx_bcast_index_owner:admit(PK, [Full]) end, lists:seq(1, Max)
-    ),
-    %% Free is on another shard, which confirms its reservation before the
-    %% over-limit leg on Full's shard rejects the request.
-    ?assertEqual(
-        {error, {quota_exceeded, [Full]}}, emqx_bcast_index_owner:admit(PK, [Free, Full])
-    ),
-    %% Free's capacity is intact: the rollback dropped the reservation the
-    %% failed request had already taken. A leaked reservation would leave only
-    %% Max - 1 slots, so the last of these admits would be rejected.
-    lists:foreach(
-        fun(_) -> ?assertEqual(ok, emqx_bcast_index_owner:admit(PK, [Free])) end, lists:seq(1, Max)
-    ),
-    lists:foreach(
-        fun(_) ->
-            _ = emqx_bcast_index_owner:release_admit(PK, [Full]),
-            _ = emqx_bcast_index_owner:release_admit(PK, [Free])
-        end,
-        lists:seq(1, Max)
-    ).
+-doc "BatchPub accepts and rejects requests without waiting for the device shard.".
+t_quota_suspended_device_shard(_Config) ->
+    PK = <<"PADMITBUDGET">>,
+    [Full, Free] = same_shard_dns(PK, 5, 2),
+    {ApiMsgId, MsgGuid} = create_test_msg(<<"suspended device shard">>),
+    Shard = index_shard_name(5),
+    ok = set_device_limit(10),
+    try
+        seed_device_quota(MsgGuid, PK, Full, 10),
+        ok = sys:suspend(Shard),
+        Start = mono_ms(),
+        {ok, 429, _, #{<<"Devices">> := [Full]}} = reuse_batch_pub_api(ApiMsgId, PK, [Free, Full]),
+        ?assertEqual(10, emqx_bcast_index_owner:pending_count_local()),
+        {ok, 200, _, _} = reuse_batch_pub_api(ApiMsgId, PK, [Free]),
+        ?assertEqual(
+            {error, {quota_exceeded, [Full]}}, emqx_bcast_index_owner:check_quota(PK, [Full])
+        ),
+        ?assert(mono_ms() - Start < 1000),
+        ?assertEqual(11, emqx_bcast_index_owner:pending_count_local())
+    after
+        catch sys:resume(Shard),
+        init_test_config()
+    end.
 
 -doc "An index shard that cannot be reached in a delete round must not discard\n"
 "what the reachable shard removed in the same round: the entries removed before\n"

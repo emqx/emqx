@@ -16,7 +16,6 @@
 %%   * entries   :: #{Key3 => {Ts, Attempts | {replay, Attempts}}}
 %%   * inflights :: #{Key => #{Key3 => {Ts, Tag}}}  claimed-not-acked
 %%   * counts    :: #{Key => N}              pending count per device
-%%   * reserves  :: #{Key => [{Did, Ts}]}    admission reservations
 %% A claim pops the FIFO head (O(1)); acks/releases are O(1) map deletes;
 %% lazy residuals (acked/removed entries still in the queue) are dropped
 %% on the next claim pass. This replaces the old ETS layout (ordered_set
@@ -65,10 +64,10 @@
     release_client_claims_async/1,
     release_client_claims_sync/1,
     check_quota/2,
-    admit/2,
     admit/3,
-    release_admit/2,
     release_admit/3,
+    quota_local/4,
+    refresh_full_devices/0,
     reserve_global_local/2,
     release_global_local/1,
     quota_update_local/1,
@@ -150,10 +149,7 @@
 %% from claims. Same value as the historical mnesia claim lease.
 -define(PENDING_TTL_MS, 60000).
 
-%% How long an admission reservation (accepted-but-not-yet-promoted) may
-%% outlive its queue entry: reservations from a crashed intake node expire
-%% after this window so the quota counter self-heals.
--define(RESERVE_TTL_MS, 60000).
+-define(FULL_DEVICES, bcast_full_devices).
 
 %% Max index rows the orphan-repair scan inspects per cleanup tick.
 -define(ORPHAN_SCAN_BUDGET, 2000).
@@ -300,12 +296,11 @@ init([Shard]) ->
         reorder_on_release => #{},
         %% pending count per device: #{Key => N}
         counts => #{},
+        device_limit => emqx_bcast_config:get(max_pending_deliveries_per_device),
         %% claim holder node per device: #{Key => Node}; set when a claim
         %% succeeds, used for node-down reclaim (the holder's ack can never
         %% arrive once its node is gone)
         holders => #{},
-        %% admission reservations: #{Key => [{Did, Ts}]}
-        reserves => #{},
         %% peak pending size for conditional fullsweep
         peak => 0,
         %% bounded orphan-scan cursor
@@ -396,6 +391,7 @@ start_gc_timer(State) ->
     State.
 
 ensure_quota_table() ->
+    ets:new(?FULL_DEVICES, [named_table, set, public, {read_concurrency, true}]),
     ets:new(?TAB_QUOTA_ETS, [named_table, set, public, {read_concurrency, true}]),
     ets:insert(?TAB_QUOTA_ETS, new_quota_row()).
 
@@ -478,22 +474,19 @@ peer_delta(Shard) ->
 quota_base(Shard) ->
     ets:lookup_element(?TAB_QUOTA_LOCAL, Shard, 3, 0).
 
-mark_admit_inflight() ->
+with_quota_change(Fun) ->
+    Key = {inflight, self()},
     try
-        true = ets:insert(?TAB_QUOTA_LOCAL, {{inflight, self()}, true}),
-        ok
+        ets:insert(?TAB_QUOTA_LOCAL, {Key, true})
     catch
         error:badarg ->
             ensure_quota_local_table(),
-            true = ets:insert(?TAB_QUOTA_LOCAL, {{inflight, self()}, true}),
-            ok
-    end.
-
-clear_admit_inflight() ->
+            ets:insert(?TAB_QUOTA_LOCAL, {Key, true})
+    end,
     try
-        ets:delete(?TAB_QUOTA_LOCAL, {inflight, self()})
-    catch
-        error:badarg -> ok
+        Fun()
+    after
+        ets:delete(?TAB_QUOTA_LOCAL, Key)
     end.
 
 inflight_count() ->
@@ -513,12 +506,33 @@ inflight_count() ->
 %%--------------------------------------------------------------------
 
 append_batch(Entries) ->
+    Dids = lists:uniq([Did || {_, _, Did} <- Entries]),
+    case [Did || Did <- Dids, emqx_bcast_intake:charged(Did)] of
+        [] ->
+            append_batch(Entries, new);
+        Charged ->
+            Mode =
+                case Charged of
+                    Dids -> charged;
+                    _ -> maps:from_keys(Charged, true)
+                end,
+            with_quota_change(fun() ->
+                maybe
+                    ok ?= append_batch(Entries, Mode),
+                    lists:foreach(fun emqx_bcast_intake:uncharge/1, Charged),
+                    ets:update_counter(?TAB_QUOTA_LOCAL, handoffs, 1, {handoffs, 0}),
+                    ok
+                end
+            end)
+    end.
+
+append_batch(Entries, Mode) ->
     %% Report failures instead of swallowing them: with the atomic intake
     %% take the promoter cannot re-take a batch whose append failed, so a
     %% silent swallow would lose committed-but-unindexed deliveries.
     Results = parallel_map(
         fun({Shard, Sub}) ->
-            route(Shard, {append_batch, Sub}, ?SYNC_TIMEOUT_MS)
+            route(Shard, {append_batch, Sub, Mode}, ?SYNC_TIMEOUT_MS)
         end,
         group_entries(Entries)
     ),
@@ -683,10 +697,6 @@ parallel_map(Fun, List) ->
      || Ref <- Refs
     ].
 
-parallel_foreach(Fun, List) ->
-    _ = parallel_map(Fun, List),
-    ok.
-
 release_claim(PK, DN, Did) ->
     safe_route(shard_of({PK, DN}), {release_claim, PK, DN, Did}),
     ok.
@@ -711,112 +721,70 @@ safe_route(Shard, Req) ->
             })
     end.
 
-%% Caller-side quota check (no shard-0 mailbox): the global counter
-%% is read directly from the shared ETS row and the per-device checks fan
-%% out to the shards in parallel.
 check_quota(PK, DNs) ->
-    GlobalMax = emqx_bcast_config:get(max_pending_deliveries),
-    PerDeviceMax = emqx_bcast_config:get(max_pending_deliveries_per_device),
-    check_quota_parallel(PK, DNs, #{global => GlobalMax, per_device => PerDeviceMax}).
-
-%% Admission runs in the CALLER process, not through a coordinator:
-%% the global pending counter is reserved atomically on the owner node
-%% (update_counter with rollback on overshoot), then per-device checks
-%% and reservations fan out to all shards in parallel. This removes the
-%% shard-0 serialization that capped API acceptance at ~630 req/s (every
-%% request used to take up to 9 sequential gen_server calls through shard
-%% 0: 1 admit + 4 check + 4 reserve).
-admit(PK, DNs) ->
-    admit(PK, DNs, undefined).
+    quota(PK, DNs, emqx_bcast_config:get(max_pending_deliveries), check).
 
 admit(PK, DNs, Did) ->
-    mark_admit_inflight(),
-    try
-        do_admit(PK, DNs, Did)
-    after
-        clear_admit_inflight()
+    with_quota_change(fun() ->
+        case quota(PK, DNs, emqx_bcast_config:get(max_pending_deliveries), admit) of
+            ok -> emqx_bcast_intake:charge(Did, length(DNs));
+            degraded -> ok;
+            Error -> Error
+        end
+    end).
+
+quota(PK, DNs, Max, Mode) ->
+    case owner_node() of
+        Local when Local =:= node() ->
+            quota_local(PK, DNs, Max, Mode);
+        Owner ->
+            case
+                emqx_rpc:call(
+                    ?MODULE,
+                    Owner,
+                    ?MODULE,
+                    quota_local,
+                    [PK, DNs, Max, Mode],
+                    emqx_bcast_utils:api_rpc_timeout_ms()
+                )
+            of
+                {badrpc, Reason} ->
+                    ?SLOG(error, #{msg => "bcast_quota_admit_degraded", reason => Reason}),
+                    case Mode of
+                        admit -> degraded;
+                        check -> ok
+                    end;
+                Result ->
+                    Result
+            end
     end.
 
-do_admit(PK, DNs, Did) ->
-    GlobalMax = emqx_bcast_config:get(max_pending_deliveries),
-    PerDeviceMax = emqx_bcast_config:get(max_pending_deliveries_per_device),
-    Len = length(DNs),
-    case reserve_global(Len, GlobalMax) of
-        ok ->
-            Groups = group_devices(PK, DNs),
-            Results = parallel_admit_devices(PK, Groups, PerDeviceMax, Did),
-            %% Only a definite over-limit is an error. A leg whose shard is
-            %% dormant, unreachable or timed out keeps the degrade-to-accept
-            %% behaviour: its result is unknown, so it is neither rejected nor
-            %% rolled back (the periodic stale-reservation sweep reclaims any
-            %% reservation it may have made).
-            Over = lists:append([Ds || {error, {over_limit, Ds}} <- Results]),
-            case Over of
-                [] ->
-                    ok;
-                _ ->
-                    rollback_confirmed(PK, Groups, Results, Did),
-                    release_global(Len),
-                    {error, {quota_exceeded, Over}}
-            end;
-        {error, _} ->
+quota_local(PK, DNs, Max, Mode) ->
+    case pending_count_local() >= Max of
+        true ->
             {error, {quota_exceeded, []}};
-        {badrpc, _} ->
-            %% Quota owner unreachable (startup/takeover): degrade to
-            %% acceptance so the API request is not stuck waiting on the
-            %% reserve_global RPC; the bounded intake queue provides the
-            %% backpressure instead.
-            ok
-    end.
-
-release_admit(PK, DNs) ->
-    release_admit(PK, DNs, undefined).
-
-release_admit(PK, DNs, Did) ->
-    parallel_release_devices(PK, group_devices(PK, DNs), Did),
-    ok.
-
-%% Admission runs inside an API request, so its legs are bounded by the
-%% framework's budget for that request (see emqx_bcast_utils:api_budget_ms/0):
-%% a leg that outlives it would let the framework kill the callback after the
-%% global reservation was taken, leaving that reservation to the 60s
-%% stale-reservation sweep. 5s of hot-path budget is too long here.
-admit_leg_timeout() ->
-    emqx_bcast_utils:api_rpc_timeout_ms().
-
-%% Atomic global reservation on the owner node (the quota table lives
-%% there); emqx_rpc is used when the caller is on another node.
-reserve_global(Len, GlobalMax) ->
-    case owner_node() =:= node() of
-        true ->
-            reserve_global_local(Len, GlobalMax);
         false ->
-            emqx_rpc:call(
-                ?MODULE,
-                owner_node(),
-                ?MODULE,
-                reserve_global_local,
-                [Len, GlobalMax],
-                admit_leg_timeout()
-            )
+            case full_devices(PK, DNs) of
+                [] when Mode =:= check -> ok;
+                [] ->
+                    case reserve_global_local(length(DNs), Max) of
+                        ok -> ok;
+                        {error, quota_exceeded} -> {error, {quota_exceeded, []}}
+                    end;
+                Over ->
+                    {error, {quota_exceeded, Over}}
+            end
     end.
 
-release_global(Len) ->
-    case owner_node() =:= node() of
-        true ->
-            quota_update_local(-Len),
-            ok;
-        false ->
-            _ = emqx_rpc:call(
-                ?MODULE, owner_node(), ?MODULE, release_global_local, [Len], ?SYNC_TIMEOUT_MS
-            ),
-            ok
+full_devices(PK, DNs) ->
+    case ets:first(?FULL_DEVICES) of
+        '$end_of_table' -> [];
+        _ -> [DN || DN <- DNs, ets:member(?FULL_DEVICES, {PK, DN})]
     end.
 
-%% Runs on the owner node (exported for emqx_rpc).
 reserve_global_local(Len, GlobalMax) ->
     [NewGlobal, _] = ets:update_counter(?TAB_QUOTA_ETS, global, [{2, Len}, {4, 1}]),
-    case exceeds_quota(NewGlobal, GlobalMax) of
+    case NewGlobal - Len >= GlobalMax of
         true ->
             release_global_local(Len),
             {error, quota_exceeded};
@@ -824,108 +792,21 @@ reserve_global_local(Len, GlobalMax) ->
             ok
     end.
 
-%% Runs on the owner node (exported for emqx_rpc).
-release_global_local(Len) ->
-    quota_update_local(-Len),
-    ok.
-
-%% One atomic check-and-reserve call per shard: an active shard either
-%% reserves every device of its subset or reports the over-limit ones, so two
-%% concurrent requests can no longer both pass a stale check. A dormant or
-%% unavailable shard keeps the degrade-to-accept behaviour (admission pressure
-%% defers to the bounded intake queue), matching the old coordinator during
-%% owner takeover: it answers {ok, 0} without reserving rather than rejecting.
-parallel_admit_devices(PK, Groups, PerDeviceMax, Did) ->
-    parallel_map(
-        fun({Shard, Sub}) ->
-            try route(Shard, {admit_devices, PK, Sub, PerDeviceMax, Did}, admit_leg_timeout()) of
-                {badrpc, Reason} ->
-                    log_admit_leg_unknown(PK, Shard, badrpc, Reason),
-                    {error, unknown};
-                Result ->
-                    Result
-            catch
-                %% An unreachable or timed-out shard leaves its share of the
-                %% per-device cap unenforced for this request, so the
-                %% degradation has to be observable.
-                Error:Reason ->
-                    log_admit_leg_unknown(PK, Shard, Error, Reason),
-                    {error, unknown}
+release_admit(_PK, _DNs, Did) ->
+    case emqx_bcast_intake:uncharge(Did) of
+        0 ->
+            ok;
+        Len ->
+            case owner_node() of
+                Local when Local =:= node() -> release_global_local(Len);
+                Owner ->
+                    emqx_rpc:cast(Owner, ?MODULE, release_global_local, [Len]),
+                    ok
             end
-        end,
-        Groups
-    ).
+    end.
 
-log_admit_leg_unknown(PK, Shard, Error, Reason) ->
-    ?SLOG(error, #{
-        msg => "bcast_admit_devices_failed",
-        product_key => PK,
-        shard => Shard,
-        exception => Error,
-        reason => Reason
-    }).
-
-%% Drop the reserve rows of the legs that confirmed a reservation. Uses the
-%% shard-local rollback (no global change) because the caller releases the
-%% whole global reservation separately. Only a leg that reports having reserved
-%% something is rolled back: a dormant shard answers {ok, 0} without reserving,
-%% and a rollback sent to it could land after it activates and decrement a
-%% reservation taken by a concurrent request. A failed or timed-out leg is
-%% unknown, so it is left to the periodic stale-reservation sweep.
-rollback_confirmed(PK, Groups, Results, Did) ->
-    parallel_foreach(
-        fun({Shard, Sub}) ->
-            _ = route(Shard, {rollback_devices, PK, Sub, Did}, ?SYNC_TIMEOUT_MS)
-        end,
-        [Group || {Group, {ok, N}} <- lists:zip(Groups, Results), N > 0]
-    ).
-
-parallel_check_devices(PK, Groups, Max) ->
-    lists:append(
-        parallel_map(
-            fun({Shard, Sub}) ->
-                %% A timed-out / restarting shard surfaces as a local
-                %% gen_server:call exit (parallel_map's catch turns it into
-                %% {'EXIT', _}) or a remote emqx_rpc {badrpc, _}. Both must
-                %% degrade to "no over-limit device" instead of leaking a
-                %% non-list term into lists:append and crashing admit (the
-                %% caller then blocks the full timeout and degrades quota to
-                %% accept). Normalize here, mirroring the claim/ack legs.
-                try route(Shard, {check_devices, PK, Sub, Max}, ?SYNC_TIMEOUT_MS) of
-                    {error, not_active} -> [];
-                    {badrpc, _} -> [];
-                    Over when is_list(Over) -> Over;
-                    _ -> []
-                catch
-                    Error:Reason ->
-                        %% A failed probe must not look like "no device is
-                        %% over its cap": log it, the per-device quota is
-                        %% unenforced for this request.
-                        ?SLOG(error, #{
-                            msg => "bcast_check_devices_failed",
-                            product_key => PK,
-                            shard => Shard,
-                            exception => Error,
-                            reason => Reason
-                        }),
-                        []
-                end
-            end,
-            Groups
-        )
-    ).
-
-%% Per-device reservations/releases keep going through the shard
-%% gen_servers (parallel): reserve rows are read-modify-write and must be
-%% serialized with append_entry's reserve_dec on the same shard process.
-parallel_release_devices(PK, Groups, Did) ->
-    parallel_foreach(
-        fun({Shard, Sub}) ->
-            _ = route(Shard, {release_devices, PK, Sub, Did}, admit_leg_timeout()),
-            ok
-        end,
-        Groups
-    ).
+release_global_local(Len) ->
+    quota_update_local(-Len).
 
 device_deliveries(Key) ->
     route(shard_of(Key), {device_deliveries, Key}, ?SYNC_TIMEOUT_MS).
@@ -1196,7 +1077,6 @@ cleanup_expired() ->
     %% Fallback: reclaim counter rows that reached zero but linger because
     %% the ack path deletes them dirty (node-local). Runs on every core.
     cleanup_completed_deliveries_everywhere(),
-    %% Every shard runs its own orphan scan and stale-reservation cleanup.
     lists:foreach(
         fun(Shard) -> route(Shard, {cleanup_local}, ?SYNC_TIMEOUT_MS) end,
         lists:seq(0, ?SHARD_COUNT - 1)
@@ -1205,7 +1085,7 @@ cleanup_expired() ->
 
 %% Synchronous creates run entirely in the CALLER process - the quota
 %% check, the mnesia transaction and the per-shard append fan-out need no
-%% shard-0 mailbox (mirrors admit/2). They used to be shard-0 handle_call
+%% shard-0 mailbox (mirrors admit/3). They used to be shard-0 handle_call
 %% handlers that blocked that shard's claim/ack/append for the whole
 %% transaction + sequential sibling fan-out. Test/legacy-only path in
 %% production (BatchPub QoS1 goes through the async intake + promoter).
@@ -1218,7 +1098,7 @@ cleanup_expired() ->
 create_sync(Entry, Quota) ->
     PK = maps:get(product_key, Entry),
     DNs = maps:get(devices, Entry),
-    case check_quota_parallel(PK, DNs, Quota) of
+    case check_sync_quota(PK, DNs, Quota) of
         ok ->
             case mnesia:transaction(fun() -> emqx_bcast_storage:promote_entry_tx(Entry) end, 20) of
                 {atomic, {ok, ApiId, Delivery}} ->
@@ -1292,48 +1172,22 @@ create_delivery(Did, MsgId, PK, Tpl, DNs, Target) ->
             {error, Reason}
     end.
 
-%% Caller-side quota check shared by check_quota/2 and create_sync/2.
-%% The global pending counter is read from the OWNER node (the shared
-%% ETS row lives there); a caller on any other node must not read its own
-%% (missing) table.
-check_quota_parallel(PK, DNs, Quota) ->
-    GlobalMax = maps:get(global, Quota, infinity),
-    PerDeviceMax = maps:get(per_device, Quota, infinity),
-    GlobalCount = global_pending_count(),
-    case exceeds_quota(GlobalCount + length(DNs), GlobalMax) of
+check_sync_quota(_PK, _DNs, #{global := infinity, per_device := infinity}) ->
+    ok;
+check_sync_quota(PK, DNs, #{global := Max, per_device := DeviceMax}) ->
+    case DeviceMax =:= emqx_bcast_config:get(max_pending_deliveries_per_device) of
         true ->
-            {error, {quota_exceeded, []}};
+            quota(PK, DNs, Max, check);
         false ->
-            Over = parallel_check_devices(PK, group_devices(PK, DNs), PerDeviceMax),
-            case Over of
-                [] -> ok;
-                _ -> {error, {quota_exceeded, Over}}
-            end
-    end.
-
-%% Global pending count from the quota owner node (the ETS row lives
-%% there). Runs on the owner node (exported for emqx_rpc).
-%% Residual: a failed RPC returns {badrpc,_}, which would otherwise
-%% badarith the exceeds_quota comparison - degrade to 0 (admission then
-%% falls back to the bounded queue) and log.
-global_pending_count() ->
-    case owner_node() =:= node() of
-        true ->
-            pending_count_local();
-        false ->
-            case
-                emqx_rpc:call(
-                    ?MODULE, owner_node(), ?MODULE, pending_count_local, [], ?SYNC_TIMEOUT_MS
-                )
-            of
-                N when is_integer(N) ->
-                    N;
-                {badrpc, Reason} ->
-                    ?SLOG(error, #{
-                        msg => "bcast_global_pending_rpc_failed",
-                        reason => Reason
-                    }),
-                    0
+            case pending_count() >= Max of
+                true ->
+                    {error, {quota_exceeded, []}};
+                false when DeviceMax =:= infinity -> ok;
+                false ->
+                    case [DN || DN <- DNs, pending_count_for({PK, DN}) >= DeviceMax] of
+                        [] -> ok;
+                        Over -> {error, {quota_exceeded, Over}}
+                    end
             end
     end.
 
@@ -1404,18 +1258,26 @@ local_handle(Shard, Req, Timeout) ->
 %% gen_server callbacks
 %%--------------------------------------------------------------------
 
-handle_call({quota_sync_state, Nodes}, _From, State = #{shard := 0, quota_last_synced := Last}) ->
+handle_call(
+    {quota_sync_state, Nodes, Mode}, _From, State = #{shard := 0, quota_last_synced := Last}
+) ->
     Reply =
-        case Nodes =:= quota_nodes() andalso inflight_count() =:= 0 of
-            true -> {ok, Last + local_quota_base(Nodes)};
-            false -> busy
+        maybe
+            true ?= Nodes =:= quota_nodes(),
+            {ok, Base} ?= stable_quota_base(Nodes, Mode, []),
+            {ok, Last + Base}
+        else
+            _ -> busy
         end,
     {reply, Reply, State};
-handle_call({append_batch, Entries}, _From, State = #{active := true}) ->
+handle_call({append_batch, Entries}, From, State) ->
+    handle_call({append_batch, Entries, new}, From, State);
+handle_call({append_batch, Entries, Mode}, _From, State = #{active := true}) ->
     try
-        {State2, Delta} = fold_append(Entries, State),
+        {State2, Delta, Charged} = fold_append(Entries, State, Mode),
+        Charged > 0 andalso quota_local_update({3, Charged}),
         quota_update(Delta),
-        {reply, ok, State2}
+        {reply, ok, flush_full_devices(State2)}
     catch
         Error:Reason:Stacktrace ->
             ?SLOG(error, #{
@@ -1437,7 +1299,7 @@ handle_call({remove_batch, Entries}, _From, State = #{active := true}) ->
             Entries
         ),
         quota_update(Delta),
-        {reply, {ok, -Delta}, drop_pending_delivery_acks(Entries, State2)}
+        {reply, {ok, -Delta}, flush_full_devices(drop_pending_delivery_acks(Entries, State2))}
     catch
         Error:Reason:Stacktrace ->
             ?SLOG(error, #{
@@ -1468,7 +1330,7 @@ handle_call({claim, Entries, Origin}, _From, State = #{active := true}) ->
         State2,
         lists:zip(Results, Entries)
     ),
-    {reply, Results, State3};
+    {reply, Results, flush_full_devices(State3)};
 handle_call({ack_index, Acks}, _From, State = #{active := true}) ->
     try
         {Results, {State2, Delta, DeliveryAcks}} = lists:mapfoldl(
@@ -1481,7 +1343,7 @@ handle_call({ack_index, Acks}, _From, State = #{active := true}) ->
         ),
         quota_update(Delta),
         State3 = route_delivery_acks(maps:get(shard, State2), DeliveryAcks, State2),
-        {reply, Results, State3}
+        {reply, Results, flush_full_devices(State3)}
     catch
         Error:Reason:Stacktrace ->
             ?SLOG(error, #{
@@ -1506,44 +1368,6 @@ handle_call({release_client_claims_batch, Entries}, _From, State = #{active := t
         Entries
     ),
     {reply, ok, State2};
-handle_call({admit, PK, DNs}, _From, State = #{active := true}) ->
-    mark_admit_inflight(),
-    {Reply, State2} =
-        try
-            safe_state(fun() -> admit_local(PK, DNs, State) end, State)
-        after
-            clear_admit_inflight()
-        end,
-    {reply, Reply, State2};
-handle_call({release_admit, PK, DNs}, _From, State = #{active := true}) ->
-    {Reply, State2} = safe_state(fun() -> {ok, dispatch_release(PK, DNs, State)} end, State),
-    {reply, Reply, State2};
-handle_call({admit_devices, PK, DNs, Max}, From, State) ->
-    handle_call({admit_devices, PK, DNs, Max, undefined}, From, State);
-handle_call({rollback_devices, PK, DNs}, From, State) ->
-    handle_call({rollback_devices, PK, DNs, undefined}, From, State);
-handle_call({release_devices, PK, DNs}, From, State) ->
-    handle_call({release_devices, PK, DNs, undefined}, From, State);
-handle_call({admit_devices, PK, DNs, Max, Did}, _From, State = #{active := true}) ->
-    case check_devices_local(PK, DNs, Max, State) of
-        [] ->
-            State2 = reserve_devices(PK, DNs, Did, State),
-            {reply, {ok, length(DNs)}, State2};
-        Over ->
-            {reply, {error, {over_limit, Over}}, State}
-    end;
-handle_call({rollback_devices, PK, DNs, Did}, _From, State = #{active := true}) ->
-    {State2, Released} = release_devices(PK, DNs, Did, State),
-    quota_local_update({3, -Released}),
-    {reply, ok, State2};
-handle_call({check_devices, PK, DNs, Max}, _From, State = #{active := true}) ->
-    {reply, check_devices_local(PK, DNs, Max, State), State};
-handle_call({reserve_devices, PK, DNs}, _From, State = #{active := true}) ->
-    {reply, ok, reserve_devices(PK, DNs, undefined, State)};
-handle_call({release_devices, PK, DNs, Did}, _From, State = #{active := true}) ->
-    {State2, Delta} = release_devices(PK, DNs, Did, State),
-    quota_update(-Delta),
-    {reply, ok, State2};
 handle_call({device_deliveries, Key}, _From, State = #{active := true}) ->
     {reply, device_deliveries_local(Key, State), State};
 handle_call({device_delivery_entries, Key}, _From, State = #{active := true}) ->
@@ -1562,9 +1386,7 @@ handle_call({delete_delivery_rows, DeliveryIds}, _From, State = #{active := true
 handle_call({delete_message_meta_rows, ApiId}, _From, State = #{active := true}) ->
     {reply, safe(fun() -> delete_message_meta_rows_local(ApiId) end), State};
 handle_call({cleanup_local}, _From, State = #{active := true}) ->
-    State1 = cleanup_stale_reservations(
-        reclaim_down_holders(cleanup_orphan_index_local(State))
-    ),
+    State1 = flush_full_devices(reclaim_down_holders(cleanup_orphan_index_local(State))),
     Progress = maps:filter(
         fun(Did, _) -> local_delivery_exists(Did) =/= false end,
         maps:get(delivery_ack_progress, State1, #{})
@@ -1591,14 +1413,20 @@ handle_call({activate, Proj, Mode}, _From, State) ->
     activate_with_quota(Proj, Mode, State);
 handle_call({shard_status}, _From, State = #{active := Active}) ->
     Pending = total_pending(State),
-    Reserves = total_reserves(State),
-    Active andalso reconcile_shard_quota(Pending + Reserves, normal),
-    {reply, {Active, Pending, Reserves}, State};
+    Active andalso reconcile_shard_quota(Pending, normal),
+    State1 =
+        case Active of
+            true -> sync_full_devices(State);
+            false -> State
+        end,
+    {reply, {Active, Pending, 0}, State1};
 handle_call({drive_count}, _From, State) ->
-    Count = total_pending(State) + total_reserves(State),
+    Count = total_pending(State),
     reconcile_shard_quota(Count, normal),
     {reply, Count, State};
 handle_call({reset_local}, _From, State = #{shard := 0}) ->
+    ets:delete_all_objects(?FULL_DEVICES),
+    emqx_bcast_intake:reset_charges(),
     %% Only the quota owner's shard 0 resets the global counter (the table
     %% lives there); a peer core's shard 0 must not clobber it.
     case is_owner() of
@@ -1621,14 +1449,6 @@ handle_call({sample_local}, _From, State) ->
     {reply, sample_state(State), State};
 %% Dormant (not yet the owner, or takeover in progress): fail calls so
 %% callers retry; reads degrade to empty so management stays responsive.
-handle_call({admit, _PK, _DNs}, _From, State) ->
-    {reply, ok, State};
-handle_call({admit_devices, _PK, _DNs, _Max, _Did}, _From, State) ->
-    %% Dormant shard: accept without reserving, as the old check/reserve pair
-    %% did (a dormant shard has nothing to enforce).
-    {reply, {ok, 0}, State};
-handle_call({rollback_devices, _PK, _DNs, _Did}, _From, State) ->
-    {reply, ok, State};
 handle_call({pending_count}, _From, State) ->
     {reply, 0, State};
 handle_call({pending_count_for, _Key}, _From, State) ->
@@ -1640,6 +1460,14 @@ handle_call({device_delivery_entries, _Key}, _From, State) ->
 handle_call(_Req, _From, State) ->
     {reply, {error, not_active}, State}.
 
+handle_cast(refresh_full_devices, State = #{active := true}) ->
+    {noreply, sync_full_devices(State)};
+handle_cast({full_devices, Source, Shard, Update}, State = #{shard := 0}) ->
+    case Source =:= shard_owner(Shard) andalso is_owner() of
+        true -> apply_full_devices(Shard, Update);
+        false -> ok
+    end,
+    {noreply, State};
 handle_cast({delivery_acks, Source, Pairs}, State = #{active := true}) ->
     {noreply, add_delivery_acks(Source, Pairs, State)};
 %% Compatibility with a device shard running the previous build: the ACK
@@ -1856,9 +1684,7 @@ handle_info(maybe_activate, State) ->
                 owner => Owner
             }),
             %% Dropping the heap index is safe: it is a projection of the
-            %% committed rows, and the next activation rebuilds it. Only
-            %% uncommitted admission reservations are lost, and the periodic
-            %% quota recount reclaims those. Re-arm the poll: the dormant
+            %% committed rows, and the next activation rebuilds it. Re-arm the poll: the dormant
             %% clauses above re-activate this shard if the node becomes the
             %% owner again.
             erlang:send_after(?ACTIVATE_POLL_MS, self(), maybe_activate),
@@ -2303,7 +2129,7 @@ coordinator_drive(#{mode := Mode, shard := MyShard, bad_peers := BadPeers} = Sna
                 dispatch_partitions(Groups, Mode, Snapshot, Probes)
         end,
     case Missing of
-        [] -> #{probes => Probes, correction => quota_correction(Nodes, 3)};
+        [] -> #{probes => Probes, correction => quota_correction(Nodes, Mode, 3)};
         _ -> #{probes => Probes, missing => Missing}
     end.
 
@@ -2392,7 +2218,7 @@ load_partition(Shard, Slice, Mode) ->
         _:_ -> {error, sibling_unavailable}
     end.
 
-%% What our own partition holds: pending plus reservations, as the closing
+%% What our own partition holds: pending deliveries, as the closing
 %% recount needs it. Read with the sync budget rather than the probe budget,
 %% because this is not a liveness question - the partition is this node's, and
 %% this node is running the drive.
@@ -2589,49 +2415,62 @@ periodic_recount(Nodes) ->
         end
     end,
     case lists:all(Ready, lists:seq(0, ?SHARD_COUNT - 1)) of
-        true -> quota_correction(Nodes, 3);
+        true -> quota_correction(Nodes, periodic, 3);
         false -> unavailable
     end.
 
-quota_correction(_Nodes, 0) ->
+quota_correction(_Nodes, _Mode, 0) ->
     busy;
-quota_correction(Nodes, Attempts) ->
+quota_correction(Nodes, Mode, Attempts) ->
     Snapshot = {Expected, _} = quota_baseline(),
     maybe
-        0 ?= inflight_count(),
-        {ok, Remote} ?= remote_quota_base(Nodes -- [node()], Nodes),
-        Local = local_quota_base(Nodes),
+        {ok, Total} ?= stable_quota_base(Nodes, Mode, Nodes -- [node()]),
         Snapshot ?= quota_baseline(),
-        {correction, Local + Remote - Expected, Nodes}
+        {correction, Total - Expected, Nodes}
     else
         unavailable ->
             unavailable;
         _ ->
             timer:sleep(1),
-            quota_correction(Nodes, Attempts - 1)
+            quota_correction(Nodes, Mode, Attempts - 1)
     end.
 
 quota_baseline() ->
     [Row] = ets:lookup(?TAB_QUOTA_ETS, global),
     {element(2, Row) - element(3, Row), element(4, Row)}.
 
-local_quota_base(Nodes) ->
-    Owner = shard_owner(0, Nodes) =:= node(),
-    lists:sum([
-        case {Owner, shard_owner(Shard, Nodes) =:= node()} of
-            {true, true} -> quota_base(Shard) + peer_delta(Shard);
-            {true, false} -> -owner_delta(Shard);
-            {false, true} -> quota_base(Shard) + owner_delta(Shard);
-            {false, false} -> -peer_delta(Shard)
-        end
-     || Shard <- lists:seq(0, ?SHARD_COUNT - 1)
-    ]).
+stable_quota_base(Nodes, Mode, Peers) ->
+    Handoffs = ets:lookup(?TAB_QUOTA_LOCAL, handoffs),
+    maybe
+        0 ?= inflight_count(),
+        {ok, Remote} ?= remote_quota_base(Peers, Nodes, Mode),
+        Local = local_quota_base(Nodes, Mode),
+        0 ?= inflight_count(),
+        Handoffs ?= ets:lookup(?TAB_QUOTA_LOCAL, handoffs),
+        {ok, Local + Remote}
+    else
+        unavailable -> unavailable;
+        _ -> busy
+    end.
 
-remote_quota_base([], _Nodes) ->
+local_quota_base(Nodes, Mode) ->
+    Owner = shard_owner(0, Nodes) =:= node(),
+    emqx_bcast_intake:unindexed_count(Mode) +
+        lists:sum([
+            case {Owner, shard_owner(Shard, Nodes) =:= node()} of
+                {true, true} -> quota_base(Shard) + peer_delta(Shard);
+                {true, false} -> -owner_delta(Shard);
+                {false, true} -> quota_base(Shard) + owner_delta(Shard);
+                {false, false} -> -peer_delta(Shard)
+            end
+         || Shard <- lists:seq(0, ?SHARD_COUNT - 1)
+        ]).
+
+remote_quota_base([], _Nodes, _Mode) ->
     {ok, 0};
-remote_quota_base(Peers, Nodes) ->
+remote_quota_base(Peers, Nodes, Mode) ->
     Read = fun(Node) ->
-        call_shard_on(Node, 0, {quota_sync_state, Nodes}, ?PROBE_TIMEOUT_MS)
+        call_shard_on(Node, 0, {quota_sync_state, Nodes, Mode}, ?PROBE_TIMEOUT_MS)
     end,
     Results = parallel_map(Read, Peers),
     Bases = [Base || {ok, Base} <- Results, is_integer(Base)],
@@ -2652,9 +2491,9 @@ remote_quota_base(Peers, Nodes) ->
 
 activate_with_quota(Proj, Mode, State) ->
     case run_activation(Proj, State) of
-        {reply, Count, NewState} = Reply when is_integer(Count) ->
-            reconcile_shard_quota(Count + total_reserves(NewState), Mode),
-            Reply;
+        {reply, Count, NewState} when is_integer(Count) ->
+            reconcile_shard_quota(Count, Mode),
+            {reply, Count, sync_full_devices(NewState)};
         Error ->
             Error
     end.
@@ -2745,7 +2584,7 @@ rebuild_partition(Proj, State0) ->
         %% Old ACK rows are read-only evidence here. Nothing is completed
         %% inline: a fully acknowledged delivery already has no local entry to
         %% rebuild, and its deletion is left to the delivery owner's flush.
-        State1 = empty_partition(State0),
+        State1 = empty_partition(State0#{device_limit => infinity}),
         Shard = maps:get(shard, State0),
         State2 = lists:foldl(
             fun(
@@ -2835,7 +2674,7 @@ maybe_seed_delivery_acks(Delivery, Acked, IsDeliveryOwner, State) ->
 append_delivery_entries(St, ProductKey, DeliveryId, DNs) ->
     lists:foldl(
         fun(DN, St2) ->
-            {St3, _Delta} = append_entry(St2, {ProductKey, DN}, DeliveryId, exact),
+            {St3, _Delta} = append_entry(St2, {ProductKey, DN}, DeliveryId),
             St3
         end,
         St,
@@ -2854,7 +2693,7 @@ reset_state(State) ->
     ok = emqx_bcast_utils:cancel_timer(maps:get(delivery_ack_retry_ref, State, undefined)),
     ok = emqx_bcast_utils:cancel_timer(maps:get(pending_ack_retry_ref, State, undefined)),
     (empty_partition(stop_delivery_ack_worker(State)))#{
-        reserves => #{},
+        device_limit => emqx_bcast_config:get(max_pending_deliveries_per_device),
         pending_delivery_acks => #{},
         pending_ack_check => undefined,
         pending_ack_retry_ref => undefined
@@ -2897,14 +2736,7 @@ sample_state(State) ->
     ).
 
 total_pending(State) ->
-    maps:fold(fun(_Key, N, Acc) -> Acc + N end, 0, maps:get(counts, State)).
-
-%% Devices reserved by admission but not yet promoted into the index. They
-%% already consume the global pending budget (admit reserves them before the
-%% request enters the intake queue), so a recount that only sums index
-%% pendings would erase every reservation still waiting in an intake queue.
-total_reserves(State) ->
-    maps:fold(fun(_Key, Slots, Acc) -> Acc + length(Slots) end, 0, maps:get(reserves, State)).
+    map_size(maps:get(entries, State)).
 
 maybe_count_canceled(0) ->
     ok;
@@ -2939,9 +2771,6 @@ group_acks_by_dev(Acks) ->
         )
     ).
 
-group_devices(PK, DNs) ->
-    group_by_shard(fun lists:foldl/3, fun(DN) -> shard_of({PK, DN}) end, DNs).
-
 group_by_shard(Fold, ShardOf, Items) ->
     {Order, Groups} = Fold(
         fun(Item, {Shards, Acc}) ->
@@ -2960,19 +2789,21 @@ group_by_shard(Fold, ShardOf, Items) ->
 %% Heap primitives (shard process only, for its own partition)
 %%--------------------------------------------------------------------
 
-fold_append(Entries, State) ->
+fold_append(Entries, State, Mode) ->
     lists:foldl(
-        fun({PK, DN, Did}, {St, D}) ->
-            {St2, D2} = append_entry(St, {PK, DN}, Did, allow_anonymous),
-            {St2, D + D2}
+        fun({PK, DN, Did}, {St, Delta, Charged}) ->
+            {Next, Added} = append_entry(St, {PK, DN}, Did),
+            case Mode of
+                _ when Mode =:= charged; is_map_key(Did, Mode) -> {Next, Delta, Charged + Added};
+                _ -> {Next, Delta + Added, Charged}
+            end
         end,
-        {State, 0},
+        {State, 0, 0},
         Entries
     ).
 
 %% Recovery fold for an ACK that could not be confirmed durable within the
-%% source retry budget. Restore is not admission: it never consumes a
-%% reservation. Rebuild one device's pending queue in canonical
+%% source retry budget. Rebuild one device's pending queue in canonical
 %% {created_at, delivery_id} order; inflight entries are not in the queue and
 %% stay untouched. A Did without a canonical row has no creation time, so it
 %% goes after the known rows in Did order, still restored; the stale-entry
@@ -3012,7 +2843,7 @@ restore_device(State, Key = {PK, DN}, Dids) ->
             State2 = lists:foldl(
                 fun({Did, Attempts}, St) ->
                     Entry = {Ts, {replay, attempt_count(Attempts)}},
-                    incr_in(counts, Key, put_in(entries, {PK, DN, Did}, Entry, St))
+                    change_count(Key, 1, put_in(entries, {PK, DN, Did}, Entry, St))
                 end,
                 State1,
                 New
@@ -3038,10 +2869,7 @@ restore_sort_key(Did) ->
 %% Append one delivery to the device FIFO. O(1): queue:in at the tail.
 %% The entries map is the idempotence guard (re-promotion dedup) and keeps
 %% the append timestamp for the fresh/old replication-lag heuristic.
-%% Returns {NewState, GlobalDelta}: the caller batches the global counter
-%% update (quota_update/1) so remote shards do one RPC per batch, not one
-%% per entry. Delta = +1 (real index entry) - reserve slots consumed.
-append_entry(State, Key = {PK, DN}, Did, Mode) ->
+append_entry(State, Key = {PK, DN}, Did) ->
     Key3 = {PK, DN, Did},
     case maps:is_key(Key3, maps:get(entries, State)) of
         true ->
@@ -3052,9 +2880,7 @@ append_entry(State, Key = {PK, DN}, Did, Mode) ->
             State1 = put_in(queues, Key, queue:in(Did, Q), State),
             Attempts = initial_attempts(Did, State),
             State2 = put_in(entries, Key3, {Ts, Attempts}, State1),
-            State3 = incr_in(counts, Key, State2),
-            {State4, Decr} = reserve_dec(State3, Key, Did, Mode),
-            {State4, 1 - Decr}
+            {change_count(Key, 1, State2), 1}
     end.
 
 initial_attempts(Did, #{pending_delivery_acks := Pending}) ->
@@ -3087,24 +2913,68 @@ remove_entry(State, Key = {PK, DN}, Did) ->
 put_in(MapName, K, V, State) ->
     maps:put(MapName, maps:put(K, V, maps:get(MapName, State)), State).
 
-incr_in(MapName, K, State) ->
-    M = maps:get(MapName, State),
-    maps:put(MapName, maps:update_with(K, fun(N) -> N + 1 end, 1, M), State).
+change_count(Key, Delta, State = #{counts := Counts, device_limit := Max}) ->
+    Old = maps:get(Key, Counts, 0),
+    New = Old + Delta,
+    State1 =
+        case New of
+            0 -> State#{counts := maps:remove(Key, Counts)};
+            _ -> State#{counts := Counts#{Key => New}}
+        end,
+    case (Old >= Max) =/= (New >= Max) of
+        true -> State1#{full_changes => (maps:get(full_changes, State, #{}))#{Key => New >= Max}};
+        false -> State1
+    end.
+
+flush_full_devices(#{full_changes := Changes, shard := Shard} = State) ->
+    publish_full_devices(Shard, {changes, Changes}),
+    maps:remove(full_changes, State);
+flush_full_devices(State) ->
+    State.
+
+refresh_full_devices() ->
+    lists:foreach(
+        fun(Shard) -> local_cast(Shard, refresh_full_devices) end, lists:seq(0, ?SHARD_COUNT - 1)
+    ).
+
+sync_full_devices(State = #{shard := Shard, counts := Counts}) ->
+    Max = emqx_bcast_config:get(max_pending_deliveries_per_device),
+    Keys = [Key || Key := Count <- Counts, Count >= Max],
+    publish_full_devices(Shard, {replace, Keys}),
+    State#{device_limit => Max}.
+
+publish_full_devices(Shard, Update) ->
+    try
+        case owner_node() of
+            Local when Local =:= node() -> apply_full_devices(Shard, Update);
+            Owner ->
+                Msg = {full_devices, node(), Shard, Update},
+                emqx_rpc:cast({?MODULE, Shard}, Owner, ?MODULE, local_cast, [0, Msg])
+        end
+    catch
+        error:badarg -> ok
+    end,
+    ok.
+
+apply_full_devices(Shard, {changes, Changes}) ->
+    maps:foreach(
+        fun
+            (Key, true) -> ets:insert(?FULL_DEVICES, {Key, Shard});
+            (Key, false) -> ets:delete(?FULL_DEVICES, Key)
+        end,
+        Changes
+    );
+apply_full_devices(Shard, {replace, Keys}) ->
+    ets:match_delete(?FULL_DEVICES, {'_', Shard}),
+    ets:insert(?FULL_DEVICES, [{Key, Shard} || Key <- Keys]).
 
 %% Count back to zero removes the key (and the device entry once its
 %% queue is empty of live entries).
 remove_did(State, Key, Key3) ->
-    State1 = decr_in(counts, Key, State),
+    State1 = change_count(Key, -1, State),
     State2 = unmark_inflight(State1, Key, Key3),
     State3 = maps:put(entries, maps:remove(Key3, maps:get(entries, State2)), State2),
     maybe_drop_device(State3, Key).
-
-decr_in(MapName, K, State) ->
-    M = maps:get(MapName, State),
-    case maps:get(K, M) of
-        1 -> maps:put(MapName, maps:remove(K, M), State);
-        N -> maps:put(MapName, maps:put(K, N - 1, M), State)
-    end.
 
 %% A device with zero pending entries can be dropped entirely: its queue
 %% residuals are all lazily-deleted entries, safe to discard.
@@ -3795,7 +3665,7 @@ apply_pending_ack_check(Results, State) ->
         end,
         Restored
     ),
-    State2.
+    flush_full_devices(State2).
 
 mark_restored_acks(Did, PK, Missing, Due, State, Acc) ->
     {PK, Names} = maps:get(Did, maps:get(pending_delivery_acks, State), {PK, #{}}),
@@ -3869,7 +3739,7 @@ confirm_delivery_acks(Did, ProductKey, Named, State = #{pending_delivery_acks :=
             Rest when map_size(Rest) =:= 0 -> maps:remove(Did, Pending);
             Rest -> Pending#{Did => {PK, Rest}}
         end,
-    maybe_update_pending_ack_retry(State1#{pending_delivery_acks => Pending1}).
+    flush_full_devices(maybe_update_pending_ack_retry(State1#{pending_delivery_acks => Pending1})).
 
 delivery_product(Did) ->
     try
@@ -4450,97 +4320,6 @@ cast_shard_to(Target, Shard, Msg) ->
             emqx_rpc:cast(Target, ?MODULE, local_cast, [Shard, Msg])
     end,
     ok.
-%%--------------------------------------------------------------------
-%% Admission reservations (atomic global reserve + per-shard device check)
-%%--------------------------------------------------------------------
-
-%% Serialized admission: shard 0 reserves the global budget atomically
-%% (update_counter returns the new value; overshoot rolls back) and each
-%% device shard checks + reserves its own devices in its own process.
-admit_local(PK, DNs, State) ->
-    GlobalMax = emqx_bcast_config:get(max_pending_deliveries),
-    PerDeviceMax = emqx_bcast_config:get(max_pending_deliveries_per_device),
-    Len = length(DNs),
-    case reserve_global_local(Len, GlobalMax) of
-        {error, quota_exceeded} ->
-            {{error, {quota_exceeded, []}}, State};
-        ok ->
-            Over = dispatch_check_devices(PK, DNs, PerDeviceMax, State),
-            case Over of
-                [] ->
-                    {ok, dispatch_reserve(PK, DNs, State)};
-                _ ->
-                    %% Roll back the global reservation; no per-device
-                    %% reservation was made.
-                    release_global_local(Len),
-                    {{error, {quota_exceeded, Over}}, State}
-            end
-    end.
-
-check_devices_local(PK, DNs, PerDeviceMax, State) ->
-    [
-        DN
-     || DN <- DNs,
-        effective_count_local(State, {PK, DN}) + 1 > PerDeviceMax
-    ].
-
-reserve_devices(PK, DNs, Did, State = #{reserves := Reserves}) ->
-    Slot = {Did, erlang:system_time(millisecond)},
-    Updated = lists:foldl(
-        fun(DN, Acc) ->
-            Key = {PK, DN},
-            Acc#{Key => [Slot | maps:get(Key, Acc, [])]}
-        end,
-        Reserves,
-        DNs
-    ),
-    quota_local_update({3, length(DNs)}),
-    State#{reserves => Updated}.
-
-release_devices(PK, DNs, Did, State) ->
-    lists:foldl(
-        fun(DN, {St, Released}) ->
-            {St1, Count} = reserve_dec(St, {PK, DN}, Did, exact),
-            {St1, Released + Count}
-        end,
-        {State, 0},
-        DNs
-    ).
-
-%% One reservation slot is consumed: the reserve row drops and the global
-%% counter (which included the reservation) follows. append_entry then
-%% adds +1 for the real index entry, so the net global change of an
-%% admission -> promotion round trip is zero. Returns {NewState,
-%% Decremented} (0/1); the caller batches the global counter change.
-reserve_dec(State = #{reserves := Res}, Key, Did, Mode) ->
-    Slots = maps:get(Key, Res, []),
-    case lists:keytake(Did, 1, Slots) of
-        false when Mode =:= allow_anonymous, Slots =/= [] ->
-            reserve_dec(State, Key, undefined, exact);
-        false ->
-            {State, 0};
-        {value, _, []} ->
-            {State#{reserves => maps:remove(Key, Res)}, 1};
-        {value, _, Rest} ->
-            {State#{reserves => Res#{Key := Rest}}, 1}
-    end.
-
-reserve_count(State, Key) ->
-    length(maps:get(Key, maps:get(reserves, State), [])).
-
-%% The count a quota check must respect: index entries plus outstanding
-%% admission reservations for the device.
-effective_count_local(State, Key) ->
-    pending_count_for_local(Key, State) + reserve_count(State, Key).
-
-%%--------------------------------------------------------------------
-%% Quota and reads
-%%--------------------------------------------------------------------
-
-exceeds_quota(_Count, infinity) ->
-    false;
-exceeds_quota(Count, Max) when is_integer(Max) ->
-    Count > Max.
 
 device_deliveries_local(Key, State) ->
     {ok, [Did || {Did, _State} <- device_entries(Key, State)]}.
@@ -5073,23 +4852,6 @@ restore_message_rows(#bcast_message{
     }),
     ok.
 
-%% Reservations whose intake node died (queue entry lost with the node)
-%% expire here so the quota counter does not leak them forever.
-cleanup_stale_reservations(State = #{reserves := Res}) ->
-    Cutoff = erlang:system_time(millisecond) - ?RESERVE_TTL_MS,
-    {Kept, Expired} = maps:fold(
-        fun(Key, Slots, {Acc, Count}) ->
-            case [Slot || {_, Ts} = Slot <- Slots, Ts >= Cutoff] of
-                [] -> {Acc, Count + length(Slots)};
-                Live -> {Acc#{Key => Live}, Count + length(Slots) - length(Live)}
-            end
-        end,
-        {#{}, 0},
-        Res
-    ),
-    quota_update(-Expired),
-    State#{reserves => Kept}.
-
 %% Last-resort repair for index entries whose delivery (or message)
 %% record disappeared through a crash window or management delete. States
 %% are preserved for valid entries.
@@ -5174,54 +4936,3 @@ index_entry_valid(Did) ->
         error:badarg ->
             true
     end.
-
-%%--------------------------------------------------------------------
-%% Per-device dispatch from a coordinator handler (shard 0): the local
-%% shard's part runs inline with the current State, siblings are called
-%% directly (all shards live on the owner node). Each returns the new
-%% State (the local part is the only thing that changes it).
-%%--------------------------------------------------------------------
-
-dispatch_check_devices(PK, DNs, Max, State) ->
-    MyShard = maps:get(shard, State),
-    lists:append([
-        case Shard =:= MyShard of
-            true -> check_devices_local(PK, Sub, Max, State);
-            false -> route(Shard, {check_devices, PK, Sub, Max}, ?SYNC_TIMEOUT_MS)
-        end
-     || {Shard, Sub} <- group_devices(PK, DNs)
-    ]).
-
-dispatch_reserve(PK, DNs, State) ->
-    MyShard = maps:get(shard, State),
-    lists:foldl(
-        fun({Shard, Sub}, St) ->
-            case Shard =:= MyShard of
-                true ->
-                    reserve_devices(PK, Sub, undefined, St);
-                false ->
-                    _ = route(Shard, {reserve_devices, PK, Sub}, ?SYNC_TIMEOUT_MS),
-                    St
-            end
-        end,
-        State,
-        group_devices(PK, DNs)
-    ).
-
-dispatch_release(PK, DNs, State) ->
-    MyShard = maps:get(shard, State),
-    lists:foldl(
-        fun({Shard, Sub}, St) ->
-            case Shard =:= MyShard of
-                true ->
-                    {St2, Delta} = release_devices(PK, Sub, undefined, St),
-                    quota_update(-Delta),
-                    St2;
-                false ->
-                    _ = route(Shard, {release_devices, PK, Sub}, ?SYNC_TIMEOUT_MS),
-                    St
-            end
-        end,
-        State,
-        group_devices(PK, DNs)
-    ).

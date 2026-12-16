@@ -173,10 +173,6 @@ enqueue_request(
         created_at => Now,
         expires_at => Now + TTL
     },
-    %% Reject on a full queue BEFORE the admission work: a backpressured
-    %% loader otherwise burns a full 1000-device admit (+release) per
-    %% rejected request, saturating the index shards the promoters need
-    %% for appends (measured: shard 0 backed up at 1600 rejected req/s).
     MaxDepth = emqx_bcast_intake:queue_limit(),
     case emqx_bcast_intake:admission_depth() >= MaxDepth of
         true ->
@@ -187,14 +183,6 @@ enqueue_request(
                     RequestId, <<"Busy">>, <<"Intake queue full, retry later">>, #{}
                 )};
         false ->
-            %% Atomic admission: the owner checks the pending quota and
-            %% reserves one slot per device in the same serialized step, so
-            %% concurrent requests cannot all pass a stale count. The
-            %% reservation converts into a real index entry when the
-            %% promoter appends, and is released here if the queue rejects
-            %% the entry (racy tail). During an owner takeover the call
-            %% degrades to `ok` (admission pressure deferred to the bounded
-            %% queue) instead of erroring the request.
             Did = maps:get(delivery_id, Entry),
             case quota_admit(ProductKey, DeviceNames, Did) of
                 ok ->

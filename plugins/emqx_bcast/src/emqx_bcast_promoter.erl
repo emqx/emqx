@@ -233,8 +233,7 @@ process_batch(Batch, Failures) ->
             %% request was accepted. No delivery row and no index entry was
             %% written for them, so they must not be appended and must not
             %% count as wanted. Their admission reservation is released here -
-            %% exactly like a dropped batch - or it would linger until the
-            %% stale-reservation sweep.
+            %% exactly like a dropped batch.
             Deleted = [
                 Entry
              || {Result, Entry} <- lists:zip(Results, Entries), Result =:= deleted
@@ -248,6 +247,10 @@ process_batch(Batch, Failures) ->
                 Batch, [maps:get(delivery_id, Entry) || Entry <- Promoted ++ AlreadyPromoted]
             ),
             ok = release_deleted_admits(Deleted),
+            lists:foreach(
+                fun(#{delivery_id := Did}) -> emqx_bcast_intake:uncharge(Did) end,
+                CommittedGone
+            ),
             %% The batch was already dequeued by the atomic take; the append
             %% completes the promotion. On failure the worker retries the
             %% same batch (idempotent: already_promoted + append dedup).

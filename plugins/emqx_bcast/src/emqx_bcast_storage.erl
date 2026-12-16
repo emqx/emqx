@@ -223,10 +223,6 @@ promote_batch_tx(Entries) ->
     %% exists and keep one whose message was deleted.
     [promoted_result(Entry, ByDid) || Entry <- Entries].
 
-%% A missing promote result means the result alignment lost an entry: that
-%% delivery is neither appended nor counted as wanted, and its admission
-%% reservation is only reclaimed by the stale-reservation sweep. It must never
-%% happen, so it is an error rather than a silent drop.
 promoted_result(Entry, ByDid) ->
     Did = maps:get(delivery_id, Entry),
     case maps:find(Did, ByDid) of

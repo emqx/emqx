@@ -160,8 +160,8 @@ durable commit point, `ttl_expired`/`canceled` close the ledger):
 | `max_device_count` | `10000` | Max DeviceName list size per BatchPub call |
 | `max_message_size_broadcast` | `65536` | Max PubBroadcast payload (bytes, 64 KiB) |
 | `max_message_size_batch` | `10240` | Max BatchPub payload binary (bytes, 10 KiB) |
-| `max_pending_deliveries` | `10000000` | Global cap on pending QoS=1 deliveries; requests exceeding it are rejected with 429 QuotaExceeded |
-| `max_pending_deliveries_per_device` | `100` | Per-device cap on pending QoS=1 deliveries (clamped 10-200); a request targeting a device over the cap is rejected with 429 QuotaExceeded and the over-limit device list. The cap is **best-effort**: check and reservation are atomic on an active shard, but while a shard is unavailable (startup/takeover) the request is accepted without per-device accounting |
+| `max_pending_deliveries` | `10000000` | Global QoS=1 limit including accepted batches awaiting indexing. The batch that crosses the limit can succeed. Further requests return 429 until the count falls below the limit. |
+| `max_pending_deliveries_per_device` | `100` | Per-device soft limit (10–200) on queued and in-flight deliveries. A full target causes a 429 for the entire batch. Concurrent requests can exceed the limit before the index and full-device markers catch up. |
 | `delivery_pool_size` | `0` | Worker count for each delivery pool (the per-node claim pool and the core-side server pool). 0 means one worker per scheduler. Changing it restarts the pools |
 
 Configuration updates through the plugin config API reject negative values for

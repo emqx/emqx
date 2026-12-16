@@ -152,6 +152,45 @@ settle_cluster(Nodes) ->
 
 %% tests
 
+-doc "A remote full device rejects the whole batch while its shard is busy and reopens on ACK.".
+t_remote_device_quota(Config) ->
+    [Leader, Peer] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([Leader, Peer]),
+    PK = <<"default">>,
+    DN = <<"cl_ack_part_1">>,
+    Shard = emqx_bcast_index_owner:shard_of({PK, DN}),
+    ?assertEqual(Peer, erpc:call(Leader, emqx_bcast_index_owner, shard_owner, [Shard])),
+    lists:foreach(
+        fun(Node) ->
+            ok = erpc:call(Node, emqx_bcast_config, update, [
+                #{<<"max_pending_deliveries_per_device">> => 10}
+            ])
+        end,
+        [Leader, Peer]
+    ),
+    [ok = publish_message(Peer, PK, [DN], undefined, 1) || _ <- lists:seq(1, 10)],
+    Check = fun() -> erpc:call(Leader, emqx_bcast_index_owner, check_quota, [PK, [DN]]) end,
+    ?assert(wait_until(fun() -> Check() =:= {error, {quota_exceeded, [DN]}} end, 50)),
+    assert_pending_quota(Leader, 10),
+    Name = list_to_atom("emqx_bcast_index_owner_" ++ integer_to_list(Shard)),
+    ok = erpc:call(Peer, sys, suspend, [Name]),
+    try
+        Body = #{
+            <<"Action">> => <<"BatchPub">>,
+            <<"ProductKey">> => PK,
+            <<"DeviceName">> => [DN, <<"free">>],
+            <<"MessageContent">> => base64:encode(?PAYLOAD),
+            <<"Qos">> => 1
+        },
+        {ok, 429, _, #{<<"Devices">> := [DN]}} = api_call(Peer, Body)
+    after
+        ok = erpc:call(Peer, sys, resume, [Name])
+    end,
+    {ok, [Did | _]} = erpc:call(Peer, emqx_bcast_storage, get_device_deliveries, [{PK, DN}]),
+    counted = erpc:call(Peer, emqx_bcast_storage, process_ack, [PK, DN, Did]),
+    ?assert(wait_until(fun() -> Check() =:= ok end, 50)),
+    assert_pending_quota(Leader, 9).
+
 -doc "A failed remote delete-epoch bump must not let management delete return success.".
 t_failed_remote_epoch_blocks_delete_e2e(Config) ->
     [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),

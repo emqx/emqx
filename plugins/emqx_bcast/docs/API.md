@@ -114,7 +114,18 @@ from the replicated Mnesia tables.
 { "Success": true, "RequestId": "550e8400-e29b-41d4-a716-446655440000", "MessageId": "550e8400-e29b-41d4-a716-446655440000" }
 ```
 
-Plugin-generated 429 responses use the same error shape:
+QoS=1 BatchPub checks the global pending count before charging the batch.
+If the count is below `max_pending_deliveries`, one batch can cross the limit.
+At or above the limit, the API returns `429 QuotaExceeded`.
+
+The API also rejects the entire batch if any target is marked full. The
+`Devices` array lists those targets. A device becomes full when its queued
+and in-flight deliveries reach `max_pending_deliveries_per_device`. An ACK,
+expiry or deletion can bring the count below the limit and reopen the device.
+Concurrent requests can exceed this limit while the index or a remote update
+is pending.
+
+Plugin-generated 429 responses use the same error shape.
 
 ```json
 // Global pending-delivery quota

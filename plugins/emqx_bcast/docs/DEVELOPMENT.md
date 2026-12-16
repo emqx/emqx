@@ -76,13 +76,16 @@ Key contracts:
   shards own it in their process heaps and rebuild it from `bcast_msg` on
   activation/takeover; the legacy `bcast_msg_index`/`bcast_quota` mnesia
   tables are migration-only.
-- **Quota includes reservations.** Admission reserves global capacity, then
-  checks each device's pending entries plus reservations. Rebuilding an entry
-  consumes only that device's reservation for the same delivery ID (`Did`).
-  The owner applies local deltas immediately. Other cores try to sync every second.
-  Targeted activation applies
-  `pending + reserves - (base + owner_delta + peer_delta)`.
-  Normal activation and active shard probes adjust the base.
+- **Admission checks one core.** The quota owner checks global usage and
+  the full-device ETS set. If the set is empty, it skips all device lookups.
+  The atomic counter update checks usage before the batch. A batch can cross
+  the global limit once. Other cores send their quota deltas every second.
+- **Intake tracks one charge per delivery ID.** The charge covers all targets
+  until the promoter appends the batch. The shards then add the new entries
+  to their quota bases without charging the global counter again.
+- **Device limits are approximate.** Each shard reports threshold crossings.
+  Recounts, activation and limit changes refresh the full-device set. A burst
+  can exceed the limit while a batch waits for indexing or a remote update.
 - **Full activation and the 60-second recount share one correction.** The
   owner tries up to three times to get a stable snapshot covering all shards.
   It adds the correction to the live total to preserve concurrent updates.
@@ -118,7 +121,7 @@ Key contracts:
   At the next deadline a monitored worker checks durable ACKs and delivery
   existence. Confirmed names and deleted deliveries leave the retry set.
   Missing ACKs or a failed check cause restoration in FIFO order, preserving
-  claim attempts and charging only added entries without consuming reserves.
+  claim attempts and charging only added entries.
   The source triggers online delivery and resends restored ACKs every 5 s.
 - **Confirmation follows commit.** The owner groups names by source shard
   and forwards the product key when available. A late confirmation removes
@@ -174,9 +177,8 @@ They are declared without `$ui`, which hides them on the config page, and
 Plugin endpoints are served through `/plugin_api/:plugin/[...]`, and the
 framework runs each callback under its own budget:
 `plugins.api_endpoint.timeout`, **5 seconds by default**. When that expires the
-framework kills the callback and answers `503` — while the plugin's request may
-still be running with nobody to answer it, and with any quota reservation it
-took left behind until the stale-reservation sweep.
+framework kills the callback and answers `503`. The next quota recount can
+reclaim the charge of a callback that died before enqueueing its request.
 
 So an RPC the plugin issues *inside a request* has to finish well before that
 budget, and the plugin has to answer for itself:
@@ -185,8 +187,8 @@ budget, and the plugin has to answer for itself:
   `plugins.api_gateway.timeout` fallback the framework uses) and
   `api_rpc_timeout_ms/0` derives the per-call budget from it, leaving room to
   build the answer.
-- The replicant-to-core API forward, the admission legs (global reserve plus the
-  per-device shard calls) and the cluster-wide metrics reset use it. A reset
+- The replicant-to-core API forward, the quota owner call and the
+  cluster-wide metrics reset use it. A reset
   also runs its per-node calls together, so its cost is one per-node timeout
   rather than one per node, per phase.
 - Everything no request waits for — maintenance sweeps, table waits, copy-type
@@ -197,7 +199,7 @@ budget, and the plugin has to answer for itself:
 Management reads follow the same rule and read through indexes rather than
 scanning: `bcast_msg` carries a secondary index on `msg_id` for a message's
 outstanding deliveries, and `bcast_message_order` orders the message list by
-`{created_at, msg_id}` so a page costs its own size. `t_admission_fits_the_endpoint_budget`,
+`{created_at, msg_id}` so a page costs its own size. `t_quota_suspended_device_shard`,
 `t_metrics_reset_fits_the_endpoint_budget` and `t_management_reads_use_indexes`
 guard this.
 
