@@ -3077,7 +3077,7 @@ do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
     end.
 
 %% Runs the 'client.post_authn' hook. The accumulator is a context map
-%% (`emqx_hooks:post_authn_context()'); a callback may return
+%% (`emqx_hookpoints:post_authn_context()'); a callback may return
 %% `{ok, NewContext}' to replace it, or `{stop, {error, Reason}}' to reject
 %% the client (treated like an authn failure). Using a map leaves room to
 %% pass additional inputs/outputs in the future without breaking callbacks.
