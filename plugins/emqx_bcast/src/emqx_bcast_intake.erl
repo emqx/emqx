@@ -17,7 +17,7 @@
     charge/2,
     charged/1,
     uncharge/1,
-    unindexed_count/1,
+    pending_charges/0,
     reset_charges/0,
     enqueue/1,
     requeue/1,
@@ -130,25 +130,33 @@ set_holder(#{delivery_id := Did}, Holder) ->
 set_holder(_, _) ->
     ok.
 
-unindexed_count(Mode) ->
+pending_charges() ->
     ets:foldl(
         fun
-            ({{admission, Did}, Count, Holder} = Row, Acc) ->
-                Dropped = Holder =/= queued andalso not is_process_alive(Holder),
-                Rebuilt = Mode =:= force andalso ets:member(?TAB_MSG_REC, Did),
-                case Dropped orelse Rebuilt of
-                    true ->
+            ({{admission, Did}, Count, Holder} = Row, {Total, Committed} = Acc) ->
+                case charge_live(Holder) of
+                    false ->
                         ets:delete_object(?TAB_INT_SEQ, Row),
                         Acc;
-                    false ->
-                        Acc + Count
+                    true ->
+                        case ets:member(?TAB_MSG_REC, Did) of
+                            true -> {Total + Count, [Did | Committed]};
+                            false -> {Total + Count, Committed}
+                        end
                 end;
             (_, Acc) ->
                 Acc
         end,
-        0,
+        {0, []},
         ?TAB_INT_SEQ
     ).
+
+charge_live({Table, Key}) -> ets:member(Table, Key);
+charge_live(Pid) -> is_process_alive(Pid).
+
+queue_entry(Table, Key, Entry) ->
+    set_holder(Entry, {Table, Key}),
+    true = ets:insert(Table, {Key, Entry}).
 
 %% Insert one request. Returns {ok, Seq} or `full` when the bounded queue
 %% is at capacity; the caller turns `full` into HTTP 429 backpressure. The
@@ -169,8 +177,7 @@ enqueue(Entry) ->
             full;
         false ->
             Seq = ets:update_counter(?TAB_INT_SEQ, seq, 1),
-            set_holder(Entry, queued),
-            true = ets:insert(?TAB_INT_Q, {Seq, Entry}),
+            queue_entry(?TAB_INT_Q, Seq, Entry),
             emqx_bcast_metrics:intake_enqueued(),
             {ok, Seq}
     end.
@@ -212,10 +219,10 @@ requeue(Entries) ->
             Attempts = maps:get(defer_attempts, Entry, 0) + 1,
             NotBefore = Now + backoff_ms(Attempts),
             Seq = ets:update_counter(?TAB_INT_SEQ, seq, 1),
-            set_holder(Entry, queued),
-            true = ets:insert(
+            queue_entry(
                 ?TAB_INT_DEFER,
-                {{NotBefore, Seq}, Entry#{not_before => NotBefore, defer_attempts => Attempts}}
+                {NotBefore, Seq},
+                Entry#{not_before => NotBefore, defer_attempts => Attempts}
             ),
             N + 1
         end,
@@ -241,7 +248,7 @@ sweep_due({NotBefore, _Seq} = Key, Now, N) when NotBefore =< Now ->
     case ets:take(?TAB_INT_DEFER, Key) of
         [{Key, Entry}] ->
             Seq = ets:update_counter(?TAB_INT_SEQ, seq, 1),
-            true = ets:insert(?TAB_INT_Q, {Seq, Entry}),
+            queue_entry(?TAB_INT_Q, Seq, Entry),
             sweep_due(ets:first(?TAB_INT_DEFER), Now, N + 1);
         [] ->
             sweep_due(ets:first(?TAB_INT_DEFER), Now, N)

@@ -1179,8 +1179,10 @@ note_claim_deferred(Shard, ProductKey, ClientId, Origin, PendingRow) ->
     Now = erlang:system_time(millisecond),
     Mark = {Now, Origin},
     case ets:lookup(Tab, Key) of
-        [#bcast_client_state{rearm_at = {Last, _}}] when
-            is_integer(Last), Now - Last < ?REARM_MIN_INTERVAL_MS
+        [#bcast_client_state{rearm_at = {Last, Previous}}] when
+            not (Origin =:= cap andalso Previous =:= residual),
+            is_integer(Last),
+            Now - Last < ?REARM_MIN_INTERVAL_MS
         ->
             ok;
         [#bcast_client_state{rearm_at = Current}] ->

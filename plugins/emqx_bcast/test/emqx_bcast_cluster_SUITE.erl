@@ -152,6 +152,41 @@ settle_cluster(Nodes) ->
 
 %% tests
 
+-doc "A remote intake batch moving to a local shard during recount is charged once.".
+t_quota_remote_handoff(Config) ->
+    [Leader, Peer] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([Leader, Peer]),
+    PK = <<"default">>,
+    DN = device_on_node(Leader, Leader, PK, 1),
+    Did = emqx_bcast_utils:gen_guid(),
+    Owner = emqx_bcast_index_owner,
+    ok = erpc:call(Peer, fun() ->
+        ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
+        ok = Owner:admit(PK, [DN], Did),
+        {ok, _} = emqx_bcast_intake:enqueue(#{delivery_id => Did, devices => [DN]}),
+        ok
+    end),
+    ok = erpc:call(Leader, fun() ->
+        ok = meck:new(emqx_rpc, [passthrough, no_link]),
+        Once = atomics:new(1, []),
+        meck:expect(emqx_rpc, call, fun(Key, Node, Module, Function, Args, Timeout) ->
+            Reply = meck:passthrough([Key, Node, Module, Function, Args, Timeout]),
+            case Args of
+                [0, {quota_sync_state, _, _}, _] ->
+                    atomics:add_get(Once, 1, 1) =:= 1 andalso
+                        erpc:call(Peer, Owner, append_batch, [[{PK, DN, Did}]]);
+                _ ->
+                    ok
+            end,
+            Reply
+        end)
+    end),
+    Name = {emqx_bcast_index_owner_0, Leader},
+    Name ! quota_recount,
+    ?assert(wait_until(fun() -> not maps:get(quota_recount_running, sys:get_state(Name)) end, 100)),
+    ?assertEqual(1, erpc:call(Leader, Owner, pending_count_for, [{PK, DN}])),
+    ?assertEqual(1, erpc:call(Leader, Owner, pending_count_local, [])).
+
 -doc "A remote full device rejects the whole batch while its shard is busy and reopens on ACK.".
 t_remote_device_quota(Config) ->
     [Leader, Peer] = emqx_cth_cluster:start(?config(cluster, Config)),

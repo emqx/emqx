@@ -5047,6 +5047,15 @@ t_pull_claim_resumes_below_cap(_Config) ->
     ?assert(is_integer(rearm_at_of(PK, DN))),
     ?assertEqual(undefined, row_claim_of(PK, DN)),
     ?assert(row_window_empty(PK, DN)),
+    true = ets:update_element(
+        state_tab(PK, DN),
+        {PK, DN},
+        {
+            #bcast_client_state.rearm_at, {erlang:system_time(millisecond), residual}
+        }
+    ),
+    emqx_bcast_pull_shard:cast_client(PK, DN, {topic_added, DN, self(), PK, <<"#">>, 1}),
+    _ = sys:get_state(emqx_bcast_pull_shard:shard_name(Shard)),
     true = ets:insert(Cnt, {claim, 0}),
     ?assert(wait_until_soon(fun() -> rearm_at_of(PK, DN) =:= undefined end, 200)),
     _ = sys:get_state(emqx_bcast_pull_shard:shard_name(Shard)),
@@ -9089,33 +9098,49 @@ t_quota_recount_committed_before_append(_Config) ->
 
 -doc "Recount cannot charge the same batch in both intake and the device index.".
 t_quota_recount_during_append(_Config) ->
+    check_quota_handoff(append).
+
+-doc "A recount during intake rejection must not release the same batch twice.".
+t_quota_recount_during_release(_Config) ->
+    check_quota_handoff(release).
+
+check_quota_handoff(Operation) ->
     PK = <<"PHANDOFF">>,
     DN = <<"device">>,
     Did = emqx_bcast_utils:gen_guid(),
+    ok = emqx_bcast_index_owner:admit(PK, [DN], emqx_bcast_utils:gen_guid()),
     Parent = self(),
     meck:new(emqx_bcast_intake, [passthrough, no_link]),
     try
         meck:expect(emqx_bcast_intake, uncharge, fun(Id) ->
-            Parent ! {appended, self()},
+            Count = Operation =:= release andalso meck:passthrough([Id]),
+            Parent ! {paused, self()},
             receive
                 release -> ok
             after 5000 -> error(release_timeout)
             end,
-            meck:passthrough([Id])
+            case Operation of
+                append -> meck:passthrough([Id]);
+                release -> Count
+            end
         end),
         ok = emqx_bcast_index_owner:admit(PK, [DN], Did),
         Worker = spawn(fun() ->
-            ok = emqx_bcast_index_owner:append_batch([{PK, DN, Did}]),
+            ok =
+                case Operation of
+                    append -> emqx_bcast_index_owner:append_batch([{PK, DN, Did}]);
+                    release -> emqx_bcast_index_owner:release_admit(PK, [DN], Did)
+                end,
             Parent ! released
         end),
         receive
-            {appended, Worker} -> ok
-        after 5000 -> ct:fail(no_append)
+            {paused, Worker} -> ok
+        after 5000 -> ct:fail(no_pause)
         end,
         try
             index_shard_name(0) ! quota_recount,
             ?assert(wait_quota_recount_idle()),
-            ?assertEqual(1, emqx_bcast_index_owner:pending_count())
+            ?assertEqual(2, emqx_bcast_index_owner:pending_count())
         after
             Worker ! release,
             receive
@@ -9123,9 +9148,79 @@ t_quota_recount_during_append(_Config) ->
             after 5000 -> ct:fail(no_release)
             end
         end,
-        assert_quota_recount(1)
+        assert_quota_recount(
+            case Operation of
+                append -> 2;
+                release -> 1
+            end
+        )
     after
         meck:unload(emqx_bcast_intake)
+    end.
+
+-doc "Only the devices missing from the index count as intake after a partial append or recovery.".
+t_quota_partial_handoff(_Config) ->
+    PK = <<"PPARTIAL">>,
+    [First] = same_shard_dns(PK, 4, 1),
+    [Second] = same_shard_dns(PK, 5, 1),
+    DNs = [First, Second],
+    Did = emqx_bcast_utils:gen_guid(),
+    ok = emqx_bcast_index_owner:admit(PK, DNs, Did),
+    ok = commit_admitted(PK, DNs, Did),
+    Entries = [{PK, DN, Did} || DN <- DNs],
+    Name = index_shard_name(5),
+    Old = whereis(Name),
+    sys:replace_state(Name, fun(State) -> State#{active => false} end),
+    try
+        ?assertEqual({error, append_failed}, emqx_bcast_index_owner:append_batch(Entries))
+    after
+        sys:replace_state(Name, fun(State) -> State#{active => true} end)
+    end,
+    ?assertEqual([Did], device_order(PK, First)),
+    ?assertEqual([], device_order(PK, Second)),
+    assert_quota_recount(2),
+    exit(Old, kill),
+    ?assert(
+        wait_until(
+            fun() ->
+                is_pid(whereis(Name)) andalso whereis(Name) =/= Old andalso shard_active(5)
+            end,
+            150
+        )
+    ),
+    ?assertEqual([Did], device_order(PK, Second)),
+    ?assertEqual(2, emqx_bcast_index_owner:pending_count()),
+    ok = emqx_bcast_index_owner:append_batch(Entries),
+    assert_quota_recount(2),
+    [counted = emqx_bcast_storage:process_ack(PK, DN, Did) || DN <- DNs],
+    ?assertEqual(0, emqx_bcast_index_owner:pending_count()).
+
+commit_admitted(PK, DNs, Did) ->
+    Payload = <<"handoff">>,
+    {ApiId, MsgId} = create_test_msg(Payload),
+    Entry = reuse_promotion_entry(ApiId, MsgId, crypto:hash(sha256, Payload), Payload, PK, 1, 0),
+    {ok, [ok]} = emqx_bcast_storage:promote_batch([Entry#{delivery_id => Did, devices => DNs}]),
+    ok.
+
+-doc "A lost queue row cannot keep charging quota after the producer or promoter exits.".
+t_quota_lost_queue_row(_Config) ->
+    ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
+    try
+        PK = <<"PLOST">>,
+        DNs = [<<"D1">>],
+        [Lost, Live] = [emqx_bcast_utils:gen_guid() || _ <- [1, 2]],
+        [ok = emqx_bcast_index_owner:admit(PK, DNs, Did) || Did <- [Lost, Live]],
+        {ok, Seq} = emqx_bcast_intake:enqueue(#{delivery_id => Lost, devices => DNs}),
+        1 = emqx_bcast_intake:requeue([#{delivery_id => Live, devices => DNs}]),
+        [_] = ets:take(?TAB_INT_Q, Seq),
+        index_shard_name(0) ! quota_recount,
+        ?assert(wait_quota_recount_idle()),
+        ?assertEqual(1, emqx_bcast_index_owner:pending_count()),
+        ?assertNot(emqx_bcast_intake:charged(Lost)),
+        ?assert(emqx_bcast_intake:charged(Live))
+    after
+        emqx_bcast_intake:reset(),
+        {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter)
     end.
 
 -doc "Recount and append retries count each indexed or unpromoted batch once.".
@@ -9225,6 +9320,7 @@ t_quota_drive_during_ack_and_admit(_Config) ->
         end,
         counted = emqx_bcast_storage:process_ack(PK, First, Did),
         ok = emqx_bcast_index_owner:admit(PK, [LateA, LateB], LateDid),
+        ok = commit_admitted(PK, [LateA, LateB], LateDid),
         ?assertEqual(14, emqx_bcast_index_owner:pending_count()),
         LastPid ! resume_load,
         receive

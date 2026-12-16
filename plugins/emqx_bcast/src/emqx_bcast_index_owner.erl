@@ -419,12 +419,11 @@ quota_local_update(Op) ->
             ok
     end.
 
-reconcile_shard_quota(Count, Mode) ->
+reconcile_shard_quota(Count) ->
     Shard = get(quota_shard),
     Charged = owner_delta(Shard) + peer_delta(Shard) + quota_base(Shard),
     case Count - Charged of
         0 -> ok;
-        Diff when Mode =:= targeted -> quota_update(Diff);
         Diff -> quota_local_update({3, Diff})
     end.
 
@@ -760,20 +759,17 @@ quota(PK, DNs, Max, Mode) ->
     end.
 
 quota_local(PK, DNs, Max, Mode) ->
-    case pending_count_local() >= Max of
-        true ->
-            {error, {quota_exceeded, []}};
-        false ->
-            case full_devices(PK, DNs) of
-                [] when Mode =:= check -> ok;
-                [] ->
-                    case reserve_global_local(length(DNs), Max) of
-                        ok -> ok;
-                        {error, quota_exceeded} -> {error, {quota_exceeded, []}}
-                    end;
-                Over ->
-                    {error, {quota_exceeded, Over}}
+    maybe
+        false ?= pending_count_local() >= Max,
+        [] ?= full_devices(PK, DNs),
+        ok ?=
+            case Mode of
+                check -> ok;
+                admit -> reserve_global_local(length(DNs), Max)
             end
+    else
+        Over when is_list(Over) -> {error, {quota_exceeded, Over}};
+        _ -> {error, {quota_exceeded, []}}
     end.
 
 full_devices(PK, DNs) ->
@@ -793,17 +789,17 @@ reserve_global_local(Len, GlobalMax) ->
     end.
 
 release_admit(_PK, _DNs, Did) ->
-    case emqx_bcast_intake:uncharge(Did) of
-        0 ->
-            ok;
-        Len ->
-            case owner_node() of
-                Local when Local =:= node() -> release_global_local(Len);
-                Owner ->
-                    emqx_rpc:cast(Owner, ?MODULE, release_global_local, [Len]),
-                    ok
-            end
-    end.
+    with_quota_change(fun() ->
+        case {emqx_bcast_intake:uncharge(Did), is_owner()} of
+            {0, _} ->
+                ok;
+            {Len, true} ->
+                release_global_local(Len);
+            {Len, false} ->
+                ets:update_counter(?TAB_QUOTA_LOCAL, released, {2, -Len}, {released, 0, 0}),
+                ok
+        end
+    end).
 
 release_global_local(Len) ->
     quota_update_local(-Len).
@@ -1179,15 +1175,17 @@ check_sync_quota(PK, DNs, #{global := Max, per_device := DeviceMax}) ->
         true ->
             quota(PK, DNs, Max, check);
         false ->
-            case pending_count() >= Max of
-                true ->
-                    {error, {quota_exceeded, []}};
-                false when DeviceMax =:= infinity -> ok;
-                false ->
-                    case [DN || DN <- DNs, pending_count_for({PK, DN}) >= DeviceMax] of
-                        [] -> ok;
-                        Over -> {error, {quota_exceeded, Over}}
-                    end
+            maybe
+                false ?= pending_count() >= Max,
+                [] ?=
+                    [
+                        DN
+                     || DN <- DNs, DeviceMax =/= infinity, pending_count_for({PK, DN}) >= DeviceMax
+                    ],
+                ok
+            else
+                true -> {error, {quota_exceeded, []}};
+                Over -> {error, {quota_exceeded, Over}}
             end
     end.
 
@@ -1259,17 +1257,11 @@ local_handle(Shard, Req, Timeout) ->
 %%--------------------------------------------------------------------
 
 handle_call(
-    {quota_sync_state, Nodes, Mode}, _From, State = #{shard := 0, quota_last_synced := Last}
+    {quota_sync_state, Nodes, _Mode}, _From, State = #{shard := 0, quota_last_synced := Last}
 ) ->
-    Reply =
-        maybe
-            true ?= Nodes =:= quota_nodes(),
-            {ok, Base} ?= stable_quota_base(Nodes, Mode, []),
-            {ok, Last + Base}
-        else
-            _ -> busy
-        end,
-    {reply, Reply, State};
+    {reply, stable_quota_base(Nodes, Last), State};
+handle_call({indexed_charges, Keys}, _From, State = #{active := true, entries := Entries}) ->
+    {reply, length([ok || Key <- Keys, is_map_key(Key, Entries)]), State};
 handle_call({append_batch, Entries}, From, State) ->
     handle_call({append_batch, Entries, new}, From, State);
 handle_call({append_batch, Entries, Mode}, _From, State = #{active := true}) ->
@@ -1413,16 +1405,17 @@ handle_call({activate, Proj, Mode}, _From, State) ->
     activate_with_quota(Proj, Mode, State);
 handle_call({shard_status}, _From, State = #{active := Active}) ->
     Pending = total_pending(State),
-    Active andalso reconcile_shard_quota(Pending, normal),
+    Active andalso reconcile_shard_quota(Pending),
+    Now = erlang:monotonic_time(millisecond),
     State1 =
-        case Active of
+        case Active andalso Now >= maps:get(next_full_sync, State, Now) of
             true -> sync_full_devices(State);
             false -> State
         end,
     {reply, {Active, Pending, 0}, State1};
 handle_call({drive_count}, _From, State) ->
     Count = total_pending(State),
-    reconcile_shard_quota(Count, normal),
+    reconcile_shard_quota(Count),
     {reply, Count, State};
 handle_call({reset_local}, _From, State = #{shard := 0}) ->
     ets:delete_all_objects(?FULL_DEVICES),
@@ -1961,7 +1954,10 @@ targeted_done(Mode, Result, State) ->
         shard => maps:get(targeted, Result),
         loaded => maps:get(loaded, Result, false)
     }),
-    State.
+    case Result of
+        #{correction := Correction} -> apply_quota_correction(Correction, State);
+        _ -> State
+    end.
 
 activated(Mode, Correction, State) ->
     State1 = apply_quota_correction(Correction, State),
@@ -2133,12 +2129,9 @@ coordinator_drive(#{mode := Mode, shard := MyShard, bad_peers := BadPeers} = Sna
         _ -> #{probes => Probes, missing => Missing}
     end.
 
-%% A partition reported that its heap copy is gone (a crash restart) and asked
-%% for its slice. That is not a drive: no other partition is loaded, nothing is
-%% counted, and no retry is armed - the partition keeps asking by itself. The
-%% scan happens in this process rather than in shard 0, which is the point.
 targeted_drive(#{shard := MyShard, target := Target, bad_peers := BadPeers}) ->
-    Probes = probe_partitions(MyShard, BadPeers, quota_nodes()),
+    Nodes = quota_nodes(),
+    Probes = probe_partitions(MyShard, BadPeers, Nodes),
     Base = #{probes => Probes, targeted => Target},
     case maps:get(Target, Probes, undefined) of
         {active, _, _} ->
@@ -2147,8 +2140,10 @@ targeted_drive(#{shard := MyShard, target := Target, bad_peers := BadPeers}) ->
         Status when Status =:= dormant orelse Status =:= undefined ->
             Groups = group_projection_by_shard(scan_sorted_deliveries_projection()),
             case load_partition(Target, maps:get(Target, Groups, []), targeted) of
-                Count when is_integer(Count) -> Base#{loaded => true};
-                {error, _} -> Base#{loaded => false}
+                Count when is_integer(Count) ->
+                    Base#{loaded => true, correction => quota_correction(Nodes, targeted, 3)};
+                {error, _} ->
+                    Base#{loaded => false}
             end;
         {error, _} = Error ->
             Base#{loaded => false, error => Error}
@@ -2424,9 +2419,13 @@ quota_correction(_Nodes, _Mode, 0) ->
 quota_correction(Nodes, Mode, Attempts) ->
     Snapshot = {Expected, _} = quota_baseline(),
     maybe
-        {ok, Total} ?= stable_quota_base(Nodes, Mode, Nodes -- [node()]),
+        {ok, Bases} ?= quota_bases(Nodes, Mode),
+        Dids = lists:append([Ids || {ok, _, Ids, _} <- Bases]),
+        {ok, Overlap} ?= indexed_charges(Dids, 0),
+        {ok, Bases} ?= quota_bases(Nodes, Mode),
         Snapshot ?= quota_baseline(),
-        {correction, Total - Expected, Nodes}
+        Total = lists:sum([Base || {ok, Base, _, _} <- Bases]),
+        {correction, Total - Overlap - Expected, Nodes}
     else
         unavailable ->
             unavailable;
@@ -2439,60 +2438,70 @@ quota_baseline() ->
     [Row] = ets:lookup(?TAB_QUOTA_ETS, global),
     {element(2, Row) - element(3, Row), element(4, Row)}.
 
-stable_quota_base(Nodes, Mode, Peers) ->
-    Handoffs = ets:lookup(?TAB_QUOTA_LOCAL, handoffs),
-    maybe
-        0 ?= inflight_count(),
-        {ok, Remote} ?= remote_quota_base(Peers, Nodes, Mode),
-        Local = local_quota_base(Nodes, Mode),
-        0 ?= inflight_count(),
-        Handoffs ?= ets:lookup(?TAB_QUOTA_LOCAL, handoffs),
-        {ok, Local + Remote}
-    else
-        unavailable -> unavailable;
-        _ -> busy
-    end.
-
-local_quota_base(Nodes, Mode) ->
-    Owner = shard_owner(0, Nodes) =:= node(),
-    emqx_bcast_intake:unindexed_count(Mode) +
-        lists:sum([
-            case {Owner, shard_owner(Shard, Nodes) =:= node()} of
-                {true, true} -> quota_base(Shard) + peer_delta(Shard);
-                {true, false} -> -owner_delta(Shard);
-                {false, true} -> quota_base(Shard) + owner_delta(Shard);
-                {false, false} -> -peer_delta(Shard)
-            end
-         || Shard <- lists:seq(0, ?SHARD_COUNT - 1)
-        ]).
-
-remote_quota_base([], _Nodes, _Mode) ->
-    {ok, 0};
-remote_quota_base(Peers, Nodes, Mode) ->
+quota_bases(Nodes, Mode) ->
     Read = fun(Node) ->
         call_shard_on(Node, 0, {quota_sync_state, Nodes, Mode}, ?PROBE_TIMEOUT_MS)
     end,
-    Results = parallel_map(Read, Peers),
-    Bases = [Base || {ok, Base} <- Results, is_integer(Base)],
-    case length(Bases) of
-        Count when Count < length(Peers) ->
-            case lists:member(busy, Results) of
-                true -> busy;
-                false -> unavailable
-            end;
-        1 ->
-            {ok, hd(Bases)};
-        _ ->
-            case parallel_map(Read, Peers) of
-                Results -> {ok, lists:sum(Bases)};
-                _ -> busy
-            end
+    Remote = parallel_map(Read, Nodes -- [node()]),
+    Bases = [stable_quota_base(Nodes, 0) | Remote],
+    case
+        lists:all(
+            fun
+                ({ok, _, _, _}) -> true;
+                (_) -> false
+            end,
+            Bases
+        )
+    of
+        true -> {ok, Bases};
+        false -> busy
     end.
 
-activate_with_quota(Proj, Mode, State) ->
+stable_quota_base(Nodes, Last) ->
+    Handoffs = ets:lookup(?TAB_QUOTA_LOCAL, handoffs),
+    maybe
+        true ?= Nodes =:= quota_nodes(),
+        0 ?= inflight_count(),
+        {Pending, Dids} = emqx_bcast_intake:pending_charges(),
+        Local = local_quota_base(Nodes),
+        0 ?= inflight_count(),
+        Handoffs ?= ets:lookup(?TAB_QUOTA_LOCAL, handoffs),
+        {ok, Last + Pending + Local, Dids, Handoffs}
+    else
+        _ -> busy
+    end.
+
+local_quota_base(Nodes) ->
+    Owner = shard_owner(0, Nodes) =:= node(),
+    lists:sum([
+        case {Owner, shard_owner(Shard, Nodes) =:= node()} of
+            {true, true} -> quota_base(Shard) + peer_delta(Shard);
+            {true, false} -> -owner_delta(Shard);
+            {false, true} -> quota_base(Shard) + owner_delta(Shard);
+            {false, false} -> -peer_delta(Shard)
+        end
+     || Shard <- lists:seq(0, ?SHARD_COUNT - 1)
+    ]) - peer_delta(released).
+
+indexed_charges([], Acc) ->
+    {ok, Acc};
+indexed_charges(Dids, Acc) ->
+    {Batch, Rest} = lists:split(min(length(Dids), ?MGMT_DELETE_CHUNK), Dids),
+    Deliveries = [Delivery || Did <- Batch, Delivery <- ets:lookup(?TAB_MSG_REC, Did)],
+    Count = fun({Shard, Keys}) ->
+        route(Shard, {indexed_charges, Keys}, ?PROBE_TIMEOUT_MS)
+    end,
+    Groups = group_entries(delivery_index_entries(Deliveries)),
+    Results = parallel_map(Count, Groups),
+    case lists:all(fun is_integer/1, Results) of
+        true -> indexed_charges(Rest, Acc + lists:sum(Results));
+        false -> unavailable
+    end.
+
+activate_with_quota(Proj, _Mode, State) ->
     case run_activation(Proj, State) of
         {reply, Count, NewState} when is_integer(Count) ->
-            reconcile_shard_quota(Count, Mode),
+            reconcile_shard_quota(Count),
             {reply, Count, sync_full_devices(NewState)};
         Error ->
             Error
@@ -2941,7 +2950,10 @@ sync_full_devices(State = #{shard := Shard, counts := Counts}) ->
     Max = emqx_bcast_config:get(max_pending_deliveries_per_device),
     Keys = [Key || Key := Count <- Counts, Count >= Max],
     publish_full_devices(Shard, {replace, Keys}),
-    State#{device_limit => Max}.
+    State#{
+        device_limit => Max,
+        next_full_sync => erlang:monotonic_time(millisecond) + ?QUOTA_RECOUNT_MS
+    }.
 
 publish_full_devices(Shard, Update) ->
     try
@@ -2965,8 +2977,11 @@ apply_full_devices(Shard, {changes, Changes}) ->
         Changes
     );
 apply_full_devices(Shard, {replace, Keys}) ->
-    ets:match_delete(?FULL_DEVICES, {'_', Shard}),
-    ets:insert(?FULL_DEVICES, [{Key, Shard} || Key <- Keys]).
+    Keep = maps:from_keys(Keys, true),
+    ets:insert(?FULL_DEVICES, [{Key, Shard} || Key <- Keys]),
+    ets:select_delete(?FULL_DEVICES, [
+        {{'$1', Shard}, [{'not', {is_map_key, '$1', {const, Keep}}}], [true]}
+    ]).
 
 %% Count back to zero removes the key (and the device entry once its
 %% queue is empty of live entries).

@@ -90,8 +90,10 @@ Key contracts:
   in progress. It remembers up to 2,000 additional device keys for a quick
   retry when slots open. The five-second sweep picks up any remaining
   requests from the device rows.
-- **Full activation and the 60-second recount share one correction.** The
-  owner tries up to three times to get a stable snapshot covering all shards.
+- **Activation and the 60-second recount share one correction.** The owner
+  compares two snapshots of the quota bases and intake charges on all cores.
+  For committed batches still in intake, it subtracts targets already in
+  the index, including those restored by a shard restart.
   It adds the correction to the live total to preserve concurrent updates.
   If quota accounting is busy or the membership snapshot changes, the owner
   schedules a recount in 501–1000 ms.
