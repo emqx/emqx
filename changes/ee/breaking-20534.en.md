@@ -1,11 +1,12 @@
-REST API endpoints that change the configuration of a whole feature now require an unrestricted global administrator. This is a login user or an API key that has the administrator role, belongs to the global namespace, and has no scope list or a scope list that contains `system`.
+REST API endpoints that change the configuration of a whole feature now require global callers to be unrestricted global administrators. An unrestricted global administrator is a login user or an API key that has the administrator role, belongs to the global namespace, and has no scope list or a scope list that contains `system`.
 
 A global administrator with any other scope list now gets `403` from these endpoints:
 
 - `PUT /configs`, `PUT /configs/{root}`, `PUT /configs/global_zone` and `POST /configs_reset/{root}`
 - `GET /configs` when the response type is `text/plain`
 - `PUT /mqtt/retainer`, `PUT /mqtt/delayed`, `PUT /mqtt/auto_subscribe` and `PUT /mqtt/topic_rewrite`
-- `PUT /queues/config`, `PUT /streams/config` and `PUT /file_transfer`
+- `PUT /queues/config` and `PUT /streams/config`, and their aliases `PUT /message_queues/config` and `PUT /message_streams/config`
+- `PUT /file_transfer`
 - `PUT /authentication/settings`, `PUT /authorization/settings` and `PUT /authorization/node_cache`
 - `PUT /rule_engine`
 - Create, update, delete and move operations on `/exhooks`
