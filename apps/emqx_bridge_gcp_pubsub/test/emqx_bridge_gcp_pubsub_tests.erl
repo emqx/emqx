@@ -180,3 +180,33 @@ consumer_ack_deadline_test_() ->
             check_source(#{<<"parameters">> => #{<<"ack_deadline">> => <<"10s">>}})
         )
     ].
+
+-doc """
+The validator does not read the file of a `file://` secret: no secret file is read in a
+config check. The connector reads the file when it starts.
+""".
+service_account_json_file_secret_test() ->
+    FileRef = <<"file:///no/such/dir/service_account.json">>,
+    Secret = emqx_schema_secret:convert_secret(FileRef, #{}),
+    Validate = fun(Opts) ->
+        emqx_bridge_gcp_pubsub_schema_lib:service_account_json_validator(Secret, Opts)
+    end,
+    ?assertEqual(ok, Validate(#{})),
+    ?assertEqual(ok, Validate(#{maybe_obfuscated => true})),
+    %% The whole connector config.
+    ?assertMatch(
+        #{},
+        emqx_bridge_gcp_pubsub_producer_SUITE:connector_config(#{
+            <<"authentication">> => #{
+                <<"type">> => <<"service_account_json">>,
+                <<"service_account_json">> => FileRef
+            }
+        })
+    ),
+    %% A value that is not a file is still checked.
+    ?assertEqual(
+        {error, "not a json"},
+        emqx_bridge_gcp_pubsub_schema_lib:service_account_json_validator(
+            emqx_schema_secret:convert_secret(<<"not a json">>, #{}), #{}
+        )
+    ).

@@ -160,12 +160,19 @@ validate_account_key(Val) ->
 mk(Type, Meta) -> hoconsc:mk(Type, Meta).
 
 account_key_validator(Val) ->
-    case emqx_secret:unwrap(Val) of
-        <<"******">> ->
-            %% The frontend sends obfuscated values when updating a connector...  So we
-            %% cannot distinguish an obfuscated value from an user explicitly setting this
-            %% field to this value.
+    case emqx_schema_secret:is_file(Val) of
+        true ->
+            %% The file of a `file://' secret is not read in a config check.
+            %% The connector reads it when it starts.
             ok;
-        Key ->
-            validate_account_key(Key)
+        false ->
+            account_key_validator_unwrapped(emqx_secret:unwrap(Val))
     end.
+
+account_key_validator_unwrapped(<<"******">>) ->
+    %% The frontend sends obfuscated values when updating a connector...  So we
+    %% cannot distinguish an obfuscated value from an user explicitly setting this
+    %% field to this value.
+    ok;
+account_key_validator_unwrapped(Key) ->
+    validate_account_key(Key).

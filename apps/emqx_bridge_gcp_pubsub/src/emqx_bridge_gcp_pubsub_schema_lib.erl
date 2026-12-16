@@ -48,20 +48,28 @@ authentication_field() ->
     | {error, {wrong_type, term()}}
     | {error, {missing_keys, [binary()]}}.
 service_account_json_validator(Val0, Opts) ->
+    case emqx_schema_secret:is_file(Val0) of
+        true ->
+            %% The file of a `file://' secret is not read in a config check.
+            %% The connector reads it when it starts.
+            ok;
+        false ->
+            service_account_json_validator_unwrapped(emqx_secret:unwrap(Val0), Opts)
+    end.
+
+service_account_json_validator_unwrapped(Val, Opts) ->
     MaybeObfuscated = maps:get(maybe_obfuscated, Opts, false),
     Redacted = emqx_utils_redact:redacted_value(),
-    case emqx_secret:unwrap(Val0) of
+    case Val of
         Redacted when MaybeObfuscated ->
             %% we'll deobfuscate in the http api handler
             ok;
-        Val ->
+        _ ->
             do_service_account_json_validator(Val)
     end.
 
 do_service_account_json_validator(Val) ->
-    %% `Val' may be a secret reference (e.g. `file://...'); unwrap it before
-    %% decoding so file-based service account credentials validate correctly.
-    case emqx_utils_json:safe_decode(emqx_secret:unwrap(Val)) of
+    case emqx_utils_json:safe_decode(Val) of
         {ok, Map} ->
             ExpectedKeys = [
                 <<"type">>,
@@ -130,8 +138,8 @@ fields(auth_service_account_json) ->
             })},
         {service_account_json,
             %% Use a secret schema so file-based references (`file://...') are
-            %% wrapped into a file-reading secret; the validator then unwraps
-            %% and reads the file content. A plain binary field would pass the
+            %% wrapped into a file-reading secret, which the validator accepts
+            %% without reading the file. A plain binary field would pass the
             %% literal `file://...' to the validator and fail as "not a json".
             emqx_schema_secret:mk(
                 #{

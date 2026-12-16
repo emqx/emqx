@@ -1112,17 +1112,14 @@ t_not_a_json(TCConfig) ->
     ),
     ok.
 
+-doc """
+The file of a `file://` secret is not read when the config is checked, so the connector is
+created. It reads the file when it starts, and it does not connect.
+""".
 t_file_secret_service_account_json_not_a_json(TCConfig) ->
     Filename = mk_service_account_file(TCConfig, <<"not a json">>),
     ?assertMatch(
-        {400, #{
-            <<"message">> := #{
-                <<"kind">> := <<"validation_error">>,
-                <<"reason">> := <<"not a json">>,
-                %% should be censored as it contains secrets
-                <<"value">> := <<"******">>
-            }
-        }},
+        {201, #{<<"status">> := <<"disconnected">>}},
         create_connector_api(
             TCConfig,
             #{<<"service_account_json">> => iolist_to_binary(["file://", Filename])}
