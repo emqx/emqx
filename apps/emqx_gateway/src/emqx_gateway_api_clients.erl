@@ -118,7 +118,7 @@ clients(get, #{
                             QStringWithoutNode = maps:without([<<"node">>], QString),
                             node_query(Node1, TabName, QStringWithoutNode);
                         {error, _} ->
-                            {error, Node0, {badrpc, <<"invalid node">>}}
+                            {error, invalid_query_string_param, {<<"node">>, atom, Node0}}
                     end
             end,
         case Result of

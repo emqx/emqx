@@ -1427,7 +1427,12 @@ t_clients_unknown_conn_state(_) ->
         {400, #{code := <<"BAD_REQUEST">>}},
         request(get, Path, [{<<"node">>, Node}, {<<"conn_state">>, Unknown}])
     ),
+    UnknownNode = <<"t_clients_unknown_conn_state_never_exists@127.0.1.2">>,
+    ?assertMatch(
+        {400, #{code := <<"BAD_REQUEST">>}}, request(get, Path, [{<<"node">>, UnknownNode}])
+    ),
     ?assertError(badarg, binary_to_existing_atom(Unknown)),
+    ?assertError(badarg, binary_to_existing_atom(UnknownNode)),
     ?assertMatch({200, #{data := []}}, request(get, Path, [{<<"conn_state">>, <<"connected">>}])),
     ?assertMatch(
         {200, #{data := []}},

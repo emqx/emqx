@@ -315,6 +315,18 @@ t_list_with_shared_sub(_Config) ->
 
     ok.
 
+%% An unknown node name in the `node' filter returns 400 and creates no atom.
+t_list_unknown_node(_Config) ->
+    Unknown = <<"t_list_unknown_node_never_exists@127.0.1.2">>,
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
+    QS = uri_string:compose_query([{<<"node">>, Unknown}]),
+    Headers = emqx_mgmt_api_test_util:auth_header_(),
+    {error, {{_, 400, _}, _, Body}} = emqx_mgmt_api_test_util:request_api(
+        get, path(), QS, Headers, [], #{return_all => true}
+    ),
+    ?assertMatch(#{<<"code">> := <<"INVALID_PARAMETER">>}, emqx_utils_json:decode(Body)),
+    ?assertError(badarg, binary_to_existing_atom(Unknown)).
+
 t_list_with_invalid_match_topic(Config) ->
     Client = proplists:get_value(client, Config),
     RealTopic = <<"t/+">>,

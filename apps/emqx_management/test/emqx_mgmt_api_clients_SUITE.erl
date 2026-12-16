@@ -1436,6 +1436,31 @@ old_style_chan_info(ClientId, Stats) ->
 get_clients_all_fields(Auth, Qs) ->
     get_clients(Auth, Qs, false, false).
 
+%% `GET /clients' answers an unknown node name and an invalid filter value with 400,
+%% with and without the `node' filter, and creates no atom.
+t_list_clients_invalid_filters(_Config) ->
+    Path = emqx_mgmt_api_test_util:api_path(["clients"]),
+    Auth = emqx_mgmt_api_test_util:auth_header_(),
+    Unknown = <<"t_list_clients_invalid_filters_never_exists@127.0.1.2">>,
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
+    Node = atom_to_binary(node()),
+    lists:foreach(
+        fun(QS) ->
+            Res = emqx_mgmt_api_test_util:request_api(
+                get, Path, uri_string:compose_query(QS), Auth, [], #{return_all => true}
+            ),
+            ?assertMatch({error, {{_, 400, _}, _, _}}, Res, #{query => QS}),
+            {error, {_, _, Body}} = Res,
+            ?assertMatch(#{<<"code">> := <<"INVALID_PARAMETER">>}, emqx_utils_json:decode(Body))
+        end,
+        [
+            [{<<"node">>, Unknown}],
+            [{<<"ip_address">>, <<"not_an_ip">>}],
+            [{<<"node">>, Node}, {<<"ip_address">>, <<"not_an_ip">>}]
+        ]
+    ),
+    ?assertError(badarg, binary_to_existing_atom(Unknown)).
+
 get_clients_expect_error(Auth, Qs) ->
     get_clients(Auth, Qs, true, true).
 

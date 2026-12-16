@@ -147,15 +147,19 @@ parameters() ->
 
 subscriptions(get, #{query_string := QString}) ->
     Response =
-        case check_match_topic(QString) of
-            ok -> do_subscriptions_query(QString);
-            {error, _} = Err -> Err
+        maybe
+            ok ?= check_match_topic(QString),
+            ok ?= check_node(QString),
+            do_subscriptions_query(QString)
         end,
     case Response of
         {error, invalid_match_topic} ->
             {400, #{code => <<"INVALID_PARAMETER">>, message => <<"match_topic_invalid">>}};
         {error, page_limit_invalid} ->
             {400, #{code => <<"INVALID_PARAMETER">>, message => <<"page_limit_invalid">>}};
+        {error, invalid_query_string_param, Reason} ->
+            Message = emqx_mgmt_api:format_bad_value_type(Reason),
+            {400, #{code => <<"INVALID_PARAMETER">>, message => Message}};
         {error, Node, {badrpc, R}} ->
             Message = list_to_binary(io_lib:format("bad rpc call ~p, Reason ~p", [Node, R])),
             {500, #{code => <<"NODE_DOWN">>, message => Message}};
@@ -198,6 +202,15 @@ check_match_topic(#{<<"match_topic">> := MatchTopic}) ->
             {error, invalid_match_topic}
     end;
 check_match_topic(_) ->
+    ok.
+
+%% A node name that is not an existing atom names no cluster node.
+check_node(#{<<"node">> := Node}) ->
+    case emqx_utils:safe_to_existing_atom(Node) of
+        {ok, _} -> ok;
+        {error, _} -> {error, invalid_query_string_param, {<<"node">>, atom, Node}}
+    end;
+check_node(_) ->
     ok.
 
 do_subscriptions_query(QString0) ->
