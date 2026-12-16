@@ -506,51 +506,69 @@ inflight_count() ->
 
 append_batch(Entries) ->
     Dids = lists:uniq([Did || {_, _, Did} <- Entries]),
-    case [Did || Did <- Dids, emqx_bcast_intake:charged(Did)] of
-        [] ->
-            append_batch(Entries, new);
-        Charged ->
+    Charges =
+        #{
+            Did => Scope
+         || Did <- Dids, Scope <- [emqx_bcast_intake:charge_scope(Did)], Scope =/= undefined
+        },
+    case map_size(Charges) of
+        0 ->
+            append_groups(group_entries(Entries), new, #{});
+        Size ->
             Mode =
-                case Charged of
-                    Dids -> charged;
-                    _ -> maps:from_keys(Charged, true)
+                case Size =:= length(Dids) of
+                    true -> charged;
+                    false -> maps:from_keys(maps:keys(Charges), true)
                 end,
+            Groups = charged_groups(Entries, Charges),
             with_quota_change(fun() ->
-                maybe
-                    ok ?= append_batch(Entries, Mode),
-                    lists:foreach(fun emqx_bcast_intake:uncharge/1, Charged),
-                    ets:update_counter(?TAB_QUOTA_LOCAL, handoffs, 1, {handoffs, 0}),
-                    ok
-                end
+                Result = append_groups(Groups, Mode, Charges),
+                ets:update_counter(?TAB_QUOTA_LOCAL, handoffs, 1, {handoffs, 0}),
+                Result
             end)
     end.
 
-append_batch(Entries, Mode) ->
-    %% Report failures instead of swallowing them: with the atomic intake
-    %% take the promoter cannot re-take a batch whose append failed, so a
-    %% silent swallow would lose committed-but-unindexed deliveries.
+charged_groups(Entries, Charges) ->
+    case lists:all(fun(Scope) -> Scope =:= all end, maps:values(Charges)) of
+        true ->
+            group_entries(Entries);
+        false ->
+            group_entries([
+                Key
+             || {PK, DN, Did} = Key <- Entries,
+                Scope <- [maps:get(Did, Charges, all)],
+                Scope =:= all orelse is_map_key(shard_of({PK, DN}), Scope)
+            ])
+    end.
+
+append_groups(Groups, Mode, Charges) ->
     Results = parallel_map(
         fun({Shard, Sub}) ->
             route(Shard, {append_batch, Sub, Mode}, ?SYNC_TIMEOUT_MS)
         end,
-        group_entries(Entries)
+        Groups
     ),
-    %% A failed shard call surfaces in three shapes, all of which must
-    %% count as failure: a local gen_server:call timeout/exit becomes
-    %% {'EXIT', _} (caught by parallel_map), a remote emqx_rpc timeout or
-    %% nodedown becomes {badrpc, _}, and a dormant shard replies
-    %% {error, not_active}. Treating {badrpc, _} as success silently lost
-    %% committed-but-unindexed deliveries (the promoter counted them wanted
-    %% and triggered, but the remote shard never got the entries).
-    Failed = fun
-        ({error, _}) -> true;
-        ({'EXIT', _}) -> true;
-        ({badrpc, _}) -> true;
-        (_) -> false
-    end,
-    case lists:any(Failed, Results) of
-        true -> {error, append_failed};
-        false -> ok
+    case lists:all(fun(Result) -> Result =:= ok end, Results) of
+        true ->
+            lists:foreach(fun emqx_bcast_intake:uncharge/1, maps:keys(Charges)),
+            ok;
+        false ->
+            Failed = [Group || {Group, Result} <- lists:zip(Groups, Results), Result =/= ok],
+            Retry = maps:groups_from_list(
+                fun({Did, _}) -> Did end,
+                fun({_, Shard}) -> Shard end,
+                [{Did, Shard} || {Shard, Sub} <- Failed, {_, _, Did} <- Sub]
+            ),
+            maps:foreach(
+                fun(Did, _) ->
+                    Shards = maps:get(Did, Retry, []),
+                    emqx_bcast_intake:retain_charge(
+                        Did, length(Shards), maps:from_keys(Shards, true)
+                    )
+                end,
+                Charges
+            ),
+            {error, append_failed}
     end.
 
 remove_batch(Entries) ->
@@ -1257,9 +1275,9 @@ local_handle(Shard, Req, Timeout) ->
 %%--------------------------------------------------------------------
 
 handle_call(
-    {quota_sync_state, Nodes, _Mode}, _From, State = #{shard := 0, quota_last_synced := Last}
+    {quota_sync_state, Nodes, Round}, _From, State = #{shard := 0, quota_last_synced := Last}
 ) ->
-    {reply, stable_quota_base(Nodes, Last), State};
+    {reply, stable_quota_base(Nodes, Last, Round), State};
 handle_call({indexed_charges, Keys}, _From, State = #{active := true, entries := Entries}) ->
     {reply, length([ok || Key <- Keys, is_map_key(Key, Entries)]), State};
 handle_call({append_batch, Entries}, From, State) ->
@@ -1396,19 +1414,22 @@ handle_call({rebuild_index}, From, State = #{active := true}) ->
 handle_call({activate}, _From, State) ->
     %% No-arg fallback (self-scan): kept for callers that cannot get the
     %% shared projection from the activation leader.
-    activate_with_quota(scan_sorted_deliveries_projection(), normal, State);
+    activate_with_quota(scan_sorted_deliveries_projection(), State);
 handle_call({activate, Proj}, _From, State) ->
     %% The activation leader scans + sorts bcast_msg once and hands
     %% every shard the same sorted projection.
-    activate_with_quota(Proj, normal, State);
-handle_call({activate, Proj, Mode}, _From, State) ->
-    activate_with_quota(Proj, Mode, State);
-handle_call({shard_status}, _From, State = #{active := Active}) ->
+    activate_with_quota(Proj, State);
+handle_call({activate, Proj, _Mode}, _From, State) ->
+    activate_with_quota(Proj, State);
+handle_call({Probe}, _From, State = #{active := Active}) when
+    Probe =:= shard_status; Probe =:= quota_probe
+->
     Pending = total_pending(State),
     Active andalso reconcile_shard_quota(Pending),
     Now = erlang:monotonic_time(millisecond),
+    Refresh = Probe =:= shard_status orelse Now >= maps:get(next_full_sync, State, Now),
     State1 =
-        case Active andalso Now >= maps:get(next_full_sync, State, Now) of
+        case Active andalso Refresh of
             true -> sync_full_devices(State);
             false -> State
         end,
@@ -2125,7 +2146,7 @@ coordinator_drive(#{mode := Mode, shard := MyShard, bad_peers := BadPeers} = Sna
                 dispatch_partitions(Groups, Mode, Snapshot, Probes)
         end,
     case Missing of
-        [] -> #{probes => Probes, correction => quota_correction(Nodes, Mode, 3)};
+        [] -> #{probes => Probes, correction => quota_correction(Nodes, 3)};
         _ -> #{probes => Probes, missing => Missing}
     end.
 
@@ -2141,7 +2162,7 @@ targeted_drive(#{shard := MyShard, target := Target, bad_peers := BadPeers}) ->
             Groups = group_projection_by_shard(scan_sorted_deliveries_projection()),
             case load_partition(Target, maps:get(Target, Groups, []), targeted) of
                 Count when is_integer(Count) ->
-                    Base#{loaded => true, correction => quota_correction(Nodes, targeted, 3)};
+                    Base#{loaded => true, correction => quota_correction(Nodes, 3)};
                 {error, _} ->
                     Base#{loaded => false}
             end;
@@ -2324,7 +2345,9 @@ probe_partitions(MyShard, Backoff, Nodes) ->
     Waited = [Shard || Shard <- Others, maps:get(Shard, Backoff, 0) > Now],
     maps:from_list(
         [{Shard, {error, peer_backoff}} || Shard <- Waited] ++
-            parallel_map(fun(Shard) -> {Shard, probe_shard(Shard, Nodes)} end, Others -- Waited)
+            parallel_map(
+                fun(Shard) -> {Shard, probe_shard(Shard, Nodes, shard_status)} end, Others -- Waited
+            )
     ).
 
 %% Remember the peers that did not answer the probe in time, and forget the ones
@@ -2385,8 +2408,8 @@ needs_drive(Snapshot, ensure, Probes) ->
 unreachable(Probes) ->
     [Shard || {Shard, {error, _}} <- maps:to_list(Probes)].
 
-probe_shard(Shard, Nodes) ->
-    try call_shard_on(shard_owner(Shard, Nodes), Shard, {shard_status}, ?PROBE_TIMEOUT_MS) of
+probe_shard(Shard, Nodes, Probe) ->
+    try call_shard_on(shard_owner(Shard, Nodes), Shard, {Probe}, ?PROBE_TIMEOUT_MS) of
         {true, Pending, Reserves} when is_integer(Pending), is_integer(Reserves) ->
             {active, Pending, Reserves};
         {false, _, _} ->
@@ -2404,25 +2427,25 @@ probe_shard(Shard, Nodes) ->
 
 periodic_recount(Nodes) ->
     Ready = fun(Shard) ->
-        case probe_shard(Shard, Nodes) of
+        case probe_shard(Shard, Nodes, quota_probe) of
             {active, _, _} -> true;
             _ -> false
         end
     end,
     case lists:all(Ready, lists:seq(0, ?SHARD_COUNT - 1)) of
-        true -> quota_correction(Nodes, periodic, 3);
+        true -> quota_correction(Nodes, 3);
         false -> unavailable
     end.
 
-quota_correction(_Nodes, _Mode, 0) ->
+quota_correction(_Nodes, 0) ->
     busy;
-quota_correction(Nodes, Mode, Attempts) ->
+quota_correction(Nodes, Attempts) ->
     Snapshot = {Expected, _} = quota_baseline(),
     maybe
-        {ok, Bases} ?= quota_bases(Nodes, Mode),
+        {ok, Bases} ?= quota_bases(Nodes),
         Dids = lists:append([Ids || {ok, _, Ids, _} <- Bases]),
         {ok, Overlap} ?= indexed_charges(Dids, 0),
-        {ok, Bases} ?= quota_bases(Nodes, Mode),
+        {ok, Bases} ?= quota_bases(Nodes),
         Snapshot ?= quota_baseline(),
         Total = lists:sum([Base || {ok, Base, _, _} <- Bases]),
         {correction, Total - Overlap - Expected, Nodes}
@@ -2431,38 +2454,31 @@ quota_correction(Nodes, Mode, Attempts) ->
             unavailable;
         _ ->
             timer:sleep(1),
-            quota_correction(Nodes, Mode, Attempts - 1)
+            quota_correction(Nodes, Attempts - 1)
     end.
 
 quota_baseline() ->
     [Row] = ets:lookup(?TAB_QUOTA_ETS, global),
     {element(2, Row) - element(3, Row), element(4, Row)}.
 
-quota_bases(Nodes, Mode) ->
+quota_bases(Nodes) ->
+    Round = self(),
     Read = fun(Node) ->
-        call_shard_on(Node, 0, {quota_sync_state, Nodes, Mode}, ?PROBE_TIMEOUT_MS)
+        call_shard_on(Node, 0, {quota_sync_state, Nodes, Round}, ?PROBE_TIMEOUT_MS)
     end,
     Remote = parallel_map(Read, Nodes -- [node()]),
-    Bases = [stable_quota_base(Nodes, 0) | Remote],
-    case
-        lists:all(
-            fun
-                ({ok, _, _, _}) -> true;
-                (_) -> false
-            end,
-            Bases
-        )
-    of
-        true -> {ok, Bases};
-        false -> busy
+    Bases = [stable_quota_base(Nodes, 0, Round) | Remote],
+    case [Base || Base = {ok, _, _, _} <- Bases] of
+        Bases -> {ok, Bases};
+        _ -> busy
     end.
 
-stable_quota_base(Nodes, Last) ->
+stable_quota_base(Nodes, Last, Round) ->
     Handoffs = ets:lookup(?TAB_QUOTA_LOCAL, handoffs),
     maybe
         true ?= Nodes =:= quota_nodes(),
         0 ?= inflight_count(),
-        {Pending, Dids} = emqx_bcast_intake:pending_charges(),
+        {Pending, Dids} = emqx_bcast_intake:pending_charges(Round),
         Local = local_quota_base(Nodes),
         0 ?= inflight_count(),
         Handoffs ?= ets:lookup(?TAB_QUOTA_LOCAL, handoffs),
@@ -2473,6 +2489,11 @@ stable_quota_base(Nodes, Last) ->
 
 local_quota_base(Nodes) ->
     Owner = shard_owner(0, Nodes) =:= node(),
+    Released =
+        case Owner of
+            true -> 0;
+            false -> peer_delta(released)
+        end,
     lists:sum([
         case {Owner, shard_owner(Shard, Nodes) =:= node()} of
             {true, true} -> quota_base(Shard) + peer_delta(Shard);
@@ -2481,24 +2502,24 @@ local_quota_base(Nodes) ->
             {false, false} -> -peer_delta(Shard)
         end
      || Shard <- lists:seq(0, ?SHARD_COUNT - 1)
-    ]) - peer_delta(released).
+    ]) - Released.
 
 indexed_charges([], Acc) ->
     {ok, Acc};
 indexed_charges(Dids, Acc) ->
     {Batch, Rest} = lists:split(min(length(Dids), ?MGMT_DELETE_CHUNK), Dids),
-    Deliveries = [Delivery || Did <- Batch, Delivery <- ets:lookup(?TAB_MSG_REC, Did)],
+    Deliveries = [Delivery || {Did, _} <- Batch, Delivery <- ets:lookup(?TAB_MSG_REC, Did)],
     Count = fun({Shard, Keys}) ->
         route(Shard, {indexed_charges, Keys}, ?PROBE_TIMEOUT_MS)
     end,
-    Groups = group_entries(delivery_index_entries(Deliveries)),
+    Groups = charged_groups(delivery_index_entries(Deliveries), maps:from_list(Batch)),
     Results = parallel_map(Count, Groups),
     case lists:all(fun is_integer/1, Results) of
         true -> indexed_charges(Rest, Acc + lists:sum(Results));
         false -> unavailable
     end.
 
-activate_with_quota(Proj, _Mode, State) ->
+activate_with_quota(Proj, State) ->
     case run_activation(Proj, State) of
         {reply, Count, NewState} when is_integer(Count) ->
             reconcile_shard_quota(Count),

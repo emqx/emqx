@@ -15,9 +15,10 @@
 -export([start_link/0]).
 -export([
     charge/2,
-    charged/1,
+    charge_scope/1,
+    retain_charge/3,
     uncharge/1,
-    pending_charges/0,
+    pending_charges/1,
     reset_charges/0,
     enqueue/1,
     requeue/1,
@@ -110,37 +111,40 @@ init([]) ->
     {ok, #{}}.
 
 charge(Did, Count) ->
-    true = ets:insert(?TAB_INT_SEQ, {{admission, Did}, Count, self()}),
+    true = ets:insert(?TAB_INT_SEQ, {{admission, Did}, Count, self(), all}),
     ok.
 
-charged(Did) ->
-    ets:member(?TAB_INT_SEQ, {admission, Did}).
+charge_scope(Did) ->
+    ets:lookup_element(?TAB_INT_SEQ, {admission, Did}, 4, undefined).
+
+retain_charge(Did, Count, Shards) ->
+    ets:update_element(?TAB_INT_SEQ, {admission, Did}, [{2, Count}, {4, Shards}]).
 
 uncharge(Did) ->
     case ets:take(?TAB_INT_SEQ, {admission, Did}) of
-        [{_, Count, _}] -> Count;
+        [{_, Count, _, _}] -> Count;
         [] -> 0
     end.
 
 reset_charges() ->
-    ets:match_delete(?TAB_INT_SEQ, {{admission, '_'}, '_', '_'}).
+    ets:match_delete(?TAB_INT_SEQ, {{admission, '_'}, '_', '_', '_'}).
 
 set_holder(#{delivery_id := Did}, Holder) ->
     ets:update_element(?TAB_INT_SEQ, {admission, Did}, {3, Holder});
 set_holder(_, _) ->
     ok.
 
-pending_charges() ->
+pending_charges(Round) ->
     ets:foldl(
         fun
-            ({{admission, Did}, Count, Holder} = Row, {Total, Committed} = Acc) ->
-                case charge_live(Holder) of
+            ({{admission, Did}, Count, _, Scope} = Row, {Total, Committed} = Acc) ->
+                case charge_live(Row, Round) of
                     false ->
                         ets:delete_object(?TAB_INT_SEQ, Row),
                         Acc;
                     true ->
-                        case ets:member(?TAB_MSG_REC, Did) of
-                            true -> {Total + Count, [Did | Committed]};
+                        case Count > 0 andalso ets:member(?TAB_MSG_REC, Did) of
+                            true -> {Total + Count, [{Did, Scope} | Committed]};
                             false -> {Total + Count, Committed}
                         end
                 end;
@@ -151,11 +155,22 @@ pending_charges() ->
         ?TAB_INT_SEQ
     ).
 
-charge_live({Table, Key}) -> ets:member(Table, Key);
-charge_live(Pid) -> is_process_alive(Pid).
+charge_live({_, _, Pid, _}, _) when is_pid(Pid) ->
+    is_process_alive(Pid);
+charge_live({_, _, {Table, Key, Miss}, _} = Row, Round) ->
+    case {ets:member(Table, Key), Miss} of
+        {false, undefined} -> mark_missing(Row, {Table, Key, Round});
+        {false, _} -> Miss =:= Round;
+        {true, undefined} -> true;
+        {true, _} -> mark_missing(Row, {Table, Key, undefined})
+    end.
+
+mark_missing(Row, Holder) ->
+    ets:select_replace(?TAB_INT_SEQ, [{Row, [], [{const, setelement(3, Row, Holder)}]}]),
+    true.
 
 queue_entry(Table, Key, Entry) ->
-    set_holder(Entry, {Table, Key}),
+    set_holder(Entry, {Table, Key, undefined}),
     true = ets:insert(Table, {Key, Entry}).
 
 %% Insert one request. Returns {ok, Seq} or `full` when the bounded queue

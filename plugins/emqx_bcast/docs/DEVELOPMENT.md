@@ -80,9 +80,9 @@ Key contracts:
   the full-device ETS set. If the set is empty, it skips all device lookups.
   The atomic counter update checks usage before the batch. A batch can cross
   the global limit once. Other cores send their quota deltas every second.
-- **Intake tracks one charge per delivery ID.** The charge covers all targets
-  until the promoter appends the batch. The shards then add the new entries
-  to their quota bases without charging the global counter again.
+- **Intake tracks one charge per delivery ID.** A successful append transfers
+  the charge to the device index. After a partial append, intake retains
+  only the targets on failed shards and retries those shards.
 - **Device limits are approximate.** Each shard reports threshold crossings.
   Recounts, activation and limit changes refresh the full-device set. A burst
   can exceed the limit while a batch waits for indexing or a remote update.

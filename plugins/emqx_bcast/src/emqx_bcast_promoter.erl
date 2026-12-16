@@ -181,9 +181,6 @@ process_batch_guarded(Batch, Failures) ->
             end
     end.
 
-%% Entries dropped because their message was deleted after the request was
-%% accepted. Nothing durable was written for them and no ledger counter was
-%% touched, so only the admission reservation has to be released.
 release_deleted_admits([]) ->
     ok;
 release_deleted_admits(Entries) ->
@@ -192,10 +189,8 @@ release_deleted_admits(Entries) ->
         entries => length(Entries)
     }),
     lists:foreach(
-        fun(E) ->
-            _ = emqx_bcast_index_owner:release_admit(
-                maps:get(product_key, E), maps:get(devices, E), maps:get(delivery_id, E)
-            )
+        fun(#{product_key := PK, devices := DNs, delivery_id := Did}) ->
+            emqx_bcast_index_owner:release_admit(PK, DNs, Did)
         end,
         Entries
     ).
@@ -229,11 +224,6 @@ process_batch(Batch, Failures) ->
                 Entry
              || {Result, Entry} <- lists:zip(Results, Entries), Result =:= committed_gone
             ],
-            %% Entries whose message was removed by Delete Message after the
-            %% request was accepted. No delivery row and no index entry was
-            %% written for them, so they must not be appended and must not
-            %% count as wanted. Their admission reservation is released here -
-            %% exactly like a dropped batch.
             Deleted = [
                 Entry
              || {Result, Entry} <- lists:zip(Results, Entries), Result =:= deleted
@@ -246,11 +236,7 @@ process_batch(Batch, Failures) ->
             RetryBatch = mark_promoted(
                 Batch, [maps:get(delivery_id, Entry) || Entry <- Promoted ++ AlreadyPromoted]
             ),
-            ok = release_deleted_admits(Deleted),
-            lists:foreach(
-                fun(#{delivery_id := Did}) -> emqx_bcast_intake:uncharge(Did) end,
-                CommittedGone
-            ),
+            ok = release_deleted_admits(Deleted ++ CommittedGone),
             %% The batch was already dequeued by the atomic take; the append
             %% completes the promotion. On failure the worker retries the
             %% same batch (idempotent: already_promoted + append dedup).
