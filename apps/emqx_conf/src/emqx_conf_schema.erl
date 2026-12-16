@@ -1527,7 +1527,7 @@ validator_string_re(Val, RE, Error) ->
     end.
 
 node_array() ->
-    hoconsc:union([emqx_schema:comma_separated_atoms(), hoconsc:array(atom())]).
+    hoconsc:union([hoconsc:array(atom()), emqx_schema:comma_separated_atoms()]).
 
 ensure_file_handlers(Conf, _Opts) ->
     FileFields = lists:flatmap(

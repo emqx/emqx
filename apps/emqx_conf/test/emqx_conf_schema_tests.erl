@@ -35,6 +35,26 @@
              }
     ").
 
+static_seeds_serialization_test() ->
+    Make = fun(Static) ->
+        #{<<"cluster">> => #{<<"static">> => Static}}
+    end,
+    Seeds = fun(Static, Opts) ->
+        #{<<"cluster">> := #{<<"static">> := #{<<"seeds">> := Value}}} =
+            hocon_tconf:check_plain(emqx_conf_schema, Make(Static), Opts, [cluster]),
+        Value
+    end,
+    Serialize = #{make_serializable => true, required => false},
+    Check = #{required => false},
+    ?assertEqual([], Seeds(#{}, Serialize)),
+    ?assertEqual([], Seeds(#{<<"seeds">> => []}, Serialize)),
+    Node = 'emqx@127.0.0.1',
+    Bin = <<"emqx@127.0.0.1">>,
+    ?assertEqual([Bin], Seeds(#{<<"seeds">> => [Node]}, Serialize)),
+    ?assertEqual(Bin, Seeds(#{<<"seeds">> => Bin}, Serialize)),
+    ?assertEqual([Node], Seeds(#{<<"seeds">> => [Bin]}, Check)),
+    ?assertEqual([Node], Seeds(#{<<"seeds">> => Bin}, Check)).
+
 array_nodes_test() ->
     ensure_acl_conf(),
     ExpectNodes = ['emqx1@127.0.0.1', 'emqx2@127.0.0.1'],
