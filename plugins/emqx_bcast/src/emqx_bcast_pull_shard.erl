@@ -814,25 +814,25 @@ handle_cast({ack, ClientId, DeliveryId, ProductKey}, State) ->
     %% The entry then stays until the core-applied confirmation comes
     %% back, so duplicate PUBACKs can never double-count. Auto-ack from
     %% the QoS0 path has no window entry and does not create one.
-    _ = mark_ack_in_flight(ProductKey, ClientId, DeliveryId),
-    emqx_bcast_ack_shard:ack(ProductKey, ClientId, DeliveryId),
+    case mark_ack_in_flight(ProductKey, ClientId, DeliveryId) of
+        pending -> ok;
+        _ -> emqx_bcast_ack_shard:ack(ProductKey, ClientId, DeliveryId)
+    end,
     {noreply, State};
 handle_cast({ack_applied_batch, Pairs}, State) ->
     Shard = State#state.shard,
     State1 = lists:foldl(
-        fun({ClientId, ProductKey, DeliveryId, RemQueued}, St) ->
-            case take_ack_in_flight(ProductKey, ClientId, DeliveryId) of
-                counted ->
-                    %% A real PUBACK was confirmed applied at core exactly
-                    %% once: count it here (device node) and free the slot.
-                    emqx_bcast_metrics:qos1_acked(),
-                    refill(ProductKey, ClientId, RemQueued, Shard, St);
-                _ ->
-                    %% No matching window entry: an auto-ack (QoS0 path)
-                    %% or stale confirmation. Do not count; still advance
-                    %% the client when the core says more is queued.
-                    refill(ProductKey, ClientId, RemQueued, Shard, St)
-            end
+        fun
+            ({ClientId, ProductKey, {duplicate, DeliveryId}, RemQueued}, St) ->
+                Taken = take_ack_in_flight(ProductKey, ClientId, DeliveryId),
+                More = RemQueued =:= true orelse (RemQueued =:= unknown andalso Taken =:= counted),
+                refill(ProductKey, ClientId, More, Shard, St);
+            ({ClientId, ProductKey, DeliveryId, RemQueued}, St) ->
+                case take_ack_in_flight(ProductKey, ClientId, DeliveryId) of
+                    counted -> emqx_bcast_metrics:qos1_acked();
+                    false -> ok
+                end,
+                refill(ProductKey, ClientId, RemQueued, Shard, St)
         end,
         State,
         Pairs
@@ -2362,6 +2362,8 @@ mark_ack_in_flight(ProductKey, ClientId, DeliveryId) ->
                         {#bcast_client_state.inflight, [{DeliveryId, {true, Now}} | Rest]}
                     ),
                     true;
+                {value, {DeliveryId, {true, _}}, _} ->
+                    pending;
                 _ ->
                     false
             end;
@@ -2396,7 +2398,8 @@ take_ack_in_flight(ProductKey, ClientId, DeliveryId) ->
 %%--------------------------------------------------------------------
 
 %% Pairs: [{ClientId, ProductKey, DeliveryId, RemQueued}]
--spec ack_applied([{binary(), binary(), binary(), boolean()}]) -> ok.
+-spec ack_applied([{binary(), binary(), binary() | {duplicate, binary()}, boolean() | unknown}]) ->
+    ok.
 ack_applied(Pairs) ->
     lists:foreach(
         fun({Shard, Sub}) ->
@@ -2414,7 +2417,7 @@ deliver_results_remote(Shard, Results, Marks) ->
     ok.
 
 group_ack_pairs(Pairs) ->
-    lists:foldl(
+    lists:foldr(
         fun(Pair = {ClientId, ProductKey, _Did, _Rem}, Acc) ->
             Shard = shard_of(ProductKey, ClientId),
             case lists:keyfind(Shard, 1, Acc) of

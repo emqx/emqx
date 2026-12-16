@@ -241,14 +241,8 @@ spawn_ack_worker(Acks, Origin) ->
     Parent = self(),
     _ = spawn(fun() ->
         try
-            Results = emqx_bcast_storage:ack_batch_results(Acks),
-            %% Route the acks that were actually applied (counted) back to
-            %% the origin node's pull shards: there the ack-in-flight
-            %% marker is cleared, acked is counted exactly once, and the
-            %% client's window is refilled when the core reports queued
-            %% deliveries remaining. Duplicates/not_found produce no
-            %% confirmation and therefore no count.
-            route_notify(Origin, counted_pairs(Results, Acks))
+            Results = emqx_bcast_index_owner:ack_batch_for_pull(Acks),
+            route_notify(Origin, applied_pairs(Results, Acks))
         catch
             Error:Reason:Stacktrace ->
                 ?SLOG(warning, #{
@@ -265,16 +259,17 @@ spawn_ack_worker(Acks, Origin) ->
     end),
     ok.
 
-%% [{result, {ProductKey, ClientId, DeliveryId}}] -> confirmed quadruples
-%% {ClientId, ProductKey, DeliveryId, RemQueued}; RemQueued tells the pull
-%% side whether the device still has queued (non-inflight) entries so it
-%% can refill its window immediately instead of waiting for the next
-%% trigger (eliminates empty no_more claims on the drain path).
-counted_pairs(Results, Acks) ->
+applied_pairs(Results, Acks) ->
     lists:filtermap(
         fun
             ({{counted, RemQueued}, {ProductKey, ClientId, DeliveryId}}) ->
                 {true, {ClientId, ProductKey, DeliveryId, RemQueued}};
+            ({{duplicate, RemQueued}, {ProductKey, ClientId, DeliveryId}}) ->
+                {true, {ClientId, ProductKey, {duplicate, DeliveryId}, RemQueued}};
+            ({Result, {ProductKey, ClientId, DeliveryId}}) when
+                Result =:= duplicate orelse Result =:= not_found
+            ->
+                {true, {ClientId, ProductKey, {duplicate, DeliveryId}, unknown}};
             (_) ->
                 false
         end,

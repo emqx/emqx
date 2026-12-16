@@ -194,7 +194,7 @@ release_deleted_admits(Entries) ->
     lists:foreach(
         fun(E) ->
             _ = emqx_bcast_index_owner:release_admit(
-                maps:get(product_key, E), maps:get(devices, E)
+                maps:get(product_key, E), maps:get(devices, E), maps:get(delivery_id, E)
             )
         end,
         Entries

@@ -832,24 +832,26 @@ t_reused_message_fifo_survives_core_shutdown(Config) ->
     ),
     emqtt:stop(C2).
 
--doc "A partially acknowledged delivery reopened by owner handover may be\n"
-"redelivered. Its repeated matched PUBACK follows the documented recovery\n"
-"metric, while quota and durable rows are still consumed only once.".
+-doc """
+Handover preserves durable ACKs. A replay after a lost ACK can add one matched
+PUBACK, but the two targets still drain their quota and all delivery rows.
+""".
 t_partial_batch_ack_ledger_after_owner_handover(Config) ->
     [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
     settle_cluster([N1, N2]),
     PK = <<"default">>,
     D1 = <<"cl_ack_part_1">>,
     D2 = <<"cl_ack_part_14">>,
-    %% Both device keys hash to shard 47, owned by N2 in this two-core
-    %% cluster. N1 hosts both clients and survives the owner handover.
+    DeviceShard = emqx_bcast_index_owner:shard_of({PK, D1}),
+    ?assertEqual(DeviceShard, emqx_bcast_index_owner:shard_of({PK, D2})),
+    ?assertEqual(N2, erpc:call(N1, emqx_bcast_index_owner, shard_owner, [DeviceShard])),
     C1 = connect(N1, D1),
     sub(C1, topic(D1)),
     ?assert(wait_until(fun() -> node_client_subscribed(N1, D1, topic(D1)) end, 50)),
     W0 = node_metric(N1, <<"batch_pub_qos1_wanted">>),
     A0 = node_metric(N1, <<"batch_pub_qos1_acked">>),
     publish_message(N1, PK, [D1, D2], undefined, 1),
-    ?assertEqual([?PAYLOAD], [maps:get(payload, Msg) || Msg <- recv_ordered(1)]),
+    assert_device_publish(D1),
     ?assert(wait_until(fun() -> node_metric(N1, <<"batch_pub_qos1_acked">>) >= A0 + 1 end, 100)),
     PartiallyAcked = wait_until(
         fun() ->
@@ -865,23 +867,33 @@ t_partial_batch_ack_ledger_after_owner_handover(Config) ->
     {ok, [DeliveryId]} = erpc:call(
         N1, emqx_bcast_storage, get_device_deliveries, [{PK, D2}]
     ),
-    ok = erpc:call(N2, application, stop, [emqx_bcast]),
-    emqx_bcast_test_cluster:wait_ready([N1], [N1]),
-    %% Reconnect D1 through MQTT to arm the rebuilt index. The volatile ACK
-    %% may not have reached a durable snapshot before the handover, so D1 is
-    %% legitimately redelivered.
     emqtt:stop(C1),
     ?assert(wait_channel_gone(N1, D1)),
+    Before = erpc:call(N1, mnesia, dirty_read, [bcast_msg_acked, DeliveryId]),
+    ok = erpc:call(N2, application, stop, [emqx_bcast]),
+    emqx_bcast_test_cluster:wait_ready([N1], [N1]),
+    {ok, Reopened} = erpc:call(N1, emqx_bcast_storage, get_device_deliveries, [{PK, D1}]),
+    case Before of
+        [#bcast_msg_acked{device_names = [D1]}] -> ?assertEqual([], Reopened);
+        [] -> ?assert(Reopened =:= [] orelse Reopened =:= [DeliveryId])
+    end,
+    ?assertEqual(
+        {ok, [DeliveryId]}, erpc:call(N1, emqx_bcast_storage, get_device_deliveries, [{PK, D2}])
+    ),
+    assert_pending_quota(N1, 1 + length(Reopened)),
     C1b = connect(N1, D1),
     sub(C1b, topic(D1)),
     ?assert(wait_until(fun() -> node_client_subscribed(N1, D1, topic(D1)) end, 50)),
-    %% Redelivery is allowed by QoS1. Drain it when it happens; the ledger
-    %% assertion below is what must remain exact.
-    Redelivered = recv_ordered(1),
+    case Reopened of
+        [] -> ?assertEqual([], recv(1));
+        [DeliveryId] -> assert_device_publish(D1)
+    end,
+    ?assert(wait_until(fun() -> partial_ack_persisted(N1, DeliveryId, D1) end, 100)),
+    assert_pending_quota(N1, 1),
     C2 = connect(N1, D2),
     sub(C2, topic(D2)),
     ?assert(wait_until(fun() -> node_client_subscribed(N1, D2, topic(D2)) end, 50)),
-    ?assertEqual([?PAYLOAD], [maps:get(payload, Msg) || Msg <- recv_ordered(1)]),
+    assert_device_publish(D2),
     Drained = wait_until(
         fun() ->
             {ok, []} =:= erpc:call(N1, emqx_bcast_storage, get_device_deliveries, [{PK, D1}]) andalso
@@ -893,8 +905,6 @@ t_partial_batch_ack_ledger_after_owner_handover(Config) ->
     RowsGone = wait_until(
         fun() ->
             erpc:call(N1, fun() ->
-                %% Legacy rows are asserted absent too: new traffic writes
-                %% only the canonical delivery and one aggregate ACK snapshot.
                 lists:all(
                     fun(Tab) -> mnesia:dirty_read(Tab, DeliveryId) =:= [] end,
                     [
@@ -910,14 +920,45 @@ t_partial_batch_ack_ledger_after_owner_handover(Config) ->
         100
     ),
     ?assert(RowsGone),
+    assert_pending_quota(N1, 0),
+    ExpectedAcks = 2 + length(Reopened),
+    ?assert(
+        wait_until(
+            fun() -> node_metric(N1, <<"batch_pub_qos1_acked">>) >= A0 + ExpectedAcks end, 100
+        )
+    ),
     ?assertEqual(2, node_metric(N1, <<"batch_pub_qos1_wanted">>) - W0),
-    ?assertEqual(2 + length(Redelivered), node_metric(N1, <<"batch_pub_qos1_acked">>) - A0),
+    ?assertEqual(ExpectedAcks, node_metric(N1, <<"batch_pub_qos1_acked">>) - A0),
     emqtt:stop(C1b),
     emqtt:stop(C2).
 
--doc "A QoS1 ACK must not wait for the delivery ACK owner on another core.\n"
-"The device shard returns counted, then the delivery owner flushes the named\n"
-"set and completes the cross-core delivery asynchronously.".
+assert_device_publish(DN) ->
+    Topic = topic(DN),
+    ?assertMatch([#{topic := Topic, payload := ?PAYLOAD}], recv_ordered(1)).
+
+assert_pending_quota(Node, Expected) ->
+    ?assert(
+        wait_until(
+            fun() ->
+                erpc:call(Node, emqx_bcast_storage, pending_delivery_count, []) =:= Expected
+            end,
+            100
+        )
+    ).
+
+partial_ack_persisted(Node, DeliveryId, DN) ->
+    erpc:call(Node, fun() ->
+        mnesia:dirty_read(bcast_msg_acked, DeliveryId) =:=
+            [
+                #bcast_msg_acked{delivery_id = DeliveryId, device_names = [DN]}
+            ] andalso
+            case emqx_bcast_storage:get_delivery(DeliveryId) of
+                {ok, #bcast_msg{counter = 1}, _} -> true;
+                _ -> false
+            end
+    end).
+
+-doc "A device shard accepts a QoS1 ACK while the delivery owner on another core is suspended.".
 t_part_reporter_does_not_block_cross_core_ack(Config) ->
     [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
     settle_cluster([N1, N2]),

@@ -76,87 +76,78 @@ Key contracts:
   shards own it in their process heaps and rebuild it from `bcast_msg` on
   activation/takeover; the legacy `bcast_msg_index`/`bcast_quota` mnesia
   tables are migration-only.
-- **ACK ownership is split.** A device shard removes the index entry and
-  forwards the named ACK to `shard_of_delivery(Did)`. The delivery owner
-  batches device names and their source shards for 10 ms. Storage merges
-  these names under a transaction lock and confirms a committed batch to its
-  source shards after the transaction returns. Normal flushes run in at most
-  one monitored worker per delivery owner so a blocked storage write does not
-  stall admission. Explicit flushes and activation wait for that worker, and
-  reset stops it before clearing state. A failed delivery retries
-  after 500 ms independently of other deliveries. Delivery ACK and delete
-  paths take these five records in the same order: `bcast_msg_acked`,
-  `bcast_msg_part_accounted`, `bcast_msg_meta`, `bcast_msg_meta_counter`,
-  then `bcast_msg`.
-- **Normal local batches append a delta.** Only an initial send from a local
-  source shard carries `{fresh, Source}` and can choose incremental
-  persistence. Cross-node sends, retries, old-format casts, histories with
-  fewer than two marker rows or no valid anchor, and batches that could cover
-  the remaining targets run the full check. The two-argument
-  `flush_delivery_acks/2` API always runs the full check. The owner keeps a
-  bounded per-delivery hint, `{RemainingTargets, ExpectedMarkerRows, Anchor}`
-  in `delivery_ack_progress` (at most 4096 entries), only to select a mode;
-  the hint never proves completion. Completion, deletion, rebuild, and
-  partition reset clear it.
-- **Incremental flushes verify evidence cheaply.** Under the five-record
-  locks, an incremental flush checks that the canonical row is locally
-  present, counts exactly this delivery's marker rows with an exact-key
-  `ets:select_count`, verifies that a marker row still starts with `Anchor`
-  through a bound `Did` match spec (`[Anchor | '_']`), and checks for legacy
-  rows. It copies no history names and appends only the new delta names. A
-  completion candidate runs the full mode, and a local miss, changed row
-  count, missing anchor, or legacy row falls back to the full check inside
-  the same storage transaction; canonical `mnesia:read/3` is the only
-  authority for `not_found`. The full check reads the canonical targets,
-  named markers, and legacy evidence, completes the delivery only when named
-  evidence covers every target, and otherwise returns the exact remaining
-  count plus `{MarkerRows, Anchor}` (`flush_delivery_acks/2` maps this to
-  `pending`). When at least two marker rows have distinct non-empty first
-  names, `Anchor` is the larger of those first names; otherwise it is
-  undefined. Legacy consolidation rewrites all rows into one sorted row whose
-  first name is below the saved anchor. A legal later delta cannot start
-  with that already durable anchor. Even if later appends restore the
-  expected row count, the anchor remains absent, so repeated consolidation
-  and appends force the full check instead of hiding a changed history. An
-  external `/2` merge or append changes the row count or drops the anchor in
-  the same way. This prevents duplicate bag rows and missed completions
-  without caching all history names.
-- **The source tracks unconfirmed names.** Each name carries its own 500 ms
-  deadline starting from arrival, so a late ACK is not pulled into an
-  earlier name's retry tick. One timer tracks the earliest due name.
-  Removing a name keeps an existing timer, or cancels it when no names
-  remain, instead of rescanning all pending names. On the first two due
-  ticks the name is resent to the delivery owner. On the third due tick it
-  is removed from the pending set, its index entry and quota are restored
-  without consuming another request's reservation, and online delivery is
-  triggered. The normal 10 ms owner flush window is unchanged, and retries
-  keep their own 500 ms deadlines. A confirmation or delete removes only the
-  named entries. Old pending values from earlier builds remain readable
-  during an upgrade. Management and expiry deletion send
-  `forget_delivery_acks` after commit. If the notification is lost, the owner
-  tolerates a temporary local miss and checks the canonical row under the
-  storage transaction's lock.
-- **Recovery uses durable ACK evidence.** Both targeted activation and a
-  full rebuild exclude devices with durable ACKs. A lost volatile ACK can
-  cause redelivery. Activation flushes pending names before rebuilding.
-  If any flush fails, the shard keeps its index and retries only the
-  unfinished work. Ownership loss makes a best-effort flush before the
-  shard drops volatile state.
-- **New deliveries write one canonical row.** Promotion writes `bcast_msg` and
-  does not write `bcast_msg_meta`, `bcast_msg_meta_counter`, or
-  `bcast_msg_part_accounted`. The old tables remain for read-only recovery and
-  old-backlog drain. Recovery unions legacy ACK subsets; a numeric
-  `bcast_msg_part_accounted` row contributes its canonical partition only when
-  `acked` equals that partition's unique device count. A counter or a missing
-  queue entry never proves an ACK. An aggregate flush or delete removes the old
-  rows for that delivery after the new ACK evidence is durable; startup does not
-  purge the old backlog.
-- **Public behavior is unchanged.** Metric names and logical-delivery units,
-  200/429 acceptance, QoS0 delivery, offline replay, and management API shapes
-  keep their existing contracts.
-- **Counters are node-local and eventually consistent**, anchored at the
-  durable commit; the ledger identity is
-  `wanted = acked + auto_acked + ttl_expired + canceled + queued + inflight`.
+- **Quota includes reservations.** Admission reserves global capacity, then
+  checks each device's pending entries plus reservations. Rebuilding an entry
+  consumes only that device's reservation for the same delivery ID (`Did`).
+  The owner applies local deltas immediately. Other cores try to sync every second.
+  Targeted activation applies
+  `pending + reserves - (base + owner_delta + peer_delta)`.
+  Normal activation and active shard probes adjust the base.
+- **Full activation and the 60-second recount share one correction.** The
+  owner tries up to three times to get a stable snapshot covering all shards.
+  It adds the correction to the live total to preserve concurrent updates.
+  If quota accounting is busy or the membership snapshot changes, the owner
+  schedules a recount in 501–1000 ms.
+- **ACK ownership is split.** The device shard removes the index entry and
+  sends the device name to `shard_of_delivery(Did)`. The delivery owner
+  batches ACKs for 10 ms and retries failed deliveries after 500 ms. Normal
+  flushes and periodic cleanup share one monitored worker per owner.
+  Explicit flushes and activation wait for it. Reset stops it. A local
+  delivery miss gets 100 ms to replicate before a transactional check.
+- **ACK and delete transactions lock records in order.** Acquire
+  `bcast_msg_acked`, `bcast_msg_part_accounted`, `bcast_msg_meta`,
+  `bcast_msg_meta_counter`, then `bcast_msg`. Delete `bcast_msg` last.
+- **Only a full check decides completion.** It compares canonical targets
+  with durable ACK evidence plus the batch. Source retries, replay entries,
+  remote ACKs and `flush_delivery_acks/2` always take this path.
+- **Fresh local ACKs establish an anchor.** Only initial local ACK sends
+  for non-replay entries qualify. Each owner caches only `first` and
+  `trusted` hints for up to 4096 deliveries. A full check that returns
+  no hint frees the slot. Existing markers cannot establish an anchor
+  without a cached first batch. The first two partial batches run full checks.
+  Starting with no markers or legacy rows, the first records its delta size.
+  The second must find one marker of that size and add only new names.
+  The larger of the two sorted markers' first names becomes the anchor.
+- **Incremental flushes append one delta.** A later fresh local batch must
+  be smaller than the remaining target count. Under the same locks, storage
+  checks local delivery existence and absence of legacy rows. Two
+  `ets:select_count/2` calls verify the expected marker count and exactly
+  one row starting with the anchor without copying ACK history. A failed
+  check falls back to full verification in the same transaction.
+- **The source retries each unconfirmed name twice at 500 ms intervals.**
+  At the next deadline a monitored worker checks durable ACKs and delivery
+  existence. Confirmed names and deleted deliveries leave the retry set.
+  Missing ACKs or a failed check cause restoration in FIFO order, preserving
+  claim attempts and charging only added entries without consuming reserves.
+  The source triggers online delivery and resends restored ACKs every 5 s.
+- **Confirmation follows commit.** The owner groups names by source shard
+  and forwards the product key when available. A late confirmation removes
+  a restored entry and releases quota only if the entry still exists.
+  Management and TTL deletes send `forget_delivery_acks` after commit.
+- **Activation preserves ACK progress.** Each shard must flush its deliveries
+  before rebuilding. A live source keeps pending names and deadlines.
+  Rebuild skips durable ACKs and unconfirmed names except those marked
+  `restored`. It verifies a local delivery miss in a transaction. Ownership
+  loss triggers a best-effort flush before volatile state is dropped.
+- **Legacy recovery is read-only.** New deliveries write only `bcast_msg`.
+  Recovery unions ACK markers with each numeric `bcast_msg_part_accounted`
+  partition whose `acked` matches its unique target count. A counter or
+  missing queue entry never proves an ACK.
+- **Legacy maintenance runs in transactions.** Consolidating part accounts
+  removes the old accounts, meta and counter even on a partial flush. The
+  sweep checks up to 10,000 nonpositive counters per pass. Without meta it
+  removes only the counter. With meta it clears orphan rows, deletes fully
+  ACKed deliveries or writes back the same distinct remaining target count
+  that management reads and full ACK checks use.
+  Only committed delivery deletions trigger `forget_delivery_acks`.
+  Follow the [cluster upgrade procedure](USAGE.md#cluster-wide-upgrades-and-operations).
+- **Public behavior is unchanged.** Metric names, 200/429 acceptance, QoS0
+  delivery, offline replay and management API shapes keep their contracts.
+- **Metrics distinguish index updates from persistence.** The device node
+  counts a matched PUBACK when the core reports `counted`. A replay still
+  tracked by the source returns `duplicate`. Losing that state before ACK
+  commit can let a new matched PUBACK count again. Check quota and
+  durable rows separately from the [delivery ledger](API.md#qos1-delivery-ledger-counters).
 
 ## Config compatibility
 
@@ -220,36 +211,29 @@ MIX_ENV=emqx-enterprise-test mix test
 scripts/ct/run.sh --app plugins/emqx_bcast
 ```
 
-`emqx_bcast_topo_perf_SUITE` keeps the original 12k-client online and
-serial-reconnect offline workloads (6k online, then 6k absent clients
-reconnect) with Mnesia tracing enabled by default. Its assertions separate
-four budgets:
+The single-core Mnesia probes in `emqx_bcast_topo_perf_SUITE` enable tracing
+by default. Each delivery allows at most four `mnesia:read` calls per table for `bcast_msg` and
+`bcast_msg_acked`, at most one marker write per partial flush and none on
+completion. The two 12k workloads and the 12-round test require zero
+non-empty `send_delivery_acks/3` retry sends.
 
-- **Fixed overhead**: total Mnesia call count, in/out bytes, dirty writes,
-  and legacy table writes keep their absolute ceilings. Batch `bcast_msg`
-  dirty read calls and bytes also keep absolute ceilings, and each delivery
-  may read `bcast_msg` and `bcast_msg_acked` at most four times.
-- **Incremental batches**: each delivery flushes at least once, partial
-  flushes append at most one marker delta, and each delivery's final flush
-  writes no marker. Every flush takes all five record locks, so
-  `5 * Flushes <= Locks <= 5 * (Flushes + Deliveries) + 16`. Transactions
-  stay between the flush count and `Flushes + 2 * Deliveries`, and the
-  remaining Mnesia operation counts keep absolute ceilings.
-- **Time window**: the online workload keeps the original 64-flush and
-  100-transaction caps. The offline replay workload uses
-  `64 + ceil(ElapsedMs / 10)` flushes, where `ElapsedMs` is the serial
-  reconnect workload runtime and 10 ms is the unchanged normal coalescing
-  window. The reconnect cadence and coalescing window are not changed.
-- **Retries and same-Did latency**: actual source retransmissions are counted
-  from `send_delivery_acks/3` only when `Kind =:= retry` and the pair list is
-  non-empty; empty `retry_pending_delivery_acks/1` ticks are not counted.
-  Both 12k workloads require zero actual retries.
-  `t_mnesia_ack_flush_same_did_12_rounds` drives 1200 devices on one device
-  shard through 12 rounds, waits for durable confirmation, and checks the
-  management `PendingCount` each round. It requires exactly 12 flushes,
-  12 transactions, 60 record locks, at most 4 reads of each table, zero
-  actual retries, and confirmation latency below 250 ms.
+Across cores, initial ACKs and retries carry the same source shard ID.
+Each flush that includes a remote ACK reads the delivery and its markers
+to exclude previously persisted names and check completion. Five such
+flushes for one live delivery exceed the single-core read budget.
 
-`t_mnesia_ack_flush_append_scaled` forces eight partial flushes for 1200
-targets and checks that each round persists only its delta names with bounded
-marker input bytes.
+- **12k clients.** Both workloads cap Mnesia calls, bytes and dirty writes.
+  `5 * Flushes <= Locks <= 5 * (Flushes + Deliveries) + 16` and
+  `Flushes <= Transactions <= Flushes + 2 * Deliveries`. Online allows
+  64 flushes and 100 transactions. Offline replay with 6k online and 6k
+  serial reconnects allows `64 + ceil(ElapsedMs / 10)` flushes.
+- **`t_mnesia_ack_flush_same_did_12_rounds`.** One source shard ACKs
+  1200 devices in 12 rounds. Each round checks confirmation within 250 ms
+  and the remaining count or final deletion. Tracing requires 12 flushes,
+  12 transactions and 60 locks. A separate `ets:lookup(bcast_msg_acked, Did)`
+  probe must see the suite's control call and no direct calls from
+  `emqx_bcast_storage`. It excludes lookups inside traced marker reads.
+
+`t_mnesia_ack_flush_append_scaled` drives 1200 targets through seven partial
+flushes and one completing flush. It checks each persisted delta, the bytes
+written to Mnesia for each marker and marker removal on completion.

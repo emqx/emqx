@@ -6,6 +6,8 @@
 -compile(export_all).
 -compile(nowarn_export_all).
 
+-include("emqx_bcast.hrl").
+
 -define(STATS, emqx_bcast_mnesia_perf_stats).
 -define(OWNER, emqx_bcast_mnesia_perf_owner).
 
@@ -63,7 +65,7 @@ owner(Parent) ->
     LogWrites = mnesia:system_info(transaction_log_writes),
     enable_trace(),
     Parent ! {ready, self()},
-    loop(#{stacks => #{}, log_writes => LogWrites}).
+    loop(#{stacks => #{}, log_writes => LogWrites, deliveries => #{}}).
 
 enable_trace() ->
     Pattern = [{'_', [], [{return_trace}]}],
@@ -83,11 +85,7 @@ disable_trace() ->
     _ = erlang:trace(all, false, [call]),
     lists:foreach(
         fun(MFA) -> _ = erlang:trace_pattern(MFA, false, [local]) end,
-        traced_functions()
-    ),
-    lists:foreach(
-        fun(MFA) -> _ = erlang:trace_pattern(MFA, false, [local]) end,
-        traced_hot_paths()
+        traced_functions() ++ traced_hot_paths()
     ),
     ok.
 
@@ -131,6 +129,11 @@ loop(State) ->
     receive
         {trace, Pid, call, {mnesia, Fun, Args}} ->
             loop(on_call(Pid, Fun, Args, State));
+        {trace, Pid, call, {ets, lookup, [bcast_msg_acked, _]}, Caller} ->
+            case maps:get(Pid, maps:get(stacks, State), []) of
+                [{true, _, bcast_msg_acked, _} | _] -> loop(State);
+                _ -> loop(State#{marker_lookups => [Caller | maps:get(marker_lookups, State, [])]})
+            end;
         {trace, _Pid, call, MFA} ->
             loop(on_hot_path(MFA, State));
         {trace, Pid, return_from, {mnesia, Fun, Arity}, Result} ->
@@ -147,42 +150,34 @@ loop(State) ->
             finish_snapshot(TraceRef, State)
     end.
 
-trace_hot_path(MFA) ->
-    Key = {hot_path, MFA, calls},
-    _ = ets:update_counter(?STATS, Key, 1, {Key, 0}),
-    ok.
-
-on_hot_path(
-    {emqx_bcast_index_owner, send_delivery_acks, [_Source, Pairs, retry]},
-    State
-) when is_list(Pairs), Pairs =/= [] ->
-    trace_hot_path({emqx_bcast_index_owner, send_delivery_acks, 3}),
+on_hot_path({emqx_bcast_index_owner, send_delivery_acks, [_, Pairs, Kind]}, State) when
+    Kind =/= retry; not is_list(Pairs); Pairs =:= []
+->
     State;
-on_hot_path({emqx_bcast_index_owner, send_delivery_acks, _Args}, State) ->
-    State;
-on_hot_path(MFA, State) ->
-    trace_hot_path(hot_path_mfa(MFA)),
+on_hot_path({emqx_bcast_storage, flush_delivery_acks, [Did, _, _]}, State) ->
+    bump(hot_path, {emqx_bcast_storage, flush_delivery_acks, 3}, calls, 1),
+    delivery_event(Did, flush, State);
+on_hot_path({Module, Function, Args}, State) ->
+    bump(hot_path, {Module, Function, length(Args)}, calls, 1),
     State.
 
-hot_path_mfa({Module, Function, Args}) when is_list(Args) ->
-    {Module, Function, length(Args)}.
+delivery_event(Did, Event, State = #{deliveries := Deliveries}) ->
+    Events = maps:get(Did, Deliveries, []),
+    State#{deliveries := Deliveries#{Did => [Event | Events]}}.
 
 finish_snapshot(TraceRef, State = #{snapshot := {From, Ref, TraceRef}}) ->
     disable_trace(),
     LogWrites = mnesia:system_info(transaction_log_writes),
     Stats = aggregate(maps:get(log_writes, State), LogWrites, ets:tab2list(?STATS)),
-    From ! {stats, Ref, Stats},
     unregister(?OWNER),
+    From ! {stats, Ref, maps:merge(Stats, maps:with([deliveries, marker_lookups], State))},
     ok.
 
 on_call(Pid, Fun, Args, State = #{stacks := Stacks}) ->
     on_call(Pid, classify(Fun, Args), Fun, Args, State, Stacks).
 
-on_call(Pid, {transaction, transaction}, _Fun, _Args, State, Stacks) ->
-    bump(transaction, transaction, calls, 1),
-    State#{stacks => push_call(Pid, false, undefined, undefined, 0, Stacks)};
-on_call(Pid, {lock, lock}, _Fun, _Args, State, Stacks) ->
-    bump(lock, lock, calls, 1),
+on_call(Pid, {Op, Op}, _Fun, _Args, State, Stacks) when Op =:= transaction; Op =:= lock ->
+    bump(Op, Op, calls, 1),
     State#{stacks => push_call(Pid, false, undefined, undefined, 0, Stacks)};
 on_call(Pid, {Op, Tab}, _Fun, Args, State, Stacks) ->
     case is_bcast_table(Tab) of
@@ -192,7 +187,15 @@ on_call(Pid, {Op, Tab}, _Fun, Args, State, Stacks) ->
             InBytes = erlang:external_size(Args),
             bump(Op, Tab, calls, 1),
             bump(Op, Tab, in_bytes, InBytes),
-            State#{stacks => push_call(Pid, true, Op, Tab, InBytes, Stacks)}
+            State1 = State#{stacks => push_call(Pid, true, Op, Tab, InBytes, Stacks)},
+            case {Op, Args} of
+                {read, [Table, Did, _]} when Table =:= bcast_msg; Table =:= bcast_msg_acked ->
+                    delivery_event(Did, Table, State1);
+                {write, [#bcast_msg_acked{delivery_id = Did}]} ->
+                    delivery_event(Did, {marker, InBytes}, State1);
+                _ ->
+                    State1
+            end
     end.
 
 push_call(Pid, Track, Op, Tab, InBytes, Stacks) ->
@@ -290,14 +293,6 @@ is_bcast_table(_) ->
     false.
 
 aggregate(LogWrites0, LogWrites1, Rows) ->
-    Empty = #{
-        calls => 0,
-        in_bytes => 0,
-        out_bytes => 0,
-        errors => 0,
-        ops => #{},
-        hot_paths => #{}
-    },
     Totals = lists:foldl(
         fun
             ({{hot_path, MFA, calls}, Value}, Acc) ->
@@ -305,7 +300,7 @@ aggregate(LogWrites0, LogWrites1, Rows) ->
             ({{Op, Tab, Metric}, Value}, Acc) ->
                 aggregate_row(Op, Tab, Metric, Value, Acc)
         end,
-        Empty,
+        empty_stats(),
         Rows
     ),
     Totals#{transaction_log_writes => LogWrites1 - LogWrites0}.
@@ -340,5 +335,6 @@ empty_stats() ->
         errors => 0,
         ops => #{},
         hot_paths => #{},
+        deliveries => #{},
         transaction_log_writes => 0
     }.

@@ -62,8 +62,8 @@ Content-Type: text/plain; version=0.0.4
 
 The endpoint carries **bcast plugin business metrics only** (EMQX's own
 Prometheus endpoint already exposes node CPU/memory/connections and broker
-`messages.delivered`). QoS=1 delivery counters count **logical deliveries**
-(one BatchPub request x one device) and are node-local - scrape every node
+`messages.delivered`). One QoS=1 BatchPub request targeting one device
+creates one **logical delivery**. Metrics are node-local. Scrape every node
 and sum for cluster totals.
 
 | Metric | Type | Description |
@@ -81,8 +81,11 @@ and sum for cluster totals.
 | `bcast_batch_pub_qos1_{in,enqueued,intake_rejected,promote_error}` | C | QoS=1 API requests / accepted / queue-full rejects / promotion failures |
 | `bcast_broadcast_pub_in` / `..._error`, `bcast_register_message_{in,refresh,error}` | C | PubBroadcast / RegisterMessage counters |
 
-Ledger identity (eventually consistent, cluster-summed):
-`wanted = acked + auto_acked + ttl_expired + canceled + queued + inflight`.
+Use `queued + inflight` for the live backlog. If recovery reopens a delivery
+before its ACK is durable, a later matched PUBACK can increment `acked` again.
+See the [delivery ledger](docs/API.md#qos1-delivery-ledger-counters) for the
+conditions under which the counters balance.
+
 A guarded cluster-wide metric reset endpoint exists
 (`POST /api/v5/plugin_api/emqx_bcast/metrics/reset`, refuses with 409 while
-pending deliveries exist). See `docs/API.md` for the full contract.
+pending deliveries exist).

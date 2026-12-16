@@ -195,7 +195,8 @@ enqueue_request(
             %% the entry (racy tail). During an owner takeover the call
             %% degrades to `ok` (admission pressure deferred to the bounded
             %% queue) instead of erroring the request.
-            case quota_admit(ProductKey, DeviceNames) of
+            Did = maps:get(delivery_id, Entry),
+            case quota_admit(ProductKey, DeviceNames, Did) of
                 ok ->
                     case emqx_bcast_intake:enqueue(Entry) of
                         {ok, _Seq} ->
@@ -205,7 +206,7 @@ enqueue_request(
                             %% on committed logical deliveries.
                             {ok, 200, #{}, emqx_bcast_api:success_response(RequestId, ApiMsgId)};
                         full ->
-                            _ = emqx_bcast_index_owner:release_admit(ProductKey, DeviceNames),
+                            _ = emqx_bcast_index_owner:release_admit(ProductKey, DeviceNames, Did),
                             log_intake_busy(RequestId, ProductKey, DeviceNames),
                             {ok, 429, #{},
                                 emqx_bcast_api:error_response(
@@ -217,8 +218,8 @@ enqueue_request(
             end
     end.
 
-quota_admit(ProductKey, DeviceNames) ->
-    try emqx_bcast_index_owner:admit(ProductKey, DeviceNames) of
+quota_admit(ProductKey, DeviceNames, Did) ->
+    try emqx_bcast_index_owner:admit(ProductKey, DeviceNames, Did) of
         ok ->
             ok;
         {error, {quota_exceeded, _} = Exceeded} ->

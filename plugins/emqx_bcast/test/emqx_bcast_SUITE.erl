@@ -882,12 +882,12 @@ t_quota_never_negative_under_redelivery(_Config) ->
 "leaving the admission counter negative until the periodic recount.".
 t_global_quota_clamps_unmatched_release(_Config) ->
     Previous = emqx_bcast_storage:pending_delivery_count(),
-    true = ets:insert(bcast_quota_ets, {global, 0}),
+    true = ets:update_element(bcast_quota_ets, global, {2, 0}),
     try
         ok = emqx_bcast_index_owner:release_global_local(1),
         ?assertEqual(0, emqx_bcast_storage:pending_delivery_count())
     after
-        true = ets:insert(bcast_quota_ets, {global, Previous})
+        true = ets:update_element(bcast_quota_ets, global, {2, Previous})
     end.
 
 -doc "A rebuild must treat legacy meta rows as read-only evidence. It must not\n"
@@ -1201,6 +1201,28 @@ t_ack_flush_appends_only_new_names(_Config) ->
     ?assertNot(owner_has_ack_progress(DeliveryId)),
     ?assertEqual([], mnesia:dirty_read(bcast_msg_acked, DeliveryId)).
 
+-doc "Cleanup frees stale progress slots after lost forget casts and retains live progress.".
+t_ack_cleanup_reclaims_progress_without_forget(_Config) ->
+    PK = <<"PACKPROGRESS">>,
+    [A, B] = same_shard_dns(PK, 4, 2),
+    {_ApiMsgId, MsgGuid} = create_test_msg(<<"stale ack progress">>),
+    [Live, Next] = reverse_order_dids(PK, A, 7, 2),
+    {ok, _} = create_tpl_delivery(Live, MsgGuid, PK, [A, B]),
+    {ok, _} = create_tpl_delivery(Next, MsgGuid, PK, [A, B]),
+    counted = emqx_bcast_storage:process_ack(PK, A, Live),
+    ok = wait_pending_acks_empty(4),
+    Name = index_shard_name(7),
+    _ = sys:replace_state(Name, fun(State = #{delivery_ack_progress := Progress}) ->
+        Hint = maps:get(Live, Progress),
+        Stale = maps:from_keys(lists:seq(1, 4095), Hint),
+        State#{delivery_ack_progress => Stale#{Live => Hint}}
+    end),
+    ok = gen_server:call(Name, {cleanup_local}, 5000),
+    ?assertEqual([Live], maps:keys(maps:get(delivery_ack_progress, owner_state(7)))),
+    counted = emqx_bcast_storage:process_ack(PK, A, Next),
+    ok = wait_pending_acks_empty(4),
+    ?assert(owner_has_ack_progress(Next)).
+
 -doc "External marker progress after two owner rows forces the next flush to verify completion.".
 t_ack_external_progress_after_two_rows(_Config) ->
     PK = <<"PACKEXTLATER">>,
@@ -1253,6 +1275,47 @@ t_ack_legacy_consolidation_same_row_count(_Config) ->
     counted = emqx_bcast_storage:process_ack(PK, Last, Did),
     ok = wait_pending_acks_empty(4),
     ok = wait_delivery_rows_gone(Did).
+
+-doc "Fresh ACKs overlapping an external flush and replayed ACKs each append only new names.".
+t_ack_reappend_after_two_markers(_Config) ->
+    PK = <<"PACKREAPPEND">>,
+    [First, Repeated, Second, Third | Rest] = DNs = lists:sort(same_shard_dns(PK, 4, 7)),
+    {_ApiMsgId, MsgGuid} = create_test_msg(<<"reappend after two markers">>),
+    Ack = fun(Did, Names) ->
+        Results = emqx_bcast_storage:process_ack_batch([{PK, DN, Did} || DN <- Names]),
+        ?assertEqual(lists:duplicate(length(Names), counted), Results),
+        ok = wait_pending_acks_empty(4)
+    end,
+    Progress = fun(Did) ->
+        Owner = owner_state(emqx_bcast_index_owner:shard_of_delivery(Did)),
+        maps:get(Did, maps:get(delivery_ack_progress, Owner))
+    end,
+    Check = fun(Did) ->
+        Ack(Did, [Repeated, Third]),
+        ?assertEqual([[First, Repeated], [Second], [Third]], marker_device_lists(Did)),
+        ?assertEqual(3, delivery_pending(Did)),
+        ?assertNot(owner_has_ack_progress(Did))
+    end,
+    Local = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(Local, MsgGuid, PK, DNs),
+    Ack(Local, [First, Repeated]),
+    ?assertEqual({5, 1, {first, 2}}, Progress(Local)),
+    Ack(Local, [Second]),
+    ?assertEqual({4, 2, {trusted, Second}}, Progress(Local)),
+    ok = emqx_bcast_index_owner:append_batch([{PK, Repeated, Local}]),
+    Check(Local),
+    Ack(Local, Rest),
+    ok = wait_delivery_rows_gone(Local),
+    External = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(External, MsgGuid, PK, DNs),
+    pending = emqx_bcast_storage:flush_delivery_acks(External, [First, Repeated]),
+    Ack(External, [Second]),
+    ?assertEqual([[First, Repeated], [Second]], marker_device_lists(External)),
+    ?assertEqual(4, delivery_pending(External)),
+    ?assertNot(owner_has_ack_progress(External)),
+    Check(External),
+    Ack(External, [First | Rest]),
+    ok = wait_delivery_rows_gone(External).
 
 -doc "Mixed retries after two rows append only new names for sourced and legacy casts.".
 t_ack_mixed_retry_appends_only_new_names(_Config) ->
@@ -1766,24 +1829,8 @@ t_unconfirmed_delivery_ack_requeues_source_entry(_Config) ->
         ok = wait_pending_acks_present(ShardA),
         ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, A})),
         ?assertEqual({ok, [Did]}, emqx_bcast_storage:get_device_deliveries({PK, B})),
-        %% The source retries every 500 ms; after the last attempt it must
-        %% restore the index instead of holding the name forever.
-        ?assert(
-            wait_until(
-                fun() ->
-                    pending_ack_count(ShardA) =:= 0 andalso
-                        lists:member(
-                            Did,
-                            case emqx_bcast_storage:get_device_deliveries({PK, A}) of
-                                {ok, Ids} -> Ids;
-                                _ -> []
-                            end
-                        )
-                end,
-                100
-            )
-        ),
-        ?assertEqual([], pending_ack_keys(ShardA)),
+        ?assert(wait_until(fun() -> device_order(PK, A) =:= [Did] end, 100)),
+        ?assertEqual(3, pending_ack_casts(DeliveryPid, Did, A)),
         ?assertEqual({ok, [Did]}, emqx_bcast_storage:get_device_deliveries({PK, A})),
         ?assert(emqx_bcast_storage:pending_delivery_count_for({PK, A}) >= PendingBefore),
         receive
@@ -1794,18 +1841,123 @@ t_unconfirmed_delivery_ack_requeues_source_entry(_Config) ->
         %% The unacked device keeps its entry, and recovery builds the
         %% requeue from the canonical row rather than dropping it.
         ?assertEqual({ok, [Did]}, emqx_bcast_storage:get_device_deliveries({PK, B})),
-        ?assertMatch([#bcast_msg{}], mnesia:dirty_read(bcast_msg, Did))
-    after
+        ?assertMatch([#bcast_msg{}], mnesia:dirty_read(bcast_msg, Did)),
         ok = sys:resume(DeliveryPid),
+        ok = wait_delivery_acked(Did, [A]),
+        ok = wait_pending_acks_empty(ShardA),
+        ok = assert_late_ack(PK, A, B, Did),
+        Next = emqx_bcast_utils:gen_guid(),
+        {ok, _} = create_tpl_delivery(Next, MsgGuid, PK, [A]),
+        Before = metric(<<"batch_pub_qos1_acked">>),
+        ok = emqx_bcast_pull_shard:cast_client(PK, A, {ack, A, Did, PK}),
+        receive
+            #deliver{message = #message{id = Next, qos = 1}} -> ok
+        after 3000 ->
+            ct:fail(late_puback_blocked_next_delivery)
+        end,
+        ?assertEqual(Before, metric(<<"batch_pub_qos1_acked">>)),
+        ok = emqx_bcast_storage:delete_delivery(Next)
+    after
+        catch sys:resume(DeliveryPid),
         cleanup_row(PK, A),
         _ = emqx_bcast:unregister_device(PK, A, self()),
         ok = emqx_cm:unregister_channel(A)
     end,
-    %% The delivery is incomplete, so there is no completion to wait for.
-    %% Remove the requeued entries and rows so the case leaves no index state.
     ok = emqx_bcast_storage:delete_delivery(Did),
     ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, A})),
     ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, B})).
+
+-doc "A restored offline entry releases its quota even when the original durable confirmation is lost.".
+t_restored_ack_offline_lost_confirmation(_Config) ->
+    PK = <<"PACKLOSTCONFIRM">>,
+    [Offline, Other] = DNs = same_shard_dns(PK, 4, 2),
+    {_, MsgGuid} = create_test_msg(<<"offline lost confirmation">>),
+    Did = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, DNs),
+    {_, Owner, _} = delivery_owner(Did),
+    ok = buffer_one_ack(PK, Offline, Did),
+    ?assert(wait_until(fun() -> device_order(PK, Offline) =:= [Did] end, 100)),
+    ?assertEqual(2, emqx_bcast_storage:pending_delivery_count()),
+    pending = emqx_bcast_storage:flush_delivery_acks(Did, [Offline]),
+    _ = sys:replace_state(Owner, fun(State = #{delivery_acks := Cache}) ->
+        State#{delivery_acks => maps:remove(Did, Cache)}
+    end),
+    ok = force_delivery_ack_flush(Did),
+    ?assert(wait_until(fun() -> device_order(PK, Offline) =:= [] end, 200)),
+    ok = wait_pending_acks_empty(4),
+    ?assertEqual([[Offline]], marker_device_lists(Did)),
+    ok = assert_late_ack(PK, Offline, Other, Did).
+
+-doc "Rebuild retains a restored entry and suppresses it again after a second PUBACK without double counting.".
+t_restored_ack_rebuild_and_reack(_Config) ->
+    PK = <<"PACKREACK">>,
+    [DN] = same_shard_dns(PK, 4, 1),
+    {_, MsgGuid} = create_test_msg(<<"restored reack">>),
+    Did = delivery_id_off_shards(PK, [DN], [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, [DN]),
+    {_, _, Owner} = delivery_owner(Did),
+    Before = metric(<<"batch_pub_qos1_acked">>),
+    Ack = fun() ->
+        ok = seed_window(PK, DN, Did, false),
+        ok = emqx_bcast_pull_shard:cast_client(PK, DN, {ack, DN, Did, PK}),
+        ?assert(wait_until(fun() -> row_window_empty(PK, DN) end, 100))
+    end,
+    ok = sys:suspend(Owner),
+    try
+        Ack(),
+        ?assert(wait_metric(<<"batch_pub_qos1_acked">>, Before + 1)),
+        ?assert(wait_until(fun() -> device_order(PK, DN) =:= [Did] end, 100)),
+        ?assertEqual(1, gen_server:call(index_shard_name(4), {activate})),
+        ?assertEqual([Did], device_order(PK, DN)),
+        Ack(),
+        ?assertEqual(Before + 1, metric(<<"batch_pub_qos1_acked">>)),
+        ?assertEqual(0, gen_server:call(index_shard_name(4), {activate})),
+        ?assertEqual([], device_order(PK, DN)),
+        ?assert(wait_until(fun() -> device_order(PK, DN) =:= [Did] end, 100)),
+        ?assertEqual(6, pending_ack_casts(Owner, Did, DN)),
+        ?assertEqual(duplicate, emqx_bcast_storage:process_ack(PK, DN, Did))
+    after
+        ok = sys:resume(Owner),
+        cleanup_row(PK, DN)
+    end,
+    ok = wait_delivery_rows_gone(Did),
+    ok = wait_pending_acks_empty(4),
+    ?assertEqual([], device_order(PK, DN)).
+
+-doc "A restored QoS0 auto-ACK pulls the next queued delivery without another trigger or PUBACK count.".
+t_restored_qos0_ack_refills_queue(_Config) ->
+    PK = <<"PACKQOS0">>,
+    [DN] = same_shard_dns(PK, 4, 1),
+    {_, FirstMsg} = create_test_msg(<<"restored">>),
+    {_, NextMsg} = create_test_msg(<<"next">>),
+    Did = delivery_id_off_shards(PK, [DN], [0]),
+    {ok, _} = create_tpl_delivery(Did, FirstMsg, PK, [DN]),
+    ok = buffer_one_ack(PK, DN, Did),
+    ?assert(wait_until(fun() -> device_order(PK, DN) =:= [Did] end, 100)),
+    Next = emqx_bcast_utils:gen_guid(),
+    {ok, _} = create_tpl_delivery(Next, NextMsg, PK, [DN]),
+    Before = metric(<<"batch_pub_qos1_acked">>),
+    ok = emqx_cm:register_channel(DN, self(), #{conn_mod => emqx_connection}),
+    _ = emqx_bcast:register_device(PK, DN, self()),
+    try
+        Client = #{clientid => DN, client_attrs => #{<<"tns">> => PK}},
+        ok = emqx_bcast:on_session_subscribed(Client, <<"tpl">>, #{qos => 0}),
+        Receive = fun() ->
+            receive
+                #deliver{message = #message{qos = 0, payload = Payload}} -> Payload
+            after 1000 -> ct:fail(qos0_refill_timeout)
+            end
+        end,
+        ?assertEqual(<<"restored">>, Receive()),
+        ?assertEqual(<<"next">>, Receive()),
+        ?assert(wait_until(fun() -> device_order(PK, DN) =:= [] end, 100)),
+        ?assertEqual(Before, metric(<<"batch_pub_qos1_acked">>))
+    after
+        cleanup_row(PK, DN),
+        _ = emqx_bcast:unregister_device(PK, DN, self()),
+        ok = emqx_cm:unregister_channel(DN),
+        ok = force_delivery_ack_flush(Did)
+    end.
 
 -doc """
 A late ACK on the same source shard keeps its own 500 ms retry deadline.
@@ -1870,17 +2022,26 @@ t_ack_retry_restore_keeps_reservation_and_fifo(_Config) ->
         %% Same retry round: both ACKs are cached before the first 500 ms tick.
         ok = claim_and_ack(PK, DNA, A1),
         ok = claim_and_ack(PK, DNA, A2),
-        ?assert(wait_until(fun() -> lists:member(A1, device_order(PK, DNA)) end, 100)),
+        ?assert(wait_until(fun() -> device_order(PK, DNA) =:= [A1, A2] end, 100)),
         ?assertEqual([A1, A2], device_order(PK, DNA)),
-        %% Different rounds: B1 is one retry ahead of B2; B3 stays queued.
         ok = claim_and_ack(PK, DNB, B1),
         ?assert(
             wait_until(fun() -> pending_ack_attempt(DeviceShard, B1, DNB) >= 2 end, 100)
         ),
         ok = claim_and_ack(PK, DNB, B2),
+        Claim = #{residual => true, clientid => DNB, product_key => PK, topics => [{<<"tpl">>, 1}]},
+        [{DNB, {ok, [#{delivery_id := B3}]}}] = emqx_bcast_storage:claim_want_next_batch([Claim]),
         ?assert(wait_until(fun() -> lists:member(B1, device_order(PK, DNB)) end, 100)),
         ?assertEqual([B1, B3], device_order(PK, DNB)),
-        ?assert(wait_until(fun() -> lists:member(B2, device_order(PK, DNB)) end, 100)),
+        ?assert(wait_until(fun() -> device_order(PK, DNB) =:= [B1, B2, B3] end, 100)),
+        ok = emqx_bcast_storage:release_claim(PK, DNB, B3),
+        ?assertEqual([B1, B2, B3], device_order(PK, DNB)),
+        [{DNB, {ok, [#{delivery_id := B1, attempt := 2}]}}] =
+            emqx_bcast_storage:claim_want_next_batch([Claim]),
+        ok = emqx_bcast_storage:release_claim(PK, DNB, B1),
+        ?assertNot(
+            maps:is_key({PK, DNB}, maps:get(reorder_on_release, owner_state(DeviceShard), #{}))
+        ),
         ?assertEqual([B1, B2, B3], device_order(PK, DNB)),
         %% Restore added one unit per entry and kept the reservation.
         ?assertEqual(Base + 6, emqx_bcast_index_owner:pending_count()),
@@ -1900,21 +2061,16 @@ t_ack_retry_restore_keeps_reservation_and_fifo(_Config) ->
         ?assertEqual(Base + 6, emqx_bcast_index_owner:pending_count()),
         ?assertEqual(0, owner_reserve_count(DeviceShard, {PK, DNB}))
     after
-        %% Send the forget while the owner is still suspended. Its original
-        %% ACK cast is queued ahead of the forget, and the flush timer cannot
-        %% be armed before the forget is handled.
-        lists:foreach(
-            fun({Did, _DN}) -> ok = gen_server:cast(OwnerName, {forget_delivery_acks, Did}) end,
-            Delivered
-        ),
         catch sys:resume(OwnerPid),
         init_test_config()
     end,
-    _ = gen_server:call(OwnerName, {cleanup_local}, 30000),
-    ok = wait_delivery_cache_gone(A1),
-    Remove = [{PK, DN, Did} || {Did, DN} <- Delivered] ++ [{PK, DNB, ReserveDid}],
-    ?assertEqual(6, emqx_bcast_index_owner:remove_batch(Remove)),
-    lists:foreach(fun({Did, _DN}) -> ok = emqx_bcast_storage:delete_delivery(Did) end, Delivered),
+    ok = gen_server:call(OwnerName, {flush_delivery_acks}, 30000),
+    lists:foreach(fun wait_delivery_rows_gone/1, [A1, A2, B1, B2]),
+    ?assert(wait_until(fun() -> device_order(PK, DNB) =:= [B3, ReserveDid] end, 100)),
+    ?assertEqual([], device_order(PK, DNA)),
+    ?assertEqual(Base + 2, emqx_bcast_index_owner:pending_count()),
+    ?assertEqual(1, emqx_bcast_index_owner:remove_batch([{PK, DNB, ReserveDid}])),
+    ok = emqx_bcast_storage:delete_delivery(B3),
     ?assertEqual(Base, emqx_bcast_index_owner:pending_count()).
 
 claim_and_ack(PK, DN, Did) ->
@@ -2148,6 +2304,76 @@ t_ack_flush_normal_window_independent_of_backoff(_Config) ->
     ok = wait_delivery_rows_gone(BadDid),
     ok = wait_pending_acks_empty(SourceShard).
 
+-doc "A slow retry check leaves admission available and cannot restore a concurrently confirmed ACK.".
+t_ack_retry_check_does_not_block_admission(_Config) ->
+    PK = <<"PACKCHECKADMIT">>,
+    [DN, Other] = DNs = same_shard_dns(PK, 4, 2),
+    {_, MsgGuid} = create_test_msg(<<"retry check admission">>),
+    Did = delivery_id_off_shards(PK, DNs, [0]),
+    Next = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, DNs),
+    {ok, _} = create_tpl_delivery(Next, MsgGuid, PK, [DN]),
+    Parent = self(),
+    meck:new(emqx_bcast_storage, [passthrough, no_link]),
+    try
+        meck:expect(emqx_bcast_storage, recovered_acked_devices, fun
+            (#bcast_msg{delivery_id = Id} = Delivery) when Id =:= Did ->
+                Acked = meck:passthrough([Delivery]),
+                hold_ack_worker(Parent),
+                Acked;
+            (Delivery) ->
+                meck:passthrough([Delivery])
+        end),
+        ok = buffer_one_ack(PK, DN, Did),
+        assert_ack_admission(PK, Other, 4, fun() ->
+            ?assertEqual(undefined, maps:get(pending_ack_retry_ref, owner_state(4))),
+            ok = flush_and_wait_acked(Did, [DN]),
+            ok = wait_pending_acks_empty(4),
+            ok = buffer_one_ack(PK, DN, Next),
+            ?assert(wait_until(fun() -> pending_ack_attempt(4, Next, DN) =:= 2 end, 60)),
+            {2, Due, _} = Entry = pending_ack_entry(4, Next, DN),
+            timer:sleep(max(0, Due - mono_ms() + 1)),
+            index_shard_name(4) ! retry_pending_delivery_acks,
+            ?assertEqual(Entry, pending_ack_entry(4, Next, DN))
+        end),
+        ?assert(wait_until(fun() -> device_order(PK, DN) =:= [Next] end, 100)),
+        ok = force_delivery_ack_flush(Next),
+        ok = wait_pending_acks_empty(4)
+    after
+        meck:unload(emqx_bcast_storage)
+    end,
+    ok = assert_late_ack(PK, DN, Other, Did).
+
+hold_ack_worker(Parent) ->
+    Parent ! {ack_worker, self()},
+    receive
+        resume_ack_worker -> ok
+    after 5000 ->
+        error(ack_worker_timeout)
+    end.
+
+assert_ack_admission(PK, DN, Shard, WhileBlocked) ->
+    Worker =
+        receive
+            {ack_worker, Pid} -> Pid
+        after 5000 -> ct:fail(no_ack_worker)
+        end,
+    try
+        ?assertNotEqual(whereis(index_shard_name(Shard)), Worker),
+        WhileBlocked(),
+        Parent = self(),
+        _ = spawn(fun() -> Parent ! {admitted, emqx_bcast_index_owner:admit(PK, [DN])} end),
+        receive
+            {admitted, ok} -> ok
+        after 1000 -> ct:fail(ack_blocked_admission)
+        end,
+        ?assertEqual(1, owner_reserve_count(Shard, {PK, DN})),
+        ok = emqx_bcast_index_owner:release_admit(PK, [DN]),
+        ?assertEqual(0, owner_reserve_count(Shard, {PK, DN}))
+    after
+        Worker ! resume_ack_worker
+    end.
+
 -doc "A blocked durable ACK flush runs off the owner process and does not block admission.".
 t_ack_flush_worker_does_not_block_admission(_Config) ->
     PK = <<"PACKASYNCADMIT">>,
@@ -2161,44 +2387,13 @@ t_ack_flush_worker_does_not_block_admission(_Config) ->
     meck:new(emqx_bcast_storage, [passthrough, no_link]),
     try
         meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did0, Names, Mode) ->
-            case Did0 =:= DeliveryId andalso self() =/= Parent of
-                true ->
-                    Parent ! {ack_flush_blocked, self()},
-                    receive
-                        continue_ack_flush -> meck:passthrough([Did0, Names, Mode])
-                    after 5000 ->
-                        {error, flush_block_timeout}
-                    end;
-                false ->
-                    meck:passthrough([Did0, Names, Mode])
-            end
+            Did0 =:= DeliveryId andalso self() =/= Parent andalso hold_ack_worker(Parent),
+            meck:passthrough([Did0, Names, Mode])
         end),
         counted = emqx_bcast_storage:process_ack(PK, DN, DeliveryId),
-        Blocker =
-            receive
-                {ack_flush_blocked, Pid} -> Pid
-            after 5000 ->
-                ct:fail(ack_flush_not_started)
-            end,
-        try
-            ?assertNotEqual(DeliveryPid, Blocker),
-            Admitter = spawn(fun() ->
-                Parent !
-                    {
-                        admit_result,
-                        self(),
-                        emqx_bcast_index_owner:admit(PK, [AdmitDN])
-                    }
-            end),
-            receive
-                {admit_result, Admitter, ok} -> ok
-            after 1000 ->
-                ct:fail(ack_flush_blocked_admission)
-            end
-        after
-            Blocker ! continue_ack_flush
-        end,
-        ok = emqx_bcast_index_owner:release_admit(PK, [AdmitDN]),
+        assert_ack_admission(PK, AdmitDN, DeliveryShard, fun() ->
+            ok = gen_server:call(DeliveryName, {cleanup_local}, 1000)
+        end),
         ok = wait_delivery_rows_gone(DeliveryId),
         ok = wait_pending_acks_empty(DeliveryShard)
     after
@@ -2598,7 +2793,36 @@ t_cleanup_expired_delivery(_Config) ->
     emqx_bcast_storage:cleanup_expired(),
     ?assertEqual([], mnesia:dirty_read(bcast_msg, DeliveryId)).
 
--doc "The cleanup fallback drains old deliveries whose remaining-ack counter reached zero.".
+-doc "Cleanup repairs nonpositive legacy counters so incomplete deliveries leave the bounded sweep.".
+t_legacy_zero_requires_named_acks(_Config) ->
+    PK = <<"PLEGACYZERO">>,
+    [First, Second] = DNs = same_shard_dns(PK, 4, 2),
+    {_ApiMsgId, MsgGuid} = create_test_msg(<<"legacy zero">>),
+    Did = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, DNs),
+    ok = mnesia:dirty_write(#bcast_msg_meta{delivery_id = Did, counter = 2}),
+    ok = mnesia:dirty_write(#bcast_msg_meta_counter{delivery_id = Did, counter = 0}),
+    ok = emqx_bcast_index_owner:rebuild_index(),
+    ok = emqx_bcast_index_owner:cleanup_completed_deliveries(),
+    ?assertMatch(
+        [#bcast_msg_meta_counter{counter = 2}], mnesia:dirty_read(bcast_msg_meta_counter, Did)
+    ),
+    ?assertEqual(2, delivery_pending(Did)),
+    counted = emqx_bcast_storage:process_ack(PK, First, Did),
+    ok = wait_delivery_acked(Did, [First]),
+    ok = wait_pending_acks_empty(4),
+    ?assertNot(owner_has_ack_progress(Did)),
+    ok = mnesia:dirty_write(#bcast_msg_meta_counter{delivery_id = Did, counter = -1}),
+    ok = emqx_bcast_index_owner:cleanup_completed_deliveries(),
+    ?assertMatch(
+        [#bcast_msg_meta_counter{counter = 1}], mnesia:dirty_read(bcast_msg_meta_counter, Did)
+    ),
+    ?assertEqual(1, delivery_pending(Did)),
+    ?assertEqual({ok, [Did]}, emqx_bcast_storage:get_device_deliveries({PK, Second})),
+    counted = emqx_bcast_storage:process_ack(PK, Second, Did),
+    ok = wait_delivery_rows_gone(Did).
+
+-doc "The cleanup fallback drains legacy deliveries with complete durable ACK evidence.".
 t_cleanup_completed_deliveries_fallback(_Config) ->
     PK = <<"PCMP">>,
     DN = <<"DCMP">>,
@@ -2629,6 +2853,7 @@ t_cleanup_completed_deliveries_fallback(_Config) ->
         counter = 0
     }),
     ok = mnesia:dirty_write(#bcast_msg_meta_counter{delivery_id = DeliveryId, counter = 0}),
+    ok = mnesia:dirty_write(#bcast_msg_acked{delivery_id = DeliveryId, device_names = [DN]}),
     ?assertNotEqual([], mnesia:dirty_read(bcast_msg, DeliveryId)),
     ?assertNotEqual([], mnesia:dirty_read(bcast_msg_meta, DeliveryId)),
     %% The cleanup tick's fallback must reclaim them.
@@ -2651,11 +2876,15 @@ t_rebuild_skips_counted_acked_devices(_Config) ->
     [DN1] = same_shard_dns(PK, 7, 1),
     [DN2] = same_shard_dns(PK, 8, 1),
     {_ApiMsgId, MsgGuid} = create_test_msg(<<"acked persist">>),
-    DeliveryId = emqx_bcast_utils:gen_guid(),
+    [DeliveryId] = reverse_order_dids(PK, DN1, 9, 1),
     {ok, _} = create_tpl_delivery(DeliveryId, MsgGuid, PK, [DN1, DN2]),
     ?assertEqual(2, emqx_bcast_storage:pending_delivery_count()),
-    counted = emqx_bcast_storage:process_ack(PK, DN1, DeliveryId),
-    ok = flush_and_wait_acked(DeliveryId, [DN1]),
+    ok = buffer_one_ack(PK, DN1, DeliveryId),
+    ok = emqx_bcast_index_owner:rebuild_index(),
+    ok = wait_delivery_acked(DeliveryId, [DN1]),
+    ok = wait_pending_acks_empty(7),
+    ?assertEqual(1, emqx_bcast_storage:pending_delivery_count()),
+    ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, DN1})),
     ?assertEqual(1, delivery_pending(DeliveryId)),
     ?assertEqual([], mnesia:dirty_read(bcast_msg_part_accounted, DeliveryId)),
     ?assertEqual([], mnesia:dirty_read(bcast_msg_meta_counter, DeliveryId)),
@@ -4176,7 +4405,7 @@ force_delivery_ack_flush(Did) ->
     Shard = emqx_bcast_index_owner:shard_of_delivery(Did),
     Name = index_shard_name(Shard),
     ?assert(wait_until(fun() -> shard_active(Shard) end, 200)),
-    ok = gen_server:call(Name, {cleanup_local}, 30000),
+    ok = gen_server:call(Name, {flush_delivery_acks}, 30000),
     ok.
 
 %% Replace the normal coalescing timer with a far-future one so a test can
@@ -4226,6 +4455,7 @@ pending_ack_keys(Shard) ->
 
 pending_ack_attempt(Shard, Did, DN) ->
     case pending_ack_entry(Shard, Did, DN) of
+        {Attempt, _Due, _Attempts} -> Attempt;
         {Attempt, _Due} -> Attempt;
         true -> 0;
         Attempt when is_integer(Attempt) -> Attempt;
@@ -4249,10 +4479,7 @@ pending_ack_count(Shard) ->
     length(pending_ack_keys(Shard)).
 
 owner_reserve_count(Shard, Key) ->
-    case maps:get(Key, maps:get(reserves, owner_state(Shard)), undefined) of
-        {N, _Ts} -> N;
-        undefined -> 0
-    end.
+    length(maps:get(Key, maps:get(reserves, owner_state(Shard)), [])).
 
 owner_has_ack_state(Did) ->
     Shard = emqx_bcast_index_owner:shard_of_delivery(Did),
@@ -5197,12 +5424,9 @@ t_metrics_acked_second_copy_after_confirm_not_counted(_Config) ->
     Before = metric(<<"batch_pub_qos1_acked">>),
     ok = emqx_bcast:on_message_acked(#{clientid => DN}, Msg),
     ?assert(wait_metric(<<"batch_pub_qos1_acked">>, Before + 1)),
-    %% a later copy (would-be redelivery) is acknowledged: the window was
-    %% re-seeded for the test, but the core entry is gone, so no
-    %% confirmation arrives and acked stays at one
     seed_window(PK, DN, DeliveryId, false),
     ok = emqx_bcast:on_message_acked(#{clientid => DN}, Msg),
-    timer:sleep(200),
+    ?assert(wait_until(fun() -> row_window_empty(PK, DN) end, 100)),
     ?assertEqual(Before + 1, metric(<<"batch_pub_qos1_acked">>)).
 
 -doc "Concurrent BatchPub calls cannot pass the global quota through races.".
@@ -5945,6 +6169,7 @@ t_rebuild_flushes_buffered_acks(_Config) ->
     ?assert(is_integer(gen_server:call(DeliveryName, {activate, [], normal}, 30000))),
     ok = wait_delivery_rows_gone(DidFail).
 
+-doc "A failed activation keeps the buffered ACK for the next activation to persist.".
 t_activate_retries_without_losing_cached_ack(_Config) ->
     PK = <<"PACTFLUSH">>,
     [DN1] = same_shard_dns(PK, 4, 1),
@@ -5984,44 +6209,46 @@ buffer_one_ack(PK, DN, Did) ->
     ok = wait_delivery_cache(Did),
     ?assertEqual([], mnesia:dirty_read(bcast_msg_acked, Did)).
 
--doc "A confirmed durable ACK only clears the source's pending name. The\n"
-"already-acked device must not be requeued, or a successful confirmation would\n"
-"redeliver it forever; the remaining device still completes the delivery.".
+-doc "Retry exhaustion restores only devices with no durable ACK in the same delivery.".
 t_ack_confirmation_clears_pending_without_redelivery(_Config) ->
     PK = <<"PACKCONFIRM">>,
-    [A] = same_shard_dns(PK, 4, 1),
-    [B] = same_shard_dns(PK, 5, 1),
-    ShardA = emqx_bcast_index_owner:shard_of({PK, A}),
-    ShardB = emqx_bcast_index_owner:shard_of({PK, B}),
+    [A, B, C] = DNs = same_shard_dns(PK, 4, 3),
     {_ApiMsgId, MsgGuid} = create_test_msg(<<"ack confirmation">>),
-    Did = delivery_id_off_device_shards(PK, [A, B]),
-    {ok, _} = emqx_bcast_storage:create_delivery(Did, MsgGuid, PK, <<"tpl">>, [A, B], 2),
-    ok = emqx_bcast_index_owner:rebuild_index(),
+    Did = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, DNs),
     {_, _, DeliveryPid} = delivery_owner(Did),
-    ?assertEqual({ok, [Did]}, emqx_bcast_storage:get_device_deliveries({PK, A})),
     ok = sys:suspend(DeliveryPid),
     try
-        counted = emqx_bcast_storage:process_ack(PK, A, Did),
-        ?assertEqual([], mnesia:dirty_read(bcast_msg_acked, Did)),
-        ok = wait_pending_acks_present(ShardA),
-        ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, A}))
+        [counted, counted, not_found] = emqx_bcast_storage:process_ack_batch([
+            {PK, A, Did}, {PK, B, Did}, {PK, A, Did}
+        ]),
+        ok = wait_pending_acks_present(4),
+        pending = emqx_bcast_storage:flush_delivery_acks(Did, [A]),
+        ?assert(wait_until(fun() -> device_order(PK, B) =:= [Did] end, 100)),
+        ?assertEqual(undefined, pending_ack_entry(4, Did, A)),
+        ?assertEqual([], device_order(PK, A)),
+        ?assertEqual([Did], device_order(PK, B)),
+        ?assertEqual(2, emqx_bcast_storage:pending_delivery_count())
     after
         ok = sys:resume(DeliveryPid)
     end,
-    ok = wait_delivery_acked(Did, [A]),
-    ok = wait_pending_acks_empty(ShardA),
-    %% The durable snapshot covers A: its source name is gone and A stays out
-    %% of the index. A late duplicate ACK is not counted again.
-    ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, A})),
+    ok = wait_delivery_acked(Did, [A, B]),
+    ok = assert_late_ack(PK, B, C, Did),
+    not_found = emqx_bcast_storage:process_ack(PK, A, Did),
+    ok = claim_and_ack(PK, C, Did),
+    ok = wait_delivery_rows_gone(Did),
+    ok = wait_pending_acks_empty(4).
+
+assert_late_ack(PK, A, B, Did) ->
+    ?assert(wait_until(fun() -> device_order(PK, A) =:= [] end, 100)),
+    ?assertEqual([Did], device_order(PK, B)),
+    ?assertEqual(0, emqx_bcast_storage:pending_delivery_count_for({PK, A})),
+    ?assertEqual(1, emqx_bcast_storage:pending_delivery_count_for({PK, B})),
+    ?assertEqual(1, emqx_bcast_storage:pending_delivery_count()),
     not_found = emqx_bcast_storage:process_ack(PK, A, Did),
     ?assertEqual(1, delivery_pending(Did)),
-    ?assertMatch([#bcast_msg{}], mnesia:dirty_read(bcast_msg, Did)),
-    [{B, {ok, [_]}}] = emqx_bcast_storage:claim_want_next_batch([
-        #{residual => true, clientid => B, product_key => PK, topics => [{<<"tpl">>, 1}]}
-    ]),
-    counted = emqx_bcast_storage:process_ack(PK, B, Did),
-    ok = wait_delivery_rows_gone(Did),
-    ok = wait_pending_acks_empty(ShardB).
+    ?assertEqual(1, emqx_bcast_storage:pending_delivery_count()),
+    ok.
 
 -doc "A failed owner flush confirms nothing: the source keeps the pending name\n"
 "and the canonical row stays. The next successful retry persists the snapshot\n"
@@ -6126,25 +6353,7 @@ t_owner_crash_before_flush_retries_to_completion(_Config) ->
     ok = wait_pending_acks_empty(ShardA),
     ?assertMatch([#bcast_msg{}], mnesia:dirty_read(bcast_msg, Did)),
     ?assertEqual(1, delivery_pending(Did)),
-    case emqx_bcast_storage:get_device_deliveries({PK, A}) of
-        {ok, []} ->
-            ok;
-        {ok, [Did]} ->
-            %% Exhausting the source retries can restore A's index entry
-            %% before the restarted owner's confirmation arrives. The
-            %% redelivery is allowed, but its ACK must stay idempotent and
-            %% must not complete the delivery while B is pending.
-            [{A, {ok, [_]}}] = emqx_bcast_storage:claim_want_next_batch([
-                #{residual => true, clientid => A, product_key => PK, topics => [{<<"tpl">>, 1}]}
-            ]),
-            counted = emqx_bcast_storage:process_ack(PK, A, Did),
-            ok = force_delivery_ack_flush(Did),
-            ok = wait_pending_acks_empty(ShardA),
-            ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, A})),
-            ?assertEqual(1, delivery_pending(Did)),
-            ?assertMatch([#bcast_msg{}], mnesia:dirty_read(bcast_msg, Did))
-    end,
-    ?assertEqual({ok, [Did]}, emqx_bcast_storage:get_device_deliveries({PK, B})),
+    ok = assert_late_ack(PK, A, B, Did),
     [{B, {ok, [_]}}] = emqx_bcast_storage:claim_want_next_batch([
         #{residual => true, clientid => B, product_key => PK, topics => [{<<"tpl">>, 1}]}
     ]),
@@ -6155,27 +6364,30 @@ t_owner_crash_before_flush_retries_to_completion(_Config) ->
     OwnerState = sys:get_state(DeliveryName),
     ?assertNot(maps:is_key(Did, maps:get(delivery_acks, OwnerState))).
 
--doc "A source device shard that crashes loses its pending names. Its targeted\n"
-"activation must not replay a device whose ACK is already durable: the old\n"
-"entry would let the duplicate ACK decrement the global quota a second time.\n"
-"The remaining device stays indexed and completes the delivery.".
+-doc "A source restart before or after the ACK commits leaves one pending device once confirmed.".
 t_source_crash_targeted_activation_skips_acked_device(_Config) ->
+    {_ApiMsgId, MsgGuid} = create_test_msg(<<"source crash ack">>),
+    source_crash(before_commit, MsgGuid),
+    source_crash(after_commit, MsgGuid).
+
+source_crash(When, MsgGuid) ->
     PK = <<"PACKSRCCRASH">>,
     [A] = same_shard_dns(PK, 4, 1),
     [B] = same_shard_dns(PK, 5, 1),
     ShardA = emqx_bcast_index_owner:shard_of({PK, A}),
     ShardB = emqx_bcast_index_owner:shard_of({PK, B}),
-    {_ApiMsgId, MsgGuid} = create_test_msg(<<"source crash ack">>),
-    Did = delivery_id_off_device_shards(PK, [A, B]),
+    Did = delivery_id_off_shards(PK, [A, B], [0]),
     {ok, _} = emqx_bcast_storage:create_delivery(Did, MsgGuid, PK, <<"tpl">>, [A, B], 2),
     ok = emqx_bcast_index_owner:rebuild_index(),
-    counted = emqx_bcast_storage:process_ack(PK, A, Did),
-    ok = flush_and_wait_acked(Did, [A]),
-    ok = wait_pending_acks_empty(ShardA),
-    ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, A})),
-    ?assertEqual(1, delivery_pending(Did)),
-    %% Crash the device shard, not the delivery owner: its heap and its
-    %% pending names are gone.
+    ok = buffer_one_ack(PK, A, Did),
+    case When of
+        before_commit ->
+            ok = wait_pending_acks_present(ShardA);
+        after_commit ->
+            ok = flush_and_wait_acked(Did, [A]),
+            ok = wait_pending_acks_empty(ShardA)
+    end,
+    ?assertEqual(1, emqx_bcast_storage:pending_delivery_count()),
     NameA = index_shard_name(ShardA),
     OldPid = whereis(NameA),
     exit(OldPid, kill),
@@ -6191,18 +6403,16 @@ t_source_crash_targeted_activation_skips_acked_device(_Config) ->
             200
         )
     ),
-    %% Targeted activation, not a full rebuild: durable ACK evidence still
-    %% filters A out, so its entry is not restored.
     ?assert(wait_until(fun() -> shard_active(ShardA) end, 400)),
-    ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, A})),
-    ?assertEqual({ok, [Did]}, emqx_bcast_storage:get_device_deliveries({PK, B})),
-    ?assertEqual(0, emqx_bcast_storage:pending_delivery_count_for({PK, A})),
-    ?assertEqual(1, emqx_bcast_storage:pending_delivery_count_for({PK, B})),
-    ?assertEqual(1, emqx_bcast_storage:pending_delivery_count()),
-    %% A duplicate PUBACK finds no live entry, so the global quota is not
-    %% decremented twice.
-    not_found = emqx_bcast_storage:process_ack(PK, A, Did),
-    ?assertEqual(1, emqx_bcast_storage:pending_delivery_count()),
+    case When of
+        before_commit ->
+            ?assertEqual([Did], device_order(PK, A)),
+            ?assertEqual(2, emqx_bcast_storage:pending_delivery_count()),
+            ok = flush_and_wait_acked(Did, [A]);
+        after_commit ->
+            ?assertEqual([], device_order(PK, A))
+    end,
+    ok = assert_late_ack(PK, A, B, Did),
     ok = wait_pending_acks_empty(ShardA),
     ?assertEqual(1, delivery_pending(Did)),
     ?assertMatch([#bcast_msg{}], mnesia:dirty_read(bcast_msg, Did)),
@@ -6213,6 +6423,72 @@ t_source_crash_targeted_activation_skips_acked_device(_Config) ->
     ok = wait_delivery_rows_gone(Did),
     ?assertEqual(0, emqx_bcast_storage:pending_delivery_count()),
     ok = wait_pending_acks_empty(ShardB).
+
+-doc "A shard keeps its index on an uncertain read and skips a delivery completed after the scan.".
+t_rebuild_skips_completed_projection(_Config) ->
+    PK = <<"PSTALEPROJ">>,
+    [DN] = same_shard_dns(PK, 4, 1),
+    {_ApiMsgId, MsgGuid} = create_test_msg(<<"completed projection">>),
+    Did = delivery_id_off_shards(PK, [DN], [0]),
+    {ok, Delivery} = create_tpl_delivery(Did, MsgGuid, PK, [DN]),
+    Proj = [{Did, MsgGuid, PK, <<"tpl">>, 1, 1, [DN], Delivery#bcast_msg.created_at}],
+    Activate = fun() -> gen_server:call(index_shard_name(4), {activate, Proj, normal}) end,
+    complete = emqx_bcast_storage:flush_delivery_acks(Did, [DN]),
+    meck:new(mnesia, [passthrough, no_link]),
+    try
+        meck:expect(mnesia, read, fun
+            (bcast_msg, Key, read) when Key =:= Did -> mnesia:abort(injected);
+            (Tab, Key, Lock) -> meck:passthrough([Tab, Key, Lock])
+        end),
+        ?assertMatch({error, _}, Activate()),
+        ?assertEqual(1, emqx_bcast_storage:pending_delivery_count_for({PK, DN}))
+    after
+        meck:unload(mnesia)
+    end,
+    ?assertEqual(0, Activate()),
+    ?assertEqual(0, emqx_bcast_storage:pending_delivery_count_for({PK, DN})).
+
+-doc "Management and activation keep legacy ACKs when a flush converts accounting into a marker during recovery.".
+t_legacy_conversion_preserves_acks(_Config) ->
+    lists:foreach(fun check_legacy_conversion/1, [management, activation]).
+
+check_legacy_conversion(Mode) ->
+    PK = atom_to_binary(Mode),
+    [First] = same_shard_dns(PK, 4, 1),
+    [Second] = same_shard_dns(PK, 5, 1),
+    [Third] = same_shard_dns(PK, 6, 1),
+    DNs = [First, Second, Third],
+    {_ApiMsgId, MsgGuid} = create_test_msg(PK),
+    Did = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, DNs),
+    ok = mnesia:dirty_write(#bcast_msg_part_accounted{delivery_id = Did, shard = 4, acked = 1}),
+    Reader =
+        case Mode of
+            management -> self();
+            activation -> whereis(index_shard_name(4))
+        end,
+    meck:new(mnesia, [passthrough, no_link]),
+    try
+        meck:expect(mnesia, dirty_read, fun
+            (bcast_msg_acked, Key) when Key =:= Did, self() =:= Reader ->
+                Rows = meck:passthrough([bcast_msg_acked, Key]),
+                pending = emqx_bcast_storage:flush_delivery_acks(Did, [Second]),
+                Rows;
+            (Tab, Key) ->
+                meck:passthrough([Tab, Key])
+        end),
+        case Mode of
+            management ->
+                ?assert(lists:member(delivery_pending(Did), [1, 2]));
+            activation ->
+                ?assert(is_integer(emqx_bcast_index_owner:local_handle(4, {activate}, 8000))),
+                ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, First}))
+        end
+    after
+        meck:unload(mnesia)
+    end,
+    ?assertEqual([], mnesia:dirty_read(bcast_msg_part_accounted, Did)),
+    ?assertEqual(1, delivery_pending(Did)).
 
 -doc "An activation slice that reaches a shard with no local target devices and\n"
 "no delivery ownership must not recover ACK evidence: recovery would partition\n"
@@ -6307,6 +6583,7 @@ t_empty_acked_evidence_skips_device_partitioning(_Config) ->
     end,
     ?assertEqual(0, atomics:get(Calls, 1)).
 
+-doc "A claim reads only the message ID and topic template from the delivery row.".
 t_claim_projection_avoids_full_canonical_lookup(_Config) ->
     PK = <<"PCLAIMPROJ">>,
     [DN] = same_shard_dns(PK, 7, 1),
@@ -6359,6 +6636,7 @@ claim_projection_tracer(Parent, Calls) ->
             ok
     end.
 
+-doc "When ACK reads fail, PendingCount uses the first positive legacy count or the full target count.".
 t_delivery_read_failure_uses_conservative_legacy_count(_Config) ->
     PK = <<"PMGMTFALLBACK">>,
     [DN1, DN2, DN3] = same_shard_dns(PK, 7, 3),
@@ -6392,6 +6670,7 @@ t_delivery_read_failure_uses_conservative_legacy_count(_Config) ->
         meck:unload(mnesia)
     end.
 
+-doc "PendingCount counts each unacknowledged device once even if the legacy target list has duplicates.".
 t_legacy_duplicate_device_names_project_unique_pending(_Config) ->
     PK = <<"PDUPDELIVERY">>,
     [A, B] = same_shard_dns(PK, 7, 2),
@@ -6404,12 +6683,9 @@ t_legacy_duplicate_device_names_project_unique_pending(_Config) ->
     ok = mnesia:dirty_write(#bcast_msg_acked{delivery_id = Did, device_names = [A]}),
     ?assertEqual(1, delivery_pending(Did)).
 
--doc "Every delete path takes the release-61 lock order: ACK/accounting, then\n"
-"legacy meta, then the legacy counter, and the canonical row last. This trace\n"
-"checks the order the delete transactions actually use; it does not claim to\n"
-"prove mixed-version deadlock freedom.".
+-doc "All delivery delete paths acquire the same five write locks in order and delete the delivery row last.".
 t_delete_paths_share_ack_lock_order(_Config) ->
-    lists:foreach(fun run_delete_lock_order_case/1, [bulk, expiry, legacy_completed, flush]).
+    lists:foreach(fun run_delete_lock_order_case/1, [single, bulk, expiry, legacy_completed, flush]).
 
 run_delete_lock_order_case(Mode) ->
     PK = <<"PDELLOCK">>,
@@ -6423,8 +6699,11 @@ run_delete_lock_order_case(Mode) ->
                 mnesia:write(Delivery#bcast_msg{expires_at = emqx_bcast_utils:now_sec() - 1})
             end);
         legacy_completed ->
+            ok = mnesia:dirty_write(#bcast_msg_acked{delivery_id = Did, device_names = [DN]}),
             ok = mnesia:dirty_write(#bcast_msg_meta{delivery_id = Did, counter = 0}),
             ok = mnesia:dirty_write(#bcast_msg_meta_counter{delivery_id = Did, counter = 0});
+        single ->
+            ok;
         bulk ->
             ok;
         flush ->
@@ -6432,6 +6711,8 @@ run_delete_lock_order_case(Mode) ->
     end,
     Order = trace_delete_lock_order(Did, fun() ->
         case Mode of
+            single ->
+                ok = emqx_bcast_storage:delete_delivery(Did);
             bulk ->
                 gen_server:call(index_shard_name(0), {delete_delivery_rows, [Did]}, 30000);
             expiry ->
@@ -6459,15 +6740,18 @@ trace_delete_lock_order(Did, Fun) ->
     meck:new(mnesia, [passthrough, no_link]),
     try
         meck:expect(mnesia, lock, fun
-            ({record, Table, Key}, Kind) ->
+            ({record, Table, Key}, write) ->
                 Record(lock, Table, Key),
-                meck:passthrough([{record, Table, Key}, Kind]);
+                meck:passthrough([{record, Table, Key}, write]);
             (Lock, Kind) ->
                 meck:passthrough([Lock, Kind])
         end),
-        meck:expect(mnesia, read, fun(Table, Key, Lock) ->
-            Record(read, Table, Key),
-            meck:passthrough([Table, Key, Lock])
+        meck:expect(mnesia, read, fun
+            (Table, Key, write) ->
+                Record(read, Table, Key),
+                meck:passthrough([Table, Key, write]);
+            (Table, Key, Lock) ->
+                meck:passthrough([Table, Key, Lock])
         end),
         meck:expect(mnesia, wread, fun({Table, Key}) ->
             Record(wread, Table, Key),
@@ -6490,8 +6774,7 @@ trace_delete_lock_order(Did, Fun) ->
     ets:delete(Tab),
     #{
         events => Events,
-        first => lock_order_first(Events),
-        last_table => lock_order_last_table(Events)
+        first => lock_order_first(Events)
     }.
 
 lock_order_tables() ->
@@ -6518,53 +6801,21 @@ lock_order_record_key(_) ->
 
 lock_order_first(Events) ->
     lists:foldl(
-        fun({Seq, _Op, Table}, Acc) ->
-            maps:update_with(Table, fun(Old) -> min(Old, Seq) end, Seq, Acc)
+        fun
+            ({Seq, Op, Table}, Acc) when Op =:= lock; Op =:= read; Op =:= wread ->
+                maps:update_with(Table, fun(Old) -> min(Old, Seq) end, Seq, Acc);
+            (_, Acc) ->
+                Acc
         end,
         #{},
         Events
     ).
 
-lock_order_last_table([]) ->
-    undefined;
-lock_order_last_table(Events) ->
-    element(3, lists:last(Events)).
-
-assert_delete_lock_order(flush, Did, Order) ->
-    Events = maps:get(events, Order, []),
-    First = maps:get(first, Order, #{}),
-    Last = maps:get(last_table, Order, undefined),
+assert_delete_lock_order(Mode, Did, #{events := Events, first := First}) ->
     ?assertNotEqual([], Events),
-    ?assertEqual(bcast_msg, Last),
-    StrictOrder = lock_order_tables(),
-    assert_strict_adjacent_order(StrictOrder, First),
-    ct:pal("BCAST_DELETE_LOCK_ORDER ~p did=~s events=~p", [flush, Did, Events]);
-assert_delete_lock_order(Mode, Did, #{events := Events, first := First, last_table := Last}) ->
-    ?assertNotEqual([], Events),
-    ?assertEqual(bcast_msg, Last),
-    assert_before(bcast_msg_acked, bcast_msg_meta, First),
-    assert_before(bcast_msg_part_accounted, bcast_msg_meta, First),
-    assert_before(bcast_msg_meta, bcast_msg, First),
-    case maps:is_key(bcast_msg_meta_counter, First) of
-        true ->
-            assert_before(bcast_msg_meta, bcast_msg_meta_counter, First),
-            assert_before(bcast_msg_meta_counter, bcast_msg, First);
-        false ->
-            %% The legacy-completed path may leave its retry marker for a
-            %% post-commit dirty delete; the canonical row still must be last.
-            ?assertEqual(legacy_completed, Mode)
-    end,
+    ?assertMatch({_, delete, bcast_msg}, lists:last(Events)),
+    assert_strict_adjacent_order(lock_order_tables(), First),
     ct:pal("BCAST_DELETE_LOCK_ORDER ~p did=~s events=~p", [Mode, Did, Events]).
-
-assert_before(Left, Right, First) ->
-    case {maps:get(Left, First, undefined), maps:get(Right, First, undefined)} of
-        {undefined, _} ->
-            ok;
-        {_, undefined} ->
-            ok;
-        {L, R} ->
-            ?assert(L < R)
-    end.
 
 assert_strict_before(Left, Right, First) ->
     ?assert(maps:is_key(Left, First)),
@@ -7575,7 +7826,7 @@ t_drive_does_not_rebase_quota_when_a_peer_recovers(_Config) ->
         ?assert(wait_until(fun() -> drive_in_flight() =:= undefined end, 400)),
         %% The drive could not close, so put a sentinel in the authoritative row
         %% and let the peer come back.
-        true = ets:insert(bcast_quota_ets, {global, 4242}),
+        true = ets:update_element(bcast_quota_ets, global, {2, 4242}),
         ok = sys:resume(Unreachable),
         timer:sleep(2000),
         ?assertEqual(4242, emqx_bcast_storage:pending_delivery_count())
@@ -7737,7 +7988,7 @@ t_ack_part_report_failure_retries_instead_of_killing_shard(_Config) ->
         counted = emqx_bcast_storage:process_ack(PK, DN, PoisonDid),
         ok = wait_delivery_cache(PoisonDid),
         Reports = emqx_cth_log_capture:capture(fun() ->
-            ok = gen_server:call(Name, {cleanup_local}, 30000)
+            ok = gen_server:call(Name, {flush_delivery_acks}, 30000)
         end),
         ?assertEqual(PrePid, whereis(Name)),
         ?assert(
@@ -8760,6 +9011,9 @@ t_cleanup_completed_abort_keeps_retry_marker(_Config) ->
     %% both at zero while the canonical row is still present.
     ok = mnesia:dirty_write(#bcast_msg_meta{delivery_id = DeliveryId, counter = 0}),
     ok = mnesia:dirty_write(#bcast_msg_meta_counter{delivery_id = DeliveryId, counter = 0}),
+    ok = mnesia:dirty_write(#bcast_msg_part_accounted{
+        delivery_id = DeliveryId, shard = 7, acked = 1
+    }),
     Cnt = atomics:new(1, []),
     meck:new(mnesia, [passthrough, no_link]),
     try
@@ -8796,7 +9050,7 @@ t_quota_recount_self_heals(_Config) ->
     {ok, _} = emqx_bcast_storage:create_delivery(DeliveryId, MsgGuid, PK, <<"tpl">>, [DN], 1),
     Before = emqx_bcast_index_owner:pending_count(),
     ?assert(Before >= 1),
-    true = ets:insert(bcast_quota_ets, {global, Before + 12345}),
+    true = ets:update_element(bcast_quota_ets, global, {2, Before + 12345}),
     ?assertEqual(Before + 12345, emqx_bcast_index_owner:pending_count()),
     list_to_atom("emqx_bcast_index_owner_0") ! quota_recount,
     ?assert(
@@ -8835,6 +9089,60 @@ t_delete_message_catches_straggler(_Config) ->
     ?assertEqual([], mnesia:dirty_read(bcast_message_api_id, ApiMsgId)),
     ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, DN})).
 
+-doc "Legacy admission calls and append retries leave other delivery IDs reserved.".
+t_legacy_admit_reservations(_Config) ->
+    PK = <<"PLEGACYRES">>,
+    [DN] = same_shard_dns(PK, 7, 1),
+    Name = index_shard_name(7),
+    Base = emqx_bcast_index_owner:pending_count(),
+    Did = emqx_bcast_utils:gen_guid(),
+    Other = emqx_bcast_utils:gen_guid(),
+    Legacy = emqx_bcast_utils:gen_guid(),
+    ok = emqx_bcast_index_owner:admit(PK, [DN], Did),
+    {ok, 1} = gen_server:call(Name, {admit_devices, PK, [DN], 10}),
+    ok = gen_server:call(Name, {rollback_devices, PK, [DN]}),
+    ?assertEqual(1, owner_reserve_count(7, {PK, DN})),
+    ok = emqx_bcast_index_owner:admit(PK, [DN]),
+    ok = emqx_bcast_index_owner:append_batch([{PK, DN, Did}]),
+    ok = emqx_bcast_index_owner:append_batch([{PK, DN, Did}]),
+    ?assertEqual(1, owner_reserve_count(7, {PK, DN})),
+    ok = gen_server:call(Name, {release_devices, PK, [DN]}),
+    ?assertEqual(0, owner_reserve_count(7, {PK, DN})),
+    ok = emqx_bcast_index_owner:admit(PK, [DN]),
+    ok = emqx_bcast_index_owner:admit(PK, [DN], Other),
+    ok = emqx_bcast_index_owner:append_batch([{PK, DN, Legacy}]),
+    ok = emqx_bcast_index_owner:release_admit(PK, [DN], Other),
+    ?assertEqual(0, owner_reserve_count(7, {PK, DN})),
+    ?assertEqual(2, emqx_bcast_index_owner:remove_batch([{PK, DN, Did}, {PK, DN, Legacy}])),
+    ?assertEqual(Base, emqx_bcast_index_owner:pending_count()).
+
+-doc "Rebuilding between commit and append consumes only the committed request's reservation.".
+t_rebuild_committed_before_append(_Config) ->
+    PK = <<"PREBUILDRES">>,
+    [DN] = same_shard_dns(PK, 7, 1),
+    {ApiMsgId, _} = create_test_msg(<<"rebuild before append">>),
+    ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
+    try
+        {ok, 200, _, _} = reuse_batch_pub_api(ApiMsgId, PK, [DN]),
+        [{_, Entry = #{delivery_id := Did}}] = emqx_bcast_intake:take_batch(1, 1),
+        {ok, 200, _, _} = reuse_batch_pub_api(ApiMsgId, PK, [DN]),
+        ?assertEqual(2, emqx_bcast_index_owner:pending_count()),
+        {ok, [ok]} = emqx_bcast_storage:promote_batch([Entry]),
+        ok = emqx_bcast_index_owner:rebuild_index(),
+        ?assertEqual([Did], device_order(PK, DN)),
+        ?assertEqual(2, emqx_bcast_index_owner:pending_count()),
+        ok = emqx_bcast_index_owner:append_batch([{PK, DN, Did}]),
+        ok = emqx_bcast_index_owner:append_batch([{PK, DN, Did}]),
+        counted = emqx_bcast_storage:process_ack(PK, DN, Did),
+        ok = wait_delivery_rows_gone(Did),
+        ?assertEqual(1, emqx_bcast_index_owner:pending_count()),
+        [{_, #{delivery_id := Other}}] = emqx_bcast_intake:take_batch(1, 1),
+        ok = emqx_bcast_index_owner:release_admit(PK, [DN], Other),
+        ?assertEqual(0, emqx_bcast_index_owner:pending_count())
+    after
+        {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter)
+    end.
+
 -doc "The periodic recount must keep the admission reservations of requests\n"
 "still waiting in an intake queue; recomputing from index pendings only\n"
 "would erase them from the global cap permanently.".
@@ -8849,7 +9157,7 @@ t_quota_recount_keeps_unpromoted_reservations(_Config) ->
     try
         %% Drift the authoritative row, so the assertion below cannot pass
         %% unless the recount really ran.
-        true = ets:insert(bcast_quota_ets, {global, Before + 999}),
+        true = ets:update_element(bcast_quota_ets, global, {2, Before + 999}),
         list_to_atom("emqx_bcast_index_owner_0") ! quota_recount,
         ?assert(
             wait_until(
@@ -8874,7 +9182,7 @@ t_quota_recount_skips_when_shard_unavailable(_Config) ->
     {ok, _} = emqx_bcast_storage:create_delivery(DeliveryId, MsgGuid, PK, <<"tpl">>, [DN], 1),
     Before = emqx_bcast_index_owner:pending_count(),
     Bogus = Before + 4242,
-    true = ets:insert(bcast_quota_ets, {global, Bogus}),
+    true = ets:update_element(bcast_quota_ets, global, {2, Bogus}),
     Suspended = list_to_atom("emqx_bcast_index_owner_1"),
     ?assert(is_pid(whereis(Suspended))),
     ok = sys:suspend(Suspended),
@@ -8893,12 +9201,202 @@ t_quota_recount_skips_when_shard_unavailable(_Config) ->
         wait_until(fun() -> emqx_bcast_index_owner:pending_count() =:= Before end, 200)
     ).
 
--doc """
-A periodic recount that overlaps a concurrent admission must discard its
-snapshot. The admission's global reservation and shard reserve are not
-overwritten by the older shard sum; releasing the reservation returns the
-counter to its previous value.
-""".
+-doc "A full drive keeps ACKs and admissions made while the last partition is loading.".
+t_quota_drive_during_ack_and_admit(_Config) ->
+    PK = <<"PQUOTADRIVE">>,
+    Last = emqx_bcast_index_owner:shard_count() - 1,
+    [First, LateA, LateB] = same_shard_dns(PK, 4, 3),
+    [Second] = same_shard_dns(PK, Last, 1),
+    {_, MsgGuid} = create_test_msg(<<"drive during ack">>),
+    Did = delivery_id_off_shards(PK, [First, Second], [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, [First, Second]),
+    LastPid = whereis(index_shard_name(Last)),
+    Parent = self(),
+    meck:new(emqx_bcast_storage, [passthrough, no_link]),
+    try
+        meck:expect(emqx_bcast_storage, recovered_acked_devices, fun(Delivery) ->
+            case self() =:= LastPid andalso Delivery#bcast_msg.delivery_id =:= Did of
+                true ->
+                    Parent ! loading_last,
+                    receive
+                        resume_load -> ok
+                    after 5000 -> error(load_timeout)
+                    end;
+                false ->
+                    ok
+            end,
+            meck:passthrough([Delivery])
+        end),
+        ok = emqx_bcast_index_owner:admit(PK, [First]),
+        {stale, Epoch} = emqx_bcast_index_owner:quota_update_remote(0, -1),
+        ?assert(is_integer(Epoch)),
+        _ = ets:update_counter(bcast_quota_ets, global, {2, 10}),
+        _ = spawn(fun() -> Parent ! {rebuilt, emqx_bcast_index_owner:rebuild_index()} end),
+        receive
+            loading_last -> ok
+        after 5000 -> error(no_load)
+        end,
+        counted = emqx_bcast_storage:process_ack(PK, First, Did),
+        ok = emqx_bcast_index_owner:admit(PK, [LateA, LateB]),
+        ?assertEqual(14, emqx_bcast_index_owner:pending_count()),
+        LastPid ! resume_load,
+        receive
+            {rebuilt, ok} -> ok
+        after 5000 -> error(rebuild_timeout)
+        end,
+        ok = wait_delivery_acked(Did, [First]),
+        ?assertEqual(0, emqx_bcast_storage:pending_delivery_count_for({PK, First})),
+        ?assertEqual(1, emqx_bcast_storage:pending_delivery_count_for({PK, Second})),
+        ?assertEqual(ok, emqx_bcast_index_owner:quota_update_remote(0, Epoch)),
+        ?assertEqual(4, emqx_bcast_index_owner:pending_count())
+    after
+        LastPid ! resume_load,
+        meck:unload(emqx_bcast_storage),
+        ok = emqx_bcast_index_owner:release_admit(PK, [First, LateA, LateB])
+    end,
+    ?assertEqual(1, emqx_bcast_index_owner:pending_count()).
+
+-doc "A busy drive retries quota reconciliation after admission finishes without another rebuild.".
+t_quota_drive_retries_busy_recount(_Config) ->
+    PK = <<"PQUOTABUSY">>,
+    [DN] = same_shard_dns(PK, 4, 1),
+    {_, MsgGuid} = create_test_msg(<<"busy drive">>),
+    Did = delivery_id_off_shards(PK, [DN], [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, [DN]),
+    ?assert(wait_quota_recount_idle()),
+    true = ets:insert(bcast_quota_local, {{inflight, self()}, true}),
+    try
+        true = ets:update_element(bcast_quota_ets, global, {2, 0}),
+        ok = emqx_bcast_index_owner:rebuild_index(),
+        ?assertEqual(1, emqx_bcast_storage:pending_delivery_count_for({PK, DN})),
+        ?assertEqual(0, emqx_bcast_index_owner:pending_count_local()),
+        Timer = fun() ->
+            maps:get(quota_recount_ref, sys:get_state(index_shard_name(0)), undefined)
+        end,
+        First = Timer(),
+        ?assert(First =:= undefined orelse wait_until(fun() -> Timer() =/= First end, 60)),
+        ?assert(wait_quota_recount_idle()),
+        ?assertEqual(0, emqx_bcast_index_owner:pending_count_local())
+    after
+        true = ets:delete(bcast_quota_local, {inflight, self()})
+    end,
+    ?assert(wait_until(fun() -> emqx_bcast_index_owner:pending_count_local() =:= 1 end, 60)).
+
+-doc "The leader retries a quota recount if the worker dies before reporting.".
+t_quota_recount_worker_exit(_Config) ->
+    Leader = whereis(index_shard_name(0)),
+    Last = whereis(index_shard_name(emqx_bcast_index_owner:shard_count() - 1)),
+    ?assert(wait_quota_recount_idle()),
+    true = ets:update_element(bcast_quota_ets, global, {2, 42}),
+    ok = sys:suspend(Last),
+    try
+        Leader ! quota_recount,
+        ?assert(wait_until_soon(fun() -> shard_status_pending(Last) end, 500)),
+        #{quota_recount_pid := Worker} = sys:get_state(Leader),
+        exit(Worker, kill),
+        ?assert(wait_quota_recount_idle())
+    after
+        ok = sys:resume(Last)
+    end,
+    ?assert(wait_until(fun() -> emqx_bcast_index_owner:pending_count_local() =:= 0 end, 60)).
+
+-doc "A queued correction expires when membership changes even if the leader stays the same.".
+t_quota_recount_membership_changed(_Config) ->
+    Leader = whereis(index_shard_name(0)),
+    Last = whereis(index_shard_name(emqx_bcast_index_owner:shard_count() - 1)),
+    ?assert(wait_quota_recount_idle()),
+    Nodes = lists:usort(emqx_bcast:core_nodes()),
+    meck:new(emqx_bcast, [passthrough, no_link]),
+    try
+        true = ets:update_element(bcast_quota_ets, global, {2, 42}),
+        ok = sys:suspend(Last),
+        Leader ! quota_recount,
+        ?assert(wait_until_soon(fun() -> shard_status_pending(Last) end, 500)),
+        ok = sys:suspend(Leader),
+        #{quota_recount_running := true, quota_recount_pid := Worker} = sys:get_state(Leader),
+        ?assert(is_pid(Worker)),
+        Done = {quota_recount_done, Worker, {correction, -42, Nodes}},
+        ok = sys:resume(Last),
+        Queued = fun() ->
+            {messages, Messages} = process_info(Leader, messages),
+            lists:member(Done, Messages)
+        end,
+        ?assert(wait_until_soon(Queued, 500)),
+        meck:expect(emqx_bcast, core_nodes, fun
+            () when self() =:= Leader -> ['zzzz@nohost' | Nodes];
+            () -> meck:passthrough([])
+        end),
+        ok = sys:resume(Leader),
+        ?assert(wait_quota_recount_idle()),
+        ?assertEqual(42, emqx_bcast_index_owner:pending_count_local())
+    after
+        catch sys:resume(Last),
+        catch sys:resume(Leader),
+        meck:unload(emqx_bcast)
+    end,
+    ?assert(wait_until(fun() -> emqx_bcast_index_owner:pending_count_local() =:= 0 end, 60)).
+
+-doc "An ACK after its shard was probed leaves the recount free to correct existing drift.".
+t_quota_recount_during_ack(_Config) ->
+    PK = <<"PQUOTAACK">>,
+    [First, Second] = same_shard_dns(PK, 4, 2),
+    {_, MsgGuid} = create_test_msg(<<"recount during ack">>),
+    Last = emqx_bcast_index_owner:shard_count() - 1,
+    Did = delivery_id_off_shards(PK, [First, Second], [0, Last]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, [First, Second]),
+    ?assert(wait_quota_recount_idle()),
+    _ = ets:update_counter(bcast_quota_ets, global, {2, 10}),
+    Pid = whereis(index_shard_name(Last)),
+    ok = sys:suspend(Pid),
+    try
+        index_shard_name(0) ! quota_recount,
+        ?assert(wait_until_soon(fun() -> shard_status_pending(Pid) end, 500)),
+        counted = emqx_bcast_storage:process_ack(PK, First, Did),
+        ?assertEqual(11, emqx_bcast_index_owner:pending_count())
+    after
+        ok = sys:resume(Pid)
+    end,
+    ?assert(wait_quota_recount_idle()),
+    ?assertEqual(1, emqx_bcast_index_owner:pending_count()).
+
+-doc "A targeted rebuild charges a replayed device before a late durable ACK releases it.".
+t_quota_targeted_before_ack_commit(_Config) ->
+    PK = <<"PQUOTAREPLAY">>,
+    [First] = same_shard_dns(PK, 4, 1),
+    [Second] = same_shard_dns(PK, 5, 1),
+    {_, MsgGuid} = create_test_msg(<<"replay before commit">>),
+    Did = delivery_id_off_shards(PK, [First, Second], [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, [First, Second]),
+    {_, _, Owner} = delivery_owner(Did),
+    Name = index_shard_name(4),
+    Old = whereis(Name),
+    ok = sys:suspend(Owner),
+    try
+        counted = emqx_bcast_storage:process_ack(PK, First, Did),
+        ?assertEqual(1, emqx_bcast_index_owner:pending_count()),
+        exit(Old, kill),
+        ?assert(
+            wait_until(
+                fun() ->
+                    is_pid(whereis(Name)) andalso whereis(Name) =/= Old andalso shard_active(4)
+                end,
+                150
+            )
+        ),
+        ?assertEqual({ok, [Did]}, emqx_bcast_storage:get_device_deliveries({PK, First})),
+        ?assertEqual(2, emqx_bcast_index_owner:pending_count())
+    after
+        ok = sys:resume(Owner)
+    end,
+    ok = wait_delivery_acked(Did, [First]),
+    ?assert(
+        wait_until(
+            fun() -> emqx_bcast_storage:pending_delivery_count_for({PK, First}) =:= 0 end, 100
+        )
+    ),
+    ?assertEqual(1, emqx_bcast_index_owner:pending_count()).
+
+-doc "A recount corrects drift while preserving admissions made after their shard was probed.".
 t_quota_recount_skips_concurrent_admission(_Config) ->
     ?assert(emqx_bcast_index_owner:is_owner()),
     PK = <<"PQRACE">>,
@@ -8910,6 +9408,7 @@ t_quota_recount_skips_concurrent_admission(_Config) ->
     LastPid = whereis(LastName),
     ?assert(is_pid(LastPid)),
     ?assert(wait_quota_recount_idle()),
+    _ = ets:update_counter(bcast_quota_ets, global, {2, 10}),
     ok = sys:suspend(LastPid),
     try
         index_shard_name(0) ! quota_recount,
@@ -8917,8 +9416,9 @@ t_quota_recount_skips_concurrent_admission(_Config) ->
         %% admission on shard 0 now runs after that shard's count was taken.
         ?assert(wait_until_soon(fun() -> shard_status_pending(LastPid) end, 500)),
         ?assert(maps:get(quota_recount_running, sys:get_state(index_shard_name(0)))),
+        ?assertEqual({error, quota_exceeded}, emqx_bcast_index_owner:reserve_global_local(1, 0)),
         ?assertEqual(ok, emqx_bcast_index_owner:admit(PK, [DN])),
-        ?assertEqual(Before + 1, emqx_bcast_index_owner:pending_count()),
+        ?assertEqual(Before + 11, emqx_bcast_index_owner:pending_count()),
         ok = sys:resume(LastPid),
         ?assert(
             wait_until(
