@@ -34,6 +34,7 @@
 %% Hooks
 -export([
     on_message_publish/1,
+    pre_config_update/3,
     post_config_update/5
 ]).
 
@@ -146,6 +147,17 @@ on_message_publish(Msg) ->
 %%------------------------------------------------------------------------------
 %% Config API
 %%------------------------------------------------------------------------------
+
+pre_config_update([retainer], Update, OldConf) when is_map(Update), is_map(OldConf) ->
+    %% Normalize before merging so a legacy-only request can still update a
+    %% previously configured canonical value.
+    {ok,
+        maps:merge(
+            emqx_retainer_schema:normalize_delivery_rate(OldConf),
+            emqx_retainer_schema:normalize_delivery_rate(Update)
+        )};
+pre_config_update([retainer], Update, _OldConf) ->
+    {ok, Update}.
 
 post_config_update([retainer], _UpdateReq, NewConf, OldConf, _AppEnvs) ->
     ok = call({update_config, NewConf, OldConf}).
