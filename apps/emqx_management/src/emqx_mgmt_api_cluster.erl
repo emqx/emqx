@@ -352,7 +352,7 @@ force_leave(delete, #{bindings := #{node := Node0}}) ->
         {ok, Node} ->
             do_force_leave(Node);
         {error, _} ->
-            {400, #{code => 'BAD_REQUEST', message => error_message(node_not_in_cluster)}}
+            {400, #{code => 'BAD_REQUEST', message => error_message(target_not_in_cluster)}}
     end.
 
 do_force_leave(Node) ->

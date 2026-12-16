@@ -423,7 +423,7 @@ t_force_leave_unknown_node(_TCConfig) ->
     [_, Host] = binary:split(atom_to_binary(node()), <<"@">>),
     FullName = <<Unknown/binary, "@", Host/binary>>,
     ?assertError(badarg, binary_to_existing_atom(FullName)),
-    NotInCluster = <<"node_not_in_cluster">>,
+    NotInCluster = <<"target_not_in_cluster">>,
     NotMember = <<"not_a_member@", Host/binary>>,
     _ = binary_to_atom(NotMember),
     lists:foreach(
