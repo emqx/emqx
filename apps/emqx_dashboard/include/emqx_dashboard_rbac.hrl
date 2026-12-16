@@ -24,5 +24,6 @@
 -define(role, role).
 -define(namespace, namespace).
 -define(backend, backend).
+-define(scopes, scopes).
 
 -endif.

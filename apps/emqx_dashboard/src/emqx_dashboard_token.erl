@@ -285,7 +285,12 @@ check_rbac(Req, HandlerInfo, JWT) ->
             %% emqx_mgmt_auth:check_scopes/2 and must not trip on this.
             #?ADMIN_JWT{extra = Extra, username = Username} = JWT,
             AdminKey = full_admin_key(Username, Extra),
-            case emqx_dashboard_rbac:check_login_user_scopes(AdminKey, Req, HandlerInfo) of
+            case
+                emqx_dashboard_rbac:is_granted_by_unrestricted_admin_rule(
+                    HandlerInfo, ActorContextFinal
+                ) orelse
+                    emqx_dashboard_rbac:check_login_user_scopes(AdminKey, Req, HandlerInfo)
+            of
                 true ->
                     ok = save_new_jwt(JWT),
                     {ok, ActorContextFinal};
@@ -329,6 +334,7 @@ actor_context_of(#?ADMIN_JWT{} = JWT) ->
         ?actor => Username,
         ?role => Role,
         ?namespace => Namespace,
+        ?scopes => emqx_dashboard_admin:scopes_of(full_admin_key(Username, Extra)),
         ?backend => Backend
     }.
 

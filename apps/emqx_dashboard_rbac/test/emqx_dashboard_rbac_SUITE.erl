@@ -25,6 +25,10 @@
 -define(namespaced_superuser, namespaced_superuser).
 -define(namespaced_viewer, namespaced_viewer).
 
+-define(UNRESTRICTED_ADMIN_REQUIRED,
+    <<"This operation requires a global administrator with no scope list or with the 'system' scope">>
+).
+
 all() ->
     emqx_common_test_helpers:all_with_matrix(?MODULE).
 
@@ -1046,7 +1050,7 @@ t_configs_plaintext_export_requires_global_admin(_) ->
     JsonReq = configs_req(<<"application/json">>),
     %% No acceptable type: the handler answers 400 without any configuration.
     UnacceptableReq = configs_req(<<"application/xml">>),
-    Denied = {error, <<"The configuration export is only available to the global administrator">>},
+    Denied = {error, ?UNRESTRICTED_ADMIN_REQUIRED},
     lists:foreach(
         fun(ActorContext) ->
             lists:foreach(
@@ -1178,6 +1182,208 @@ t_configs_plaintext_export_http(_) ->
         )
     end.
 
+-doc """
+An API key with the administrator role may use each handler in
+`unrestricted_admin_handlers/0` when its scope list is unset or contains
+`system`. Any other scope list is denied, also one that holds every other scope.
+""".
+t_unrestricted_admin_handlers_api_key(_) ->
+    lists:foreach(
+        fun({Scopes, IsAllowed}) ->
+            Name = <<"unrestricted_admin_key">>,
+            {ApiKey, ApiSecret} = create_scoped_api_key(Name, ?ROLE_API_SUPERUSER, Scopes),
+            try
+                assert_unrestricted_admin_handlers(
+                    fun(HandlerInfo) ->
+                        emqx_mgmt_auth:authorize(HandlerInfo, #{}, ApiKey, ApiSecret)
+                    end,
+                    Scopes,
+                    IsAllowed
+                )
+            after
+                emqx_mgmt_auth:delete(Name)
+            end
+        end,
+        admin_scope_lists()
+    ).
+
+-doc "The same rule as for an API key applies to a login user.".
+t_unrestricted_admin_handlers_login_user(_) ->
+    add_default_superuser(),
+    {ok, #{token := Token}} = emqx_dashboard_admin:sign_token(
+        ?DEFAULT_SUPERUSER, ?DEFAULT_SUPERUSER_PASS
+    ),
+    lists:foreach(
+        fun({Scopes, IsAllowed}) ->
+            ok = set_login_user_scopes(?DEFAULT_SUPERUSER, Scopes),
+            assert_unrestricted_admin_handlers(
+                fun(HandlerInfo) -> emqx_dashboard_token:verify(#{}, HandlerInfo, Token) end,
+                Scopes,
+                IsAllowed
+            )
+        end,
+        admin_scope_lists()
+    ).
+
+-doc """
+The scope list of an SSO administrator is read from the SSO record, not from a
+local user with the same name.
+""".
+t_unrestricted_admin_handlers_sso_user(_) ->
+    Name = <<"sso_unrestricted_admin">>,
+    {ok, _} = emqx_dashboard_admin:add_user(
+        Name, <<"P@ssw0rd">>, ?ROLE_SUPERUSER, ?ADD_DESCRIPTION
+    ),
+    {ok, _} = emqx_dashboard_admin:add_sso_user(saml, Name, ?ROLE_SUPERUSER, <<>>),
+    SsoKey = ?SSO_USERNAME(saml, Name),
+    ok = set_login_user_scopes(SsoKey, [?SCOPE_CONNECTIONS]),
+    [SsoAdmin] = emqx_dashboard_admin:lookup_user(saml, Name),
+    {ok, _, Token, _} = emqx_dashboard_token:sign(SsoAdmin),
+    assert_unrestricted_admin_handlers(
+        fun(HandlerInfo) -> emqx_dashboard_token:verify(#{}, HandlerInfo, Token) end,
+        [?SCOPE_CONNECTIONS],
+        false
+    ).
+
+-doc """
+A namespaced administrator keeps its own rules. It may still update the rule
+engine settings of its namespace, and no other handler in the list. The scope
+list of a namespaced administrator is still checked.
+""".
+t_unrestricted_admin_handlers_namespaced_admin(_) ->
+    NsRole = <<"ns:ns1::", ?ROLE_SUPERUSER/binary>>,
+    RuleEngine = {emqx_rule_engine_api, put, '/rule_engine'},
+    [NsAdmin | _] = namespaced_actor_contexts(),
+    Allowed = [
+        Handler
+     || Handler <- emqx_dashboard_rbac:unrestricted_admin_handlers(),
+        {ok, _} <- [emqx_dashboard_rbac:check_rbac(#{}, handler_info(Handler), NsAdmin)]
+    ],
+    ?assertEqual([RuleEngine], Allowed),
+    {ApiKey, ApiSecret} = create_scoped_api_key(<<"ns_admin_key">>, NsRole, undefined),
+    try
+        ?assertNot(
+            emqx_dashboard_rbac:is_granted_by_unrestricted_admin_rule(
+                handler_info(RuleEngine), NsAdmin#{?scopes => [?SCOPE_SYSTEM]}
+            )
+        ),
+        ?assertMatch(
+            {ok, #{?namespace := <<"ns1">>}},
+            emqx_mgmt_auth:authorize(handler_info(RuleEngine), #{}, ApiKey, ApiSecret)
+        )
+    after
+        emqx_mgmt_auth:delete(<<"ns_admin_key">>)
+    end.
+
+-doc """
+The `text/plain` variant of `GET /configs` is denied to a global administrator
+whose scope list lacks `system`. The same rule does not apply to the
+`application/json` variant.
+""".
+t_configs_plaintext_export_requires_unrestricted_admin(_) ->
+    Handler = configs_get_handler(),
+    Plain = configs_req(<<"text/plain">>),
+    Json = configs_req(<<"application/json">>),
+    lists:foreach(
+        fun({Scopes, IsAllowed}) ->
+            ActorContext = global_admin_actor_context(Scopes),
+            Result = emqx_dashboard_rbac:check_rbac(Plain, Handler, ActorContext),
+            case IsAllowed of
+                true -> ?assertMatch({ok, _}, Result, Scopes);
+                false -> ?assertEqual({error, ?UNRESTRICTED_ADMIN_REQUIRED}, Result, Scopes)
+            end,
+            ?assertMatch({ok, _}, emqx_dashboard_rbac:check_rbac(Json, Handler, ActorContext))
+        end,
+        admin_scope_lists()
+    ).
+
+-doc """
+Over the real HTTP API, a global administrator with only the `monitoring` scope
+can read the tracing settings and gets 403 when it updates them. An
+administrator with no scope list or with `system` can update them.
+""".
+t_unrestricted_admin_handlers_http(_) ->
+    add_default_superuser(),
+    Url = uri(["tracing"]),
+    Login = login_auth_header(?DEFAULT_SUPERUSER, ?DEFAULT_SUPERUSER_PASS),
+    {200, Settings} = http_request(get, Url, Login, undefined),
+    KeyName = <<"tracing_settings_key">>,
+    lists:foreach(
+        fun({Scopes, ExpectedCode}) ->
+            ok = set_login_user_scopes(?DEFAULT_SUPERUSER, Scopes),
+            {ApiKey, ApiSecret} = create_scoped_api_key(KeyName, ?ROLE_API_SUPERUSER, Scopes),
+            Key = emqx_common_test_http:auth_header(
+                binary_to_list(ApiKey), binary_to_list(ApiSecret)
+            ),
+            try
+                lists:foreach(
+                    fun(Auth) ->
+                        {Code, _} = http_request(put, Url, Auth, Settings),
+                        ?assertEqual(ExpectedCode, Code, #{scopes => Scopes, auth => Auth})
+                    end,
+                    [Login, Key]
+                )
+            after
+                emqx_mgmt_auth:delete(KeyName)
+            end
+        end,
+        [{undefined, 200}, {[?SCOPE_SYSTEM], 200}, {[?SCOPE_MONITORING], 403}]
+    ),
+    ok = set_login_user_scopes(?DEFAULT_SUPERUSER, [?SCOPE_MONITORING]),
+    ?assertMatch({200, _}, http_request(get, Url, Login, undefined)).
+
+%% `{Scopes, IsAllowed}' for a global administrator.
+admin_scope_lists() ->
+    [
+        {undefined, true},
+        {[?SCOPE_SYSTEM], true},
+        %% A list from a release that accepted this combination.
+        {[?SCOPE_CONNECTIONS, ?SCOPE_SYSTEM], true},
+        {[?SCOPE_CONNECTIONS], false},
+        {?GENERIC_SCOPES -- [?SCOPE_SYSTEM], false},
+        {[], false}
+    ].
+
+assert_unrestricted_admin_handlers(Authorize, Scopes, IsAllowed) ->
+    Failed = [
+        {Handler, Result}
+     || Handler <- emqx_dashboard_rbac:unrestricted_admin_handlers(),
+        Result <- [Authorize(handler_info(Handler))],
+        is_allowed(Result) =/= IsAllowed
+    ],
+    ?assertEqual([], Failed, #{scopes => Scopes}).
+
+is_allowed({ok, _ActorContext}) -> true;
+is_allowed({error, {unauthorized_role, ?UNRESTRICTED_ADMIN_REQUIRED}}) -> false;
+is_allowed({error, {unauthorized_role, ?UNRESTRICTED_ADMIN_REQUIRED, _AdminKey}}) -> false.
+
+handler_info({Module, Method, Function}) ->
+    #{module => Module, method => Method, function => Function}.
+
+set_login_user_scopes(Username, undefined) ->
+    {ok, ok} = emqx_dashboard_admin:clear_user_scopes(Username),
+    ok;
+set_login_user_scopes(Username, Scopes) ->
+    {ok, ok} = emqx_dashboard_admin:set_user_scopes(Username, Scopes),
+    ok.
+
+create_scoped_api_key(Name, Role, Scopes) ->
+    ApiKey = <<Name/binary, "_key">>,
+    ApiSecret = <<Name/binary, "_secret">>,
+    {ok, _} = emqx_mgmt_auth:create_with_key(
+        Name, ApiKey, ApiSecret, true, infinity, <<"rbac test">>, Role, Scopes
+    ),
+    {ApiKey, ApiSecret}.
+
+http_request(Method, Url, Auth, undefined) ->
+    http_result(httpc:request(Method, {Url, [Auth]}, [], [{body_format, binary}]));
+http_request(Method, Url, Auth, Body) ->
+    Request = {Url, [Auth], "application/json", Body},
+    http_result(httpc:request(Method, Request, [], [{body_format, binary}])).
+
+http_result({ok, {{_, Code, _}, _Headers, Body}}) ->
+    {Code, Body}.
+
 configs_get_handler() ->
     #{method => get, module => emqx_mgmt_api_configs, function => configs}.
 
@@ -1260,7 +1466,15 @@ namespaced_actor_contexts() ->
     ].
 
 global_admin_actor_context() ->
-    #{?actor => <<"global_admin">>, ?role => ?ROLE_SUPERUSER, ?namespace => ?global_ns}.
+    global_admin_actor_context(undefined).
+
+global_admin_actor_context(Scopes) ->
+    #{
+        ?actor => <<"global_admin">>,
+        ?role => ?ROLE_SUPERUSER,
+        ?namespace => ?global_ns,
+        ?scopes => Scopes
+    }.
 
 global_viewer_actor_context() ->
     #{?actor => <<"global_viewer">>, ?role => ?ROLE_VIEWER, ?namespace => ?global_ns}.
