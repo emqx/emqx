@@ -91,8 +91,7 @@ start_sys_apps(DataDir) ->
     ClassyDir = filename:join(DataDir, "classy"),
     application:set_env(classy, table_dir, ClassyDir),
     ok = filelib:ensure_path(ClassyDir),
-    %% Prepare mnesia directory:
-    ok = application:set_env(mnesia, dir, filename:join([DataDir, "mnesia"])),
+    %% The mnesia directory comes from vm.args, set by bin/emqx.
     %% Start classy app in dormant mode, which enables registration of hooks:
     {ok, Started1} = application:ensure_all_started(classy),
     %% Start mria in dormant mode:
