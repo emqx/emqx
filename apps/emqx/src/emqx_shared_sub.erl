@@ -412,8 +412,8 @@ without_group_ack(Msg) ->
 get_group_ack(Msg) ->
     emqx_message:get_header(shared_dispatch_ack, Msg, ?NO_ACK).
 
-%% always add `redispatch_to` header to the message
-%% for QOS_0 msgs, redispatch_to is not needed and filtered out in is_redispatch_needed/1
+%% The session needs the group and topic filter to look up shared
+%% subscription options for all QoS levels, including QoS 0.
 with_redispatch_to(Msg, Group, Topic) ->
     emqx_message:set_headers(#{redispatch_to => ?REDISPATCH_TO(Group, Topic)}, Msg).
 
