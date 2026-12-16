@@ -289,12 +289,21 @@ format_timestamp(ObservedAt) ->
         system ->
             emqx_utils_calendar:epoch_to_rfc3339(ObservedAt, millisecond);
         Offset ->
-            iolist_to_binary(
-                emqx_utils_calendar:format(
-                    ObservedAt, millisecond, Offset, <<"%Y-%m-%dT%H:%M:%S.%3N%:z">>
-                )
-            )
+            format_timestamp(ObservedAt, Offset, emqx_utils_calendar:offset_second(Offset))
     end.
+
+%% RFC 3339 offsets have no seconds. `%:z' drops the seconds of an offset such
+%% as `+02:00:30', which would shift the instant, so print such a time in UTC.
+format_timestamp(ObservedAt, _Offset, OffsetSec) when OffsetSec rem 60 =/= 0 ->
+    list_to_binary(
+        calendar:system_time_to_rfc3339(ObservedAt, [{unit, millisecond}, {offset, "Z"}])
+    );
+format_timestamp(ObservedAt, Offset, _OffsetSec) ->
+    iolist_to_binary(
+        emqx_utils_calendar:format(
+            ObservedAt, millisecond, Offset, <<"%Y-%m-%dT%H:%M:%S.%3N%:z">>
+        )
+    ).
 
 timezone() ->
     emqx_conf:get([license, high_watermark_timezone], system).
