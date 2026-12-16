@@ -561,7 +561,7 @@ t_tps_hwm_history_bad_period({'end', _Config}) ->
 t_tps_hwm_history_bad_period(_Config) ->
     ?assertMatch({ok, 400, _}, request(get, tps_hwm_uri("?period=yearly"), [])).
 
--doc "Session and TPS rows share a table, but each endpoint returns only its own rows.".
+-doc "Session and TPS rows are in separate tables, and each endpoint returns only its own rows.".
 t_hwm_history_endpoints_independent({init, Config}) ->
     %% Seeds session rows only, on 2026-04-18, 2026-04-19 and 2026-05-01.
     session_hwm_setup(Config);

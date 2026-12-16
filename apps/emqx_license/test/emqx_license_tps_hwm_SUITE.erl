@@ -146,15 +146,17 @@ t_gc_retains_recent_months(_Config) ->
 
 -doc "Data survives application stop/start because the table uses disc_copies.".
 t_persist_after_restart(_Config) ->
-    %% 2026-04-18T13:53:05Z
-    observe(1_776_520_385_000, 1500),
+    %% The restart runs the GC with the real clock, so use a recent time.
+    Ts = erlang:system_time(millisecond),
+    Period = utc_day(Ts),
+    observe(Ts, 1500),
     ok = sys:resume(emqx_license_resources),
     ok = application:stop(emqx_license),
     ok = application:start(emqx_license),
     ok = sys:suspend(emqx_license_resources),
     ?assertMatch(
-        [#{period := <<"2026-04-18">>, high_watermark := 1500}],
-        filter_by_period(tps_daily(), [<<"2026-04-18">>])
+        [#{period := Period, high_watermark := 1500}],
+        filter_by_period(tps_daily(), [Period])
     ).
 
 -doc """
@@ -188,6 +190,11 @@ sessions_daily() ->
 
 clear_tables() ->
     lists:foreach(fun(Tab) -> {atomic, ok} = mria:clear_table(Tab) end, ?TABS).
+
+%% The day of `Ts' as the history formats it; the suite uses `+00:00'.
+utc_day(Ts) ->
+    {{Y, M, D}, _} = calendar:system_time_to_universal_time(Ts, millisecond),
+    iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Y, M, D])).
 
 filter_by_period(Rows, Periods) ->
     [R || #{period := P} = R <- Rows, lists:member(P, Periods)].

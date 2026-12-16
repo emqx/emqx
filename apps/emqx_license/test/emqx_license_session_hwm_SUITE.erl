@@ -43,6 +43,11 @@ end_per_testcase(t_app_start_while_stopping, _Config) ->
 end_per_testcase(_Case, _Config) ->
     clear_tables().
 
+%% The day of `Ts' as the history formats it; the suite uses `+00:00'.
+utc_day(Ts) ->
+    {{Y, M, D}, _} = calendar:system_time_to_universal_time(Ts, millisecond),
+    iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Y, M, D])).
+
 clear_tables() ->
     {atomic, ok} = mria:clear_table(emqx_license_session_hwm),
     {atomic, ok} = mria:clear_table(emqx_license_tps_hwm),
@@ -157,7 +162,9 @@ t_observed_at_offset(_Config) ->
             [
                 {<<"+02:00">>, <<"2026-04-18T15:53:05.123+02:00">>},
                 {<<"-05:30">>, <<"2026-04-18T08:23:05.123-05:30">>},
-                {<<"+00:00">>, <<"2026-04-18T13:53:05.123+00:00">>}
+                {<<"+00:00">>, <<"2026-04-18T13:53:05.123+00:00">>},
+                %% RFC 3339 has no seconds in an offset: such a time is in UTC.
+                {<<"+02:00:30">>, <<"2026-04-18T13:53:05.123Z">>}
             ]
         )
     after
@@ -191,14 +198,17 @@ t_gc_retains_recent_months(_Config) ->
 
 -doc "Data survives application stop/start because the table uses disc_copies.".
 t_persist_after_restart(_Config) ->
-    %% 1_776_520_385_000 = 2026-04-18T13:53:05Z
-    Ts = 1_776_520_385_000,
+    %% The restart runs the GC with the real clock, so use a recent time.
+    Ts = erlang:system_time(millisecond),
+    Period = utc_day(Ts),
     ok = emqx_license_session_hwm:observe(Ts, 15),
     ok = emqx_license_session_hwm:sync(),
     ok = application:stop(emqx_license),
     ok = application:start(emqx_license),
-    [#{period := <<"2026-04-18">>, high_watermark := 15}] =
-        emqx_license_session_hwm:list_history(daily, 10).
+    ?assertMatch(
+        [#{period := Period, high_watermark := 15}],
+        [R || #{period := P} = R <- emqx_license_session_hwm:list_history(daily, 10), P =:= Period]
+    ).
 
 -doc "list_history returns empty list when no data exists.".
 t_empty_history(_Config) ->
