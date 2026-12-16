@@ -740,9 +740,9 @@ t_check_login_user_scopes_sso_explicit_empty_denies(_) ->
     {ok, _} = emqx_dashboard_admin:add_sso_user(Backend, Name, ?ROLE_VIEWER, <<>>),
     SsoKey = ?SSO_USERNAME(Backend, Name),
     {ok, ok} = emqx_dashboard_admin:set_user_scopes(SsoKey, []),
-    %% Bare binary lookup misses — that path returns undefined and
-    %% would falsely allow. The tuple key resolves correctly.
-    ?assertEqual(undefined, emqx_dashboard_admin:scopes_of(Name)),
+    %% The bare name is not the key of this account. A missing account has
+    %% no scopes. The tuple key resolves correctly.
+    ?assertEqual([], emqx_dashboard_admin:scopes_of(Name)),
     ?assertEqual([], emqx_dashboard_admin:scopes_of(SsoKey)),
     %% Predicate fed the proper key: explicit empty scopes deny.
     ?assertEqual(
@@ -1246,9 +1246,34 @@ t_unrestricted_admin_handlers_sso_user(_) ->
     ).
 
 -doc """
-A namespaced administrator keeps its own rules. It may still update the rule
-engine settings of its namespace, and no other handler in the list. The scope
-list of a namespaced administrator is still checked.
+A token whose account no longer exists has no scopes, so it does not count as
+the token of an unrestricted administrator. The case deletes only the account
+record, so it does not depend on when the tokens of an account are destroyed.
+""".
+t_unrestricted_admin_handlers_missing_account(_) ->
+    Name = <<"missing_unrestricted_admin">>,
+    {ok, _} = emqx_dashboard_admin:add_user(
+        Name, <<"P@ssw0rd">>, ?ROLE_SUPERUSER, ?ADD_DESCRIPTION
+    ),
+    {ok, _} = emqx_dashboard_admin:add_sso_user(saml, Name, ?ROLE_SUPERUSER, <<>>),
+    lists:foreach(
+        fun(AdminKey) ->
+            [Admin] = emqx_dashboard_admin:lookup_user(AdminKey),
+            {ok, _, Token, _} = emqx_dashboard_token:sign(Admin),
+            Verify = fun(HandlerInfo) -> emqx_dashboard_token:verify(#{}, HandlerInfo, Token) end,
+            assert_unrestricted_admin_handlers(Verify, undefined, true),
+            ok = mria:dirty_delete(?ADMIN, AdminKey),
+            assert_unrestricted_admin_handlers(Verify, [], false),
+            ?assertEqual([], emqx_dashboard_admin:scopes_of(AdminKey))
+        end,
+        [Name, ?SSO_USERNAME(saml, Name)]
+    ).
+
+-doc """
+A namespaced administrator keeps its own rules. A request to the rule engine
+settings passes RBAC, because the handler limits what a namespaced caller may
+change. No other handler in the list is available. The scope list of a
+namespaced administrator is still checked.
 """.
 t_unrestricted_admin_handlers_namespaced_admin(_) ->
     NsRole = <<"ns:ns1::", ?ROLE_SUPERUSER/binary>>,
