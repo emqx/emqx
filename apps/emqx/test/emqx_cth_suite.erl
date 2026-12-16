@@ -183,6 +183,8 @@ start(WaitStarted, Apps, SuiteOpts = #{work_dir := WorkDir}) ->
     ok = verify_clean_suite_state(SuiteOpts),
     %% FIXME: why is it here?
     ok = application:set_env(emqx_durable_storage, db_data_dir, filename:join([WorkDir, ds])),
+    ok = emqx_common_test_helpers:load(mnesia),
+    ok = application:set_env(mnesia, dir, filename:join([WorkDir, mnesia])),
     % 4. Separate applications into "system" and "managed" groups.
     % "Managed" applications are not started immediately, but instead
     % passed to classy hook that manages them depending on the run
