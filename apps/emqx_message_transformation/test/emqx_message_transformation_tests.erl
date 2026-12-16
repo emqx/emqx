@@ -63,6 +63,46 @@ operation(Key, VariformExpr) ->
 %% Test cases
 %%------------------------------------------------------------------------------
 
+%% Config import serializes the raw fields before validating them.
+topics_after_serialization_test() ->
+    Root = <<"message_transformation">>,
+    Inner = <<"transformations">>,
+    Topics = <<"topics">>,
+    Normalize = fun(Input, Opts) ->
+        Field = transformation(<<"foo">>, [dummy_operation()], #{Topics => Input}),
+        Raw = #{Root => #{Inner => [Field]}},
+        #{Root := #{Inner := [Normalized]}} = hocon_tconf:check_plain(
+            emqx_message_transformation_schema, Raw, Opts, [Root]
+        ),
+        Normalized
+    end,
+    Modes = [#{required => false, make_serializable => true}],
+    lists:foreach(
+        fun(Opts) ->
+            Empty = Normalize([], Opts),
+            ?assertEqual([], maps:get(Topics, Empty)),
+            ?assertThrow(
+                {_Schema, [
+                    #{
+                        reason := <<"at least one topic filter must be defined">>,
+                        value := [],
+                        kind := validation_error
+                    }
+                ]},
+                parse_and_check([Empty])
+            ),
+            ?assertMatch(
+                [#{Topics := [<<"t/+">>]}],
+                parse_and_check([Normalize(<<"t/+">>, Opts)])
+            ),
+            ?assertMatch(
+                [#{Topics := [<<"t/+">>, <<"x/#">>]}],
+                parse_and_check([Normalize([<<"t/+">>, <<"x/#">>], Opts)])
+            )
+        end,
+        Modes
+    ).
+
 schema_test_() ->
     [
         {"topics is always a list 1",
