@@ -208,8 +208,7 @@ t_mixed_persistent_sessions_node_down(Config) ->
     {ok, _} = emqtt:connect(MemClient),
     {ok, _, [?RC_GRANTED_QOS_1]} = emqtt:subscribe(PersistentClient, <<"t/1">>, 1),
     {ok, _, [?RC_GRANTED_QOS_1]} = emqtt:subscribe(MemClient, <<"t/1">>, 1),
-    emqx_persistent_session_ds:sync(PersistentClient),
-    ct:sleep(1000),
+    ok = emqx_persistent_session_ds:sync(?CLIENTID),
     Calls = atomics:new(1, []),
     ok = meck:new(emqx_mgmt_api, [passthrough, no_history, no_link]),
     try
