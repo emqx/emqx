@@ -146,10 +146,10 @@ Delivery is at least once:
   The plugin saves progress periodically, so the last acknowledged messages may be sent again.
 - The plugin skips expired messages and rows that it cannot decode.
 
-The plugin treats these events as acknowledgements of a message:
-
-- a PUBACK from the client, including one with an error reason code,
-- a session drop of the message, for example because of the no-local option or message expiry.
+For in-memory sessions, each PUBACK advances progress, even when it carries an error reason code.
+When the session drops a message, for example because of the no-local option, progress stays at
+the last acknowledged offset. The plugin can read the dropped message again on reconnect until
+the client acknowledges a later message.
 
 ## Retention
 

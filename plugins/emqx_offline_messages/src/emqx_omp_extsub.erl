@@ -34,7 +34,7 @@
     subscription_id,
     %% Last offset passed to ExtSub or skipped.
     offset_cursor = 0,
-    %% Latest acknowledged offset. A negative acknowledgement or a session drop also counts.
+    %% Latest acknowledged offset, including negative acknowledgements.
     offset_acked = 0,
     %% Latest acknowledged offset sent to the database as a checkpoint. The write is asynchronous.
     offset_sent_to_commit = 0,
@@ -126,6 +126,9 @@ handle_terminate(#h{pending = Pending} = Handler) ->
     ok.
 
 -doc "Record an acknowledged offset and save progress when enough acknowledgements are unsent.".
+handle_delivered(Handler, _Context, _Msg, {dropped, _Reason}) ->
+    %% A drop frees demand while earlier messages can still be awaiting PUBACK.
+    {ok, nudge(Handler)};
 handle_delivered(Handler0, _Context, Msg, Ack) ->
     #h{
         config =

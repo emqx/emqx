@@ -1234,6 +1234,26 @@ t_delivery_qos(Config) ->
     ok = emqtt:disconnect(Sub1),
     ok = emqtt:disconnect(Pub).
 
+-doc "Replay an unacknowledged message after no-local drops a later message.".
+t_drop_before_puback(Config) ->
+    Topic = <<"offline/drop-before-puback">>,
+    ClientId = <<"drop-before-puback">>,
+    Sub0 = client(Config, ClientId, [{auto_ack, false}]),
+    {ok, _, [1]} = emqtt:subscribe(Sub0, Topic, [{qos, 1}, {nl, true}]),
+    Pub = client(Config, <<"drop-pub">>, []),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"first">>, 1),
+    [#{payload := <<"first">>}] = receive_messages(1),
+    %% Wait for a later delivery so the session has processed the no-local drop.
+    {ok, _} = emqtt:publish(Sub0, Topic, <<"own">>, 1),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"last">>, 1),
+    [#{payload := <<"last">>}] = receive_messages(1),
+    ok = emqtt:disconnect(Sub0),
+    %% Reconnect without acknowledging either delivery.
+    Sub1 = client(Config, ClientId, []),
+    ?assertEqual([<<"first">>, <<"last">>], payloads(receive_messages(2))),
+    ?retry(50, 100, ?assertEqual(3, cursor(Config, ClientId, Topic))),
+    ok = emqtt:disconnect(Sub1).
+
 -doc "Check that no-local, expired, malformed and rejected messages do not block later deliveries.".
 t_settlement(Config) ->
     Backend = ?config(backend, Config),
@@ -1267,9 +1287,10 @@ t_settlement(Config) ->
     [#{packet_id := Valid, payload := <<"valid">>}] = receive_messages(1),
     emqtt:puback(Sub, Valid),
     ?retry(50, 100, ?assertEqual(5, cursor(Config, <<"settler">>, Topic))),
-    %% A live copy that no-local drops also advances the checkpoint.
+    %% A no-local drop does not advance the checkpoint.
     {ok, _} = emqtt:publish(Sub, Topic, <<"own-live">>, 1),
-    ?retry(50, 100, ?assertEqual(6, cursor(Config, <<"settler">>, Topic))),
+    no_messages(),
+    ?assertEqual(5, cursor(Config, <<"settler">>, Topic)),
     ok = emqtt:disconnect(Sub).
 
 -doc "Check that replay skips rows deleted by count retention or by hand.".
