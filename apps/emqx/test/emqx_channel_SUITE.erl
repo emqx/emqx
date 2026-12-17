@@ -892,6 +892,38 @@ t_handle_in_pubrec_id_not_found(_) ->
     {ok, {outgoing, ?PUBREL_PACKET(1, ?RC_PACKET_IDENTIFIER_NOT_FOUND)}, _Channel} =
         emqx_channel:handle_in(?PUBREC_PACKET(1, ?RC_SUCCESS), channel()).
 
+t_handle_in_pubrec_failure_reason_code(_) ->
+    Msg = emqx_message:make(test, ?QOS_2, <<"t">>, <<"payload">>),
+    ok = meck:expect(emqx_session, pubrec, fun(_, _, Session) -> {ok, Msg, Session} end),
+    Self = self(),
+    ok = meck:expect(
+        emqx_session,
+        pubcomp,
+        fun(_, PacketId, ReasonCode, _Flags, Session) ->
+            Self ! {pubcomp, PacketId, ReasonCode},
+            {ok, [], Session}
+        end
+    ),
+    Channel = channel(#{conn_state => connected}),
+    %% No PUBREL is sent for a PUBREC with a failure reason code.
+    {ok, _Channel1} =
+        emqx_channel:handle_in(?PUBREC_PACKET(1, ?RC_QUOTA_EXCEEDED), Channel),
+    receive
+        {pubcomp, 1, ?RC_QUOTA_EXCEEDED} -> ok
+    after 1000 -> ct:fail(pubcomp_not_called)
+    end.
+
+t_handle_in_pubrec_failure_reason_code_id_not_found(_) ->
+    ok = meck:expect(
+        emqx_session,
+        pubrec,
+        fun(_, _, _Session) ->
+            {error, ?RC_PACKET_IDENTIFIER_NOT_FOUND}
+        end
+    ),
+    {ok, _Channel} =
+        emqx_channel:handle_in(?PUBREC_PACKET(1, ?RC_QUOTA_EXCEEDED), channel()).
+
 t_handle_in_pubrel_ok(_) ->
     ok = meck:expect(emqx_session, pubrel, fun(_, _, Session) -> {ok, Session} end),
     Channel = channel(#{conn_state => connected}),
