@@ -98,11 +98,11 @@ handle_cast(_Cast, S) ->
     {noreply, S}.
 
 handle_info(?to_next, #{iterator := It}) ->
-    handle_batch(ets:select(It));
+    handle_batch(ets:select_reverse(It));
 handle_info(?to_next, {s, _ChanTabIterator}) ->
     %% The state of the code before 5.10.7, which walked the channel table.
     %% This code was loaded during that walk. Walk the connection table
-    %% from its first key.
+    %% from the start.
     handle_batch(select_first_batch());
 handle_info({'EXIT', _, shutdown}, S) ->
     {stop, shutdown, S};
@@ -128,9 +128,13 @@ start_link() ->
 %% Walk the connection table: it is an `ordered_set`, so its select
 %% continuation holds the last key. The walk then continues when
 %% channels unregister between two batches.
+%%
+%% Walk it from the last key down. A new channel usually has a greater
+%% pid than all the others, so it sorts behind the walk. A new channel
+%% registers itself, and the walk ends while clients keep reconnecting.
 select_first_batch() ->
     MS = {#chan_conn{pid = '$1', _ = '_'}, [], ['$1']},
-    ets:select(?CHAN_CONN_TAB, [MS], batch_size()).
+    ets:select_reverse(?CHAN_CONN_TAB, [MS], batch_size()).
 
 handle_batch({Batch, It}) ->
     process_batch(Batch),

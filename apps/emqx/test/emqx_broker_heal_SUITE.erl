@@ -23,7 +23,8 @@ all() -> emqx_common_test_helpers:all(?MODULE).
 
 init_per_testcase(Name, Config) when
     Name =:= t_heal_survives_mass_unregister;
-    Name =:= t_heal_continues_after_hot_upgrade
+    Name =:= t_heal_continues_after_hot_upgrade;
+    Name =:= t_heal_ends_while_clients_reconnect
 ->
     Apps = emqx_cth_suite:start([emqx], #{work_dir => emqx_cth_suite:work_dir(Name, Config)}),
     [{apps, Apps} | Config];
@@ -42,7 +43,8 @@ init_per_testcase(Name, Config) ->
 
 end_per_testcase(Name, Config) when
     Name =:= t_heal_survives_mass_unregister;
-    Name =:= t_heal_continues_after_hot_upgrade
+    Name =:= t_heal_continues_after_hot_upgrade;
+    Name =:= t_heal_ends_while_clients_reconnect
 ->
     emqx_cth_suite:stop(proplists:get_value(apps, Config));
 end_per_testcase(_, Config) ->
@@ -318,6 +320,50 @@ t_heal_continues_after_hot_upgrade(_Config) ->
         end,
         Chans
     ).
+
+-doc """
+Verify that the heal scan ends while clients keep reconnecting. Before each
+batch, 100 clients reconnect: each gets a new channel with the same client ID.
+The scan must stop within the number of batches that the table had at the
+start, and each stable channel must get `heal_cluster_partition`.
+""".
+t_heal_ends_while_clients_reconnect(_Config) ->
+    NChans = 1_000,
+    BatchSize = 100,
+    emqx_config:put([broker, heal, batch_size], BatchSize),
+    emqx_config:put([broker, heal, interval], 1),
+    Chans = [register_fake_channel(I) || I <- lists:seq(1, NChans)],
+    {Stable, Reconnecting} = lists:split(NChans - BatchSize, Chans),
+    {ok, S0, {continue, Continue}} = emqx_broker_heal:init([]),
+    {noreply, S1} = emqx_broker_heal:handle_continue(Continue, S0),
+    MaxBatches = NChans div BatchSize + 1,
+    {Result, Last} = heal_while_reconnecting(MaxBatches, Reconnecting, S1),
+    ?assertEqual({stop, normal}, Result),
+    ?assertEqual([], [Pid || {_, Pid} <- Stable, not is_healed(Pid)]),
+    lists:foreach(fun kill_fake_channel/1, Stable ++ Last).
+
+%% Before each batch, replace the channels of `Chans` with new ones for the
+%% same client IDs.
+heal_while_reconnecting(0, Chans, _S) ->
+    {not_stopped, Chans};
+heal_while_reconnecting(N, Chans0, S0) ->
+    Chans = [reconnect_fake_channel(C) || C <- Chans0],
+    case emqx_broker_heal:handle_info(to_next, S0) of
+        {noreply, S} ->
+            heal_while_reconnecting(N - 1, Chans, S);
+        {stop, Reason, S} ->
+            ok = emqx_broker_heal:terminate(Reason, S),
+            {{stop, Reason}, Chans}
+    end.
+
+reconnect_fake_channel({I, _} = Chan) ->
+    unregister_fake_channel(Chan),
+    kill_fake_channel(Chan),
+    register_fake_channel(I).
+
+kill_fake_channel({_, Pid}) ->
+    unlink(Pid),
+    exit(Pid, kill).
 
 %% Insert a channel into the local channel tables as `emqx_cm:register_channel/3` does.
 %% The channel process sends `{healed, Pid}` to the test process for each heal request.
