@@ -96,7 +96,45 @@ t_ws_http_close_shutdown_count(_) ->
         logger:remove_handler(?MODULE)
     end.
 
-%% logger handler callback, for `t_ws_http_close_shutdown_count'.
+%% After the WebSocket upgrade, the connection exits with the reason it closed
+%% for: the close code of a close frame from the client, or `{error,
+%% sock_closed}' when the client drops the socket. Both are counted, and
+%% esockd reports no error.
+t_ws_upgraded_close_shutdown_count(_) ->
+    Bind = emqx_config:get([listeners, ws, default, bind]),
+    Count = fun(Name) ->
+        Counts = emqx_listeners:shutdown_count(<<"ws:default">>, Bind),
+        proplists:get_value(Name, Counts, 0)
+    end,
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
+    try
+        %% A close frame with a status code.
+        Remote = Count(remote),
+        {Conn1, Stream1} = ws_upgrade(8083),
+        ok = gun:ws_send(Conn1, Stream1, {close, 1000, <<>>}),
+        ?retry(100, 50, ?assertEqual(Remote + 1, Count(remote))),
+        ok = gun:close(Conn1),
+        %% The client drops the socket.
+        SockClosed = Count(sock_closed),
+        {Conn2, _Stream2} = ws_upgrade(8083),
+        ok = gun:close(Conn2),
+        ?retry(100, 50, ?assertEqual(SockClosed + 1, Count(sock_closed))),
+        ?assertEqual([], [Report || {esockd_error_report, Report} <- flush()])
+    after
+        logger:remove_handler(?MODULE)
+    end.
+
+ws_upgrade(Port) ->
+    {ok, Conn} = gun:open("127.0.0.1", Port, #{protocols => [http], retry => 0}),
+    {ok, http} = gun:await_up(Conn, 5000),
+    Stream = gun:ws_upgrade(Conn, "/mqtt", [], #{protocols => [{<<"mqtt">>, gun_ws_h}]}),
+    receive
+        {gun_upgrade, Conn, Stream, [<<"websocket">>], _Headers} -> {Conn, Stream}
+    after 5000 ->
+        error({ws_upgrade_timeout, flush()})
+    end.
+
+%% logger handler callback, for the WebSocket close count cases.
 log(#{level := error, msg := {report, Report0}}, #{config := #{pid := Pid}}) ->
     Report =
         case Report0 of

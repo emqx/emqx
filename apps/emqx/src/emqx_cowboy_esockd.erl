@@ -286,6 +286,14 @@ itself. cowboy's HTTP/1.1 and HTTP/2 connections stop with
 - `internal_error` with `timeout`, or `stop` with `timeout`: the connection was idle.
 - `stop`: a graceful stop, such as an HTTP/2 GOAWAY or a listener shutdown.
 
+After the WebSocket upgrade, `emqx_ws_connection` stops with the reason the
+socket closed for, from `cowboy_websocket_linger`:
+
+- the status code of a close frame from the client: `remote`, the same name as
+  for a close frame without a code;
+- `{error, sock_closed}`, `{error, {sock_error, Reason}}`, or
+  `{error, badframe | badsize | badencoding}`: the socket reason, as above.
+
 Any other reason raises `function_clause`, and esockd reports it at error level.
 """.
 -spec classify_shutdown(term()) -> atom().
@@ -298,7 +306,13 @@ classify_shutdown({internal_error, timeout, _Human}) ->
 classify_shutdown({stop, timeout, _Human}) ->
     timeout;
 classify_shutdown({stop, _Reason, _Human}) ->
-    stop.
+    stop;
+classify_shutdown(Code) when is_integer(Code) ->
+    remote;
+classify_shutdown({error, {sock_error, Reason}}) ->
+    socket_error(Reason);
+classify_shutdown({error, Reason}) ->
+    socket_error(Reason).
 
 socket_error(Reason) when is_atom(Reason) ->
     Reason;

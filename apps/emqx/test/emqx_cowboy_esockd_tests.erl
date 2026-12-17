@@ -130,5 +130,12 @@ classify_shutdown_test() ->
     ?assertEqual(timeout, C({internal_error, timeout, 'No message or data received.'})),
     ?assertEqual(timeout, C({stop, timeout, 'Connection idle.'})),
     ?assertEqual(stop, C({stop, {exit, shutdown}, 'Parent process requested shutdown.'})),
+    %% WebSocket closes.
+    ?assertEqual(remote, C(1000)),
+    ?assertEqual(remote, C(4000)),
+    ?assertEqual(sock_closed, C({error, sock_closed})),
+    ?assertEqual(econnreset, C({error, {sock_error, econnreset}})),
+    ?assertEqual(sock_error, C({error, {sock_error, {weird, 1}}})),
+    ?assertEqual(badframe, C({error, badframe})),
     %% esockd reports anything else at error level.
     ?assertError(function_clause, C({internal_error, invalid_response_header, 'Bad header.'})).
