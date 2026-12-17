@@ -85,9 +85,12 @@ Only one process may use a `tls()` at a time. Use the `tls()` that the last call
 }.
 
 -doc """
-Make a Rustls server configuration from OTP ssl server options, for example the result of
-`maps:from_list(emqx_tls_lib:to_server_opts(tls, SslOptions))`. All connections of a listener
-share it.
+Make a Rustls server configuration from a map of OTP ssl server options.
+All connections of a listener share it.
+
+When adapting `emqx_tls_lib:to_server_opts/2`, remove the default PSK callback
+(`user_lookup_fun`) and restrict the default cipher list to suites that Rustls supports.
+Pass explicit user choices through for validation.
 
 An option that this backend cannot honor returns an error that names the option. Examples are
 PSK (`user_lookup_fun`), TLS 1.0 and 1.1, a cipher suite or a group that Rustls does not support,
@@ -98,6 +101,7 @@ config(Opts0) when is_map(Opts0) ->
     Opts = maps:filter(fun(_K, V) -> V =/= undefined end, Opts0),
     maybe
         ok ?= check_keys(Opts),
+        {ok, VerifyPeer} ?= verify_peer(maps:get(verify, Opts0, verify_none)),
         {ok, Certs} ?= certs(Opts),
         {ok, Key} ?= key(Opts),
         ok ?= check_key_match(Certs, Key),
@@ -109,7 +113,7 @@ config(Opts0) when is_map(Opts0) ->
             certs => Certs,
             key => Key,
             cacerts => CACerts,
-            verify_peer => maps:get(verify, Opts, verify_none) =:= verify_peer,
+            verify_peer => VerifyPeer,
             fail_if_no_peer_cert => maps:get(fail_if_no_peer_cert, Opts, false),
             tls12 => Tls12,
             tls13 => Tls13,
@@ -245,6 +249,12 @@ check_keys(Opts) ->
         [K | _] -> {error, #{reason => unsupported_option, option => K}}
     end.
 
+verify_peer(verify_peer) -> {ok, true};
+verify_peer(verify_none) -> {ok, false};
+verify_peer(Value) -> {error, #{reason => invalid_verify, value => Value}}.
+
+certs(#{cert := []}) ->
+    {error, #{reason => no_certificate}};
 certs(#{cert := Der}) when is_binary(Der) ->
     {ok, [Der]};
 certs(#{cert := Ders}) when is_list(Ders) ->

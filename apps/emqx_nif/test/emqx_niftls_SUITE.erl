@@ -220,6 +220,27 @@ t_pem_files(Config) ->
         emqx_niftls:config(#{certfile => EcCert, keyfile => RsaKey})
     ).
 
+-doc "The verify option requires an atom that names a verification mode.".
+t_verify_boolean(Config) ->
+    Base = default_server_opts(Config),
+    ?assertEqual(
+        {error, #{reason => invalid_verify, value => true}},
+        emqx_niftls:config(Base#{verify => true})
+    ).
+
+-doc "Reject a binary verification mode even when its spelling matches a valid atom.".
+t_verify_binary(Config) ->
+    Base = default_server_opts(Config),
+    ?assertEqual(
+        {error, #{reason => invalid_verify, value => <<"verify_peer">>}},
+        emqx_niftls:config(Base#{verify => <<"verify_peer">>})
+    ).
+
+-doc "An empty server certificate chain gives a configuration error.".
+t_empty_cert(Config) ->
+    Base = default_server_opts(Config),
+    ?assertEqual({error, #{reason => no_certificate}}, emqx_niftls:config(Base#{cert => []})).
+
 -doc "Options that Rustls cannot honor fail with an error that names the option.".
 t_config_errors(Config) ->
     Base = default_server_opts(Config),
