@@ -179,11 +179,13 @@ t_server_close(Config) ->
 t_garbage_input(Config) ->
     {ok, Conf} = emqx_tls:config(default_server_opts(Config)),
     Tls = emqx_tls:new(Conf),
+    #{tls_errors := Before} = emqx_tls:info(),
     Garbage = <<"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n">>,
     ?assertMatch(
         {close, Out, Reason} when is_binary(Reason) andalso Out =/= <<>>,
         emqx_tls:feed(Tls, Garbage)
-    ).
+    ),
+    ?assertEqual(Before + 1, maps:get(tls_errors, emqx_tls:info())).
 
 -doc "Certificate, key and CA from PEM files, with an encrypted private key.".
 t_pem_files(Config) ->
@@ -264,10 +266,12 @@ t_config_errors(Config) ->
         {error, #{reason := unsupported_group, group := x448}},
         emqx_tls:config(Base#{supported_groups => [x25519, x448]})
     ),
+    #{tls_errors := Before} = emqx_tls:info(),
     ?assertMatch(
         {error, #{reason := rustls_config_error}},
         emqx_tls:config(Base#{verify => verify_peer, cacerts => []})
     ),
+    ?assertEqual(Before + 1, maps:get(tls_errors, emqx_tls:info())),
     %% A key that does not match the certificate.
     #{server_config := EcConf} = ?config(ecdsa, Config),
     ?assertMatch(
@@ -285,18 +289,18 @@ t_config_errors(Config) ->
 -doc "Configurations and connections are freed when no process refers to them.".
 t_no_leak(Config) ->
     Opts = default_server_opts(Config),
-    Before = emqx_tls_nif:info(),
+    Before = emqx_tls:info(),
     {Pid, MRef} = spawn_monitor(fun() ->
         {ok, Conf} = emqx_tls:config(Opts),
         Tlss = [emqx_tls:new(Conf) || _ <- lists:seq(1, 100)],
-        #{tls_conns := N} = emqx_tls_nif:info(),
+        #{tls_conns := N} = emqx_tls:info(),
         true = N >= 100,
         exit({done, length(Tlss)})
     end),
     receive
         {'DOWN', MRef, process, Pid, Reason} -> ?assertEqual({done, 100}, Reason)
     end,
-    wait_until(fun() -> emqx_tls_nif:info() =:= Before end, 50).
+    wait_until(fun() -> emqx_tls:info() =:= Before end, 50).
 
 %%--------------------------------------------------------------------
 %% Helpers: certificates and options

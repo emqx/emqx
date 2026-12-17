@@ -7,6 +7,7 @@ rustler::atoms! {
     undefined,
     tls_confs,
     tls_conns,
+    tls_errors,
     protocol,
     cipher_suite,
     sni_hostname,

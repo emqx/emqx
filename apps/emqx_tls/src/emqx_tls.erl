@@ -17,7 +17,7 @@ larger input.
 Only one process may use a `tls()` at a time. Use the `tls()` that the last call returned.
 """.
 
--export([config/1, new/1, feed/2, encrypt/2, close/1]).
+-export([info/0, config/1, new/1, feed/2, encrypt/2, close/1]).
 
 -export_type([conf/0, tls/0, handshake_info/0]).
 
@@ -83,6 +83,20 @@ Only one process may use a `tls()` at a time. Use the `tls()` that the last call
     peercert := public_key:der_encoded() | undefined,
     peer_certs := [public_key:der_encoded()]
 }.
+
+-doc """
+Return the live configuration and connection counts and the total number of native TLS errors.
+The error count includes configuration, connection, handshake and record processing errors.
+It excludes Erlang option validation and normal connection closure.
+""".
+-spec info() ->
+    #{
+        tls_confs := non_neg_integer(),
+        tls_conns := non_neg_integer(),
+        tls_errors := non_neg_integer()
+    }.
+info() ->
+    emqx_tls_nif:info().
 
 -doc """
 Make a Rustls server configuration from a map of OTP ssl server options.

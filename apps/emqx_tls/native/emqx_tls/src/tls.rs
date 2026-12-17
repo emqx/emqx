@@ -22,11 +22,12 @@ use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{ProtocolVersion, RootCertStore, ServerConfig, ServerConnection};
 use std::io::{Read, Write};
 use std::os::raw::c_int;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 static LIVE_CONFS: AtomicI64 = AtomicI64::new(0);
 static LIVE_CONNS: AtomicI64 = AtomicI64::new(0);
+static TLS_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 #[rustler::nif]
 fn info(env: Env) -> NifResult<Term> {
@@ -38,6 +39,10 @@ fn info(env: Env) -> NifResult<Term> {
         (
             atoms::tls_conns().encode(env),
             LIVE_CONNS.load(Ordering::Relaxed).encode(env),
+        ),
+        (
+            atoms::tls_errors().encode(env),
+            TLS_ERRORS.load(Ordering::Relaxed).encode(env),
         ),
     ];
     Term::map_from_pairs(env, &pairs)
@@ -99,6 +104,7 @@ fn make_bin<'a>(env: Env<'a>, data: &[u8]) -> Term<'a> {
 }
 
 fn error_term<'a>(env: Env<'a>, reason: impl std::fmt::Display) -> Term<'a> {
+    TLS_ERRORS.fetch_add(1, Ordering::Relaxed);
     (atoms::error(), make_bin(env, reason.to_string().as_bytes())).encode(env)
 }
 
@@ -326,6 +332,7 @@ fn feed<'a>(env: Env<'a>, tls: &Tls, input: &[u8]) -> Term<'a> {
     }
     let out_t = make_bin(env, &out);
     if let Some(reason) = failure {
+        TLS_ERRORS.fetch_add(1, Ordering::Relaxed);
         return (atoms::close(), out_t, make_bin(env, reason.as_bytes())).encode(env);
     }
     let app_t = make_bin(env, &app);
