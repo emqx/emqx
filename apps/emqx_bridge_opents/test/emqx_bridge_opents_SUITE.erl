@@ -51,6 +51,7 @@ init_per_suite(TCConfig) ->
         ],
         #{work_dir => emqx_cth_suite:work_dir(TCConfig)}
     ),
+    wait_opentsdb_ready(),
     [
         {apps, Apps},
         {proxy_host, ?PROXY_HOST},
@@ -175,6 +176,16 @@ do_opentsdb_query(TCConfig) ->
     },
     opentsdb_request(Path, Body, Opts).
 
+%% A fresh OpenTSDB container accepts TCP connections long before its HTTP API answers.
+wait_opentsdb_ready() ->
+    {ok, _} = application:ensure_all_started(inets),
+    URL = "http://toxiproxy.emqx.net:4242/api/version",
+    ?retry(
+        1_000,
+        60,
+        {ok, {{_, 200, _}, _, _}} = httpc:request(get, {URL, []}, [{timeout, 1_000}], [])
+    ).
+
 opentsdb_request(Path, Body) ->
     opentsdb_request(Path, Body, #{}).
 
@@ -226,6 +237,36 @@ t_start_stop(TCConfig) when is_list(TCConfig) ->
 t_on_get_status(TCConfig) when is_list(TCConfig) ->
     emqx_bridge_v2_testlib:t_on_get_status(TCConfig, #{
         failure_status => ?status_connecting
+    }).
+
+-doc """
+When a client exits, its pool worker must start a new client, so that the pool keeps its
+size.
+""".
+t_client_exit_replaced(TCConfig) when is_list(TCConfig) ->
+    emqx_bridge_v2_testlib:t_ecpool_client_exit_replaced(TCConfig).
+
+-doc """
+A message sent while the only pool worker waits to reconnect its client must be retried and
+written, not dropped.
+""".
+t_write_while_reconnecting(TCConfig) when is_list(TCConfig) ->
+    Value = 13,
+    emqx_bridge_v2_testlib:t_ecpool_write_while_reconnecting(TCConfig, #{
+        rule_sql => default_rule_sql(),
+        payload_fn => fun() ->
+            emqx_utils_json:encode(#{
+                <<"metric">> => atom_to_binary(?FUNCTION_NAME),
+                <<"tags">> => #{<<"host">> => <<"serverA">>},
+                <<"value">> => Value
+            })
+        end,
+        post_publish_fn => fun(_Payload) ->
+            ?retry(200, 10, begin
+                [#{<<"dps">> := Dps}] = opentsdb_query(TCConfig),
+                ?assertMatch([Value | _], maps:values(Dps))
+            end)
+        end
     }).
 
 t_rule_action(TCConfig) when is_list(TCConfig) ->
