@@ -1,5 +1,4 @@
-//! Native library of EMQX. Each module adds one API. The Erlang module `emqx_nif` holds the
-//! stubs of all functions. Callers use the wrapper module of each API, for example `emqx_niftls`.
+//! Rustls backend for the Erlang module `emqx_tls`.
 
 mod tls;
 
@@ -43,4 +42,4 @@ fn info(env: Env) -> NifResult<Term> {
     Term::map_from_pairs(env, &pairs)
 }
 
-rustler::init!("emqx_nif");
+rustler::init!("emqx_tls_nif");

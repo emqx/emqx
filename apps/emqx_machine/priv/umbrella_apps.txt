@@ -106,7 +106,6 @@ emqx_mongodb
 emqx_mq
 emqx_mt
 emqx_mysql
-emqx_nif
 emqx_node_rebalance
 emqx_odbc
 emqx_opentelemetry
@@ -126,5 +125,6 @@ emqx_setopts
 emqx_slow_subs
 emqx_streams
 emqx_telemetry
+emqx_tls
 emqx_topic_metrics
 emqx_utils

@@ -1,12 +1,9 @@
 %%--------------------------------------------------------------------
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 %%--------------------------------------------------------------------
--module(emqx_nif).
+-module(emqx_tls_nif).
 
--moduledoc """
-NIF stubs of the EMQX native library. Do not call this module directly. Each API has a wrapper
-module, for example `emqx_niftls`.
-""".
+-moduledoc "Native functions for the Rustls backend. Call `emqx_tls` instead.".
 
 -export([
     info/0,
@@ -31,7 +28,7 @@ module, for example `emqx_niftls`.
 -on_load(init/0).
 
 init() ->
-    Lib = filename:join(code:priv_dir(emqx_nif), "libemqx_nif"),
+    Lib = filename:join(code:priv_dir(emqx_tls), "libemqx_tls"),
     erlang:load_nif(Lib, 0).
 
 -define(NOT_LOADED, erlang:nif_error(nif_not_loaded)).

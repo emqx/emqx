@@ -1,7 +1,7 @@
 %%--------------------------------------------------------------------
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 %%--------------------------------------------------------------------
--module(emqx_niftls_SUITE).
+-module(emqx_tls_SUITE).
 
 -compile(export_all).
 -compile(nowarn_export_all).
@@ -177,12 +177,12 @@ t_server_close(Config) ->
 
 -doc "Bytes that are not TLS give `close` with an alert to send.".
 t_garbage_input(Config) ->
-    {ok, Conf} = emqx_niftls:config(default_server_opts(Config)),
-    Tls = emqx_niftls:new(Conf),
+    {ok, Conf} = emqx_tls:config(default_server_opts(Config)),
+    Tls = emqx_tls:new(Conf),
     Garbage = <<"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n">>,
     ?assertMatch(
         {close, Out, Reason} when is_binary(Reason) andalso Out =/= <<>>,
-        emqx_niftls:feed(Tls, Garbage)
+        emqx_tls:feed(Tls, Garbage)
     ).
 
 -doc "Certificate, key and CA from PEM files, with an encrypted private key.".
@@ -208,16 +208,16 @@ t_pem_files(Config) ->
     ?assertMatch(#{echoed := ?ECHO_SIZE}, Client),
     ?assertMatch(
         {error, #{reason := bad_private_key_password}},
-        emqx_niftls:config(Opts#{password => "wrong"})
+        emqx_tls:config(Opts#{password => "wrong"})
     ),
     %% OpenSSL writes PKCS#8 keys.
     #{certfile := RsaCert, keyfile := RsaKey} = ?config(openssl_rsa, Config),
     #{certfile := EcCert, keyfile := EcKey} = ?config(openssl_ec, Config),
-    ?assertMatch({ok, _}, emqx_niftls:config(#{certfile => RsaCert, keyfile => RsaKey})),
-    ?assertMatch({ok, _}, emqx_niftls:config(#{certfile => EcCert, keyfile => EcKey})),
+    ?assertMatch({ok, _}, emqx_tls:config(#{certfile => RsaCert, keyfile => RsaKey})),
+    ?assertMatch({ok, _}, emqx_tls:config(#{certfile => EcCert, keyfile => EcKey})),
     ?assertMatch(
         {error, #{reason := key_does_not_match_certificate}},
-        emqx_niftls:config(#{certfile => EcCert, keyfile => RsaKey})
+        emqx_tls:config(#{certfile => EcCert, keyfile => RsaKey})
     ).
 
 -doc "The verify option requires an atom that names a verification mode.".
@@ -225,7 +225,7 @@ t_verify_boolean(Config) ->
     Base = default_server_opts(Config),
     ?assertEqual(
         {error, #{reason => invalid_verify, value => true}},
-        emqx_niftls:config(Base#{verify => true})
+        emqx_tls:config(Base#{verify => true})
     ).
 
 -doc "Reject a binary verification mode even when its spelling matches a valid atom.".
@@ -233,70 +233,70 @@ t_verify_binary(Config) ->
     Base = default_server_opts(Config),
     ?assertEqual(
         {error, #{reason => invalid_verify, value => <<"verify_peer">>}},
-        emqx_niftls:config(Base#{verify => <<"verify_peer">>})
+        emqx_tls:config(Base#{verify => <<"verify_peer">>})
     ).
 
 -doc "An empty server certificate chain gives a configuration error.".
 t_empty_cert(Config) ->
     Base = default_server_opts(Config),
-    ?assertEqual({error, #{reason => no_certificate}}, emqx_niftls:config(Base#{cert => []})).
+    ?assertEqual({error, #{reason => no_certificate}}, emqx_tls:config(Base#{cert => []})).
 
 -doc "Options that Rustls cannot honor fail with an error that names the option.".
 t_config_errors(Config) ->
     Base = default_server_opts(Config),
     ?assertMatch(
         {error, #{reason := unsupported_option, option := user_lookup_fun}},
-        emqx_niftls:config(Base#{user_lookup_fun => {fun(_, _, _) -> error end, undefined}})
+        emqx_tls:config(Base#{user_lookup_fun => {fun(_, _, _) -> error end, undefined}})
     ),
     ?assertMatch(
         {error, #{reason := unsupported_option, option := crl_check}},
-        emqx_niftls:config(Base#{crl_check => peer})
+        emqx_tls:config(Base#{crl_check => peer})
     ),
     ?assertMatch(
         {error, #{reason := unsupported_tls_version, version := 'tlsv1.1'}},
-        emqx_niftls:config(Base#{versions => ['tlsv1.2', 'tlsv1.1']})
+        emqx_tls:config(Base#{versions => ['tlsv1.2', 'tlsv1.1']})
     ),
     ?assertMatch(
         {error, #{reason := unsupported_cipher, cipher := "AES256-SHA"}},
-        emqx_niftls:config(Base#{ciphers => ["ECDHE-RSA-AES256-GCM-SHA384", "AES256-SHA"]})
+        emqx_tls:config(Base#{ciphers => ["ECDHE-RSA-AES256-GCM-SHA384", "AES256-SHA"]})
     ),
     ?assertMatch(
         {error, #{reason := unsupported_group, group := x448}},
-        emqx_niftls:config(Base#{supported_groups => [x25519, x448]})
+        emqx_tls:config(Base#{supported_groups => [x25519, x448]})
     ),
     ?assertMatch(
         {error, #{reason := rustls_config_error}},
-        emqx_niftls:config(Base#{verify => verify_peer, cacerts => []})
+        emqx_tls:config(Base#{verify => verify_peer, cacerts => []})
     ),
     %% A key that does not match the certificate.
     #{server_config := EcConf} = ?config(ecdsa, Config),
     ?assertMatch(
         {error, #{reason := key_does_not_match_certificate}},
-        emqx_niftls:config(Base#{key => proplists:get_value(key, EcConf)})
+        emqx_tls:config(Base#{key => proplists:get_value(key, EcConf)})
     ),
     #{server_config := OtherRsaConf} = test_data({rsa, 2048, 65537}),
     ?assertMatch(
         {error, #{reason := key_does_not_match_certificate}},
-        emqx_niftls:config(Base#{key => proplists:get_value(key, OtherRsaConf)})
+        emqx_tls:config(Base#{key => proplists:get_value(key, OtherRsaConf)})
     ),
     %% Options that have no effect are accepted.
-    ?assertMatch({ok, _}, emqx_niftls:config(Base#{handshake_timeout => 1000, depth => 10})).
+    ?assertMatch({ok, _}, emqx_tls:config(Base#{handshake_timeout => 1000, depth => 10})).
 
 -doc "Configurations and connections are freed when no process refers to them.".
 t_no_leak(Config) ->
     Opts = default_server_opts(Config),
-    Before = emqx_nif:info(),
+    Before = emqx_tls_nif:info(),
     {Pid, MRef} = spawn_monitor(fun() ->
-        {ok, Conf} = emqx_niftls:config(Opts),
-        Tlss = [emqx_niftls:new(Conf) || _ <- lists:seq(1, 100)],
-        #{tls_conns := N} = emqx_nif:info(),
+        {ok, Conf} = emqx_tls:config(Opts),
+        Tlss = [emqx_tls:new(Conf) || _ <- lists:seq(1, 100)],
+        #{tls_conns := N} = emqx_tls_nif:info(),
         true = N >= 100,
         exit({done, length(Tlss)})
     end),
     receive
         {'DOWN', MRef, process, Pid, Reason} -> ?assertEqual({done, 100}, Reason)
     end,
-    wait_until(fun() -> emqx_nif:info() =:= Before end, 50).
+    wait_until(fun() -> emqx_tls_nif:info() =:= Before end, 50).
 
 %%--------------------------------------------------------------------
 %% Helpers: certificates and options
@@ -367,7 +367,7 @@ openssl_client_chain(Dir0, Name, NewKey) ->
     """>>),
     Cmds = [
         "openssl req -x509 -nodes -days 2 " ++ NewKey ++
-            " -keyout ca.key -out ca.pem -subj /CN=niftls-ca-" ++ Name ++
+            " -keyout ca.key -out ca.pem -subj /CN=emqx-tls-ca-" ++ Name ++
             " -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign",
         "openssl req -nodes " ++ NewKey ++ " -keyout client.key -out client.csr -subj /CN=client-" ++
             Name,
@@ -435,7 +435,7 @@ write_pem(Dir, Name, Entries) ->
 %% Run one connection. Mode `echo': the server sends back all data. Mode `server_close': the
 %% server sends close_notify after the first data and closes.
 run(ServerOpts, ClientOpts, Mode) ->
-    {ok, Conf} = emqx_niftls:config(ServerOpts),
+    {ok, Conf} = emqx_tls:config(ServerOpts),
     {ok, LSock} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
     {ok, Port} = inet:port(LSock),
     Parent = self(),
@@ -444,7 +444,7 @@ run(ServerOpts, ClientOpts, Mode) ->
     end),
     {ok, Sock} = gen_tcp:accept(LSock, 5000),
     ok = gen_tcp:close(LSock),
-    Server = serve(Sock, emqx_niftls:new(Conf), Mode, #{}),
+    Server = serve(Sock, emqx_tls:new(Conf), Mode, #{}),
     Client =
         receive
             {client, Pid, Result} -> Result;
@@ -456,7 +456,7 @@ run(ServerOpts, ClientOpts, Mode) ->
 serve(Sock, Tls, Mode, St) ->
     case gen_tcp:recv(Sock, 0, 5000) of
         {ok, Bin} ->
-            case emqx_niftls:feed(Tls, Bin) of
+            case emqx_tls:feed(Tls, Bin) of
                 {ok, Out, App, Tls1} ->
                     ok = send(Sock, Out),
                     handle_app(Sock, Tls1, Mode, App, St);
@@ -481,11 +481,11 @@ serve(Sock, Tls, Mode, St) ->
 handle_app(Sock, Tls, _Mode, <<>>, St) ->
     serve(Sock, Tls, _Mode, St);
 handle_app(Sock, Tls, echo, App, St) ->
-    {ok, Out} = emqx_niftls:encrypt(Tls, App),
+    {ok, Out} = emqx_tls:encrypt(Tls, App),
     ok = send(Sock, Out),
     serve(Sock, Tls, echo, St);
 handle_app(Sock, Tls, server_close, _App, St) ->
-    ok = send(Sock, emqx_niftls:close(Tls)),
+    ok = send(Sock, emqx_tls:close(Tls)),
     ok = gen_tcp:close(Sock),
     St#{sent_close => true}.
 

@@ -1,7 +1,7 @@
 %%--------------------------------------------------------------------
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 %%--------------------------------------------------------------------
--module(emqx_niftls).
+-module(emqx_tls).
 
 -moduledoc """
 TLS server state machine on Rustls, with no socket I/O.
@@ -122,7 +122,7 @@ config(Opts0) when is_map(Opts0) ->
             alpn => maps:get(alpn_preferred_protocols, Opts, []),
             honor_cipher_order => maps:get(honor_cipher_order, Opts, false)
         },
-        {ok, Conf} ?= emqx_nif:tls_config(NifOpts),
+        {ok, Conf} ?= emqx_tls_nif:tls_config(NifOpts),
         {ok, Conf}
     else
         {error, Detail} when is_binary(Detail) ->
@@ -134,9 +134,9 @@ config(Opts0) when is_map(Opts0) ->
 -doc "Make the TLS state of one server connection.".
 -spec new(conf()) -> tls().
 new(Conf) ->
-    case emqx_nif:tls_new(Conf) of
+    case emqx_tls_nif:tls_new(Conf) of
         {ok, Ref} -> {handshake, Ref};
-        {error, Reason} -> error({niftls_new, Reason})
+        {error, Reason} -> error({tls_new, Reason})
     end.
 
 -doc """
@@ -155,7 +155,7 @@ A close_notify from the peer is not an error. `feed/2` returns the data before i
     | {close, iodata(), binary()}
     | {error, term()}.
 feed({handshake, Ref}, Bin) ->
-    case emqx_nif:tls_feed_handshake(Ref, Bin) of
+    case emqx_tls_nif:tls_feed_handshake(Ref, Bin) of
         {ok, Out, App} ->
             {ok, Out, App, {handshake, Ref}};
         {handshake_done, Out, App, Info} ->
@@ -170,14 +170,14 @@ feed({data, Ref}, Bin) ->
 -spec encrypt(tls(), iodata()) -> {ok, iodata()} | {error, term()}.
 encrypt({_, Ref}, Data) ->
     case iolist_size(Data) =< ?CHUNK of
-        true -> emqx_nif:tls_encrypt(Ref, Data);
+        true -> emqx_tls_nif:tls_encrypt(Ref, Data);
         false -> encrypt_chunks(Ref, iolist_to_binary(Data), [])
     end.
 
 -doc "Return the close_notify alert. Send it before the socket closes.".
 -spec close(tls()) -> binary().
 close({_, Ref}) ->
-    emqx_nif:tls_close(Ref).
+    emqx_tls_nif:tls_close(Ref).
 
 %%--------------------------------------------------------------------
 %% Internal functions
@@ -185,7 +185,7 @@ close({_, Ref}) ->
 
 feed_data(Ref, Bin, OutAcc, AppAcc) ->
     {Chunk, Rest} = split(Bin),
-    case emqx_nif:tls_feed(Ref, Chunk) of
+    case emqx_tls_nif:tls_feed(Ref, Chunk) of
         {ok, Out, App} when Rest =:= <<>>, AppAcc =:= [] ->
             {ok, join(OutAcc, Out), App, {data, Ref}};
         {ok, Out, App} when Rest =:= <<>> ->
@@ -200,7 +200,7 @@ feed_data(Ref, Bin, OutAcc, AppAcc) ->
 
 encrypt_chunks(Ref, Bin, OutAcc) ->
     {Chunk, Rest} = split(Bin),
-    case emqx_nif:tls_encrypt(Ref, Chunk) of
+    case emqx_tls_nif:tls_encrypt(Ref, Chunk) of
         {ok, Out} when Rest =:= <<>> ->
             {ok, join(OutAcc, Out)};
         {ok, Out} ->

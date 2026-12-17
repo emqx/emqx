@@ -4,7 +4,7 @@
 //! returns the bytes to send and the decrypted bytes. `tls_encrypt` returns the TLS records for
 //! outgoing data. The NIF sends no messages and owns no socket.
 //!
-//! The Erlang module `emqx_niftls` wraps these functions. It converts the listener options,
+//! The Erlang module `emqx_tls` wraps these functions. It converts the listener options,
 //! selects the scheduler type (dirty CPU during the handshake), and splits large input into
 //! chunks, so that one call on a normal scheduler handles at most one chunk.
 
@@ -65,7 +65,7 @@ impl Drop for Tls {
     }
 }
 
-/// Options after `emqx_niftls:config/1` converted and checked them. Every key is present.
+/// Options after `emqx_tls:config/1` converted and checked them. Every key is present.
 #[derive(NifMap)]
 struct ConfOpts<'a> {
     certs: Vec<Binary<'a>>,
@@ -186,7 +186,7 @@ fn server_config(opts: &ConfOpts) -> Result<ServerConfig, String> {
         .map_err(|e| e.to_string())?;
     // Rustls can compare the key with the certificate only byte by byte, on the encoded
     // SubjectPublicKeyInfo. That fails for a certificate that omits the NULL parameters of
-    // rsaEncryption, which OTP ssl accepts. `emqx_niftls` compares the decoded public keys.
+    // rsaEncryption, which OTP ssl accepts. `emqx_tls` compares the decoded public keys.
     let certified = CertifiedKey::new(certs, signing_key);
     let mut config = builder.with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
     config.ignore_client_order = opts.honor_cipher_order;

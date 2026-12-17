@@ -1,14 +1,14 @@
-defmodule EMQXNif.MixProject do
+defmodule EMQXTLS.MixProject do
   use Mix.Project
   alias EMQXUmbrella.MixProject, as: UMP
 
   def project do
     [
-      app: :emqx_nif,
+      app: :emqx_tls,
       version: "7.0.0",
       build_path: "../../_build",
       compilers: Mix.compilers() ++ [:cargo],
-      cargo_crates: [%{path: "native/emqx_nif", lib: "emqx_nif"}],
+      cargo_crates: [%{path: "native/emqx_tls", lib: "emqx_tls"}],
       erlc_options: UMP.strict_erlc_options(),
       erlc_paths: UMP.erlc_paths(),
       deps_path: "../../deps",
