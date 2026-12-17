@@ -51,6 +51,7 @@ init_per_suite(TCConfig) ->
         ],
         #{work_dir => emqx_cth_suite:work_dir(TCConfig)}
     ),
+    wait_opentsdb_ready(),
     [
         {apps, Apps},
         {proxy_host, ?PROXY_HOST},
@@ -174,6 +175,16 @@ do_opentsdb_query(TCConfig) ->
         delete => false
     },
     opentsdb_request(Path, Body, Opts).
+
+%% A fresh OpenTSDB container accepts TCP connections long before its HTTP API answers.
+wait_opentsdb_ready() ->
+    {ok, _} = application:ensure_all_started(inets),
+    URL = "http://toxiproxy.emqx.net:4242/api/version",
+    ?retry(
+        1_000,
+        60,
+        {ok, {{_, 200, _}, _, _}} = httpc:request(get, {URL, []}, [{timeout, 1_000}], [])
+    ).
 
 opentsdb_request(Path, Body) ->
     opentsdb_request(Path, Body, #{}).
