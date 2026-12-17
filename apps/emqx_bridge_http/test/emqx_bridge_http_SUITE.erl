@@ -819,7 +819,9 @@ t_oauth2_retry_budget(TCConfig) when is_list(TCConfig) ->
 oauth2_budget_response(bad_response) ->
     <<"HTTP/1.1 invalid\r\n\r\n">>;
 oauth2_budget_response(unauthorized) ->
-    <<"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n">>;
+    %% Closing here can race the refreshed request and trigger a buffer retry
+    %% with a fresh transport retry budget.
+    {keep_alive, <<"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n">>};
 oauth2_budget_response(service_unavailable) ->
     <<"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n">>;
 oauth2_budget_response(ok) ->
