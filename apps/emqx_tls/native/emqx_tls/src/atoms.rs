@@ -9,6 +9,7 @@ rustler::atoms! {
     tls_conns,
     tls_errors,
     protocol,
+    session_resumption,
     cipher_suite,
     sni_hostname,
     alpn,

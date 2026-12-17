@@ -19,7 +19,7 @@ use rustls::pki_types::{
 };
 use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
-use rustls::{ProtocolVersion, RootCertStore, ServerConfig, ServerConnection};
+use rustls::{HandshakeKind, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection};
 use std::io::{Read, Write};
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -89,6 +89,7 @@ struct ConfOpts<'a> {
     fail_if_no_peer_cert: bool,
     tls12: bool,
     tls13: bool,
+    session_tickets: bool,
     /// Rustls names, for example `TLS13_AES_256_GCM_SHA384`. Empty means the Rustls default.
     ciphers: Vec<String>,
     /// Rustls names, for example `X25519`. Empty means the Rustls default.
@@ -206,9 +207,13 @@ fn server_config(opts: &ConfOpts) -> Result<ServerConfig, String> {
     let mut config = builder.with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
     config.ignore_client_order = opts.honor_cipher_order;
     config.alpn_protocols = opts.alpn.iter().map(|p| p.as_slice().to_vec()).collect();
-    // No session resumption and no tickets, the same as the OTP ssl server default.
     config.session_storage = Arc::new(NoServerSessionStorage {});
-    config.send_tls13_tickets = 0;
+    config.max_early_data_size = 0;
+    if opts.session_tickets {
+        config.ticketer = ring::Ticketer::new().map_err(|e| e.to_string())?;
+    } else {
+        config.send_tls13_tickets = 0;
+    }
     Ok(config)
 }
 
@@ -256,6 +261,7 @@ fn handshake_info<'a>(env: Env<'a>, conn: &ServerConnection) -> Term<'a> {
         Some(ProtocolVersion::TLSv1_2) => atoms::tlsv1_2(),
         _ => atoms::undefined(),
     };
+    let resumed = conn.handshake_kind() == Some(HandshakeKind::Resumed);
     let cipher = conn
         .negotiated_cipher_suite()
         .and_then(|s| s.suite().as_str())
@@ -277,6 +283,7 @@ fn handshake_info<'a>(env: Env<'a>, conn: &ServerConnection) -> Term<'a> {
         .collect();
     let pairs = [
         (atoms::protocol().encode(env), protocol.encode(env)),
+        (atoms::session_resumption().encode(env), resumed.encode(env)),
         (atoms::cipher_suite().encode(env), cipher),
         (atoms::sni_hostname().encode(env), sni),
         (atoms::alpn().encode(env), alpn),

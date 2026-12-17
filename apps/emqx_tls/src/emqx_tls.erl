@@ -38,14 +38,16 @@ Only one process may use a `tls()` at a time. Use the `tls()` that the last call
     verify,
     fail_if_no_peer_cert,
     versions,
+    session_tickets,
+    early_data,
     ciphers,
     supported_groups,
     alpn_preferred_protocols,
     honor_cipher_order
 ]).
 
-%% Options that have no effect here. The caller applies the timeouts. Rustls never renegotiates,
-%% and this backend has no session resumption. Rustls has a fixed limit on the chain depth.
+%% The caller applies the timeouts. Rustls never renegotiates and has a fixed chain depth.
+%% This backend disables TLS 1.2 session reuse.
 -define(IGNORED_OPTS, [
     handshake_timeout,
     hibernate_after,
@@ -77,6 +79,7 @@ Only one process may use a `tls()` at a time. Use the `tls()` that the last call
 
 -type handshake_info() :: #{
     protocol := 'tlsv1.2' | 'tlsv1.3',
+    session_resumption := boolean(),
     selected_cipher_suite := ssl:erl_cipher_suite(),
     sni_hostname := string() | undefined,
     alpn := binary() | undefined,
@@ -106,6 +109,11 @@ When adapting `emqx_tls_lib:to_server_opts/2`, remove the default PSK callback
 (`user_lookup_fun`) and restrict the default cipher list to suites that Rustls supports.
 Pass explicit user choices through for validation.
 
+Session tickets are disabled by default. For TLS 1.3 only, `stateless` and
+`stateless_with_cert` enable tickets. Rustls retains the verified client certificate
+in both modes. Each configuration has its own ticket keys. The OTP ticket seed
+and early data are unsupported.
+
 An option that this backend cannot honor returns an error that names the option. Examples are
 PSK (`user_lookup_fun`), TLS 1.0 and 1.1, a cipher suite or a group that Rustls does not support,
 `verify_fun`, and CRL options.
@@ -121,6 +129,7 @@ config(Opts0) when is_map(Opts0) ->
         ok ?= check_key_match(Certs, Key),
         {ok, CACerts} ?= cacerts(Opts),
         {ok, {Tls12, Tls13}} ?= versions(maps:get(versions, Opts, ['tlsv1.3', 'tlsv1.2'])),
+        {ok, Tickets} ?= session_tickets(Opts, Tls12),
         {ok, Ciphers} ?= ciphers(maps:get(ciphers, Opts, [])),
         {ok, Groups} ?= groups(maps:get(supported_groups, Opts, [])),
         NifOpts = #{
@@ -131,6 +140,7 @@ config(Opts0) when is_map(Opts0) ->
             fail_if_no_peer_cert => maps:get(fail_if_no_peer_cert, Opts, false),
             tls12 => Tls12,
             tls13 => Tls13,
+            session_tickets => Tickets,
             ciphers => Ciphers,
             groups => Groups,
             alpn => maps:get(alpn_preferred_protocols, Opts, []),
@@ -231,6 +241,7 @@ join(Acc, Last) -> lists:reverse(Acc, [Last]).
 
 handshake_info(#{
     protocol := Protocol,
+    session_resumption := Resumed,
     cipher_suite := Cipher,
     sni_hostname := SNI,
     alpn := ALPN,
@@ -238,6 +249,7 @@ handshake_info(#{
 }) ->
     #{
         protocol => Protocol,
+        session_resumption => Resumed,
         selected_cipher_suite => ssl:str_to_suite(otp_cipher_name(binary_to_list(Cipher))),
         sni_hostname => to_list(SNI),
         alpn => ALPN,
@@ -266,6 +278,17 @@ check_keys(Opts) ->
 verify_peer(verify_peer) -> {ok, true};
 verify_peer(verify_none) -> {ok, false};
 verify_peer(Value) -> {error, #{reason => invalid_verify, value => Value}}.
+
+session_tickets(#{early_data := Value}, _) when Value =/= disabled ->
+    {error, #{reason => unsupported_option, option => early_data}};
+session_tickets(Opts, Tls12) ->
+    %% Rustls shares the ticket keys across protocol versions.
+    case maps:get(session_tickets, Opts, disabled) of
+        disabled -> {ok, false};
+        stateless when not Tls12 -> {ok, true};
+        stateless_with_cert when not Tls12 -> {ok, true};
+        _ -> {error, #{reason => unsupported_option, option => session_tickets}}
+    end.
 
 certs(#{cert := []}) ->
     {error, #{reason => no_certificate}};

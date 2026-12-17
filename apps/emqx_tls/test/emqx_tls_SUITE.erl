@@ -43,6 +43,57 @@ t_tls13_echo(Config) ->
     ?assertEqual(maps:get(selected_cipher_suite, Client), maps:get(selected_cipher_suite, Info)),
     ?assertMatch(#{closed := true}, Server).
 
+-doc "TLS 1.3 tickets resume a session only within the configuration that issued them.".
+t_tls13_tickets(Config) ->
+    Base = (default_server_opts(Config))#{versions => ['tlsv1.3']},
+    File = filename:join(?config(priv_dir, Config), "session.pem"),
+    Client = openssl_client_opts(rsa, Config, [{versions, ['tlsv1.3']}, {sess_out, File}]),
+    #{client := #{echoed := ?ECHO_SIZE}} = run(Base, Client, echo),
+    ?assertNot(filelib:is_file(File)),
+    Opts = Base#{session_tickets => stateless},
+    {ok, Conf} = emqx_tls:config(Opts),
+    #{info := #{session_resumption := false}} = run_conf(Conf, Client, echo),
+    ?assert(filelib:is_file(File)),
+    Reconnect = openssl_client_opts(rsa, Config, [{versions, ['tlsv1.3']}, {sess_in, File}]),
+    ?assertMatch(#{info := #{session_resumption := true}}, run_conf(Conf, Reconnect, echo)),
+    ?assertMatch(#{info := #{session_resumption := false}}, run(Opts, Reconnect, echo)).
+
+-doc "A resumed TLS 1.3 connection retains the verified client certificate.".
+t_mtls_resume(Config) ->
+    Opts = (mtls_server_opts(openssl_ec, Config))#{
+        versions => ['tlsv1.3'], session_tickets => stateless_with_cert, early_data => disabled
+    },
+    {ok, Conf} = emqx_tls:config(Opts),
+    File = filename:join(?config(priv_dir, Config), "mtls-session.pem"),
+    Client = openssl_client_opts(rsa, Config, [
+        {versions, ['tlsv1.3']}, {sess_out, File} | client_cert(openssl_ec, Config)
+    ]),
+    #{info := #{peercert := Cert}} = run_conf(Conf, Client, echo),
+    ?assert(is_binary(Cert)),
+    Reconnect = openssl_client_opts(rsa, Config, [{versions, ['tlsv1.3']}, {sess_in, File}]),
+    ?assertMatch(
+        #{info := #{session_resumption := true, peercert := Cert}},
+        run_conf(Conf, Reconnect, echo)
+    ).
+
+-doc "Allow explicit ticket defaults and reject unsupported resumption settings.".
+t_ticket_options(Config) ->
+    Base = default_server_opts(Config),
+    ?assertMatch({ok, _}, emqx_tls:config(Base#{session_tickets => disabled})),
+    ?assertMatch(
+        {error, #{reason := unsupported_option, option := session_tickets}},
+        emqx_tls:config(Base#{session_tickets => stateless})
+    ),
+    Opts = Base#{versions => ['tlsv1.3'], session_tickets => stateless},
+    ?assertMatch(
+        {error, #{reason := unsupported_option, option := early_data}},
+        emqx_tls:config(Opts#{early_data => enabled})
+    ),
+    ?assertMatch(
+        {error, #{reason := unsupported_option, option := stateless_tickets_seed}},
+        emqx_tls:config(Opts#{stateless_tickets_seed => crypto:strong_rand_bytes(32)})
+    ).
+
 -doc "TLS 1.2 handshake with ECDHE-RSA-AES256-GCM-SHA384, then an echo.".
 t_tls12_echo(Config) ->
     ClientOpts = [{versions, ['tlsv1.2']}, {ciphers, ["ECDHE-RSA-AES256-GCM-SHA384"]}],
@@ -351,6 +402,22 @@ client_opts(Kind, Config, Extra) ->
             {active, false}
         ].
 
+%% OTP 28 only advertises PSK exchange modes when it already has a ticket.
+%% OpenSSL advertises them on the first handshake so Rustls can issue tickets.
+openssl_client_opts(Kind, Config, Extra) ->
+    #{client_config := ClientConf} = ?config(Kind, Config),
+    CAFile = write_pem(?config(priv_dir, Config), "server-ca.pem", [
+        {'Certificate', C, not_encrypted}
+     || C <- proplists:get_value(cacerts, ClientConf)
+    ]),
+    {openssl, ["-CAfile", CAFile | lists:flatmap(fun openssl_opt/1, Extra)]}.
+
+openssl_opt({versions, ['tlsv1.3']}) -> ["-tls1_3"];
+openssl_opt({sess_in, File}) -> ["-sess_in", File];
+openssl_opt({sess_out, File}) -> ["-sess_out", File];
+openssl_opt({certfile, Cert}) -> ["-cert", Cert];
+openssl_opt({keyfile, Key}) -> ["-key", Key].
+
 client_cert(Kind, Config) ->
     #{certfile := CertFile, keyfile := KeyFile} = ?config(Kind, Config),
     [{certfile, CertFile}, {keyfile, KeyFile}].
@@ -433,13 +500,16 @@ write_pem(Dir, Name, Entries) ->
     File.
 
 %%--------------------------------------------------------------------
-%% Helpers: a TCP server that uses the NIF, and an OTP ssl client
+%% Helpers: a TCP server that uses the NIF and OTP ssl or OpenSSL clients
 %%--------------------------------------------------------------------
 
 %% Run one connection. Mode `echo': the server sends back all data. Mode `server_close': the
 %% server sends close_notify after the first data and closes.
 run(ServerOpts, ClientOpts, Mode) ->
     {ok, Conf} = emqx_tls:config(ServerOpts),
+    run_conf(Conf, ClientOpts, Mode).
+
+run_conf(Conf, ClientOpts, Mode) ->
     {ok, LSock} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
     {ok, Port} = inet:port(LSock),
     Parent = self(),
@@ -499,6 +569,29 @@ send(Sock, Data) ->
         _ -> gen_tcp:send(Sock, Data)
     end.
 
+client(Port, {openssl, Opts}, echo) ->
+    Args = [
+        "s_client",
+        "-quiet",
+        "-no_ign_eof",
+        "-verify_quiet",
+        "-connect",
+        "127.0.0.1:" ++ integer_to_list(Port),
+        "-servername",
+        "localhost",
+        "-verify_return_error",
+        "-verify_hostname",
+        "localhost"
+        | Opts
+    ],
+    P = open_port({spawn_executable, os:find_executable("openssl")}, [
+        {args, Args}, binary, exit_status
+    ]),
+    Data = binary:copy(<<"echo">>, ?ECHO_SIZE div 4),
+    true = port_command(P, Data),
+    {ok, Data} = recv_n(P, ?ECHO_SIZE, []),
+    true = port_close(P),
+    #{echoed => ?ECHO_SIZE};
 client(Port, Opts, Mode) ->
     case ssl:connect({127, 0, 0, 1}, Port, Opts, 5000) of
         {ok, S} ->
@@ -529,6 +622,12 @@ client_run(S, server_close) ->
 
 recv_n(_S, 0, Acc) ->
     {ok, iolist_to_binary(lists:reverse(Acc))};
+recv_n(P, N, Acc) when is_port(P) ->
+    receive
+        {P, {data, Bin}} -> recv_n(P, N - byte_size(Bin), [Bin | Acc]);
+        {P, {exit_status, Status}} -> error({openssl_exit, Status})
+    after 5000 -> error(openssl_echo_timeout)
+    end;
 recv_n(S, N, Acc) ->
     case ssl:recv(S, 0, 5000) of
         {ok, Bin} -> recv_n(S, N - byte_size(Bin), [Bin | Acc]);
