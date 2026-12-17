@@ -43,8 +43,7 @@
     stop_listener/3,
     restart_listener/1,
     restart_listener/3,
-    has_enabled_listener_conf_by_type/1,
-    wait_cowboy_listener_stopped/1
+    has_enabled_listener_conf_by_type/1
 ]).
 
 -export([
@@ -223,15 +222,8 @@ is_running(ListenerId) ->
         false -> {error, not_found}
     end.
 
-is_running(Type, ListenerId, _Conf) when Type =:= tcp; Type =:= ssl ->
+is_running(Type, ListenerId, _Conf) when ?ESOCKD_LISTENER(Type); ?COWBOY_LISTENER(Type) ->
     find_listen_on(ListenerId) =/= error;
-is_running(Type, ListenerId, _Conf) when Type =:= ws; Type =:= wss ->
-    try
-        ranch:get_status(ListenerId) =:= running
-    catch
-        _:_ ->
-            false
-    end;
 is_running(quic, ListenerId, _Conf) ->
     case quicer:listener(ListenerId) of
         {ok, Pid} when is_pid(Pid) ->
@@ -244,11 +236,9 @@ current_conns(Id, ListenOn) ->
     {ok, #{type := Type, name := Name}} = parse_listener_id(Id),
     current_conns(Type, Name, ListenOn).
 
-current_conns(Type, Name, Bind) when Type == tcp; Type == ssl ->
+current_conns(Type, Name, Bind) when ?ESOCKD_LISTENER(Type); ?COWBOY_LISTENER(Type) ->
     ListenOn = emqx_default_address:listen_on(mqtt, Bind),
     esockd:get_current_connections({listener_id(Type, Name), ListenOn});
-current_conns(Type, Name, _ListenOn) when Type =:= ws; Type =:= wss ->
-    maps:get(all_connections, ranch:info(listener_id(Type, Name)));
 current_conns(quic, Name, _ListenOn) ->
     {ok, LPid} = quicer:listener(listener_id(quic, Name)),
     quicer_listener:count_conns(LPid);
@@ -259,11 +249,9 @@ max_conns(Id, ListenOn) ->
     {ok, #{type := Type, name := Name}} = parse_listener_id(Id),
     max_conns(Type, Name, ListenOn).
 
-max_conns(Type, Name, Bind) when Type == tcp; Type == ssl ->
+max_conns(Type, Name, Bind) when ?ESOCKD_LISTENER(Type); ?COWBOY_LISTENER(Type) ->
     ListenOn = emqx_default_address:listen_on(mqtt, Bind),
     esockd:get_max_connections({listener_id(Type, Name), ListenOn});
-max_conns(Type, Name, _ListenOn) when Type =:= ws; Type =:= wss ->
-    maps:get(max_connections, ranch:info(listener_id(Type, Name)));
 max_conns(_, _, _) ->
     {error, not_support}.
 
@@ -271,11 +259,9 @@ shutdown_count(Id, ListenOn) ->
     {ok, #{type := Type, name := Name}} = parse_listener_id(Id),
     shutdown_count(Type, Name, ListenOn).
 
-shutdown_count(Type, Name, Bind) when Type == tcp; Type == ssl ->
+shutdown_count(Type, Name, Bind) when ?ESOCKD_LISTENER(Type); ?COWBOY_LISTENER(Type) ->
     ListenOn = emqx_default_address:listen_on(mqtt, Bind),
     esockd:get_shutdown_count({listener_id(Type, Name), ListenOn});
-shutdown_count(Type, _Name, _ListenOn) when Type =:= ws; Type =:= wss ->
-    [];
 shutdown_count(_, _, _) ->
     {error, not_support}.
 
@@ -771,63 +757,12 @@ stop_listener(Type, Name, #{bind := Bind0} = Conf0) ->
     end.
 
 -spec do_stop_listener(listener_type(), atom(), map()) -> ok | {error, term()}.
-do_stop_listener(Type, Id, #{bind := ListenOn}) when ?ESOCKD_LISTENER(Type) ->
+do_stop_listener(Type, Id, #{bind := ListenOn}) when
+    ?ESOCKD_LISTENER(Type); ?COWBOY_LISTENER(Type)
+->
     esockd:close(Id, ListenOn);
-do_stop_listener(Type, Id, #{bind := ListenOn}) when ?COWBOY_LISTENER(Type) ->
-    case cowboy:stop_listener(Id) of
-        ok ->
-            _ = wait_cowboy_listener_stopped(ListenOn),
-            ok;
-        Error ->
-            Error
-    end;
 do_stop_listener(quic, Id, _Conf) ->
     quicer:terminate_listener(Id).
-
-wait_cowboy_listener_stopped(ListenOn) ->
-    wait_cowboy_listener_stopped(ListenOn, 0).
-
-wait_cowboy_listener_stopped(ListenOn, 3) ->
-    Log = #{
-        msg => "port_not_released_after_listener_stopped",
-        explain => "Expecting the operating system to release the port soon.",
-        listener => ListenOn,
-        wait_seconds => 9
-    },
-    ?SLOG(warning, Log),
-    timeout;
-wait_cowboy_listener_stopped(ListenOn, RetryCount) ->
-    % NOTE
-    % `cowboy:stop_listener/1` will not close the listening socket explicitly,
-    % it will be closed by the runtime system **only after** the process exits.
-    Endpoint = maps:from_list(ip_port(ListenOn)),
-    case
-        gen_tcp:connect(
-            maps:get(ip, Endpoint, "127.0.0.1"),
-            maps:get(port, Endpoint),
-            [{active, false}]
-        )
-    of
-        {error, _EConnrefused} ->
-            %% NOTE
-            %% We should get `econnrefused` here because acceptors are already dead
-            %% but don't want to crash if not, because this doesn't make any difference.
-            ok;
-        {ok, Socket} ->
-            %% cowboy(ws/wss) will close the socket if we don't send packet in 5 seconds.
-            %% so we only wait 3 second here.
-            case gen_tcp:recv(Socket, 0, 3000) of
-                {ok, _} ->
-                    _ = gen_tcp:close(Socket),
-                    wait_cowboy_listener_stopped(ListenOn, RetryCount + 1);
-                {error, timeout} ->
-                    _ = gen_tcp:close(Socket),
-                    wait_cowboy_listener_stopped(ListenOn, RetryCount + 1);
-                {error, _} ->
-                    _ = gen_tcp:close(Socket),
-                    ok
-            end
-    end.
 
 -ifndef(TEST).
 console_print(Fmt, Args) -> ?ULOG(Fmt, Args).
@@ -851,13 +786,8 @@ do_start_listener(Type, Name, Id, #{bind := ListenOn} = Opts) when ?ESOCKD_LISTE
         esockd_opts(Id, Type, Name, emqx_connection, Opts)
     );
 %% Start MQTT/WS listener
-do_start_listener(Type, Name, Id, Opts) when ?COWBOY_LISTENER(Type) ->
-    RanchOpts = ranch_opts(Id, Type, Opts),
-    WsOpts = ws_opts(Type, Name, Opts),
-    case Type of
-        ws -> cowboy:start_clear(Id, RanchOpts, WsOpts);
-        wss -> cowboy:start_tls(Id, RanchOpts, WsOpts)
-    end;
+do_start_listener(Type, Name, Id, #{bind := ListenOn} = Opts) when ?COWBOY_LISTENER(Type) ->
+    emqx_cowboy_esockd:open(Id, ListenOn, cowboy_esockd_opts(Id, Type, Name, Opts));
 %% Start MQTT/QUIC listener
 do_start_listener(quic, Name, Id, #{bind := Bind} = Opts) ->
     ListenOn = quic_listen_on(Bind),
@@ -907,24 +837,16 @@ do_update_listener(Type, Name, _OldConf, NewConf = #{bind := Bind}) when
             %% Again, we're not strictly required to drop live connections in this case.
             {error, not_supported}
     end;
-do_update_listener(Type, Name, OldConf, NewConf) when
+do_update_listener(Type, Name, _OldConf, NewConf = #{bind := Bind}) when
     ?COWBOY_LISTENER(Type)
 ->
     Id = listener_id(Type, Name),
-    RanchOpts = ranch_opts(Id, Type, NewConf),
-    WsOpts = ws_opts(Type, Name, NewConf),
-    case ranch_opts(Id, Type, OldConf) of
-        RanchOpts ->
-            %% Transport options did not change, no need to touch the listener.
-            ok;
+    case {find_listen_on(Id), emqx_default_address:listen_on(mqtt, Bind)} of
+        {{ok, ListenOn}, ListenOn} ->
+            esockd:reset_options({Id, ListenOn}, cowboy_esockd_opts(Id, Type, Name, NewConf));
         _Different ->
-            %% Transport options changed, we need to tear down the listener.
-            ok = ranch:suspend_listener(Id),
-            ok = ranch:set_transport_options(Id, RanchOpts)
-    end,
-    ok = ranch:set_protocol_options(Id, WsOpts),
-    %% No-op if the listener was not suspended.
-    resume_cowboy_listener(Id);
+            {error, not_supported}
+    end;
 do_update_listener(quic = Type, Name, OldConf, NewConf) ->
     case quicer:listener(listener_id(Type, Name)) of
         {ok, ListenerPid} ->
@@ -961,24 +883,6 @@ reset_esockd_options(ESockdRef, Opts) ->
     case esockd:reset_options(ESockdRef, Opts) of
         ok -> restore_monitor_access(ESockdRef);
         Error -> Error
-    end.
-
-%% Resuming a ws/wss listener after a transport-options change rebinds the same
-%% port (`ranch:suspend_listener' closes the old listen socket, `resume' reopens
-%% it). The OS may not have released the port yet when we rebind, which surfaces
-%% as a transient `eaddrinuse'. Retry a few times with a short backoff before
-%% giving up. The proper fix (avoid rebinding when the bind address is unchanged)
-%% is tracked separately.
-resume_cowboy_listener(Id) ->
-    resume_cowboy_listener(Id, 10).
-
-resume_cowboy_listener(Id, Retries) ->
-    case ranch:resume_listener(Id) of
-        {error, eaddrinuse} when Retries > 0 ->
-            timer:sleep(100),
-            resume_cowboy_listener(Id, Retries - 1);
-        Res ->
-            Res
     end.
 
 %% Update the listeners at runtime
@@ -1299,52 +1203,23 @@ ws_opts(Type, ListenerName, Opts) ->
     ProxyProto = maps:get(proxy_protocol, Opts, false),
     #{env => #{dispatch => Dispatch}, proxy_header => ProxyProto}.
 
-ranch_opts(ListenerId, Type, Opts = #{bind := ListenOn}) ->
-    Zone = zone(Opts),
-    NumAcceptors = maps:get(acceptors, Opts, 4),
-    MaxConnections = maps:get(max_connections, Opts, 1024),
-    LimiterClient = emqx_limiter:create_listener_limiter_client(Zone, ListenerId),
-    Limiter =
-        {emqx_ranch_limiter, #{
-            listener => ListenerId,
-            rate_limiter => LimiterClient,
-            max_connections => MaxConnections
-        }},
-    SocketOpts =
+cowboy_esockd_opts(ListenerId, Type, Name, Opts0) ->
+    Zone = zone(Opts0),
+    Opts1 = maps:with([acceptors, max_connections, proxy_protocol, proxy_protocol_timeout], Opts0),
+    Opts2 = Opts1#{
+        limiter => emqx_limiter:create_esockd_limiter_client(Zone, ListenerId),
+        access_rules => esockd_access_rules(maps:get(access_rules, Opts0, [])),
+        tune_fun => {emqx_olp, backoff_new_conn, [Zone]},
+        tcp_options => tcp_opts(Opts0)
+    },
+    Opts =
         case Type of
-            wss ->
-                tcp_opts(Opts) ++
-                    lists:filter(
-                        fun
-                            ({partial_chain, _}) -> false;
-                            ({handshake_timeout, _}) -> false;
-                            (_) -> true
-                        end,
-                        ssl_opts(Opts)
-                    );
             ws ->
-                tcp_opts(Opts)
+                Opts2;
+            wss ->
+                Opts2#{ssl_options => inject_sni_fun(ListenerId, Opts0, ssl_opts(Opts0))}
         end,
-    #{
-        num_acceptors => NumAcceptors,
-        %% Controls both connection rate and max connections limit:
-        limiter => Limiter,
-        %% Same as number of acceptors, for predictable limiter behavior:
-        num_conns_sups => NumAcceptors,
-        %% Essentially only for `max_conns/1` now:
-        max_connections => MaxConnections,
-        handshake_timeout => ranch_handshake_timeout(Opts),
-        socket_opts => ip_port(ListenOn) ++
-            %% cowboy don't allow us to set 'reuseaddr'
-            proplists:delete(reuseaddr, SocketOpts)
-    }.
-
-%% The TLS handshake timeout of a WSS listener. A WS listener has no
-%% `ssl_options` and keeps the ranch default.
-ranch_handshake_timeout(#{ssl_options := #{handshake_timeout := Timeout}}) ->
-    Timeout;
-ranch_handshake_timeout(_Opts) ->
-    15000.
+    emqx_cowboy_esockd:esockd_options(ListenerId, ws_opts(Type, Name, Opts0), maps:to_list(Opts)).
 
 choose_packet_opts(Opts) ->
     ParseUnit = maps:get(parse_unit, Opts, frame),

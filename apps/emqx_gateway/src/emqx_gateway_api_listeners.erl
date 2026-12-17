@@ -6,6 +6,10 @@
 
 -behaviour(minirest_api).
 
+%% `listeners(post, _)' makes the atom of a new listener name, once
+%% emqx_listeners:validate_listener_name/1 accepts the name.
+-elvis([{elvis_style, no_common_caveats_call, disable}]).
+
 -include("emqx_gateway_http.hrl").
 -include_lib("hocon/include/hoconsc.hrl").
 -include_lib("typerefl/include/types.hrl").
@@ -292,22 +296,6 @@ do_listeners_cluster_status(Listeners) ->
         Listeners
     ).
 
-current_listener_status(Type, Id, ListenOn0) when Type =:= ws; Type =:= wss ->
-    %% The caller sends the bind from the config, which this node registered
-    %% its listener under after applying its own default address. Resolve
-    %% here, on the node that owns the listener, not in the caller.
-    ListenOn = emqx_default_address:listen_on(gateway, ListenOn0),
-    ResolvedAddress = emqx_listeners:format_bind_ip(ListenOn),
-    ResolvedAddressFrom = emqx_default_address:listen_on_from(gateway, ListenOn0),
-    try
-        Info = ranch:info(Id),
-        Conns = maps:get(all_connections, Info, 0),
-        Running = maps:get(status, Info) =:= running,
-        {Running, Conns, ResolvedAddress, ResolvedAddressFrom}
-    catch
-        error:badarg ->
-            {false, 0, ResolvedAddress, ResolvedAddressFrom}
-    end;
 current_listener_status(_Type, Id, ListenOn0) ->
     %% The caller sends the bind from the config, which this node registered
     %% its listener under after applying its own default address. Resolve

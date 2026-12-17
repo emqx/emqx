@@ -135,8 +135,8 @@ t_explicit_bind_not_rewritten(_Config) ->
     ?assertEqual(8883, emqx:get_config([listeners, ssl, default, bind])),
     ?assertEqual({{127, 0, 0, 3}, 1883}, esockd_listen_on('tcp:default')),
     ?assertEqual({{127, 0, 0, 1}, 8883}, esockd_listen_on('ssl:default')),
-    ?assertEqual({{127, 0, 0, 1}, 8083}, ranch:get_addr('ws:default')),
-    ?assertEqual({{127, 0, 0, 1}, 8084}, ranch:get_addr('wss:default')),
+    ?assertEqual({{127, 0, 0, 1}, 8083}, emqx_common_test_helpers:esockd_bound_addr('ws:default')),
+    ?assertEqual({{127, 0, 0, 1}, 8084}, emqx_common_test_helpers:esockd_bound_addr('wss:default')),
     {ok, _} = emqx:update_config([listeners], #{
         <<"tcp">> => #{<<"default">> => #{<<"bind">> => 1883}},
         <<"ssl">> => #{<<"default">> => #{<<"bind">> => 8883}},
@@ -387,14 +387,20 @@ assert_static_config_binds() ->
 assert_effective_binds(Expected) ->
     ?assertEqual(expected_listen_on(Expected, 1883), esockd_listen_on('tcp:default')),
     ?assertEqual(expected_listen_on(Expected, 8883), esockd_listen_on('ssl:default')),
-    ?assertEqual(expected_ranch_addr(Expected, 8083), ranch:get_addr('ws:default')),
-    ?assertEqual(expected_ranch_addr(Expected, 8084), ranch:get_addr('wss:default')).
+    ?assertEqual(
+        expected_bound_addr(Expected, 8083),
+        emqx_common_test_helpers:esockd_bound_addr('ws:default')
+    ),
+    ?assertEqual(
+        expected_bound_addr(Expected, 8084),
+        emqx_common_test_helpers:esockd_bound_addr('wss:default')
+    ).
 
 expected_listen_on(any, Port) -> Port;
 expected_listen_on(IP, Port) -> {IP, Port}.
 
-expected_ranch_addr(any, Port) -> {{0, 0, 0, 0}, Port};
-expected_ranch_addr(IP, Port) -> {IP, Port}.
+expected_bound_addr(any, Port) -> {{0, 0, 0, 0}, Port};
+expected_bound_addr(IP, Port) -> {IP, Port}.
 
 esockd_listen_on(Id) ->
     [ListenOn] = [L || {{I, L}, _Pid} <- esockd:listeners(), I =:= Id],

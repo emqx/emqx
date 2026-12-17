@@ -22,7 +22,8 @@
     stop_listeners/0,
     list_listeners/0,
     listeners_status/0,
-    regenerate_dispatch_after_config_update/0
+    regenerate_dispatch_after_config_update/0,
+    update_dispatch/1
 ]).
 
 %% The release version that the REST API reports
@@ -45,6 +46,9 @@
 -include_lib("emqx/include/emqx_config.hrl").
 
 -define(EMQX_MIDDLE, emqx_dashboard_middleware).
+
+%% The minirest options a listener was started with, for update_dispatch/1.
+-define(MINIREST_OPTS(Name), {?MODULE, minirest_options, Name}).
 
 -define(API_DESCRIPTION, <<
     "A request accepts at most 100 query parameters in total, "
@@ -94,7 +98,7 @@ start_listeners(Listeners) ->
     {Listeners1, CertErrListeners} = ensure_ssl_cert_or_drop(Listeners),
     {OkListeners, ErrListeners} =
         lists:foldl(
-            fun({Name, Protocol, Bind, RanchOptions, ProtoOpts}, {OkAcc, ErrAcc}) ->
+            fun({Name, Protocol, Bind, EsockdOpts, ProtoOpts}, {OkAcc, ErrAcc}) ->
                 Options = #{
                     dispatch => InitDispatch,
                     swagger_support => emqx:get_config([dashboard, swagger_support], true),
@@ -102,15 +106,19 @@ start_listeners(Listeners) ->
                     protocol_options => ProtoOpts
                 },
                 Minirest = minirest_option(Options),
-                case minirest:start(Name, RanchOptions, Minirest) of
+                case start_listener(Name, Bind, EsockdOpts, Minirest) of
                     {ok, _} ->
                         ?ULOG("Listener ~ts on ~ts started.~n", [
                             Name, emqx_listeners:format_bind(Bind)
                         ]),
                         {[Name | OkAcc], ErrAcc};
-                    {error, _Reason} ->
-                        %% NOTE
-                        %% Don't record the reason because minirest already does(too much logs noise).
+                    {error, Reason} ->
+                        ?SLOG(error, #{
+                            msg => "dashboard_listener_start_failed",
+                            listener => Name,
+                            bind => Bind,
+                            reason => Reason
+                        }),
                         {OkAcc, [Name | ErrAcc]}
                 end
             end,
@@ -125,11 +133,31 @@ start_listeners(Listeners) ->
             {error, ErrListeners}
     end.
 
+%% minirest runs the dispatch. The listener is an esockd listener that runs
+%% cowboy, see emqx_cowboy_esockd.
+start_listener(Name, Bind, EsockdOpts, Minirest) ->
+    CowboyOpts = minirest:cowboy_options(Name, Minirest),
+    Opts = emqx_cowboy_esockd:esockd_options(Name, CowboyOpts, EsockdOpts),
+    case emqx_cowboy_esockd:open(Name, Bind, Opts) of
+        {ok, _} = Ok ->
+            %% Kept after the listener stops: erasing a persistent term
+            %% scans every process, and the next start overwrites it.
+            persistent_term:put(?MINIREST_OPTS(Name), Minirest),
+            Ok;
+        {error, _} = Error ->
+            Error
+    end.
+
+-doc "Regenerate the minirest dispatch of a running listener.".
+-spec update_dispatch(listener_name()) -> ok.
+update_dispatch(Name) ->
+    minirest:update_dispatch(Name, persistent_term:get(?MINIREST_OPTS(Name))).
+
 -spec stop_listeners(listener_configs()) -> ok.
 stop_listeners(Listeners) ->
     lists:foreach(
         fun({Name, _, Bind, _, _}) ->
-            case minirest:stop(Name) of
+            case stop_listener(Name) of
                 ok ->
                     ?ULOG("Stop listener ~ts on ~ts successfully.~n", [
                         Name, emqx_listeners:format_bind(Bind)
@@ -145,7 +173,7 @@ stop_listeners(Listeners) ->
 listeners_status() ->
     ListenerNames = [
         Name
-     || {Name, _Protocol, _Bind, _RanchOptions, _ProtoOpts} <- list_listeners()
+     || {Name, _Protocol, _Bind, _EsockdOpts, _ProtoOpts} <- list_listeners()
     ],
     {Started, Stopped} = lists:partition(fun is_listener_started/1, ListenerNames),
     #{started => Started, stopped => Stopped}.
@@ -159,12 +187,16 @@ regenerate_dispatch_after_config_update() ->
 %% internal
 %%--------------------------------------------------------------------
 
-is_listener_started(Name) ->
-    try ranch_server:get_listener_sup(Name) of
-        _ -> true
-    catch
-        error:badarg -> false
+%% The running listener is found by its name, so a listener stops also when
+%% its configured bind no longer resolves to the address it runs on.
+stop_listener(Name) ->
+    case emqx_cowboy_esockd:listen_on(Name) of
+        {ok, ListenOn} -> esockd:close(Name, ListenOn);
+        error -> {error, not_found}
     end.
+
+is_listener_started(Name) ->
+    emqx_cowboy_esockd:listen_on(Name) =/= error.
 
 init_dispatch() ->
     static_dispatch(emqx:get_config([dashboard, swagger_support], true)) ++ dynamic_dispatch().
@@ -229,7 +261,7 @@ listeners(Listeners) ->
                     listener_name(Protocol),
                     Protocol,
                     Bind,
-                    ranch_opts(Conf1),
+                    esockd_opts(Conf1),
                     proto_opts(Conf1)
                 }}
         end,
@@ -265,21 +297,10 @@ ip_port(https = Protocol, Opts) ->
 loopback_ip(#{inet6 := true}) -> {0, 0, 0, 0, 0, 0, 0, 1};
 loopback_ip(_Opts) -> {127, 0, 0, 1}.
 
-ranch_opts(Options) ->
-    Keys = [
-        handshake_timeout,
-        connection_type,
-        max_connections,
-        num_acceptors,
-        shutdown,
-        socket
-    ],
-    RanchOpts = maps:with(Keys, Options),
-    SocketOpts = maps:fold(
-        fun filter_false/3,
-        [],
-        maps:without([inet6, ipv6_v6only, proxy_header, user_lookup_fun | Keys], Options)
-    ),
+%% The bind address is in the listen-on argument of esockd:open/3, not in the
+%% socket options.
+esockd_opts(Options) ->
+    TcpOpts = maps:to_list(maps:with([backlog, send_timeout], Options)),
     InetOpts =
         case Options of
             #{inet6 := true, ipv6_v6only := true} ->
@@ -292,7 +313,20 @@ ranch_opts(Options) ->
             _ ->
                 [inet]
         end,
-    RanchOpts#{socket_opts => InetOpts ++ SocketOpts}.
+    Opts = [
+        {acceptors, maps:get(num_acceptors, Options, 4)},
+        {proxy_protocol, maps:get(proxy_header, Options, false)},
+        {tcp_options, InetOpts ++ TcpOpts}
+    ],
+    WithMax =
+        case Options of
+            #{max_connections := Max} -> [{max_connections, Max} | Opts];
+            #{} -> Opts
+        end,
+    case Options of
+        #{ssl_options := SslOpts} -> [{ssl_options, SslOpts} | WithMax];
+        #{} -> WithMax
+    end.
 
 init_proto_opts() ->
     %% cowboy_stream_h is required by default
@@ -307,9 +341,6 @@ proxy_header_opt(Init, #{proxy_header := ProxyHeader}) ->
     Init#{proxy_header => ProxyHeader};
 proxy_header_opt(Init, _Opts) ->
     Init.
-
-filter_false(_K, false, S) -> S;
-filter_false(K, V, S) -> [{K, V} | S].
 
 listener_name(Protocol) ->
     list_to_atom(atom_to_list(Protocol) ++ ":dashboard").
@@ -522,9 +553,10 @@ ensure_ssl_cert(Listeners = #{https := #{bind := 0}}) ->
 ensure_ssl_cert(Listeners = #{https := Https0 = #{ssl_options := SslOpts0}}) ->
     maybe
         {ok, SslOpts} ?= emqx_tls_lib:ensure_default_certs(SslOpts0),
-        SslOpt1 = maps:from_list(emqx_tls_lib:to_server_opts(tls, SslOpts)),
-        Https1 = maps:remove(ssl_options, Https0),
-        {ok, Listeners#{https => maps:merge(Https1, SslOpt1)}}
+        %% The resolved `ssl' options, for esockd_opts/1. No TLS-PSK on the
+        %% Dashboard.
+        SslOpts1 = proplists:delete(user_lookup_fun, emqx_tls_lib:to_server_opts(tls, SslOpts)),
+        {ok, Listeners#{https => Https0#{ssl_options => SslOpts1}}}
     end;
 ensure_ssl_cert(Listeners) ->
     {ok, Listeners}.
