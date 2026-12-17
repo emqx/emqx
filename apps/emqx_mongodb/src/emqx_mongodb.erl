@@ -199,6 +199,7 @@ on_start(
         {mongo_type, init_type(NConfig)},
         {hosts, Hosts},
         {pool_size, PoolSize},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL},
         {options, init_topology_options(maps:to_list(Topology), [])},
         {worker_options, init_worker_options(maps:to_list(NConfig), SslOpts)}
     ],
@@ -259,6 +260,9 @@ on_query(
             {error, Reason};
         {error, ecpool_empty} ->
             {error, {recoverable_error, ecpool_empty}};
+        {error, {disconnected, _} = Reason} ->
+            %% The pool worker waits to reconnect its client. Nothing was sent.
+            {error, {recoverable_error, Reason}};
         {error, {timeout, _}} ->
             ?tp("mongo_insert_call_timeout", #{}),
             ?SLOG(warning, #{
@@ -309,6 +313,8 @@ on_select_query(
             }),
             case Reason of
                 ecpool_empty ->
+                    {error, {recoverable_error, Reason}};
+                {disconnected, _} ->
                     {error, {recoverable_error, Reason}};
                 {timeout, _} ->
                     ?SLOG(warning, #{
@@ -543,7 +549,7 @@ maybe_resolve_srv_and_txt_records1(
         srv_record := false
     } = Config
 ) ->
-    case Type =:= rs andalso maps:is_key(replica_set_name, Config) =:= false of
+    case Type =:= rs andalso not maps:is_key(replica_set_name, Config) of
         true ->
             throw(#{
                 reason => "missing_parameter",
