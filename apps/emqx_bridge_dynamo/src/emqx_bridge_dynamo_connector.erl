@@ -7,6 +7,7 @@
 -behaviour(emqx_resource).
 
 -include_lib("emqx_resource/include/emqx_resource.hrl").
+-include_lib("emqx_connector/include/emqx_connector.hrl").
 -include_lib("typerefl/include/types.hrl").
 -include_lib("emqx/include/logger.hrl").
 -include_lib("emqx/include/emqx_trace.hrl").
@@ -120,7 +121,8 @@ do_start(
         end,
     Options = [
         {config, ClientConfig1},
-        {pool_size, PoolSize}
+        {pool_size, PoolSize},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL}
     ],
     State = #{
         health_check_timeout => HCTimeout,
@@ -287,6 +289,9 @@ do_query(
             }),
             case Reason of
                 ecpool_empty ->
+                    {error, {recoverable_error, Reason}};
+                disconnected ->
+                    %% The pool worker waits to reconnect its client. Nothing was sent.
                     {error, {recoverable_error, Reason}};
                 _ ->
                     Result
