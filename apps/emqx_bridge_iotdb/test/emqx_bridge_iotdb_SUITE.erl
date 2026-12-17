@@ -345,6 +345,17 @@ t_start_stop(matrix) ->
 t_start_stop(TCConfig) when is_list(TCConfig) ->
     emqx_bridge_v2_testlib:t_start_stop(TCConfig, iotdb_bridge_stopped).
 
+-doc """
+When a Thrift client exits, its pool worker must connect a new client, so that the pool keeps
+its size.
+""".
+t_client_exit_replaced() ->
+    [{matrix, true}].
+t_client_exit_replaced(matrix) ->
+    [[?thrift]];
+t_client_exit_replaced(TCConfig) when is_list(TCConfig) ->
+    emqx_bridge_v2_testlib:t_ecpool_client_exit_replaced(TCConfig).
+
 t_probe_connector_api() ->
     [{matrix, true}].
 t_probe_connector_api(matrix) ->

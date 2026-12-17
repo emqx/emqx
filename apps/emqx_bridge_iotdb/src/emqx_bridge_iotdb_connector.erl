@@ -14,6 +14,7 @@
 -include_lib("hocon/include/hoconsc.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include_lib("emqx_resource/include/emqx_resource.hrl").
+-include_lib("emqx_connector/include/emqx_connector.hrl").
 
 %% `emqx_resource' API
 -export([
@@ -442,6 +443,7 @@ on_start(
 
     Options = [
         {pool_size, PoolSize},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL},
         {iotdb_options, IoTDBOpts}
     ],
 
