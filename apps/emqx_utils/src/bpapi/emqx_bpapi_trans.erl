@@ -41,7 +41,7 @@ format_error({invalid_fun, Name, Arity}) ->
     io_lib:format(
         "malformed function ~p/~p. "
         "BPAPI functions should have exactly one clause "
-        "and make a supported RPC or mria:sync_dirty/3 call at the top level",
+        "and call (emqx_|e)rpc at the top level",
         [Name, Arity]
     ).
 
@@ -168,12 +168,6 @@ extract_mfa(?BACKEND(RPC, CallOrCast), [_Node, M, F, A, _Timeout]) when ?IS_RPC(
 extract_mfa(?BACKEND(emqx_cluster_rpc, multicall), [M, F, A]) ->
     {call, M, F, A};
 extract_mfa(?BACKEND(emqx_cluster_rpc, multicall), [M, F, A, _RequiredNum, _Timeout]) ->
-    {call, M, F, A};
-%% Mria can forward a named callback and its arguments to a core.
-extract_mfa(?BACKEND(mria, sync_dirty), [
-    _Shard, {'fun', _, {function, M, F, {integer, _, Arity}}}, A
-]) ->
-    Arity = length(list_to_args(A)),
     {call, M, F, A};
 extract_mfa(_, _) ->
     error("unrecognized RPC call").
