@@ -9,6 +9,7 @@
 -behaviour(emqx_resource).
 
 -include_lib("emqx_resource/include/emqx_resource.hrl").
+-include_lib("emqx_connector/include/emqx_connector.hrl").
 -include_lib("typerefl/include/types.hrl").
 -include_lib("emqx/include/logger.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
@@ -141,7 +142,8 @@ on_start(
         {summary, Summary},
         {details, Details},
         {pool_size, PoolSize},
-        {ssl_opts, SSLOpts}
+        {ssl_opts, SSLOpts},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL}
     ],
 
     State = #{pool_name => InstanceId, server => Server, channels => #{}},
@@ -254,6 +256,9 @@ do_query(InstanceId, ChannelId, Query, #{pool_name := PoolName} = State) ->
             }),
             case Reason of
                 ecpool_empty ->
+                    {error, {recoverable_error, Reason}};
+                {disconnected, _} ->
+                    %% The pool worker waits to reconnect its client. Nothing was sent.
                     {error, {recoverable_error, Reason}};
                 _ ->
                     Result
