@@ -343,6 +343,34 @@ t_connect_will_message(Config) ->
     ?assertEqual([], MsgRecv),
     ok = emqtt:disconnect(Client4).
 
+%% [MQTT-3.1.2-8]: the Will is published on any termination other than a normal
+%% DISCONNECT, including a DISCONNECT that the server rejects as a Protocol Error
+%% (non-zero Session Expiry Interval when CONNECT had 0, MQTT 5.0 section 3.14.2.2.2).
+t_disconnect_protocol_error_publishes_will(Config) ->
+    ConnFun = ?config(conn_fun, Config),
+    Topic = nth(1, ?TOPICS),
+    Payload = "will message",
+
+    {ok, Client1} = emqtt:start_link([
+        {proto_ver, v5},
+        {clean_start, true},
+        {will_flag, true},
+        {will_topic, Topic},
+        {will_payload, Payload}
+        | Config
+    ]),
+    {ok, _} = emqtt:ConnFun(Client1),
+
+    {ok, Client2} = emqtt:start_link([{proto_ver, v5} | Config]),
+    {ok, _} = emqtt:ConnFun(Client2),
+    {ok, _, [2]} = emqtt:subscribe(Client2, Topic, qos2),
+
+    ok = emqtt:disconnect(Client1, ?RC_SUCCESS, #{'Session-Expiry-Interval' => 60}),
+    [Msg | _] = receive_messages(1),
+    ?assertEqual({ok, iolist_to_binary(Topic)}, maps:find(topic, Msg)),
+    ?assertEqual({ok, iolist_to_binary(Payload)}, maps:find(payload, Msg)),
+    ok = emqtt:disconnect(Client2).
+
 t_batch_subscribe(init, Config) ->
     emqx_config:put_zone_conf(default, [authorization, enable], true),
     ok = meck:new(emqx_access_control, [non_strict, passthrough, no_history, no_link]),
