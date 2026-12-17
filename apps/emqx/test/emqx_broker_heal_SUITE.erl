@@ -21,7 +21,10 @@ suite() -> [{timetrap, {minutes, 2}}].
 
 all() -> emqx_common_test_helpers:all(?MODULE).
 
-init_per_testcase(t_heal_survives_mass_unregister = Name, Config) ->
+init_per_testcase(Name, Config) when
+    Name =:= t_heal_survives_mass_unregister;
+    Name =:= t_heal_continues_after_hot_upgrade
+->
     Apps = emqx_cth_suite:start([emqx], #{work_dir => emqx_cth_suite:work_dir(Name, Config)}),
     [{apps, Apps} | Config];
 init_per_testcase(Name, Config) ->
@@ -37,7 +40,10 @@ init_per_testcase(Name, Config) ->
     ),
     [{cluster, Cluster} | Config].
 
-end_per_testcase(t_heal_survives_mass_unregister, Config) ->
+end_per_testcase(Name, Config) when
+    Name =:= t_heal_survives_mass_unregister;
+    Name =:= t_heal_continues_after_hot_upgrade
+->
     emqx_cth_suite:stop(proplists:get_value(apps, Config));
 end_per_testcase(_, Config) ->
     emqx_cth_cluster:stop(proplists:get_value(cluster, Config)).
@@ -268,6 +274,29 @@ t_heal_survives_mass_unregister(_Config) ->
     ?assertEqual(normal, heal_until_stop(S2)),
     ?assertEqual([], [Pid || {_, Pid} <- Kept, not is_healed(Pid)]),
     process_flag(trap_exit, false),
+    lists:foreach(
+        fun({_, Pid}) ->
+            unlink(Pid),
+            exit(Pid, kill)
+        end,
+        Chans
+    ).
+
+-doc """
+Verify that a heal scan that started before the new code of `emqx_broker_heal`
+is loaded continues with the new code. The scan state of the old code holds a
+select continuation of the channel table. The new `handle_info/2` must continue
+it to the end, and each channel must get `heal_cluster_partition`.
+""".
+t_heal_continues_after_hot_upgrade(_Config) ->
+    NChans = 1_000,
+    emqx_config:put([broker, heal, interval], 1),
+    Chans = [register_fake_channel(I) || I <- lists:seq(1, NChans)],
+    %% The scan state of the old code, after its first batch:
+    {Batch, Cont} = ets:select(?CHAN_TAB, [{{'_', '$1'}, [], ['$1']}], 100),
+    [Pid ! heal_cluster_partition || Pid <- Batch],
+    ?assertEqual(normal, heal_until_stop({s, Cont})),
+    ?assertEqual([], [Pid || {_, Pid} <- Chans, not is_healed(Pid)]),
     lists:foreach(
         fun({_, Pid}) ->
             unlink(Pid),
