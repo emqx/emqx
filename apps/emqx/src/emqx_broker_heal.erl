@@ -81,8 +81,13 @@ init(_) ->
     %% Walk the connection table: it is an `ordered_set`, so its select
     %% continuation holds the last key. The walk then continues when
     %% channels unregister between two batches.
+    %%
+    %% Walk it from the last key down. A new channel usually has a
+    %% greater pid than all the others, so it sorts behind the walk. A
+    %% new channel registers itself, and the walk ends while clients
+    %% keep reconnecting.
     MS = {#chan_conn{pid = '$1', _ = '_'}, [], ['$1']},
-    case ets:select(?CHAN_CONN_TAB, [MS], BatchSize) of
+    case ets:select_reverse(?CHAN_CONN_TAB, [MS], BatchSize) of
         '$end_of_table' ->
             ignore;
         {Batch, Cont} ->
@@ -103,7 +108,7 @@ handle_cast(_Cast, S) ->
     {noreply, S}.
 
 handle_info(?to_next, S = #{iterator := It0}) ->
-    case ets:select(It0) of
+    case ets:select_reverse(It0) of
         {Batch, It} ->
             process_batch(Batch),
             {noreply, S#{iterator := It}};
