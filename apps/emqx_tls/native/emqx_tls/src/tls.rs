@@ -10,8 +10,10 @@
 
 use crate::atoms;
 use rustler::sys::enif_consume_timeslice;
-use rustler::{Atom, Binary, Encoder, Env, NifMap, OwnedBinary, Resource, ResourceArc, Term};
-use rustls::crypto::{ring, CryptoProvider};
+use rustler::{
+    Atom, Binary, Encoder, Env, NifMap, NifResult, OwnedBinary, Resource, ResourceArc, Term,
+};
+use rustls::crypto::{CryptoProvider, ring};
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
@@ -26,12 +28,19 @@ use std::sync::{Arc, Mutex};
 static LIVE_CONFS: AtomicI64 = AtomicI64::new(0);
 static LIVE_CONNS: AtomicI64 = AtomicI64::new(0);
 
-pub fn live_confs() -> i64 {
-    LIVE_CONFS.load(Ordering::Relaxed)
-}
-
-pub fn live_conns() -> i64 {
-    LIVE_CONNS.load(Ordering::Relaxed)
+#[rustler::nif]
+fn info(env: Env) -> NifResult<Term> {
+    let pairs = [
+        (
+            atoms::tls_confs().encode(env),
+            LIVE_CONFS.load(Ordering::Relaxed).encode(env),
+        ),
+        (
+            atoms::tls_conns().encode(env),
+            LIVE_CONNS.load(Ordering::Relaxed).encode(env),
+        ),
+    ];
+    Term::map_from_pairs(env, &pairs)
 }
 
 /// Estimate of the bytes that one percent of a timeslice (10 µs) processes.

@@ -1,9 +1,8 @@
 [package]
 name = "emqx_tls"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 rust-version = "1.88"
-resolver = "3"
 license = "Apache-2.0"
 publish = false
 
@@ -19,3 +18,4 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 lto = "fat"
 codegen-units = 1
 opt-level = 3
+strip = "symbols"
