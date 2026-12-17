@@ -72,13 +72,14 @@
 -export([
     %% RPC Targets:
     members_of/1,
-    delete_members/1,
     init_monitors/0,
+    %% Mria callbacks:
+    delete_members/1,
     %% Other:
     update_stats/0
 ]).
 
--export_type([strategy/0, member/0]).
+-export_type([strategy/0]).
 
 -type strategy() ::
     random
@@ -110,8 +111,6 @@
 -record(state, {pmon}).
 
 -record(?SHARED_SUBSCRIPTION, {group, topic, subpid}).
-
--type member() :: #?SHARED_SUBSCRIPTION{}.
 
 %%--------------------------------------------------------------------
 %% Mnesia bootstrap
@@ -156,7 +155,7 @@ purge_peer_records() ->
         [] ->
             ok;
         _ ->
-            emqx_shared_sub_proto_v2:delete_members(lists:usort(Records))
+            mria:sync_dirty(?SHARED_SUB_SHARD, fun ?MODULE:delete_members/1, [lists:usort(Records)])
     end.
 
 peer_members(_Peer, {ok, Members}) ->
@@ -603,7 +602,7 @@ if_no_more_subscribers(GroupTopic, Fn) ->
     end,
     ok.
 
--spec members_of(node()) -> [member()].
+-spec members_of(node()) -> [#?SHARED_SUBSCRIPTION{}].
 members_of(Node) ->
     mnesia:dirty_select(
         ?SHARED_SUBSCRIPTION,
@@ -614,7 +613,12 @@ members_of(Node) ->
         )
     ).
 
--spec delete_members([member()]) -> ok.
+-doc """
+Delete the exact shared subscription records passed to `mria:sync_dirty/3`.
+This exported callback is an API contract. Keep its name, arity and record
+format compatible across rolling upgrades.
+""".
+-spec delete_members([#?SHARED_SUBSCRIPTION{}]) -> ok.
 delete_members(Records) ->
     lists:foreach(fun mnesia:delete_object/1, Records).
 

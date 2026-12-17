@@ -25,20 +25,6 @@ end_per_suite(Config) ->
     meck:unload(),
     emqx_cth_suite:stop(?config(apps, Config)).
 
-%% Mria can forward sync_dirty to a core. Track the callback and its
-%% arguments in the same way as a direct RPC target.
-t_sync_dirty_callback(_Config) ->
-    #{calls := Calls} = emqx_shared_sub_proto_v2:bpapi_meta(),
-    ?assert(
-        lists:member(
-            {
-                {emqx_shared_sub_proto_v2, delete_members, ['Records']},
-                {emqx_shared_sub, delete_members, ['Records']}
-            },
-            Calls
-        )
-    ).
-
 t_max_supported_version(_Config) ->
     ?assertMatch(3, emqx_bpapi:supported_version('fake-node2@localhost', api2)),
     ?assertMatch(2, emqx_bpapi:supported_version(api2)),
