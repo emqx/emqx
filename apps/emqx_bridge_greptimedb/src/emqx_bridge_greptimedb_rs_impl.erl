@@ -214,11 +214,10 @@ on_query(
 ) when
     is_map_key(ChanResId, InstalledChannels)
 ->
-    #{?database := Database} = ConnState,
     #{ChanResId := ActionState} = InstalledChannels,
     #{?write_syntax := WriteSyntax} = ActionState,
     FieldTypes = action_field_types(ActionState),
-    case parse_batch_data(ConnResId, Database, [{ChanResId, Data}], WriteSyntax, FieldTypes) of
+    case parse_batch_data(ConnResId, ConnState, [{ChanResId, Data}], WriteSyntax, FieldTypes) of
         {ok, TablesToPoints, _Failed = []} ->
             [Result] = do_insert_sync(TablesToPoints, ConnState, [], 1),
             Result;
@@ -242,11 +241,10 @@ on_query_async(
 ) when
     is_map_key(ChanResId, InstalledChannels)
 ->
-    #{?database := Database} = ConnState,
     #{ChanResId := ActionState} = InstalledChannels,
     #{?write_syntax := WriteSyntax} = ActionState,
     FieldTypes = action_field_types(ActionState),
-    case parse_batch_data(ConnResId, Database, [{ChanResId, Data}], WriteSyntax, FieldTypes) of
+    case parse_batch_data(ConnResId, ConnState, [{ChanResId, Data}], WriteSyntax, FieldTypes) of
         {ok, TablesToPoints, _Failed = []} ->
             do_insert_async(ChanResId, TablesToPoints, ConnState, ReplyFnAndArgs, [], 1);
         {error, ErrorPoints} ->
@@ -264,11 +262,10 @@ on_batch_query(
 ) when
     is_map_key(ChanResId, InstalledChannels)
 ->
-    #{?database := Database} = ConnState,
     #{ChanResId := ActionState} = InstalledChannels,
     #{?write_syntax := WriteSyntax} = ActionState,
     FieldTypes = action_field_types(ActionState),
-    case parse_batch_data(ConnResId, Database, Batch, WriteSyntax, FieldTypes) of
+    case parse_batch_data(ConnResId, ConnState, Batch, WriteSyntax, FieldTypes) of
         {ok, TablesToPoints, Failed} ->
             do_insert_sync(TablesToPoints, ConnState, Failed, length(Batch));
         {error, ErrorPoints} ->
@@ -292,11 +289,10 @@ on_batch_query_async(
 ) when
     is_map_key(ChanResId, InstalledChannels)
 ->
-    #{?database := Database} = ConnState,
     #{ChanResId := ActionState} = InstalledChannels,
     #{?write_syntax := WriteSyntax} = ActionState,
     FieldTypes = action_field_types(ActionState),
-    case parse_batch_data(ConnResId, Database, Batch, WriteSyntax, FieldTypes) of
+    case parse_batch_data(ConnResId, ConnState, Batch, WriteSyntax, FieldTypes) of
         {ok, TablesToPoints, Failed} ->
             do_insert_async(
                 ChanResId,
@@ -396,7 +392,8 @@ legacy_remaining_indices({_Table, PointsWithIndices, Iter}, Acc) ->
 %% its position in the batch. The points keep their own positions too, so the
 %% results the caller assembles line up with the queries even when only some of
 %% them produced points.
-parse_batch_data(ConnResId, Database, Batch, WriteSyntax, FieldTypes) ->
+parse_batch_data(ConnResId, ConnState, Batch, WriteSyntax, FieldTypes) ->
+    #{?database := Database, ?client := Client} = ConnState,
     case
         emqx_bridge_greptimedb_utils:parse_batch_data(
             ConnResId, Database, Batch, WriteSyntax, FieldTypes, native
@@ -404,12 +401,12 @@ parse_batch_data(ConnResId, Database, Batch, WriteSyntax, FieldTypes) ->
     of
         {ok, Points} ->
             ValidIndices = lists:seq(1, length(Batch)),
-            {ok, group_points_by_table(index_points(ValidIndices, Points, WriteSyntax)), []};
+            prepare_table_rows(Client, index_points(ValidIndices, Points, WriteSyntax), []);
         {ok, Points, BatchResults} ->
             Indexed = lists:enumerate(BatchResults),
             ValidIndices = [I || {I, valid} <- Indexed],
             Failed = [{I, Error} || {I, {error, _} = Error} <- Indexed],
-            {ok, group_points_by_table(index_points(ValidIndices, Points, WriteSyntax)), Failed};
+            prepare_table_rows(Client, index_points(ValidIndices, Points, WriteSyntax), Failed);
         {error, _} = Error ->
             Error
     end.
@@ -422,18 +419,80 @@ index_points(ValidIndices, Points, WriteSyntax) ->
     Indices = lists:append([lists:duplicate(GroupsPerMessage, I) || I <- ValidIndices]),
     lists:zip(Indices, Points).
 
-group_points_by_table(IndexedPoints) ->
-    TablesToPoints0 = maps:groups_from_list(
-        fun({_, {#{table := Table}, _}}) -> Table end,
-        fun({I, {_, Points}}) ->
-            lists:map(fun(P) -> {I, P} end, Points)
-        end,
-        IndexedPoints
-    ),
-    maps:map(
-        fun(_, Pss) -> lists:append(Pss) end,
-        TablesToPoints0
-    ).
+%% The NIF expects timestamps in the existing time index's unit. It creates
+%% missing tables with a millisecond time index. Resolve all tables in one read.
+prepare_table_rows(Client, IndexedPoints, Failed) ->
+    Tables = lists:usort([Table || {_, {#{table := Table}, _}} <- IndexedPoints]),
+    maybe
+        {ok, Units} ?= table_time_units(Client, Tables),
+        {Rows, Errors} = lists:foldr(
+            fun(IndexedPoint, Acc) -> prepare_row(IndexedPoint, Units, Acc) end,
+            {[], #{}},
+            IndexedPoints
+        ),
+        %% A conversion error invalidates every point from that message.
+        Valid = [Row || {I, _, _} = Row <- Rows, not is_map_key(I, Errors)],
+        case {Valid, map_size(Errors)} of
+            {[], N} when N > 0 ->
+                {error, {unrecoverable_error, points_trans_failed}};
+            _ ->
+                Grouped = maps:groups_from_list(
+                    fun({_, Table, _}) -> Table end,
+                    fun({I, _, Row}) -> {I, Row} end,
+                    Valid
+                ),
+                {ok, Grouped, maps:to_list(Errors) ++ Failed}
+        end
+    end.
+
+prepare_row({I, {#{table := Table, timeunit := Unit}, [Point]}}, Units, {Rows, Errors}) ->
+    Target = maps:get(Table, Units, ms),
+    case Point of
+        #{timestamp := Ts} when Target =/= Unit ->
+            case emqx_bridge_greptimedb_utils:convert_timestamp(Ts, {Unit, Target}) of
+                {ok, Value} ->
+                    {[{I, Table, Point#{timestamp := Value}} | Rows], Errors};
+                {error, Reason} ->
+                    {Rows, Errors#{I => {error, {unrecoverable_error, Reason}}}}
+            end;
+        _ ->
+            {[{I, Table, Point} | Rows], Errors}
+    end.
+
+table_time_units(_Client, []) ->
+    {ok, #{}};
+table_time_units(Client, Tables) ->
+    %% Table names can come from MQTT payloads. Only interpolate hex digits.
+    Names = [[<<"cast(decode('">>, binary:encode_hex(T), <<"','hex') as string)">>] || T <- Tables],
+    SQL = iolist_to_binary([
+        <<
+            "SELECT table_name, greptime_data_type FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND semantic_type = 'TIMESTAMP' "
+            "AND table_name IN ("
+        >>,
+        lists:join($,, Names),
+        $)
+    ]),
+    case greptimedb_rs:query(Client, SQL) of
+        {ok, Rows} ->
+            parse_time_units(Rows, #{});
+        {error, Reason} ->
+            {error, {recoverable_error, {table_time_units, Reason}}}
+    end.
+
+parse_time_units([], Units) ->
+    {ok, Units};
+parse_time_units([[Table, Type] | Rest], Units) ->
+    Types = #{
+        <<"TimestampSecond">> => s,
+        <<"TimestampMillisecond">> => ms,
+        <<"TimestampMicrosecond">> => us,
+        <<"TimestampNanosecond">> => ns
+    },
+    case maps:find(Type, Types) of
+        {ok, Unit} -> parse_time_units(Rest, Units#{Table => Unit});
+        error -> {error, {unrecoverable_error, {unknown_time_unit, Table, Type}}}
+    end.
 
 do_insert_sync(TablesToPoints, ConnState, Failed, BatchSize) ->
     #{?client := Client} = ConnState,

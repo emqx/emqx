@@ -260,6 +260,12 @@ query_by_clientid_and_int_key(ClientId, IntKey, TCConfig) ->
             "\"=", IntKeyBin/binary>>,
     query_by_sql(SQL, TCConfig).
 
+with_insert_mock(Function, Insert, Test) ->
+    emqx_common_test_helpers:with_mock(greptimedb_rs, Function, Insert, fun() ->
+        ok = meck:expect(greptimedb_rs, query, fun(_, _) -> {ok, []} end),
+        Test()
+    end).
+
 async_connector_state(WriteSyntax) ->
     WriteSyntaxLines = emqx_bridge_greptimedb_utils:parse_write_syntax(
         emqx_bridge_influxdb:to_influx_lines(WriteSyntax), ms
@@ -1301,8 +1307,7 @@ t_async_insert_submission_pool_errors(_TCConfig) ->
     Self = self(),
     SingleReply = {fun(Result) -> Self ! {single_reply, Result} end, []},
     BatchReply = {fun(Result) -> Self ! {batch_reply, Result} end, []},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert_async,
         fun(_Client, _Table, _Points, _ReplyFnAndArgs) -> {error, ecpool_empty} end,
         fun() ->
@@ -1341,8 +1346,7 @@ t_async_insert_continuation_pool_error(_TCConfig) ->
     Query = {channel, async_connector_data(1)},
     Self = self(),
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert_async,
         fun(_Client, _Table, _Points, ReplyFnAndArgs0) ->
             Self ! {async_insert_started, ReplyFnAndArgs0},
@@ -1398,8 +1402,7 @@ t_async_insert_failure_accounts_for_remaining_tables(_TCConfig) ->
     ],
     Self = self(),
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert_async,
         fun(_Client, _Table, _Points, ReplyFnAndArgs0) ->
             Self ! {async_insert_started, ReplyFnAndArgs0},
@@ -1456,8 +1459,7 @@ t_sync_insert_coalesces_mixed_batch_results(_TCConfig) ->
         {channel, async_table_data(3, <<"table_c">>)}
     ],
     InsertCounter = counters:new(1, []),
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert,
         fun(_Client, _Table, _Points) ->
             Count = counters:get(InsertCounter, 1),
@@ -1505,8 +1507,7 @@ t_sync_insert_preserves_retryability_without_success(_TCConfig) ->
         {channel, async_table_data(1, <<"table_a">>)},
         {channel, InvalidData}
     ],
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert,
         fun(_Client, _Table, _Points) -> {error, ecpool_empty} end,
         fun() ->
@@ -1528,8 +1529,7 @@ t_async_insert_preserves_retryability_without_success(_TCConfig) ->
     ],
     Self = self(),
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert_async,
         fun(_Client, _Table, _Points, _ReplyFnAndArgs0) -> {error, ecpool_empty} end,
         fun() ->
@@ -1554,8 +1554,7 @@ t_sync_insert_treats_multiline_partial_as_success(_TCConfig) ->
         {channel, async_multi_table_data(2, <<"table_c">>, <<"table_d">>)}
     ],
     InsertCounter = counters:new(1, []),
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert,
         fun(_Client, _Table, _Points) ->
             Count = counters:get(InsertCounter, 1),
@@ -1585,8 +1584,7 @@ t_async_insert_treats_multiline_partial_as_success(_TCConfig) ->
     ],
     Self = self(),
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert_async,
         fun(_Client, _Table, _Points, ReplyFnAndArgs0) ->
             Self ! {async_insert_started, ReplyFnAndArgs0},
@@ -1628,8 +1626,7 @@ t_legacy_channel_state_without_field_types(_TCConfig) ->
     #{installed_channels := InstalledChannels0} = State0,
     ActionState = maps:remove(field_types, maps:get(channel, InstalledChannels0)),
     State = State0#{installed_channels => #{channel => ActionState}},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert,
         fun(_Client, _Table, _Points) -> {ok, 1} end,
         fun() ->

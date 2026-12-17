@@ -959,6 +959,42 @@ t_auto_cast_int_to_float(TCConfig) ->
 
     ok.
 
+t_native_timestamp_precision() ->
+    [{matrix, true}, {skip_create_table, true}].
+t_native_timestamp_precision(matrix) ->
+    [[?tcp, ?sync, ?without_batch], [?tcp, ?async, ?with_batch]];
+t_native_timestamp_precision(TCConfig) when is_list(TCConfig) ->
+    on_exit(fun() -> drop_table(<<"auto_ms">>, TCConfig) end),
+    {ok, _} = query_by_sql(
+        <<"create table mqtt (event_time timestamp(6) time index, val double)">>, TCConfig
+    ),
+    {201, _} = create_connector_api(TCConfig, #{}),
+    {201, _} = create_action_api(TCConfig, #{
+        <<"parameters">> => #{
+            <<"precision">> => <<"us">>,
+            <<"write_syntax">> =>
+                <<"mqtt val=${payload.val} ${payload.ts}\nauto_ms val=${payload.val} ${payload.ts}">>
+        }
+    }),
+    #{topic := Topic} = simple_create_rule_api(TCConfig),
+    C = start_client(#{clientid => atom_to_binary(?FUNCTION_NAME)}),
+    Payload = json_encode(#{ts => 1700000000123456, val => 1.0}),
+    emqtt:publish(C, Topic, Payload, [{qos, 1}]),
+    ?retry(
+        200,
+        20,
+        begin
+            ?assertMatch(
+                #{<<"t">> := 1700000000123456},
+                query_by_sql(<<"select cast(event_time as bigint) as t from mqtt">>, TCConfig)
+            ),
+            ?assertMatch(
+                #{<<"t">> := 1700000000123},
+                query_by_sql(<<"select cast(ts as bigint) as t from auto_ms">>, TCConfig)
+            )
+        end
+    ).
+
 -doc "Write structured points through the native action API.".
 t_structured_write() ->
     [{matrix, true}, {skip_create_table, true}].

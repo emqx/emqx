@@ -522,6 +522,7 @@ native_rs_state(WriteSyntax) ->
 with_rs_insert_mock(Insert, TestFun) ->
     ok = meck:new(greptimedb_rs, [passthrough, no_link]),
     try
+        ok = meck:expect(greptimedb_rs, query, fun(_, _) -> {ok, []} end),
         ok = meck:expect(greptimedb_rs, insert, Insert),
         TestFun()
     after
@@ -531,6 +532,7 @@ with_rs_insert_mock(Insert, TestFun) ->
 with_rs_insert_async_mock(InsertAsync, TestFun) ->
     ok = meck:new(greptimedb_rs, [passthrough, no_link]),
     try
+        ok = meck:expect(greptimedb_rs, query, fun(_, _) -> {ok, []} end),
         ok = meck:expect(greptimedb_rs, insert_async, InsertAsync),
         TestFun()
     after
@@ -976,7 +978,31 @@ native_single_query_sums_cross_table_point_counts_test() ->
         )
     end).
 
-native_single_query_uses_millisecond_timestamp_test() ->
+native_unknown_time_unit_test() ->
+    State = structured_rs_state(native_test_write(<<"mqtt">>, 1)),
+    with_rs_insert_mock(fun(_, _, _) -> {ok, 1} end, fun() ->
+        ok = meck:expect(greptimedb_rs, query, fun(_, _) ->
+            {ok, [[<<"mqtt">>, <<"Unknown">>]]}
+        end),
+        ?assertMatch(
+            {error, {unrecoverable_error, _}},
+            emqx_bridge_greptimedb_rs_impl:on_query(connector, {channel, #{}}, State)
+        ),
+        ?assertNot(meck:called(greptimedb_rs, insert, '_'))
+    end).
+
+native_timestamp_lookup_failure_test() ->
+    State = structured_rs_state(native_test_write(<<"mqtt">>, 1)),
+    with_rs_insert_mock(fun(_, _, _) -> {ok, 1} end, fun() ->
+        ok = meck:expect(greptimedb_rs, query, fun(_, _) -> {error, ecpool_empty} end),
+        ?assertMatch(
+            {error, {recoverable_error, _}},
+            emqx_bridge_greptimedb_rs_impl:on_query(connector, {channel, #{}}, State)
+        ),
+        ?assertNot(meck:called(greptimedb_rs, insert, '_'))
+    end).
+
+native_auto_created_table_uses_millisecond_timestamp_test() ->
     Write = [
         #{
             measurement => <<"mqtt">>,
@@ -1589,7 +1615,7 @@ structured_rs_state(Write, Precision) ->
         installed_channels => #{
             channel => #{
                 write_syntax => WriteSyntax,
-                precision => ms
+                precision => Precision
             }
         }
     }.
@@ -1658,7 +1684,7 @@ expected_erlang_points() ->
 expected_native_points() ->
     [
         {
-            #{dbname => <<"mydb">>, table => <<"sensors">>, timeunit => ms},
+            #{dbname => <<"mydb">>, table => <<"sensors">>, timeunit => ns},
             [
                 #{
                     tags => #{<<"clientid">> => <<"client-1">>},
@@ -1669,7 +1695,7 @@ expected_native_points() ->
                         <<"label">> => <<"ok">>,
                         <<"automatic">> => 7.0
                     },
-                    timestamp => 1700000000123
+                    timestamp => 1700000000123000000
                 }
             ]
         }
@@ -1743,12 +1769,8 @@ timestamp_false_uses_current_time_test_() ->
     ].
 
 assert_timestamp_false_uses_current_time(DriverType) ->
-    {ExpectedUnit, MinimumTimestamp} =
-        case DriverType of
-            erlang -> {ns, 1_000_000_000_000_000_000};
-            native -> {ms, 1_000_000_000_000}
-        end,
-    [{#{timeunit := ExpectedUnit}, [Point]}] =
+    MinimumTimestamp = 1_000_000_000_000_000_000,
+    [{#{timeunit := ns}, [Point]}] =
         render_structured_write_without_timestamp(DriverType),
     Timestamp = maps:get(timestamp, Point),
     ?assert(is_integer(Timestamp)),
@@ -1807,22 +1829,22 @@ omitted_timestamp_uses_message_timestamp_test_() ->
             render_points(erlang, Write, Data)
         ),
         ?_assertMatch(
-            [{#{timeunit := ms}, [#{timestamp := 1700000000123}]}],
+            [{#{timeunit := ns}, [#{timestamp := 1700000000123000000}]}],
             render_points(native, Write, Data)
         )
     ].
 
-native_timestamps_are_always_milliseconds_test_() ->
+native_timestamps_keep_action_precision_until_insert_test_() ->
     [
         ?_assertMatch(
-            [{#{timeunit := ms}, [#{timestamp := ExpectedTimestamp}]}],
+            [{#{timeunit := Precision}, [#{timestamp := ExpectedTimestamp}]}],
             render_timestamp(native, ms, Precision)
         )
      || {Precision, ExpectedTimestamp} <- [
-            {s, 1700000000000},
+            {s, 1700000000},
             {ms, 1700000000123},
-            {us, 1700000000123},
-            {ns, 1700000000123}
+            {us, 1700000000123000},
+            {ns, 1700000000123000000}
         ]
     ].
 
@@ -2053,6 +2075,17 @@ typed_value_write(Type, Value) ->
             ],
             timestamp => false
         }
+    ].
+
+tag_field_collision_test_() ->
+    [Point] = rendered_key_write(<<"site">>, <<"42">>),
+    Write = [Point#{tags => [#{key => <<"${tag}">>, value => <<"A">>}]}],
+    [
+        ?_assertMatch(
+            {error, [{error, {tag_field_conflict, <<"site">>}}]},
+            render_write_result(Driver, Write, #{tag => <<"site">>})
+        )
+     || Driver <- [erlang, native]
     ].
 
 rendered_key_errors_test_() ->

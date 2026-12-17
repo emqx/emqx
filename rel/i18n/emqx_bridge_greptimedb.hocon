@@ -75,7 +75,7 @@ write_tags.desc:
 """Tag set for this row. Tag keys and values support placeholders. If keys render to the same name, EMQX logs a warning and keeps the last non-empty value in configuration order."""
 
 write_fields.desc:
-"""Non-empty field set for this row. Field keys and values support placeholders."""
+"""Non-empty field set for this row. Field keys and values support placeholders. Each rendered field name must be unique and must differ from every tag name in the row."""
 
 write_field_key.desc:
 """Field key. Placeholders are supported."""

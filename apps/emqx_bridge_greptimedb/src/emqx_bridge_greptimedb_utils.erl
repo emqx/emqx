@@ -9,12 +9,12 @@
     parse_action_parameters/2,
     parse_batch_data/5,
     parse_batch_data/6,
-    parse_single_data/5
+    parse_single_data/5,
+    convert_timestamp/2
 ]).
 
 -ifdef(TEST).
 -export([
-    convert_timestamp/2,
     data_to_points/4,
     value_type/1,
     value_type/3,
@@ -294,6 +294,7 @@ line_to_point_1(
     maybe
         {ok, {_, EncodedTags}} ?= render_tags(Tags, Data, DriverType),
         {ok, {_, EncodedFields0}} ?= maps:fold(FoldFieldFn, {ok, {Data, #{}}}, Fields),
+        ok ?= check_column_names(EncodedTags, EncodedFields0),
         EncodedFields = apply_field_types(EncodedFields0, FieldTypes),
         {ok, TimestampFields} ?=
             timestamp_fields(
@@ -302,14 +303,15 @@ line_to_point_1(
                 maps:get(missing_timestamp, Item, default)
             ),
         TableName = render_measurement(Measurement, Data),
-        DriverPrecision = driver_timestamp_precision(DriverType, ToPrecision),
-        Metric = #{dbname => DbName, table => TableName, timeunit => DriverPrecision},
-        Point0 = maps:merge(
-            maps:with([tags, fields], Item#{tags => EncodedTags, fields => EncodedFields}),
-            TimestampFields
-        ),
-        Point = driver_timestamp_point(DriverType, ToPrecision, Point0),
+        Metric = #{dbname => DbName, table => TableName, timeunit => ToPrecision},
+        Point = TimestampFields#{tags => EncodedTags, fields => EncodedFields},
         {ok, {Metric, [Point]}}
+    end.
+
+check_column_names(Tags, Fields) ->
+    case maps:keys(maps:intersect(Tags, Fields)) of
+        [] -> ok;
+        [Key | _] -> {error, {tag_field_conflict, Key}}
     end.
 
 apply_field_types(Fields, FieldTypes) ->
@@ -327,18 +329,6 @@ apply_field_types(Fields, FieldTypes) ->
         Fields,
         FieldTypes
     ).
-
-driver_timestamp_precision(erlang, Precision) ->
-    Precision;
-driver_timestamp_precision(native, _Precision) ->
-    ms.
-
-driver_timestamp_point(erlang, _Precision, Point) ->
-    Point;
-driver_timestamp_point(native, FromPrecision, #{timestamp := Timestamp} = Point) ->
-    Point#{timestamp => maybe_convert_time_unit(Timestamp, {FromPrecision, ms})};
-driver_timestamp_point(native, _FromPrecision, Point) ->
-    Point.
 
 do_parse_write_syntax([], Acc, _Precision) ->
     lists:reverse(Acc);
