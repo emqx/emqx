@@ -179,14 +179,14 @@ handle_call({start_listener, Port}, _From, #{listener := running} = State) ->
 handle_call({start_listener, Port}, _From, #{listener := stopped} = State) ->
     case do_start_listener(Port) of
         ok ->
-            {reply, ok, State#{listener => running}};
+            {reply, ok, State#{listener => running, port => Port}};
         {error, _} = Error ->
             {reply, Error, State}
     end;
 handle_call(stop_listener, _From, #{listener := stopped} = State) ->
     {reply, ok, State};
-handle_call(stop_listener, _From, #{listener := running} = State) ->
-    ok = do_stop_listener(),
+handle_call(stop_listener, _From, #{listener := running, port := Port} = State) ->
+    ok = do_stop_listener(Port),
     %% Tokens are only valid for the ACME order that's just ended; drop
     %% them so a stray late HTTP-01 hit (or the next issuance's first
     %% lookup) doesn't see stale data.
@@ -220,23 +220,25 @@ handle_cast(_Msg, State) ->
 handle_info(_Info, State) ->
     {noreply, State}.
 
-terminate(_Reason, #{listener := running}) ->
-    _ = do_stop_listener(),
+terminate(_Reason, #{listener := running, port := Port}) ->
+    _ = do_stop_listener(Port),
     ok;
 terminate(_Reason, _State) ->
     ok.
 
 %%--------------------------------------------------------------------
-%% Internal: cowboy lifecycle
+%% Internal: listener lifecycle
 %%--------------------------------------------------------------------
 
+%% An esockd listener that runs cowboy, like the other EMQX HTTP listeners.
+%% It listens on all addresses.
 do_start_listener(Port) ->
     Dispatch = cowboy_router:compile([
         {'_', [{"/.well-known/acme-challenge/:token", ?MODULE, []}]}
     ]),
-    TransOpts = #{socket_opts => [{port, Port}], num_acceptors => 4},
     ProtoOpts = #{env => #{dispatch => Dispatch}},
-    case cowboy:start_clear(?LISTENER_NAME, TransOpts, ProtoOpts) of
+    Opts = emqx_cowboy_esockd:esockd_options(?LISTENER_NAME, ProtoOpts, [{acceptors, 4}]),
+    case emqx_cowboy_esockd:open(?LISTENER_NAME, Port, Opts) of
         {ok, _Pid} ->
             ?LOG(info, #{msg => "acme_challenge_listener_started", port => Port}),
             ok;
@@ -249,8 +251,8 @@ do_start_listener(Port) ->
             Error
     end.
 
-do_stop_listener() ->
-    case cowboy:stop_listener(?LISTENER_NAME) of
+do_stop_listener(Port) ->
+    case esockd:close(?LISTENER_NAME, Port) of
         ok ->
             ?LOG(info, #{msg => "acme_challenge_listener_stopped"}),
             ok;
