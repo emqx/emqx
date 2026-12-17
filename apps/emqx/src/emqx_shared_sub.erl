@@ -33,7 +33,7 @@
     unsubscribe/3,
     unsubscribe_down/3,
     purge_node/1,
-    purge_dead_members/1,
+    async_purge_dead_members/0,
     member_nodes/1,
     has_members_on/1
 ]).
@@ -164,51 +164,30 @@ Check each core's own copy after a partition. A member can remain on one
 core even when the owner no longer has the record. Only the owner can
 confirm that the subscriber process has stopped.
 """.
--spec purge_dead_members(pos_integer()) -> ok.
-purge_dead_members(BatchSize) ->
+-spec async_purge_dead_members() -> ok.
+async_purge_dead_members() ->
     Nodes = emqx_bpapi:nodes_supporting_bpapi_version(?MODULE, 2),
-    ByNode = maps:groups_from_list(fun erlang:node/1, member_pids(BatchSize)),
-    Dead = lists:append([
-        check_pids(Node, Pids, BatchSize, [])
-     || {Node, Pids} <- maps:to_list(maps:with(Nodes, ByNode))
-    ]),
-    purge_dead_pids(Dead).
+    ByNode = maps:groups_from_list(fun erlang:node/1, member_pids()),
+    maps:foreach(
+        fun(Node, Pids) -> emqx_pool:async_submit(fun check_pids/2, [Node, Pids]) end,
+        maps:with(Nodes, ByNode)
+    ).
 
-%% Check each PID once, even if it has many subscriptions. Release the
-%% table before waiting for replies so deletes can reclaim memory.
-member_pids(BatchSize) ->
+%% Check each PID once, even if it has many subscriptions.
+member_pids() ->
     MS = [{#?SHARED_SUBSCRIPTION{subpid = '$1', _ = '_'}, [], ['$1']}],
-    true = ets:safe_fixtable(?SHARED_SUBSCRIPTION, true),
-    try
-        member_pids(ets:select(?SHARED_SUBSCRIPTION, MS, BatchSize), #{})
-    after
-        ets:safe_fixtable(?SHARED_SUBSCRIPTION, false)
-    end.
+    lists:usort(ets:select(?SHARED_SUBSCRIPTION, MS)).
 
-member_pids('$end_of_table', Seen) ->
-    maps:keys(Seen);
-member_pids({Pids, Cont}, Seen) ->
-    Next = lists:foldl(fun(P, Acc) -> Acc#{P => true} end, Seen, Pids),
-    member_pids(ets:select(Cont), Next).
-
-check_pids(Node, Pids, _BatchSize, []) when Node =:= node() ->
-    dead_pids(Pids);
-check_pids(_Node, [], _BatchSize, Acc) ->
-    Acc;
-check_pids(Node, Pids, BatchSize, Acc) ->
-    {Batch, Rest} =
-        case emqx_utils_stream:consume(BatchSize, Pids) of
-            {_, _} = Split -> Split;
-            Last -> {Last, []}
-        end,
-    case emqx_shared_sub_proto_v2:dead_pids(Node, Batch) of
+check_pids(Node, Pids) when Node =:= node() ->
+    purge_dead_pids(dead_pids(Pids));
+check_pids(Node, Pids) ->
+    case emqx_shared_sub_proto_v2:dead_pids(Node, Pids) of
         {badrpc, Reason} ->
             ?SLOG(warning, #{
                 msg => "shared_sub_member_check_failed", node => Node, reason => Reason
-            }),
-            Acc;
+            });
         Dead ->
-            check_pids(Node, Rest, BatchSize, Dead ++ Acc)
+            purge_dead_pids(Dead)
     end.
 
 -spec dead_pids([pid()]) -> [pid()].

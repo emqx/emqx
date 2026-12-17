@@ -223,7 +223,6 @@ t_heal_stale_shared_sub_on_core_partition(Config) ->
     Affected = [Core, R2],
     [true = erpc:call(Node, ets, insert, [?SHARED_SUBSCRIPTION, Stale]) || Node <- Affected],
     ?assertEqual(lists:sort([Dead | Live]), wait_shared_members(3, Affected)),
-    ok = erpc:call(Core, emqx_config, put, [[broker, heal, batch_size], 1]),
     ok = erpc:call(Core, emqx_config, put, [[broker, heal, interval], 1]),
     ok = erpc:call(Core, emqx_broker_heal, on_autoheal, [{[Core], [[Owner]]}]),
     ?assertEqual(Live, wait_shared_members(2, Nodes)),
@@ -248,6 +247,54 @@ check_round_robin_delivery(Node) ->
     end),
     Received = [P || #{payload := P} <- receive_publishes(2_000)],
     ?assertEqual(Payloads, lists:sort(Received)).
+
+-doc """
+Hold the subscriber check while the heal worker finishes. The owner should
+get all its distinct PIDs in one request even with a channel batch size of one.
+""".
+t_heal_shared_sub_async_check(Config) ->
+    [Core, Owner | _] = Nodes = emqx_cth_cluster:start(?config(cluster, Config)),
+    Pids = [dead_pid(Owner), dead_pid(Owner)],
+    Records = [
+        {?SHARED_SUBSCRIPTION, ?GROUP, Topic, Pid}
+     || Pid <- Pids, Topic <- [?TOPIC, <<"t/other">>]
+    ],
+    [ok = erpc:call(Core, mria, dirty_write, [Record]) || Record <- Records],
+    wait_shared_members(2, Nodes),
+    ok = erpc:call(Core, emqx_config, put, [[broker, heal, batch_size], 1]),
+    ok = erpc:call(Core, emqx_config, put, [[broker, heal, interval], 1]),
+    Parent = self(),
+    Proto = emqx_shared_sub_proto_v2,
+    ok = erpc:call(Core, meck, new, [Proto, [passthrough, no_link]]),
+    ok = erpc:call(Core, meck, expect, [
+        Proto,
+        dead_pids,
+        fun(Node, Members) ->
+            Parent ! {checking, self(), Node, Members},
+            receive
+                proceed -> meck:passthrough([Node, Members])
+            after 10_000 -> error(timeout)
+            end
+        end
+    ]),
+    ok = erpc:call(Core, emqx_broker_heal, start_local, [{[Core], [[Owner]]}]),
+    receive
+        {checking, Worker, Owner, Members} ->
+            try
+                ?retry(
+                    50,
+                    40,
+                    ?assertEqual(undefined, erpc:call(Core, erlang, whereis, [emqx_broker_heal]))
+                ),
+                ?assertEqual(lists:sort(Pids), lists:sort(Members))
+            after
+                Worker ! proceed
+            end
+    after 5_000 -> error(check_not_started)
+    end,
+    [] = wait_shared_members(0, Nodes),
+    ?assertEqual(1, erpc:call(Core, meck, num_calls, [Proto, dead_pids, 2])),
+    ok = erpc:call(Core, meck, unload, [Proto]).
 
 -doc """
 During a rolling upgrade, remove dead members of nodes that support the
