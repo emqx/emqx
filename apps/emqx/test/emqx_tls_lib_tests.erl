@@ -1405,7 +1405,7 @@ ensure_ssl_files_file_url_cases(Context) ->
                 Missing = filename:join(TmpDir, "no-such-pwd-file"),
                 MissingUrl = iolist_to_binary(["file://", Missing]),
                 %% The secret-loader throw is currently swallowed by the
-                %% wrapping ?catching in der_decode_file; the user sees a
+                %% try ... catch in der_decode_file; the user sees a
                 %% bad-password error rather than failed_to_read_secret_file.
                 ?assertMatch(
                     {error, #{

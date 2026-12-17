@@ -10,8 +10,6 @@
 
 -elvis([{elvis_style, dont_repeat_yourself, #{min_complexity => 100}}]).
 -elvis([{elvis_style, no_catch_expressions, disable}]).
-%% to_atom/1 converts a query parameter that a query schema declares as an atom.
--elvis([{elvis_style, no_common_caveats_call, disable}]).
 
 -define(LONG_QUERY_TIMEOUT, 50000).
 
@@ -34,6 +32,7 @@
     parse_pager_params/1,
     parse_cont_pager_params/2,
     parse_qstring/2,
+    format_bad_value_type/1,
     init_query_result/0,
     init_query_state/5,
     reset_query_state/1,
@@ -759,6 +758,14 @@ qs(K1, V1, K2, V2, Type) ->
     {Key, Op2, NV2} = qs(K2, V2, Type),
     {Key, Op1, NV1, Op2, NV2}.
 
+-doc """
+Return the HTTP 400 message for the reason of a `{bad_value_type, Reason}` throw.
+The message names the query parameter and does not repeat its value.
+""".
+-spec format_bad_value_type({binary(), term(), term()}) -> binary().
+format_bad_value_type({Key, _Type, _Value}) ->
+    <<"invalid value for query parameter: ", Key/binary>>.
+
 qs(K, Value0, Type) ->
     try
         qs(K, to_type(Value0, Type))
@@ -876,7 +883,7 @@ to_type_(V, _) ->
 to_atom(A) when is_atom(A) ->
     A;
 to_atom(B) when is_binary(B) ->
-    binary_to_atom(B, utf8).
+    binary_to_existing_atom(B, utf8).
 
 to_integer(I) when is_integer(I) ->
     I;
@@ -976,6 +983,20 @@ params2qs_test_() ->
             parse_qstring([{<<"ip_port">>, <<"helloworld:abcd">>}], QSchema)
         )
     ].
+
+params2qs_atom_test() ->
+    QSchema = [{<<"atom">>, atom}],
+    Unknown = <<"params2qs_atom_test_never_exists">>,
+    AtomCount = erlang:system_info(atom_count),
+    ?assertThrow(
+        {bad_value_type, {<<"atom">>, atom, Unknown}},
+        parse_qstring([{<<"atom">>, Unknown}], QSchema)
+    ),
+    ?assertEqual(AtomCount, erlang:system_info(atom_count)),
+    ?assertThrow(
+        {bad_value_type, {<<"atom">>, atom, [<<"ok">>, <<"ok">>]}},
+        parse_qstring([{<<"atom">>, [<<"ok">>, <<"ok">>]}], QSchema)
+    ).
 
 paginate_test_format(Row) ->
     Row.
