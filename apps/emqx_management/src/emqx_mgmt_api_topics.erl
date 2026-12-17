@@ -123,7 +123,7 @@ do_list(Params) ->
             Message = emqx_mgmt_api:format_bad_value_type(Reason),
             {400, #{code => <<"INVALID_PARAMETER">>, message => Message}};
         error:{invalid_topic_filter, _} ->
-            {400, #{code => <<"INVALID_PARAMTER">>, message => <<"topic_filter_invalid">>}}
+            {400, #{code => <<"INVALID_PARAMETER">>, message => <<"topic_filter_invalid">>}}
     end.
 
 lookup(#{topic := Topic}) ->
