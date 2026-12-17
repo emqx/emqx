@@ -175,7 +175,7 @@ defmodule EMQXUmbrella.MixProject do
   end
 
   def common_dep(:mria), do: {:mria, github: "emqx/mria", tag: "1.1.7", override: true}
-  def common_dep(:esockd), do: {:esockd, github: "emqx/esockd", tag: "5.19.3", override: true}
+  def common_dep(:esockd), do: {:esockd, github: "emqx/esockd", tag: "5.20.0", override: true}
   def common_dep(:gproc), do: {:gproc, "1.0.0", override: true}
   def common_dep(:hocon), do: {:hocon, github: "emqx/hocon", tag: "1.0.4", override: true}
   def common_dep(:lc), do: {:lc, github: "emqx/lc", tag: "0.3.7", override: true}
@@ -195,7 +195,7 @@ defmodule EMQXUmbrella.MixProject do
        github: "emqx/grpc-erl", tag: "0.8.2", override: true, system_env: emqx_app_system_env()}
 
   def common_dep(:cowboy),
-    do: {:cowboy, github: "emqx/cowboy", tag: "2.13.0-emqx-6", override: true}
+    do: {:cowboy, github: "emqx/cowboy", tag: "2.13.0-emqx-7", override: true}
 
   def common_dep(:hackney),
     do: {:hackney, github: "emqx/hackney", tag: "2.0.1", override: true}
@@ -244,7 +244,9 @@ defmodule EMQXUmbrella.MixProject do
     do: {:bcrypt, github: "emqx/erlang-bcrypt", tag: "0.6.3", override: true}
 
   def common_dep(:minirest),
-    do: {:minirest, github: "emqx/minirest", tag: "1.5.7", override: true}
+    do:
+      {:minirest,
+       github: "emqx/minirest", ref: "ecfe5f01f986a298a48b27978e0a5bc01432303f", override: true}
 
   # maybe forbid to fetch quicer
   def common_dep(:emqtt),
