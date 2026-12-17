@@ -33,7 +33,6 @@
     unsubscribe/3,
     unsubscribe_down/3,
     purge_node/1,
-    async_purge_dead_members/0,
     member_nodes/1,
     has_members_on/1
 ]).
@@ -72,7 +71,7 @@
 %% Internal exports
 -export([
     %% RPC Targets:
-    dead_pids/1,
+    members_of/1,
     init_monitors/0,
     %% Other:
     update_stats/0
@@ -135,11 +134,35 @@ start_link() ->
 
 -spec post_start() -> ignore.
 post_start() ->
-    %% There may be leftovers from older incarnation of this node, clean them up:
-    %% Might take lots of time.
     _ = mria:wait_for_tables([?SHARED_SUBSCRIPTION]),
     ok = purge_node(node()),
+    case mria_rlog:role() of
+        core -> purge_peer_records();
+        replicant -> ok
+    end,
     ignore.
+
+%% Listeners start after this step. Ask peers only for records left after
+%% the local purge. A late reply cannot remove a new subscription.
+purge_peer_records() ->
+    Supported = emqx_bpapi:nodes_supporting_bpapi_version(?MODULE, 2),
+    Peers = [N || N <- mria_mnesia:running_nodes() -- [node()], lists:member(N, Supported)],
+    Results = emqx_shared_sub_proto_v2:members_of(Peers, node()),
+    Records = lists:append(lists:zipwith(fun peer_members/2, Peers, Results)),
+    case Records of
+        [] ->
+            ok;
+        _ ->
+            mria:sync_dirty(?SHARED_SUB_SHARD, fun() ->
+                lists:foreach(fun mnesia:delete_object/1, lists:usort(Records))
+            end)
+    end.
+
+peer_members(_Peer, {ok, Members}) ->
+    Members;
+peer_members(Peer, Error) ->
+    ?SLOG(warning, #{msg => "shared_sub_lookup_failed", node => Peer, reason => Error}),
+    [].
 
 -spec subscribe(emqx_types:group(), emqx_types:topic(), pid()) -> ok.
 subscribe(Group, Topic, SubPid) when is_pid(SubPid) ->
@@ -158,48 +181,6 @@ purge_node(Node) ->
     %% TODO: Refactor `emqx_router_helper` to avoid this hack.
     erlang:whereis(?SERVER) =/= undefined andalso
         gen_server:call(?SERVER, {purge, Node}, infinity).
-
--doc """
-Check each core's own copy after a partition. A member can remain on one
-core even when the owner no longer has the record. Only the owner can
-confirm that the subscriber process has stopped.
-""".
--spec async_purge_dead_members() -> ok.
-async_purge_dead_members() ->
-    Nodes = emqx_bpapi:nodes_supporting_bpapi_version(?MODULE, 2),
-    ByNode = maps:groups_from_list(fun erlang:node/1, member_pids()),
-    maps:foreach(
-        fun(Node, Pids) -> emqx_pool:async_submit(fun check_pids/2, [Node, Pids]) end,
-        maps:with(Nodes, ByNode)
-    ).
-
-%% Check each PID once, even if it has many subscriptions.
-member_pids() ->
-    MS = [{#?SHARED_SUBSCRIPTION{subpid = '$1', _ = '_'}, [], ['$1']}],
-    lists:usort(ets:select(?SHARED_SUBSCRIPTION, MS)).
-
-check_pids(Node, Pids) when Node =:= node() ->
-    purge_dead_pids(dead_pids(Pids));
-check_pids(Node, Pids) ->
-    case emqx_shared_sub_proto_v2:dead_pids(Node, Pids) of
-        {badrpc, Reason} ->
-            ?SLOG(warning, #{
-                msg => "shared_sub_member_check_failed", node => Node, reason => Reason
-            });
-        Dead ->
-            purge_dead_pids(Dead)
-    end.
-
--spec dead_pids([pid()]) -> [pid()].
-dead_pids(Pids) ->
-    [P || P <- Pids, node(P) =:= node(), not is_process_alive(P)].
-
-purge_dead_pids([]) ->
-    ok;
-purge_dead_pids(Pids) ->
-    Dead = maps:from_keys(Pids, true),
-    Pat = #?SHARED_SUBSCRIPTION{subpid = '$1', _ = '_'},
-    purge_records([{Pat, [{is_map_key, '$1', {const, Dead}}], ['$_']}]).
 
 -doc """
 Return the nodes that own at least one member in the shared subscription table,
@@ -621,8 +602,10 @@ if_no_more_subscribers(GroupTopic, Fn) ->
     end,
     ok.
 
-handle_purge_node(Node) ->
-    purge_records(
+-spec members_of(node()) -> [#?SHARED_SUBSCRIPTION{}].
+members_of(Node) ->
+    mnesia:dirty_select(
+        ?SHARED_SUBSCRIPTION,
         ets:fun2ms(
             fun(Record = #?SHARED_SUBSCRIPTION{subpid = SubPid}) when node(SubPid) == Node ->
                 Record
@@ -630,11 +613,10 @@ handle_purge_node(Node) ->
         )
     ).
 
-purge_records(MS) ->
-    Records = mnesia:dirty_select(?SHARED_SUBSCRIPTION, MS),
+handle_purge_node(Node) ->
     lists:foreach(
         fun(Record) -> mria:dirty_delete_object(?SHARED_SUBSCRIPTION, Record) end,
-        Records
+        members_of(Node)
     ).
 
 update_stats() ->
