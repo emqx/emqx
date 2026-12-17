@@ -47,6 +47,7 @@ persistent_only_tcs() ->
     [
         t_mixed_persistent_sessions,
         t_mixed_persistent_sessions_node_down,
+        t_mixed_persistent_sessions_node_down_interleaved,
         t_many_persistent_sessions
     ].
 
@@ -202,6 +203,14 @@ t_mixed_persistent_sessions(Config) ->
 
 %% When the in-memory query fails after the count, the merged query returns NODE_DOWN.
 t_mixed_persistent_sessions_node_down(Config) ->
+    mixed_persistent_sessions_node_down(Config, #{page => "1", limit => "1"}).
+
+%% With `match_topic', the in-memory row count is unknown, so the merged query
+%% interleaves the pages of both queries. A failed page read still returns NODE_DOWN.
+t_mixed_persistent_sessions_node_down_interleaved(Config) ->
+    mixed_persistent_sessions_node_down(Config, #{limit => "10", match_topic => "t/#"}).
+
+mixed_persistent_sessions_node_down(Config, QS) ->
     ClientConfig = ?config(client_config, Config),
     PersistentClient = ?config(client, Config),
     {ok, MemClient} = emqtt:start_link(ClientConfig#{clientid => <<"mem">>, properties => #{}}),
@@ -225,7 +234,7 @@ t_mixed_persistent_sessions_node_down(Config) ->
         ),
         ?assertMatch(
             {error, {{_, 500, _}, _, #{<<"code">> := <<"NODE_DOWN">>}}},
-            get_subs(#{page => "1", limit => "1", node => atom_to_list(node())})
+            get_subs(QS#{node => atom_to_list(node())})
         ),
         ?assertEqual(2, atomics:get(Calls, 1))
     after
