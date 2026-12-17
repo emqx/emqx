@@ -17,6 +17,6 @@ A global administrator with any other scope list now gets `403` from these endpo
 
 A global administrator whose scope list contains `system` can use all of these endpoints without the scope of the feature.
 
-The scopes for reading these settings do not change. The scopes for individual resources, such as rules, connectors, actions, authenticators and gateways, do not change. The rules for namespaced administrators do not change.
+`GET /mqtt/retainer` now accepts the `system` scope in addition to `connections`. The scopes for reading the other settings do not change. The scopes for individual resources, such as rules, connectors, actions, authenticators and gateways, do not change. The rules for namespaced administrators do not change.
 
 If an API key or a login user with a restricted scope list changes these settings, remove its scope list or use an administrator with the `system` scope.

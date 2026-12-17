@@ -12,9 +12,10 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include_lib("emqx/include/asserts.hrl").
+-include_lib("emqx_utils/include/emqx_api_key_scopes.hrl").
 
 -import(emqx_mgmt_api_test_util, [
-    request_api/2, request_api/4, request_api/5, api_path/1, auth_header_/0
+    request_api/2, request_api/3, request_api/4, request_api/5, api_path/1, auth_header_/0
 ]).
 
 all() ->
@@ -86,6 +87,49 @@ t_config(_Config) ->
     ),
     UpdateRawConf = emqx_utils_json:decode(UpdateResJson),
     ?assertEqual(54321, maps:get(<<"max_payload_size">>, UpdateRawConf)).
+
+-doc """
+The `connections` scope and the `system` scope both allow a caller to read the
+retainer settings. An administrator needs `system` to change them. The retained
+messages are available with `connections` only.
+""".
+t_config_scopes(_Config) ->
+    ConfPath = api_path(["mqtt", "retainer"]),
+    MsgsPath = api_path(["mqtt", "retainer", "messages"]),
+    {ok, ConfJson} = request_api(get, ConfPath),
+    Conf = emqx_utils_json:decode(ConfJson),
+    Name = <<"retainer_scopes_key">>,
+    StatusCode = fun
+        ({ok, _}) -> 200;
+        ({error, {_, Code, _}}) -> Code
+    end,
+    lists:foreach(
+        fun({Role, Scopes, Expected}) ->
+            {ok, Key} = emqx_mgmt_auth:create(Name, true, infinity, <<>>, Role, Scopes),
+            Auth = emqx_common_test_http:auth_header(Key),
+            try
+                Actual = #{
+                    read => StatusCode(request_api(get, ConfPath, Auth)),
+                    update => StatusCode(request_api(put, ConfPath, [], Auth, Conf)),
+                    messages => StatusCode(request_api(get, MsgsPath, Auth))
+                },
+                ?assertEqual(Expected, Actual, #{role => Role, scopes => Scopes})
+            after
+                {ok, _} = emqx_mgmt_auth:delete(Name)
+            end
+        end,
+        [
+            {<<"administrator">>, undefined, #{read => 200, update => 200, messages => 200}},
+            {<<"administrator">>, [?SCOPE_SYSTEM], #{read => 200, update => 200, messages => 403}},
+            {<<"administrator">>, [?SCOPE_CONNECTIONS], #{
+                read => 200, update => 403, messages => 200
+            }},
+            {<<"administrator">>, [?SCOPE_MONITORING], #{
+                read => 403, update => 403, messages => 403
+            }},
+            {<<"viewer">>, [?SCOPE_SYSTEM], #{read => 200, update => 403, messages => 403}}
+        ]
+    ).
 
 t_config_enable_toggle_with_retain_available(Config) ->
     Path = api_path(["mqtt", "retainer"]),
