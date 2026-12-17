@@ -57,7 +57,8 @@ groups() ->
         t_connect_max_packet_size_zero,
         t_connack_too_large,
         t_connack_too_large_resumed_session,
-        t_reauth_response_too_large
+        t_reauth_response_too_large,
+        t_stats_timer_during_auth
     ],
     TCs = emqx_common_test_helpers:all(?MODULE) -- TCsQuic,
     [
@@ -946,8 +947,6 @@ t_connect_emit_stats_timeout(Config) ->
     IdleTimeout = ?config(stats_emit_interval, Config),
     {ok, Client} = emqtt:start_link([{proto_ver, v5}, {keepalive, 60} | Config]),
     {ok, _} = emqtt:ConnFun(Client),
-    %% Poke the connection to ensure stats timer is armed.
-    pong = emqtt:ping(Client),
     ?assertMatch(
         TRef when is_reference(TRef),
         emqx_cth_broker:connection_info(stats_timer, Client)
@@ -955,6 +954,56 @@ t_connect_emit_stats_timeout(Config) ->
     ?block_until(#{?snk_kind := cancel_stats_timer}, IdleTimeout * 2, _BackInTime = 0),
     ?assertEqual(undefined, emqx_cth_broker:connection_info(stats_timer, Client)),
     ok = emqtt:disconnect(Client).
+
+-doc "The stats timer stays paused through an MQTT 5 authentication challenge.".
+t_stats_timer_during_auth(Config) ->
+    ClientId = atom_to_binary(?FUNCTION_NAME),
+    Hook = {?MODULE, challenge_client, [self()]},
+    ok = emqx_hooks:add('client.authenticate', Hook, ?HP_HIGHEST),
+    try
+        Props = #{
+            'Authentication-Method' => <<"stats-test">>, 'Authentication-Data' => <<"start">>
+        },
+        Sock = raw_connect(Config, ClientId, true, Props),
+        ?assertMatch(?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION), raw_recv_packet(Sock)),
+        Pid =
+            receive
+                {auth_started, ConnPid} -> ConnPid
+            after 5000 -> ct:fail(no_authentication)
+            end,
+        %% Another incoming packet goes through the receive loop before authentication completes.
+        SendAuth = fun(Data) ->
+            Auth = ?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION, Props#{'Authentication-Data' => Data}),
+            raw_send(Sock, emqx_frame:serialize(Auth, ?MQTT_PROTO_V5))
+        end,
+        ok = SendAuth(<<"continue">>),
+        ?assertMatch(?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION), raw_recv_packet(Sock)),
+        Authenticating = sys:get_state(Pid),
+        ok = SendAuth(<<"finish">>),
+        ?assertMatch(?CONNACK_PACKET(?RC_SUCCESS, 0, _), raw_recv_packet(Sock)),
+        {ConnMod, Pid} = emqx_cth_broker:connection_chanmod(ClientId),
+        ?assertEqual(
+            paused, emqx_cth_broker:get_connection_info(stats_timer, ConnMod, Authenticating)
+        ),
+        ?assert(is_reference(emqx_cth_broker:connection_info(stats_timer, ClientId))),
+        ok = raw_send(Sock, emqx_frame:serialize(?DISCONNECT_PACKET(?RC_SUCCESS), ?MQTT_PROTO_V5)),
+        assert_closed_without_data(Sock)
+    after
+        emqx_hooks:del('client.authenticate', {?MODULE, challenge_client})
+    end.
+
+challenge_client(#{auth_method := <<"stats-test">>, auth_data := Data}, _Acc, Parent) ->
+    case Data of
+        <<"start">> ->
+            Parent ! {auth_started, self()},
+            {stop, {continue, #{}}};
+        <<"continue">> ->
+            {stop, {continue, #{}}};
+        <<"finish">> ->
+            {stop, {ok, #{}}}
+    end;
+challenge_client(_Credential, _Acc, _Parent) ->
+    ok.
 
 t_stats_timer_period(init, Config) ->
     emqx_config:put_zone_conf(default, [mqtt, stats_emit_interval], 2000),
@@ -970,7 +1019,6 @@ t_stats_timer_period(Config) ->
     ConnFun = ?config(conn_fun, Config),
     {ok, Client} = emqtt:start_link([{proto_ver, v5}, {keepalive, 60} | Config]),
     {ok, _} = emqtt:ConnFun(Client),
-    pong = emqtt:ping(Client),
     TRef = emqx_cth_broker:connection_info(stats_timer, Client),
     ?assert(is_reference(TRef), TRef),
     Left = erlang:read_timer(TRef),
