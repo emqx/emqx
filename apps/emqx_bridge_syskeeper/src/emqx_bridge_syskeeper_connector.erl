@@ -301,6 +301,9 @@ do_query(
             case Reason of
                 ecpool_empty ->
                     {error, {recoverable_error, Reason}};
+                disconnected ->
+                    %% The pool worker waits to reconnect its client. Nothing was sent.
+                    {error, {recoverable_error, Reason}};
                 _ ->
                     Result
             end;

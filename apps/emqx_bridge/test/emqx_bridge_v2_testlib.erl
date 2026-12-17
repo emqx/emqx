@@ -2607,6 +2607,69 @@ t_ecpool_client_exit_replaced(TCConfig, Opts) ->
     ok.
 
 -doc """
+For connectors that use `ecpool`.
+
+Checks that a message sent while the only pool worker waits to reconnect its client is retried,
+and is not dropped as a failure.
+
+Options:
+- `payload_fn`: returns the payload to publish. Default: a random string.
+- `connector_overrides`, `action_overrides`: applied when the connector and the action are
+  created. The connector must have `pool_size = 1` (the default override).
+- `rule_sql`: the rule SQL, with `${t}` for the rule topic. Default: select all fields.
+- `post_publish_fn`: called with the payload after the action reports the message as sent, for
+  example to check that the remote service received it.
+
+The message is published with the client ID `t_ecpool_write_while_reconnecting`.
+""".
+t_ecpool_write_while_reconnecting(TCConfig, Opts) ->
+    PayloadFn = maps:get(payload_fn, Opts, fun() -> emqx_guid:to_hexstr(emqx_guid:gen()) end),
+    ConnectorOverrides = maps:get(connector_overrides, Opts, #{<<"pool_size">> => 1}),
+    ActionOverrides = maps:get(action_overrides, Opts, #{}),
+    PostPublishFn = maps:get(post_publish_fn, Opts, fun(_Payload) -> ok end),
+    RuleSQL = maps:get(rule_sql, Opts, auto),
+    {201, #{<<"status">> := <<"connected">>}} =
+        simplify_result(create_connector_api(TCConfig, ConnectorOverrides)),
+    {201, #{<<"status">> := <<"connected">>}} =
+        simplify_result(create_action_api(TCConfig, ActionOverrides)),
+    #{topic := Topic} = simple_create_rule_api(RuleSQL, TCConfig),
+    PoolName = connector_resource_id(TCConfig),
+    [{_, Worker}] = ecpool:workers(PoolName),
+    _ = kill_ecpool_worker_client(Worker),
+    wait_ecpool_worker_disconnected(Worker),
+    Payload = PayloadFn(),
+    _ = emqx:publish(emqx_message:make(<<"t_ecpool_write_while_reconnecting">>, Topic, Payload)),
+    ?retry(
+        200,
+        100,
+        ?assertMatch(
+            {200, #{<<"metrics">> := #{<<"success">> := 1, <<"failed">> := 0}}},
+            get_action_metrics_api(TCConfig)
+        )
+    ),
+    PostPublishFn(Payload),
+    ok.
+
+-doc "Kills the client of the `ecpool` worker, waits until the client is dead and returns it.".
+kill_ecpool_worker_client(Worker) ->
+    {ok, Client} = ecpool_worker:client(Worker),
+    MRef = monitor(process, Client),
+    exit(Client, kill),
+    receive
+        {'DOWN', MRef, process, Client, _} -> ok
+    after 5_000 ->
+        ct:fail({client_did_not_exit, Client})
+    end,
+    Client.
+
+-doc """
+Waits until the `ecpool` worker has handled the exit of its client. The worker then has no
+client until it reconnects.
+""".
+wait_ecpool_worker_disconnected(Worker) ->
+    ?retry(10, 100, ?assertEqual({error, disconnected}, ecpool_worker:client(Worker))).
+
+-doc """
 Kills the client of one worker of the `ecpool` pool. Then waits until the pool has as many
 workers as before, each with a live client.
 
@@ -2619,14 +2682,7 @@ kill_ecpool_client_and_wait_replaced(PoolName) ->
     PoolSize = length(Workers0),
     ?assert(PoolSize > 0),
     [{_, Worker} | _] = Workers0,
-    {ok, Client} = ecpool_worker:client(Worker),
-    MRef = monitor(process, Client),
-    exit(Client, kill),
-    receive
-        {'DOWN', MRef, process, Client, _} -> ok
-    after 5_000 ->
-        ct:fail({client_did_not_exit, Client})
-    end,
+    Client = kill_ecpool_worker_client(Worker),
     ?retry(
         100,
         100,

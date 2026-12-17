@@ -432,6 +432,13 @@ its size.
 t_client_exit_replaced(TCConfig) when is_list(TCConfig) ->
     emqx_bridge_v2_testlib:t_ecpool_client_exit_replaced(TCConfig).
 
+-doc """
+A message sent while the only pool worker waits to reconnect its client must be retried and
+written, not dropped.
+""".
+t_write_while_reconnecting(TCConfig) when is_list(TCConfig) ->
+    emqx_bridge_v2_testlib:t_ecpool_write_while_reconnecting(TCConfig, #{}).
+
 t_rule_action() ->
     [{matrix, true}].
 t_rule_action(matrix) ->

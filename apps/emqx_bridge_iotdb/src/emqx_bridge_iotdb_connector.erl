@@ -1025,10 +1025,21 @@ do_on_query(InstanceId, ChannelId, _WriteToTable, Data, #{driver := restapi} = S
     emqx_bridge_http_connector:on_query(InstanceId, {ChannelId, Data}, State);
 do_on_query(InstanceId, ChannelId, _WriteToTable = false, Data, #{driver := thrift} = _State) ->
     emqx_trace:rendered_action_template(ChannelId, #{records => Data}),
-    ecpool:pick_and_do(InstanceId, {iotdb, insert_records, [Data]}, no_handover);
+    handle_ecpool_result(
+        ecpool:pick_and_do(InstanceId, {iotdb, insert_records, [Data]}, no_handover)
+    );
 do_on_query(InstanceId, ChannelId, _WriteToTable = true, Data, #{driver := thrift} = _State) ->
     emqx_trace:rendered_action_template(ChannelId, #{records => Data}),
-    ecpool:pick_and_do(InstanceId, {iotdb, insert_tablet, [Data]}, no_handover).
+    handle_ecpool_result(
+        ecpool:pick_and_do(InstanceId, {iotdb, insert_tablet, [Data]}, no_handover)
+    ).
+
+%% `ecpool' returns these errors before it sends the request: the pool has no worker, or the
+%% picked worker waits to reconnect its client. The request can be retried.
+handle_ecpool_result({error, Reason}) when Reason =:= ecpool_empty; Reason =:= disconnected ->
+    {error, {recoverable_error, Reason}};
+handle_ecpool_result(Result) ->
+    Result.
 
 %% 1. The default timeout in Thrift is `infinity`, but it may cause stuck
 %% 2. The schema of `timeout` accepts a zero value, but the Thrift driver not

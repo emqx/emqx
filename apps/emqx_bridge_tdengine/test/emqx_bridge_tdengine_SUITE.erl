@@ -342,6 +342,20 @@ t_client_exit_replaced(TCConfig) when is_list(TCConfig) ->
     ?retry(200, 10, ?assertMatch([[<<"HELLO">>], [<<"HELLO">>]], connect_and_get_payload())),
     ok.
 
+-doc """
+A message sent while the only pool worker waits to reconnect its client must be retried and
+written, not dropped.
+""".
+t_write_while_reconnecting(TCConfig) when is_list(TCConfig) ->
+    emqx_bridge_v2_testlib:t_ecpool_write_while_reconnecting(TCConfig, #{
+        payload_fn => fun dummy_payload_bin/0,
+        post_publish_fn => fun(_Payload) ->
+            ?retry(
+                200, 10, ?assertMatch([[<<"HELLO">>], [<<"HELLO">>]], connect_and_get_payload())
+            )
+        end
+    }).
+
 t_start_stop(TCConfig) when is_list(TCConfig) ->
     emqx_bridge_v2_testlib:t_start_stop(TCConfig, tdengine_connector_stop).
 

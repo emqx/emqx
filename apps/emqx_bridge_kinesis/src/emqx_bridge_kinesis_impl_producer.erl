@@ -492,6 +492,18 @@ handle_result({error, {econnrefused = Reason, _}}, Requests, InstanceId) ->
         reason => Reason
     }),
     {error, {recoverable_error, Reason}};
+handle_result({error, Reason}, Requests, InstanceId) when
+    Reason =:= ecpool_empty; Reason =:= disconnected
+->
+    %% `ecpool' did not send the request: the pool has no worker, or the picked worker waits
+    %% to reconnect its client.
+    ?SLOG(warning, #{
+        msg => "kinesis_pool_worker_not_connected",
+        request => Requests,
+        connector => InstanceId,
+        reason => Reason
+    }),
+    {error, {recoverable_error, Reason}};
 handle_result({error, Reason} = Error, Requests, InstanceId) ->
     ?SLOG(error, #{
         msg => "kinesis_error_response",

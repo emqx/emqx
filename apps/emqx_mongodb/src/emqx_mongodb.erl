@@ -260,6 +260,9 @@ on_query(
             {error, Reason};
         {error, ecpool_empty} ->
             {error, {recoverable_error, ecpool_empty}};
+        {error, disconnected} ->
+            %% The pool worker waits to reconnect its client. Nothing was sent.
+            {error, {recoverable_error, disconnected}};
         {error, {timeout, _}} ->
             ?tp("mongo_insert_call_timeout", #{}),
             ?SLOG(warning, #{
@@ -310,6 +313,8 @@ on_select_query(
             }),
             case Reason of
                 ecpool_empty ->
+                    {error, {recoverable_error, Reason}};
+                disconnected ->
                     {error, {recoverable_error, Reason}};
                 {timeout, _} ->
                     ?SLOG(warning, #{

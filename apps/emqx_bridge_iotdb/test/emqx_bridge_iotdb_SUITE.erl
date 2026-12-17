@@ -356,6 +356,34 @@ t_client_exit_replaced(matrix) ->
 t_client_exit_replaced(TCConfig) when is_list(TCConfig) ->
     emqx_bridge_v2_testlib:t_ecpool_client_exit_replaced(TCConfig).
 
+-doc """
+A message sent while the only pool worker waits to reconnect its client must be retried and
+written, not dropped.
+""".
+t_write_while_reconnecting() ->
+    [{matrix, true}].
+t_write_while_reconnecting(matrix) ->
+    [[?thrift]];
+t_write_while_reconnecting(TCConfig) when is_list(TCConfig) ->
+    DeviceId = ?device_id(),
+    iotdb_reset(DeviceId, TCConfig),
+    emqx_bridge_v2_testlib:t_ecpool_write_while_reconnecting(TCConfig, #{
+        payload_fn => fun() ->
+            json_encode(#{
+                <<"measurement">> => <<"temp">>,
+                <<"data_type">> => <<"int32">>,
+                <<"value">> => <<"36">>,
+                <<"device_id">> => DeviceId,
+                <<"is_aligned">> => true
+            })
+        end,
+        post_publish_fn => fun(_Payload) ->
+            ?retry(
+                200, 20, ?assertMatch({200, #{<<"values">> := [_]}}, scan_table(DeviceId, TCConfig))
+            )
+        end
+    }).
+
 t_probe_connector_api() ->
     [{matrix, true}].
 t_probe_connector_api(matrix) ->
