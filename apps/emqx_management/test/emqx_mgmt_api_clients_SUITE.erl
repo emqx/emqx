@@ -1555,6 +1555,48 @@ t_keepalive(Config) ->
     ),
     ok = emqtt:disconnect(C1).
 
+-doc "Verify PUT /clients/:clientid/keepalive updates a WebSocket client.".
+t_keepalive_ws(Config) ->
+    ClientId = "client_keepalive_ws",
+    ClientIdBin = list_to_binary(ClientId),
+    Path = emqx_mgmt_api_test_util:api_path(["clients", ClientId, "keepalive"]),
+    WsPort = get_mqtt_port(node(), ws),
+    {ok, C} = emqtt:start_link(#{port => WsPort, clientid => ClientId, keepalive => 30}),
+    try
+        {ok, _} = emqtt:ws_connect(C),
+        [Pid] = emqx_cm:lookup_channels(ClientIdBin),
+        ?assertMatch(
+            #{conninfo := #{conn_mod := emqx_ws_connection, keepalive := 30}},
+            emqx_ws_connection:info(Pid)
+        ),
+        ?retry(200, 10, begin
+            ?assertMatch(
+                {ok, {?HTTP200, _, #{<<"keepalive">> := 11}}},
+                request(put, Path, #{interval => 11}, Config)
+            )
+        end),
+        ?retry(200, 10, begin
+            ?assertMatch(
+                #{conninfo := #{keepalive := 11}},
+                emqx_ws_connection:info(Pid)
+            )
+        end),
+        ?retry(200, 10, begin
+            ?assertMatch(
+                {ok, {?HTTP200, _, #{<<"keepalive">> := 0}}},
+                request(put, Path, #{interval => 0}, Config)
+            )
+        end),
+        ?retry(200, 10, begin
+            ?assertMatch(
+                #{conninfo := #{keepalive := 0}},
+                emqx_ws_connection:info(Pid)
+            )
+        end)
+    after
+        emqtt:stop(C)
+    end.
+
 t_client_id_not_found(Config) ->
     Body = #{
         <<"code">> => <<"CLIENTID_NOT_FOUND">>,

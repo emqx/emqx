@@ -7,6 +7,7 @@
 -include_lib("emqx/include/logger.hrl").
 -include_lib("emqx_resource/include/emqx_resource.hrl").
 -include_lib("emqx_resource/include/emqx_resource_runtime.hrl").
+-include_lib("emqx_connector/include/emqx_connector.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 
 %% `emqx_resource' API
@@ -91,7 +92,8 @@ on_start(
     Config = Config0#{instance_id => InstanceId},
     Options = [
         {config, Config},
-        {pool_size, PoolSize}
+        {pool_size, PoolSize},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL}
     ],
     HealthCheckTimeout = emqx_utils_maps:deep_get(
         [resource_opts, health_check_timeout],
@@ -482,6 +484,20 @@ handle_result({error, {<<"InvalidArgumentException">>, _} = Reason}, Requests, I
 handle_result({error, {econnrefused = Reason, _}}, Requests, InstanceId) ->
     ?SLOG(error, #{
         msg => "kinesis_error_response",
+        request => Requests,
+        connector => InstanceId,
+        reason => Reason
+    }),
+    {error, {recoverable_error, Reason}};
+handle_result({error, Reason}, Requests, InstanceId) when
+    Reason =:= ecpool_empty; Reason =:= disconnected
+->
+    %% `ecpool' did not send the request: the pool has no worker, or the picked worker waits
+    %% to reconnect its client.
+    %% TODO: ecpool 0.7.0 (dev-63 and later) returns `{disconnected, LastError}` here. Match
+    %% that shape when this is synced there.
+    ?SLOG(warning, #{
+        msg => "kinesis_pool_worker_not_connected",
         request => Requests,
         connector => InstanceId,
         reason => Reason

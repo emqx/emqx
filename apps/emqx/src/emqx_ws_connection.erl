@@ -30,7 +30,8 @@
 
 -export([
     call/2,
-    call/3
+    call/3,
+    cast/2
 ]).
 
 %% WebSocket callbacks
@@ -152,6 +153,10 @@ stats(#state{channel = Channel}) ->
     ChanStats = emqx_channel:stats(Channel),
     ProcStats = emqx_utils:proc_stats(),
     lists:append([SockStats, ChanStats, ProcStats]).
+
+-spec cast(pid(), term()) -> ok.
+cast(WsPid, Req) ->
+    gen_server:cast(WsPid, Req).
 
 %% kick|discard|takeover
 -spec call(pid(), Req :: term()) -> Reply :: term().
@@ -433,6 +438,8 @@ dispatch_ws_info({timeout, TRef, Msg}, State) when is_reference(TRef) ->
 dispatch_ws_info(Info, State) ->
     handle_ws_info(Info, mark_active(State)).
 
+handle_ws_info({'$gen_cast', Req}, State) ->
+    handle_cast(Req, State);
 handle_ws_info({call, From, Req}, State) ->
     handle_call(From, Req, State);
 handle_ws_info({gc, Which}, State = #state{listener = {Type, Listener}}) ->
@@ -536,6 +543,15 @@ maybe_reply(_From, noreply) ->
     ok;
 maybe_reply(From, Reply) ->
     gen_server:reply(From, Reply).
+
+%%--------------------------------------------------------------------
+%% Handle cast
+%%--------------------------------------------------------------------
+
+handle_cast(Req, State = #state{channel = Channel, sockstate = running}) ->
+    {ok, State#state{channel = emqx_channel:handle_cast(Req, Channel)}};
+handle_cast(_Req, State = #state{sockstate = _NotRunning}) ->
+    {ok, State}.
 
 %%--------------------------------------------------------------------
 %% Handle Info

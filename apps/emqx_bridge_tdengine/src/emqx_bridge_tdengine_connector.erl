@@ -14,6 +14,7 @@
 -include_lib("typerefl/include/types.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include_lib("emqx_resource/include/emqx_resource.hrl").
+-include_lib("emqx_connector/include/emqx_connector.hrl").
 
 -export([namespace/0, roots/0, fields/1, desc/1]).
 
@@ -199,7 +200,8 @@ on_start(
         {token, maps:get(token, Config, undefined)},
         {pool_size, PoolSize},
         {pool, InstanceId},
-        {ssl_opts, SSLOpts}
+        {ssl_opts, SSLOpts},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL}
         | Options0
     ],
     State = #{
@@ -367,6 +369,11 @@ do_query_job(InstanceId, Job, #{pool_name := PoolName} = State) ->
             }),
             case Reason of
                 ecpool_empty ->
+                    {error, {recoverable_error, Reason}};
+                disconnected ->
+                    %% The pool worker waits to reconnect its client. Nothing was sent.
+                    %% TODO: ecpool 0.7.0 (dev-63 and later) returns `{disconnected, LastError}` here. Match
+                    %% that shape when this is synced there.
                     {error, {recoverable_error, Reason}};
                 _ ->
                     Result
