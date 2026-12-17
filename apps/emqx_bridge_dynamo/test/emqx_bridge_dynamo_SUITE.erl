@@ -499,6 +499,27 @@ t_start_stop(TCConfig) when is_list(TCConfig) ->
 t_on_get_status(TCConfig) when is_list(TCConfig) ->
     emqx_bridge_v2_testlib:t_on_get_status(TCConfig).
 
+-doc """
+When a client exits, its pool worker must start a new client, so that the pool keeps its
+size.
+""".
+t_client_exit_replaced(TCConfig) when is_list(TCConfig) ->
+    emqx_bridge_v2_testlib:t_ecpool_client_exit_replaced(TCConfig).
+
+-doc """
+A message sent while the only pool worker waits to reconnect its client must be retried and
+written, not dropped.
+""".
+t_write_while_reconnecting(TCConfig) when is_list(TCConfig) ->
+    ClientId = <<"t_ecpool_write_while_reconnecting">>,
+    emqx_bridge_v2_testlib:t_ecpool_write_while_reconnecting(TCConfig, #{
+        post_publish_fn => fun(Payload) ->
+            ?retry(
+                500, 20, ?assertEqual(Payload, directly_get_payload({<<"clientid">>, ClientId}))
+            )
+        end
+    }).
+
 t_rule_action() ->
     [{matrix, true}].
 t_rule_action(matrix) ->
