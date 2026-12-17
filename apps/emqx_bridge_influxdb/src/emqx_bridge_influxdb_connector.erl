@@ -153,35 +153,21 @@ on_query(InstId, {Channel, Message}, #{channels := ChannelConf}) ->
             {error, {unrecoverable_error, ErrorPoints}}
     end.
 
-%% Once a Batched Data trans to points failed.
-%% This batch query failed
-on_batch_query(InstId, BatchData, #{channels := ChannelConf}) ->
-    [{Channel, _} | _] = BatchData,
-    ChannelConfig = maps:get(Channel, ChannelConf),
-    #{write_syntax := SyntaxLines} = ChannelConfig,
-    case group_batch_by_bucket(BatchData, ChannelConfig) of
-        [{Client, Data}] ->
-            case parse_batch_data(InstId, Data, SyntaxLines) of
-                {ok, Points} ->
-                    ?tp(
-                        influxdb_connector_send_query,
-                        #{
-                            points => Points,
-                            batch => true,
-                            mode => sync,
-                            path => trace_path(Client)
-                        }
-                    ),
-                    do_query(InstId, Channel, Client, Points);
-                {error, Reason} ->
-                    ?tp(
-                        influxdb_connector_send_query_error,
-                        #{batch => true, mode => sync, error => Reason}
-                    ),
-                    {error, {unrecoverable_error, Reason}}
-            end;
-        Groups ->
-            do_grouped_batch_query(InstId, Channel, Groups, SyntaxLines)
+on_batch_query(InstId, [{Channel, _} | _] = Batch, #{channels := Channels}) ->
+    case prepare_batch(InstId, Batch, maps:get(Channel, Channels), sync) of
+        {ok, Groups, _} when map_size(Groups) == 0 ->
+            ok;
+        {ok, Groups, Keys} ->
+            Results = maps:map(
+                fun(_Key, {Client, Points}) ->
+                    trace_batch_query(Client, Points, sync),
+                    do_query(InstId, Channel, Client, Points)
+                end,
+                Groups
+            ),
+            batch_results(Keys, Results);
+        {error, _} = Error ->
+            Error
     end.
 
 on_query_async(
@@ -214,40 +200,16 @@ on_query_async(
             Err
     end.
 
-on_batch_query_async(
-    InstId,
-    BatchData,
-    ReplyFunAndArgs,
-    #{channels := ChannelConf}
-) ->
-    [{Channel, _} | _] = BatchData,
-    ChannelConfig = maps:get(Channel, ChannelConf),
-    #{write_syntax := SyntaxLines} = ChannelConfig,
-    case group_batch_by_bucket(BatchData, ChannelConfig) of
-        [{Client, Data}] ->
-            case parse_batch_data(InstId, Data, SyntaxLines) of
-                {ok, Points} ->
-                    ?tp(
-                        influxdb_connector_send_query,
-                        #{
-                            points => Points,
-                            batch => true,
-                            mode => async,
-                            path => trace_path(Client)
-                        }
-                    ),
-                    do_async_query(InstId, Channel, Client, Points, ReplyFunAndArgs);
-                {error, Reason} ->
-                    ?tp(
-                        influxdb_connector_send_query_error,
-                        #{batch => true, mode => async, error => Reason}
-                    ),
-                    {error, {unrecoverable_error, Reason}}
-            end;
-        Groups ->
-            do_grouped_async_batch_query(
-                InstId, Channel, Groups, SyntaxLines, ReplyFunAndArgs
-            )
+on_batch_query_async(InstId, [{Channel, _} | _] = Batch, Reply, #{channels := Channels}) ->
+    case prepare_batch(InstId, Batch, maps:get(Channel, Channels), async) of
+        {ok, Groups, single} ->
+            [{Client, Points}] = maps:values(Groups),
+            trace_batch_query(Client, Points, async),
+            do_async_query(InstId, Channel, Client, Points, Reply);
+        {ok, Groups, Keys} ->
+            write_groups_async(InstId, Channel, Groups, Keys, Reply);
+        {error, _} = Error ->
+            Error
     end.
 
 on_format_query_result(Result) ->
@@ -310,23 +272,63 @@ render_bucket(Data, Tmpl) ->
             undefined
     end.
 
-%% Group batch messages by their rendered bucket so that each group can be
-%% written to its own bucket with a single write request.
-%% Batch items are kept as {Channel, Message} pairs, as expected by parse_batch_data/3.
-group_batch_by_bucket(BatchData, ChannelConfig) ->
-    #{channel_client := Client} = ChannelConfig,
+%% Keep one key per input message. A message can produce several points or none.
+%% Finish conversion before sending any request.
+prepare_batch(InstId, Batch, ChannelConfig, Mode) ->
+    #{channel_client := Client, write_syntax := SyntaxLines} = ChannelConfig,
     BucketTmpl = maps:get(bucket_tmpl, ChannelConfig, undefined),
-    Groups = maps:groups_from_list(
-        fun({_Channel, Message}) ->
-            bucket_group_key(Message, BucketTmpl, Client)
+    {Keys, Groups} = lists:mapfoldl(
+        fun({_, Data}, Acc) ->
+            case data_to_points(Data, SyntaxLines) of
+                {ok, []} ->
+                    {skipped, Acc};
+                {ok, Points} ->
+                    Key = bucket_group_key(Data, BucketTmpl, Client),
+                    {Key, maps:update_with(Key, fun(Ps) -> [Points | Ps] end, [Points], Acc)};
+                {error, ErrorPoints} ->
+                    log_error_points(InstId, ErrorPoints),
+                    {failed, Acc}
+            end
         end,
-        fun(Item) -> Item end,
-        BatchData
+        #{},
+        Batch
     ),
-    [
-        {bucket_group_client(Key, Client), lists:reverse(Items)}
-     || {Key, Items} <- maps:to_list(Groups)
-    ].
+    case lists:member(failed, Keys) of
+        true ->
+            ?tp(influxdb_connector_send_query_error, #{
+                batch => true, mode => Mode, error => points_trans_failed
+            }),
+            {error, {unrecoverable_error, points_trans_failed}};
+        false ->
+            Writes = maps:map(
+                fun(Key, PointLists) ->
+                    {bucket_group_client(Key, Client), lists:append(lists:reverse(PointLists))}
+                end,
+                Groups
+            ),
+            {ok, Writes, batch_keys(Keys, Writes)}
+    end.
+
+%% A single result covers the whole batch when every message used the same request.
+batch_keys(Keys, Writes) when map_size(Writes) == 1 ->
+    case lists:member(skipped, Keys) of
+        true -> Keys;
+        false -> single
+    end;
+batch_keys(Keys, _Writes) ->
+    Keys.
+
+batch_results(single, Results) ->
+    [Result] = maps:values(Results),
+    Result;
+batch_results(Keys, Results) ->
+    WithSkipped = Results#{skipped => ok},
+    [maps:get(Key, WithSkipped) || Key <- Keys].
+
+trace_batch_query(Client, Points, Mode) ->
+    ?tp(influxdb_connector_send_query, #{
+        points => Points, batch => true, mode => Mode, path => trace_path(Client)
+    }).
 
 bucket_group_key(Message, BucketTmpl, Client) ->
     case render_bucket(Message, BucketTmpl) of
@@ -359,102 +361,35 @@ bucket_group_client(static, Client) ->
 bucket_group_client({ok, Bucket}, Client) ->
     influxdb:update_bucket(Client, Bucket).
 
-do_grouped_batch_query(InstId, Channel, Groups, SyntaxLines) ->
-    case parse_groups(InstId, Groups, SyntaxLines) of
-        {ok, ParsedGroups} ->
-            write_groups_sync(InstId, Channel, without_empty_groups(ParsedGroups));
-        {error, Reason} ->
-            ?tp(
-                influxdb_connector_send_query_error,
-                #{batch => true, mode => sync, error => Reason}
-            ),
-            {error, {unrecoverable_error, Reason}}
-    end.
-
-%% Every group is written, and all results are aggregated after every group has
-%% been attempted. The resource buffer needs one retry decision for the whole
-%% batch. Retry only when every group is recoverable. A successful or permanent
-%% group makes recoverable members non-retryable to avoid duplicate writes and
-%% repeated permanent failures.
-write_groups_sync(_InstId, _Channel, []) ->
+write_groups_async(_InstId, _Channel, Groups, _Keys, Reply) when map_size(Groups) == 0 ->
+    emqx_resource:apply_reply_fun(Reply, ok),
     ok;
-write_groups_sync(InstId, Channel, ParsedGroups) ->
-    GroupResults = lists:foldl(
-        fun({Client, Points}, Acc) ->
-            ?tp(
-                influxdb_connector_send_query,
-                #{points => Points, batch => true, mode => sync, path => trace_path(Client)}
-            ),
-            Result = do_query(InstId, Channel, Client, Points),
-            record_group_result(Result, Acc)
-        end,
-        group_results_acc(),
-        ParsedGroups
-    ),
-    grouped_result(GroupResults).
-
-%% When a batch is split into multiple bucket groups, each group write replies
-%% asynchronously. A coordinator process owns the group state, monitors every
-%% ehttpc worker used by the groups and calls the batch reply fun exactly once.
-%% Returning the coordinator PID lets the resource buffer monitor it as well.
-%%
-%% All groups are parsed before any write is issued, so a conversion failure in
-%% one group cannot leave the other groups partially written. Groups that render
-%% no points are not written at all.
-%%
-%% NOTE: if any group reports a recoverable write error the resource retries the
-%% whole batch, so groups that already succeeded may be written again. Structured
-%% points carry the message timestamp (the default `${timestamp}`) and are
-%% idempotent; raw lines without an explicit timestamp are not. Per-group retry
-%% would need resource-level sub-request tracking.
-do_grouped_async_batch_query(InstId, Channel, Groups, SyntaxLines, ReplyFunAndArgs) ->
-    case parse_groups(InstId, Groups, SyntaxLines) of
-        {ok, ParsedGroups} ->
-            write_groups_async(
-                InstId, Channel, without_empty_groups(ParsedGroups), ReplyFunAndArgs
-            );
-        {error, Reason} ->
-            ?tp(
-                influxdb_connector_send_query_error,
-                #{batch => true, mode => async, error => Reason}
-            ),
-            emqx_resource:apply_reply_fun(
-                ReplyFunAndArgs, {error, {unrecoverable_error, Reason}}
-            ),
-            ok
-    end.
-
-write_groups_async(_InstId, _Channel, [], ReplyFunAndArgs) ->
-    emqx_resource:apply_reply_fun(ReplyFunAndArgs, ok),
-    ok;
-write_groups_async(InstId, Channel, ParsedGroups, ReplyFunAndArgs) ->
-    trace_rendered_groups(Channel, ParsedGroups, true),
+write_groups_async(InstId, Channel, Groups, Keys, Reply) ->
+    trace_rendered_groups(Channel, maps:values(Groups), true),
     Owner = self(),
     Coordinator = spawn(fun() ->
-        grouped_async_coordinator(Owner, InstId, ParsedGroups, ReplyFunAndArgs)
+        grouped_async_coordinator(Owner, InstId, Groups, Keys, Reply)
     end),
     {ok, Coordinator}.
 
-grouped_async_coordinator(Owner, InstId, ParsedGroups, ReplyFunAndArgs) ->
-    Grouped = lists:zip(lists:seq(1, length(ParsedGroups)), ParsedGroups),
-    State0 = (group_results_acc())#{
+grouped_async_coordinator(Owner, InstId, Groups, Keys, ReplyFunAndArgs) ->
+    State0 = #{
         owner => Owner,
         owner_ref => monitor(process, Owner),
-        pending => maps:from_keys([GroupRef || {GroupRef, _} <- Grouped], true),
+        pending => maps:from_keys(maps:keys(Groups), true),
+        keys => Keys,
+        results => #{},
         group_workers => #{},
         worker_groups => #{},
         workers => #{}
     },
-    State = start_grouped_writes(InstId, Grouped, State0),
+    State = start_grouped_writes(InstId, Groups, State0),
     wait_grouped_writes(ReplyFunAndArgs, State).
 
-start_grouped_writes(InstId, Grouped, State0) ->
-    lists:foldl(
-        fun({GroupRef, {Client, Points}}, State) ->
-            ?tp(
-                influxdb_connector_send_query,
-                #{points => Points, batch => true, mode => async, path => trace_path(Client)}
-            ),
+start_grouped_writes(InstId, Groups, State0) ->
+    maps:fold(
+        fun(GroupRef, {Client, Points}, State) ->
+            trace_batch_query(Client, Points, async),
             WrappedReplyFunAndArgs = {
                 fun ?MODULE:coordinated_reply_callback/3,
                 [self(), GroupRef]
@@ -479,7 +414,7 @@ start_grouped_writes(InstId, Grouped, State0) ->
             end
         end,
         State0,
-        Grouped
+        Groups
     ).
 
 trace_rendered_groups(Channel, ParsedGroups, IsAsync) ->
@@ -491,24 +426,6 @@ trace_rendered_groups(Channel, ParsedGroups, IsAsync) ->
         end,
         ParsedGroups
     ).
-
-%% Convert every group before any write is issued. If any group fails to
-%% convert, the whole batch fails and nothing has been written yet.
-parse_groups(InstId, Groups, SyntaxLines) ->
-    parse_groups(InstId, Groups, SyntaxLines, []).
-
-parse_groups(_InstId, [], _SyntaxLines, Acc) ->
-    {ok, lists:reverse(Acc)};
-parse_groups(InstId, [{Client, Data} | Rest], SyntaxLines, Acc) ->
-    case parse_batch_data(InstId, Data, SyntaxLines) of
-        {ok, Points} ->
-            parse_groups(InstId, Rest, SyntaxLines, [{Client, Points} | Acc]);
-        {error, Reason} ->
-            {error, Reason}
-    end.
-
-without_empty_groups(ParsedGroups) ->
-    [{Client, Points} || {Client, Points} <- ParsedGroups, Points =/= []].
 
 coordinated_reply_callback(Coordinator, GroupRef, Result) ->
     Coordinator ! {grouped_write_reply, GroupRef, Result},
@@ -548,7 +465,8 @@ complete_group(GroupRef, Result, State0) ->
             State1 = remove_group_association(GroupRef, State0#{
                 pending := maps:remove(GroupRef, Pending0)
             }),
-            record_group_result(Result, State1)
+            Results = maps:get(results, State1),
+            State1#{results := Results#{GroupRef => group_result(Result)}}
     end.
 
 remove_group_association(GroupRef, State0) ->
@@ -597,7 +515,7 @@ handle_worker_down(WorkerPid, Reason, State0) ->
             ?tp(influxdb_connector_group_worker_down, #{
                 worker => WorkerPid,
                 reason => Reason,
-                pending_groups => GroupRefs
+                pending_group_count => length(GroupRefs)
             }),
             State1 = State0#{workers := Workers},
             lists:foldl(
@@ -617,7 +535,8 @@ wait_grouped_writes(
 ) ->
     case maps:size(maps:get(pending, State)) of
         0 ->
-            emqx_resource:apply_reply_fun(ReplyFunAndArgs, grouped_result(State));
+            Results = batch_results(maps:get(keys, State), maps:get(results, State)),
+            emqx_resource:apply_reply_fun(ReplyFunAndArgs, Results);
         _ ->
             receive
                 {'DOWN', OwnerRef, process, Owner, _Reason} ->
@@ -645,54 +564,11 @@ wait_grouped_writes(
             end
     end.
 
-group_results_acc() ->
-    #{results => []}.
-
-record_group_result(Result, Acc0) ->
-    ClassifiedResult = classify_result(Result),
-    Results = [ClassifiedResult | maps:get(results, Acc0)],
-    Acc1 = Acc0#{results := Results},
-    case ClassifiedResult of
-        {error, {recoverable_error, _}} = Error ->
-            put_first_group_error(recoverable_error, Error, Acc1);
-        {error, {unrecoverable_error, _}} = Error ->
-            put_first_group_error(unrecoverable_error, Error, Acc1);
-        _ ->
-            Acc1
+group_result(Result) ->
+    case classify_result(Result) of
+        {error, _} = Error -> Error;
+        _ -> ok
     end.
-
-put_first_group_error(Key, Error, Acc) ->
-    emqx_utils_maps:put_new(Key, Error, Acc).
-
-grouped_result(State) ->
-    Results = maps:get(results, State, []),
-    HasSuccess = lists:any(fun is_group_success/1, Results),
-    HasRecoverable = maps:is_key(recoverable_error, State),
-    HasUnrecoverable = maps:is_key(unrecoverable_error, State),
-    case {HasRecoverable, HasUnrecoverable, HasSuccess} of
-        {false, false, _} ->
-            ok;
-        {false, true, _} ->
-            maps:get(unrecoverable_error, State);
-        {true, false, false} ->
-            maps:get(recoverable_error, State);
-        {true, false, true} ->
-            grouped_unrecoverable(partial_batch_write, State);
-        {true, true, false} ->
-            grouped_unrecoverable(batch_contains_unrecoverable, State);
-        {true, true, true} ->
-            grouped_unrecoverable(partial_batch_write, State)
-    end.
-
-grouped_unrecoverable(Reason, State) ->
-    {error,
-        {unrecoverable_error, #{
-            reason => Reason,
-            batch_results => lists:reverse(maps:get(results, State))
-        }}}.
-
-is_group_success({error, _}) -> false;
-is_group_success(_) -> true.
 
 path(Client) ->
     maps:get(path, Client, undefined).
@@ -1246,33 +1122,6 @@ proc_quoted(V, Data, TransOpts) ->
 
 %% -------------------------------------------------------------------------------------------------
 %% Tags & Fields Data Trans
-parse_batch_data(InstId, BatchData, SyntaxLines) ->
-    {Points, Errors} = lists:foldl(
-        fun({_, Data}, {ListOfPoints, ErrAccIn}) ->
-            case data_to_points(Data, SyntaxLines) of
-                {ok, Points} ->
-                    {[Points | ListOfPoints], ErrAccIn};
-                {error, ErrorPoints} ->
-                    log_error_points(InstId, ErrorPoints),
-                    {ListOfPoints, ErrAccIn + 1}
-            end
-        end,
-        {[], 0},
-        BatchData
-    ),
-    case Errors of
-        0 ->
-            {ok, lists:flatten(Points)};
-        _ ->
-            ?SLOG(error, #{
-                msg => "influxdb_trans_point_failed",
-                error_count => Errors,
-                connector => InstId,
-                reason => points_trans_failed
-            }),
-            {error, points_trans_failed}
-    end.
-
 -spec data_to_points(map(), [
     #{
         fields := [{binary(), binary()}],
@@ -2096,7 +1945,7 @@ structured_batch_dynamic_bucket_groups_test() ->
             {test_channel, #{payload => #{bucket => <<"b1">>, value => 1}}},
             {test_channel, #{payload => #{bucket => <<"b2">>, value => 2}}}
         ],
-        ok = on_batch_query(test_instance, Batch, State),
+        [ok, ok] = on_batch_query(test_instance, Batch, State),
         Writes = collect_structured_bucket_writes(2, []),
         ?assertEqual([<<"b1">>, <<"b2">>], lists:sort(maps:keys(maps:from_list(Writes))))
     after
@@ -2471,9 +2320,16 @@ render_bucket_test_() ->
             )}
     ].
 
+test_batch_config(Client, BucketTmpl) ->
+    #{
+        channel_client => Client,
+        bucket_tmpl => BucketTmpl,
+        write_syntax => [#{line => emqx_placeholder:preproc_tmpl(<<"m f=1">>)}]
+    }.
+
 group_batch_by_bucket_test_() ->
     Tmpl = emqx_placeholder:preproc_tmpl(<<"${payload.bucket}">>),
-    ChannelConfig = #{channel_client => client, bucket_tmpl => Tmpl},
+    ChannelConfig = test_batch_config(client, Tmpl),
     BatchData =
         [
             {c1, #{payload => #{bucket => Bucket}}}
@@ -2483,7 +2339,8 @@ group_batch_by_bucket_test_() ->
         fun() ->
             ok = meck:new(influxdb, [passthrough, no_link]),
             ok = meck:expect(influxdb, update_bucket, fun(_Client, Bucket) -> Bucket end),
-            group_batch_by_bucket(BatchData, ChannelConfig)
+            {ok, Writes, _} = prepare_batch(inst, BatchData, ChannelConfig, sync),
+            maps:values(Writes)
         end,
         fun(_Groups) ->
             meck:unload(influxdb)
@@ -2505,8 +2362,8 @@ group_batch_without_bucket_tmpl_test_() ->
     [
         {"a channel config without bucket_tmpl groups everything to the static client",
             ?_assertEqual(
-                [{client, BatchData}],
-                group_batch_by_bucket(BatchData, #{channel_client => client})
+                {ok, #{static => {client, [<<"m f=1">>]}}, single},
+                prepare_batch(inst, BatchData, test_batch_config(client, undefined), sync)
             )}
     ].
 
@@ -2517,7 +2374,7 @@ group_batch_by_effective_bucket_test_() ->
         opts => [{version, v2}, {bucket, "mqtt"}],
         path => "/api/v2/write"
     },
-    ChannelConfig = #{channel_client => Client, bucket_tmpl => Tmpl},
+    ChannelConfig = test_batch_config(Client, Tmpl),
     BatchData = [
         {c1, #{payload => #{bucket => <<"mqtt">>}}},
         {c1, #{payload => #{}}}
@@ -2525,8 +2382,8 @@ group_batch_by_effective_bucket_test_() ->
     [
         {"an explicit bucket equal to the connector fallback stays in one group",
             ?_assertEqual(
-                1,
-                length(group_batch_by_bucket(BatchData, ChannelConfig))
+                {ok, #{static => {Client, [<<"m f=1">>, <<"m f=1">>]}}, single},
+                prepare_batch(inst, BatchData, ChannelConfig, sync)
             )}
     ].
 
@@ -2627,151 +2484,107 @@ classify_result_test_() ->
             )}
     ].
 
-grouped_result_aggregation_test_() ->
-    Unrecoverable =
-        {error, {unrecoverable_error, #{code => 404, body => <<"missing">>}}},
-    Recoverable = {error, {recoverable_error, closed}},
-    [
-        {"mixed permanent and transient errors are unrecoverable",
-            ?_assertMatch(
-                {error,
-                    {unrecoverable_error, #{
-                        reason := batch_contains_unrecoverable,
-                        batch_results := [_, _]
-                    }}},
-                aggregate_group_results([
-                    {ok, 404, [], <<"missing">>},
-                    {error, closed}
-                ])
-            )},
-        {"mixed permanent and transient errors are unrecoverable regardless of order",
-            ?_assertMatch(
-                {error,
-                    {unrecoverable_error, #{
-                        reason := batch_contains_unrecoverable,
-                        batch_results := [_, _]
-                    }}},
-                aggregate_group_results([
-                    {error, closed},
-                    {ok, 404, [], <<"missing">>}
-                ])
-            )},
-        {"a transient error after success makes the batch unrecoverable",
-            ?_assertMatch(
-                {error,
-                    {unrecoverable_error, #{
-                        reason := partial_batch_write,
-                        batch_results := [_, _]
-                    }}},
-                aggregate_group_results([
-                    {ok, 204, [], <<>>},
-                    {error, closed}
-                ])
-            )},
-        {"only unrecoverable errors are reported as unrecoverable",
-            ?_assertEqual(
-                Unrecoverable,
-                aggregate_group_results([
-                    {ok, 204, [], <<>>},
-                    {ok, 404, [], <<"missing">>}
-                ])
-            )},
-        {"only recoverable errors remain retriable",
-            ?_assertEqual(
-                Recoverable,
-                aggregate_group_results([
-                    {error, closed},
-                    {error, closed}
-                ])
-            )},
-        {"only successful groups result in ok",
-            ?_assertEqual(
-                ok,
-                aggregate_group_results([
-                    {ok, 204, [], <<>>},
-                    {ok, 204, [], <<>>}
-                ])
-            )}
-    ].
-
-aggregate_group_results(Results) ->
-    grouped_result(lists:foldl(fun record_group_result/2, group_results_acc(), Results)).
-
-grouped_sync_error_priority_test_() ->
-    Groups = [
-        {#{path => <<"a">>}, [point_a]},
-        {#{path => <<"b">>}, [point_b]}
-    ],
+grouped_batch_message_results_test_() ->
     with_influxdb_mock(fun(_) ->
         [
-            {"sync: permanent plus transient errors are unrecoverable", fun() ->
-                ?assertMatch(
-                    {error, {unrecoverable_error, #{reason := batch_contains_unrecoverable}}},
-                    run_sync_group_results(
-                        Groups,
-                        [
-                            {error, {404, <<"missing">>}},
-                            {error, closed}
-                        ]
-                    )
-                )
+            {"sync returns each bucket's result in message order", fun() ->
+                {Batch, State} = mixed_bucket_batch(),
+                ok = meck:expect(influxdb, write, fun
+                    (_, [<<"a1">>, <<"a2">>]) -> ok;
+                    (_, [<<"b1">>, <<"b2">>]) -> {error, closed};
+                    (_, [<<"c1">>]) -> {error, {404, <<"missing">>}}
+                end),
+                Results = on_batch_query(inst, Batch, State),
+                Retry = {error, {recoverable_error, closed}},
+                Failed = {error, {unrecoverable_error, {404, <<"missing">>}}},
+                ?assertEqual([Retry, ok, Failed, ok, Retry, ok], Results)
             end},
-            {"sync: permanent plus transient errors are unrecoverable in any order", fun() ->
-                ?assertMatch(
-                    {error, {unrecoverable_error, #{reason := batch_contains_unrecoverable}}},
-                    run_sync_group_results(
-                        Groups,
-                        [
-                            {error, closed},
-                            {error, {404, <<"missing">>}}
-                        ]
-                    )
-                )
-            end},
-            {"sync: a transient error after success is unrecoverable", fun() ->
-                ?assertMatch(
-                    {error, {unrecoverable_error, #{reason := partial_batch_write}}},
-                    run_sync_group_results(
-                        Groups,
-                        [
-                            ok,
-                            {error, closed}
-                        ]
-                    )
-                )
-            end},
-            {"sync: only transient errors remain retriable", fun() ->
+            {"a permanent error does not suppress retries when no bucket succeeded", fun() ->
+                {[B, _, C | _], State} = mixed_bucket_batch(),
+                ok = meck:expect(influxdb, write, fun
+                    (_, [<<"b1">>]) -> {error, timeout};
+                    (_, [<<"c1">>]) -> {error, {404, <<"missing">>}}
+                end),
                 ?assertEqual(
-                    {error, {recoverable_error, closed}},
-                    run_sync_group_results(
-                        Groups,
-                        [
-                            {error, closed},
-                            {error, closed}
-                        ]
-                    )
+                    [
+                        {error, {unrecoverable_error, {404, <<"missing">>}}},
+                        {error, {recoverable_error, timeout}}
+                    ],
+                    on_batch_query(inst, [C, B], State)
                 )
+            end},
+            {"a skipped message is not retried with its bucket", fun() ->
+                {[B, _, _, Empty | _], State} = mixed_bucket_batch(),
+                ok = meck:expect(influxdb, write, fun(_, [<<"b1">>]) -> {error, timeout} end),
+                ?assertEqual(
+                    [ok, {error, {recoverable_error, timeout}}],
+                    on_batch_query(inst, [Empty, B], State)
+                )
+            end},
+            {"async matches out-of-order replies and a submission failure to messages", fun() ->
+                {Batch, State} = mixed_bucket_batch(),
+                Self = self(),
+                Ref = make_ref(),
+                ok = meck:expect(influxdb, write_async, fun
+                    (_, [<<"b1">>, <<"b2">>], _) ->
+                        {error, closed};
+                    (_, [Line | _], Callback) ->
+                        Self ! {Ref, Line, Callback},
+                        {ok, Self}
+                end),
+                Reply = {fun(Result) -> Self ! {Ref, Result} end, []},
+                {ok, Pid} = on_batch_query_async(inst, Batch, Reply, State),
+                Monitor = monitor(process, Pid),
+                C = receive_bucket_callback(Ref, <<"c1">>),
+                A = receive_bucket_callback(Ref, <<"a1">>),
+                emqx_resource:apply_reply_fun(C, {ok, 404, [], <<"missing">>}),
+                emqx_resource:apply_reply_fun(C, {error, closed}),
+                emqx_resource:apply_reply_fun(A, {ok, 204, []}),
+                receive
+                    {'DOWN', Monitor, process, Pid, Reason} -> ?assertEqual(normal, Reason)
+                after 1000 ->
+                    error(coordinator_timeout)
+                end,
+                Retry = {error, {recoverable_error, closed}},
+                Failed = {error, {unrecoverable_error, #{code => 404, body => <<"missing">>}}},
+                Results =
+                    receive
+                        {Ref, R} -> R
+                    after 0 -> no_reply
+                    end,
+                ?assertEqual([Retry, ok, Failed, ok, Retry, ok], Results),
+                receive
+                    {Ref, _} -> error(duplicate_reply)
+                after 0 ->
+                    ok
+                end
             end}
         ]
     end).
 
-run_sync_group_results(Groups, Results) ->
-    TID = ets:new(?MODULE, [set, public]),
-    true = ets:insert(TID, {calls, 0}),
-    try
-        meck:reset(influxdb),
-        meck:expect(influxdb, write, fun(_Client, _Points) ->
-            Index = ets:update_counter(TID, calls, 1),
-            lists:nth(Index, Results)
-        end),
-        Result = write_groups_sync(inst, chan, Groups),
-        ?assertEqual(
-            length(Results), meck:num_calls(influxdb, write, ['_', '_'])
-        ),
-        Result
-    after
-        ets:delete(TID)
+receive_bucket_callback(Ref, Line) ->
+    receive
+        {Ref, Line, Callback} -> Callback
+    after 1000 ->
+        error({missing_callback, Line})
     end.
+
+mixed_bucket_batch() ->
+    Client = #{protocol => http, opts => [{version, v2}, {bucket, "a"}, {org, "org"}]},
+    Config = #{
+        channel_client => Client,
+        bucket_tmpl => emqx_placeholder:preproc_tmpl(<<"${bucket}">>),
+        write_syntax => [#{line => emqx_placeholder:preproc_tmpl(<<"${line}">>)}]
+    },
+    Batch = [
+        {chan, #{bucket => <<"b">>, line => <<"b1">>}},
+        {chan, #{line => <<"a1">>}},
+        {chan, #{bucket => <<"c">>, line => <<"c1">>}},
+        {chan, #{bucket => <<"b">>}},
+        {chan, #{bucket => <<"b">>, line => <<"b2">>}},
+        {chan, #{bucket => <<"a">>, line => <<"a2">>}}
+    ],
+    {Batch, #{channels => #{chan => Config}}}.
 
 grouped_async_worker_monitor_test_() ->
     with_influxdb_mock(fun(_) ->
@@ -2788,7 +2601,8 @@ grouped_async_worker_monitor_test_() ->
                 {ok, Coordinator} = write_groups_async(
                     inst,
                     chan,
-                    [{#{path => <<"a">>}, [point]}],
+                    #{a => {#{path => <<"a">>}, [point]}},
+                    [a],
                     ReplyFunAndArgs
                 ),
                 ?assert(is_pid(Coordinator)),
@@ -2800,7 +2614,7 @@ grouped_async_worker_monitor_test_() ->
                         no_reply
                     end,
                 ?assertMatch(
-                    {error, {recoverable_error, {async_worker_down, _}}},
+                    [{error, {recoverable_error, {async_worker_down, _}}}],
                     Result
                 ),
                 ?assertEqual(
@@ -2811,12 +2625,13 @@ grouped_async_worker_monitor_test_() ->
                 meck:reset(influxdb),
                 WorkerA = test_worker(),
                 WorkerB = test_worker(),
-                CallCounter = counters:new(1, [write_concurrency]),
                 Self = self(),
-                ok = meck:expect(influxdb, write_async, fun(_Client, _Points, Reply) ->
-                    multi_worker_write_async(
-                        Self, CallCounter, WorkerA, WorkerB, Reply
-                    )
+                ok = meck:expect(influxdb, write_async, fun
+                    (_, [point_a], _) ->
+                        {ok, WorkerA};
+                    (_, [point_b], Reply) ->
+                        Self ! {second_worker_reply, Reply},
+                        {ok, WorkerB}
                 end),
                 ReplyFunAndArgs = {
                     fun(Result) -> Self ! {grouped_async_reply, Result} end, []
@@ -2824,10 +2639,11 @@ grouped_async_worker_monitor_test_() ->
                 {ok, _Coordinator} = write_groups_async(
                     inst,
                     chan,
-                    [
-                        {#{path => <<"a">>}, [point_a]},
-                        {#{path => <<"b">>}, [point_b]}
-                    ],
+                    #{
+                        a => {#{path => <<"a">>}, [point_a]},
+                        b => {#{path => <<"b">>}, [point_b]}
+                    },
+                    [a, b],
                     ReplyFunAndArgs
                 ),
                 SecondReply =
@@ -2840,6 +2656,7 @@ grouped_async_worker_monitor_test_() ->
                 exit(WorkerA, kill),
                 {ReplyFun, ReplyArgs} = SecondReply,
                 ok = apply(ReplyFun, ReplyArgs ++ [{ok, 204, [], <<>>}]),
+                WorkerB ! stop,
                 Result =
                     receive
                         {grouped_async_reply, AsyncResult} -> AsyncResult
@@ -2847,14 +2664,7 @@ grouped_async_worker_monitor_test_() ->
                         no_reply
                     end,
                 ?assertMatch(
-                    {error,
-                        {unrecoverable_error, #{
-                            reason := partial_batch_write,
-                            batch_results := [
-                                {ok, 204, [], <<>>},
-                                {error, {recoverable_error, {async_worker_down, _}}}
-                            ]
-                        }}},
+                    [{error, {recoverable_error, {async_worker_down, _}}}, ok],
                     Result
                 ),
                 ?assertEqual(
@@ -2880,7 +2690,8 @@ grouped_async_owner_monitor_test_() ->
                     {ok, Coordinator} = write_groups_async(
                         inst,
                         chan,
-                        [{#{path => <<"a">>}, [point]}],
+                        #{a => {#{path => <<"a">>}, [point]}},
+                        [a],
                         ReplyFunAndArgs
                     ),
                     Self ! {grouped_async_coordinator, Coordinator},
@@ -2924,17 +2735,6 @@ test_worker() ->
         end
     end).
 
-multi_worker_write_async(Self, CallCounter, WorkerA, WorkerB, Reply) ->
-    case counters:get(CallCounter, 1) + 1 of
-        1 ->
-            counters:add(CallCounter, 1, 1),
-            {ok, WorkerA};
-        2 ->
-            counters:add(CallCounter, 1, 1),
-            Self ! {second_worker_reply, Reply},
-            {ok, WorkerB}
-    end.
-
 empty_points_skip_test_() ->
     with_influxdb_mock(fun(_) ->
         [
@@ -2960,53 +2760,46 @@ grouped_preparse_test_() ->
     Syntax = [structured_syntax()],
     OkData = #{payload => #{v => <<"1">>, ts => 1}},
     BadData = #{payload => #{v => <<"1">>, ts => <<"abc">>}},
-    ClientA = #{path => <<"a">>},
-    ClientB = #{path => <<"b">>},
-    ValidGroups = [{ClientA, [{c1, OkData}]}],
-    MixedGroups = [{ClientA, [{c1, OkData}]}, {ClientB, [{c2, BadData}]}],
+    {_, #{channels := #{chan := Config}}} = mixed_bucket_batch(),
+    State = #{channels => #{chan => Config#{write_syntax := Syntax}}},
+    Valid = [{chan, OkData}],
+    Mixed = Valid ++ [{chan, BadData#{bucket => <<"b">>}}],
     with_influxdb_mock(fun(_) ->
         [
             {"sync: a later group parse failure prevents every write", fun() ->
                 meck:reset(influxdb),
                 ?assertMatch(
                     {error, {unrecoverable_error, points_trans_failed}},
-                    do_grouped_batch_query(inst, chan, MixedGroups, Syntax)
+                    on_batch_query(inst, Mixed, State)
                 ),
                 ?assertEqual(0, meck:num_calls(influxdb, write, ['_', '_']))
             end},
-            {"async: a later group parse failure replies one error and issues no write", fun() ->
+            {"async: a conversion failure prevents every write", fun() ->
                 meck:reset(influxdb),
-                ?assertMatch(
-                    {error, {unrecoverable_error, points_trans_failed}},
-                    run_async_reply(fun(ReplyFunAndArgs) ->
-                        do_grouped_async_batch_query(
-                            inst, chan, MixedGroups, Syntax, ReplyFunAndArgs
-                        )
-                    end)
-                ),
                 ?assertEqual(
-                    0, meck:num_calls(influxdb, write_async, ['_', '_', '_'])
-                )
+                    {error, {unrecoverable_error, points_trans_failed}},
+                    on_batch_query_async(
+                        inst, Mixed, {fun(_) -> error(unexpected_reply) end, []}, State
+                    )
+                ),
+                ?assertEqual(0, meck:num_calls(influxdb, write_async, ['_', '_', '_']))
             end},
             {"sync: a fully valid batch is still written", fun() ->
                 meck:reset(influxdb),
-                ?assertEqual(ok, do_grouped_batch_query(inst, chan, ValidGroups, Syntax)),
+                ?assertEqual(ok, on_batch_query(inst, Valid, State)),
                 ?assertEqual(1, meck:num_calls(influxdb, write, ['_', '_']))
             end}
         ]
     end).
 
 grouped_empty_points_skip_test_() ->
-    EmptySyntax = [#{line => emqx_placeholder:preproc_tmpl(<<"${payload.missing}">>)}],
-    Groups = [
-        {#{path => <<"a">>}, [{c1, #{payload => #{}}}]},
-        {#{path => <<"b">>}, [{c2, #{payload => #{}}}]}
-    ],
+    {_, State} = mixed_bucket_batch(),
+    Batch = [{chan, #{}}, {chan, #{bucket => <<"b">>}}],
     with_influxdb_mock(fun(_) ->
         [
             {"sync: groups that render no points are a no-op", fun() ->
                 meck:reset(influxdb),
-                ?assertEqual(ok, do_grouped_batch_query(inst, chan, Groups, EmptySyntax)),
+                ?assertEqual(ok, on_batch_query(inst, Batch, State)),
                 ?assertEqual(0, meck:num_calls(influxdb, write, ['_', '_']))
             end},
             {"async: groups that render no points reply ok once", fun() ->
@@ -3014,9 +2807,7 @@ grouped_empty_points_skip_test_() ->
                 ?assertEqual(
                     ok,
                     run_async_reply(fun(ReplyFunAndArgs) ->
-                        do_grouped_async_batch_query(
-                            inst, chan, Groups, EmptySyntax, ReplyFunAndArgs
-                        )
+                        on_batch_query_async(inst, Batch, ReplyFunAndArgs, State)
                     end)
                 ),
                 ?assertEqual(0, meck:num_calls(influxdb, write_async, ['_', '_', '_']))
