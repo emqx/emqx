@@ -2412,11 +2412,14 @@ t_list_clients_exact_lookup_node(Config) ->
         {error, {{_, 500, _}, _, #{<<"code">> := <<"NODE_DOWN">>}}},
         list_request(#{clientid => ClientId, node => <<"nonode@nohost">>}, Config)
     ),
-    %% Unknown node name (atom does not exist).
+    %% Reject an unknown node before issuing an RPC, just as in a full scan.
+    Unknown = <<"no_such_node@no.such.host">>,
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
     ?assertMatch(
-        {error, {{_, 500, _}, _, #{<<"code">> := <<"NODE_DOWN">>}}},
-        list_request(#{clientid => ClientId, node => <<"no_such_node@no.such.host">>}, Config)
+        {error, {{_, 400, _}, _, #{<<"code">> := <<"INVALID_PARAMETER">>}}},
+        list_request(#{clientid => ClientId, node => Unknown}, Config)
     ),
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
     ok = emqtt:disconnect(C).
 
 %% Checks that we can use the bulk subscribe API on a different node than the one a client

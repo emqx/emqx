@@ -932,7 +932,7 @@ list_clients_by_id(ClientIds, QString) ->
                 {ok, Node} ->
                     do_list_clients_by_id(Node, ClientIds, QString);
                 {error, _} ->
-                    {error, Node0, {badrpc, <<"invalid node">>}}
+                    {error, invalid_query_string_param, {<<"node">>, atom, Node0}}
             end
     end.
 
