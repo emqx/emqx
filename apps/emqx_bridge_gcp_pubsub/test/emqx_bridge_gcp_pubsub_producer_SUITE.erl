@@ -280,6 +280,10 @@ success_http_handler() ->
 
 %% Only for errors
 fixed_status_handler(StatusCode, FailureAttempts) ->
+    RespBody = emqx_utils_json:encode(#{<<"gcp">> => <<"is down">>}),
+    fixed_status_handler(StatusCode, RespBody, FailureAttempts).
+
+fixed_status_handler(StatusCode, RespBody, FailureAttempts) ->
     Tid = ets:new(requests, [public]),
     GetAndBump = fun(Method, Path, Body) ->
         K = {Method, Path, Body},
@@ -305,7 +309,7 @@ fixed_status_handler(StatusCode, FailureAttempts) ->
                             cowboy_req:reply(
                                 StatusCode,
                                 #{<<"content-type">> => <<"application/json">>},
-                                emqx_utils_json:encode(#{<<"gcp">> => <<"is down">>}),
+                                RespBody,
                                 Req
                             );
                         true ->
@@ -2003,8 +2007,12 @@ t_backoff_retry(matrix) ->
     [[?mocked_gcp]];
 t_backoff_retry(TCConfig) ->
     StatusCodes = [429, 500, 502, 503, 504],
+    %% it's very unlikely that real gcp servers return empty bodies in any situation....
+    %% but we cover them here anyway for completeness.
+    RespBodies = [emqx_utils_json:encode(#{~"gcp" => ~"is down"}), ~""],
+    NumCases = length(StatusCodes) * length(RespBodies),
     ?check_trace(
-        #{timetrap => length(StatusCodes) * 5_000},
+        #{timetrap => NumCases * 5_000},
         begin
             {201, #{<<"status">> := <<"connected">>}} = create_connector_api(TCConfig, #{
                 <<"resource_opts">> => #{
@@ -2029,10 +2037,15 @@ t_backoff_retry(TCConfig) ->
             C = start_client(),
 
             lists:foreach(
-                fun(StatusCode) ->
-                    ct:pal("status code: ~b", [StatusCode]),
+                fun({StatusCode, RespBody}) ->
+                    RespBody1 =
+                        case RespBody of
+                            ~"" -> ~"(empty)";
+                            _ -> RespBody
+                        end,
+                    ct:pal("status code: ~b , resp body: ~s", [StatusCode, RespBody1]),
                     ok = emqx_bridge_http_connector_test_server:set_handler(
-                        fixed_status_handler(StatusCode, 2)
+                        fixed_status_handler(StatusCode, RespBody, 2)
                     ),
                     {{ok, _}, {ok, _}} =
                         ?wait_async_action(
@@ -2041,7 +2054,11 @@ t_backoff_retry(TCConfig) ->
                         ),
                     ok
                 end,
-                StatusCodes
+                [
+                    {StatusCode, RespBody}
+                 || StatusCode <- StatusCodes,
+                    RespBody <- RespBodies
+                ]
             ),
             ok
         end,

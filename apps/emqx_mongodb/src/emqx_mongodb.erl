@@ -199,6 +199,7 @@ on_start(
         {mongo_type, init_type(NConfig)},
         {hosts, Hosts},
         {pool_size, PoolSize},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL},
         {options, init_topology_options(maps:to_list(Topology), [])},
         {worker_options, init_worker_options(maps:to_list(NConfig), SslOpts)}
     ],
@@ -259,6 +260,11 @@ on_query(
             {error, Reason};
         {error, ecpool_empty} ->
             {error, {recoverable_error, ecpool_empty}};
+        {error, disconnected} ->
+            %% The pool worker waits to reconnect its client. Nothing was sent.
+            %% TODO: ecpool 0.7.0 (dev-63 and later) returns `{disconnected, LastError}` here. Match
+            %% that shape when this is synced there.
+            {error, {recoverable_error, disconnected}};
         {error, {timeout, _}} ->
             ?tp("mongo_insert_call_timeout", #{}),
             ?SLOG(warning, #{
@@ -309,6 +315,10 @@ on_select_query(
             }),
             case Reason of
                 ecpool_empty ->
+                    {error, {recoverable_error, Reason}};
+                disconnected ->
+                    %% TODO: ecpool 0.7.0 (dev-63 and later) returns `{disconnected, LastError}` here. Match
+                    %% that shape when this is synced there.
                     {error, {recoverable_error, Reason}};
                 {timeout, _} ->
                     ?SLOG(warning, #{
