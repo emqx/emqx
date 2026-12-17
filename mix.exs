@@ -244,9 +244,7 @@ defmodule EMQXUmbrella.MixProject do
     do: {:bcrypt, github: "emqx/erlang-bcrypt", tag: "0.6.3", override: true}
 
   def common_dep(:minirest),
-    do:
-      {:minirest,
-       github: "emqx/minirest", ref: "ecfe5f01f986a298a48b27978e0a5bc01432303f", override: true}
+    do: {:minirest, github: "emqx/minirest", tag: "1.6.0", override: true}
 
   # maybe forbid to fetch quicer
   def common_dep(:emqtt),
