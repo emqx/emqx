@@ -91,7 +91,7 @@ on_add_channel(
     ChannelConfig = maps:merge(
         Parameters,
         ChannelConfig0#{
-            channel_client => update_action_precision(Client, Precision),
+            channel_client => influxdb:update_precision(Client, Precision),
             write_syntax => to_config(write_config(Parameters), Precision),
             bucket_tmpl => preproc_bucket_tmpl(Parameters)
         }
@@ -280,7 +280,7 @@ preproc_bucket_tmpl(_) ->
 render_bucket_client(Data, Client, ChannelConfig) ->
     case render_bucket(Data, maps:get(bucket_tmpl, ChannelConfig, undefined)) of
         {ok, Bucket} ->
-            update_bucket(Client, Bucket);
+            influxdb:update_bucket(Client, Bucket);
         undefined ->
             Client
     end.
@@ -357,39 +357,7 @@ normalize_client_bucket(Bucket) ->
 bucket_group_client(static, Client) ->
     Client;
 bucket_group_client({ok, Bucket}, Client) ->
-    update_bucket(Client, Bucket).
-
-update_action_precision(Client, Precision) ->
-    preserve_v3_precision(influxdb:update_precision(Client, Precision)).
-
-update_bucket(Client, Bucket) ->
-    preserve_v3_precision(influxdb:update_bucket(Client, Bucket)).
-
-%% influxdb-client-erl 1.1.19 omits precision from InfluxDB v3 write paths.
-%% Keep the action precision in the path until the pinned client sends it.
-preserve_v3_precision(#{opts := Opts} = Client) ->
-    case {proplists:get_value(version, Opts), proplists:get_value(precision, Opts)} of
-        {v3, Precision} when Precision =/= undefined ->
-            Path = str(maps:get(path, Client)),
-            Client#{path => append_query_parameter(Path, "precision", atom_to_list(Precision))};
-        _ ->
-            Client
-    end;
-preserve_v3_precision(Client) ->
-    Client.
-
-append_query_parameter(Path, Key, Value) ->
-    case string:find(Path, Key ++ "=") of
-        nomatch ->
-            Separator =
-                case string:find(Path, "?") of
-                    nomatch -> "?";
-                    _ -> "&"
-                end,
-            Path ++ Separator ++ Key ++ "=" ++ Value;
-        _ ->
-            Path
-    end.
+    influxdb:update_bucket(Client, Bucket).
 
 do_grouped_batch_query(InstId, Channel, Groups, SyntaxLines) ->
     case parse_groups(InstId, Groups, SyntaxLines) of
