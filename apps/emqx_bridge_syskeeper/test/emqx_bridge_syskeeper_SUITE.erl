@@ -39,7 +39,8 @@ groups() ->
         t_setup_proxy_via_http_api,
         t_setup_forwarder_via_config,
         t_setup_forwarder_via_http_api,
-        t_get_status
+        t_get_status,
+        t_client_exit_replaced
     ],
     Write = TCs -- Lifecycle,
     BatchingGroups = [{group, with_batch}, {group, without_batch}],
@@ -364,6 +365,18 @@ t_get_status(Config) ->
             health_check(syskeeper_forwarder, ?SYSKEEPER_NAME)
         )
     ).
+
+-doc """
+When a forwarder client exits, its pool worker must connect a new client, so that the pool
+keeps its size and the connector stays connected.
+""".
+t_client_exit_replaced(Config) ->
+    create_both_bridges(Config),
+    ConnResId = emqx_connector_resource:resource_id(
+        ?global_ns, syskeeper_forwarder, ?SYSKEEPER_NAME
+    ),
+    ok = emqx_bridge_v2_testlib:kill_ecpool_client_and_wait_replaced(ConnResId),
+    ?retry(100, 50, ?assertMatch({ok, connected}, emqx_resource_manager:health_check(ConnResId))).
 
 t_write_failure(Config) ->
     create_both_bridges(Config),
