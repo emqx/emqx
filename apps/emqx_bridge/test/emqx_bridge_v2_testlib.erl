@@ -2667,6 +2667,8 @@ Waits until the `ecpool` worker has handled the exit of its client. The worker t
 client until it reconnects.
 """.
 wait_ecpool_worker_disconnected(Worker) ->
+    %% TODO: ecpool 0.7.0 (dev-63 and later) returns `{error, {disconnected, LastError}}`.
+    %% Match that shape when this is synced there.
     ?retry(10, 100, ?assertEqual({error, disconnected}, ecpool_worker:client(Worker))).
 
 -doc """

@@ -497,6 +497,8 @@ handle_result({error, Reason}, Requests, InstanceId) when
 ->
     %% `ecpool' did not send the request: the pool has no worker, or the picked worker waits
     %% to reconnect its client.
+    %% TODO: ecpool 0.7.0 (dev-63 and later) returns `{disconnected, LastError}` here. Match
+    %% that shape when this is synced there.
     ?SLOG(warning, #{
         msg => "kinesis_pool_worker_not_connected",
         request => Requests,

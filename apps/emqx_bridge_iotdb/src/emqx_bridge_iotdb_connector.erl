@@ -1036,6 +1036,8 @@ do_on_query(InstanceId, ChannelId, _WriteToTable = true, Data, #{driver := thrif
 
 %% `ecpool' returns these errors before it sends the request: the pool has no worker, or the
 %% picked worker waits to reconnect its client. The request can be retried.
+%% TODO: ecpool 0.7.0 (dev-63 and later) returns `{disconnected, LastError}` here. Match
+%% that shape when this is synced there.
 handle_ecpool_result({error, Reason}) when Reason =:= ecpool_empty; Reason =:= disconnected ->
     {error, {recoverable_error, Reason}};
 handle_ecpool_result(Result) ->

@@ -292,6 +292,8 @@ do_query(
                     {error, {recoverable_error, Reason}};
                 disconnected ->
                     %% The pool worker waits to reconnect its client. Nothing was sent.
+                    %% TODO: ecpool 0.7.0 (dev-63 and later) returns `{disconnected, LastError}` here. Match
+                    %% that shape when this is synced there.
                     {error, {recoverable_error, Reason}};
                 _ ->
                     Result
