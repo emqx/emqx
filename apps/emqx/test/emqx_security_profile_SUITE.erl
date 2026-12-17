@@ -172,14 +172,19 @@ assert_default_binds(Profile) ->
     ?assertEqual(8084, emqx:get_config([listeners, wss, default, bind])),
     ?assertEqual(expected_listen_on(Profile, 1883), esockd_listen_on('tcp:default')),
     ?assertEqual(expected_listen_on(Profile, 8883), esockd_listen_on('ssl:default')),
-    ?assertEqual(expected_ranch_addr(Profile, 8083), ranch:get_addr('ws:default')),
-    ?assertEqual(expected_ranch_addr(Profile, 8084), ranch:get_addr('wss:default')).
+    ?assertEqual(
+        expected_bound_addr(Profile, 8083), emqx_common_test_helpers:esockd_bound_addr('ws:default')
+    ),
+    ?assertEqual(
+        expected_bound_addr(Profile, 8084),
+        emqx_common_test_helpers:esockd_bound_addr('wss:default')
+    ).
 
 expected_listen_on(legacy, Port) -> Port;
 expected_listen_on(hardened, Port) -> {{127, 0, 0, 1}, Port}.
 
-expected_ranch_addr(legacy, Port) -> {{0, 0, 0, 0}, Port};
-expected_ranch_addr(hardened, Port) -> {{127, 0, 0, 1}, Port}.
+expected_bound_addr(legacy, Port) -> {{0, 0, 0, 0}, Port};
+expected_bound_addr(hardened, Port) -> {{127, 0, 0, 1}, Port}.
 
 esockd_listen_on(Id) ->
     [ListenOn] = [L || {{I, L}, _Pid} <- esockd:listeners(), I =:= Id],
