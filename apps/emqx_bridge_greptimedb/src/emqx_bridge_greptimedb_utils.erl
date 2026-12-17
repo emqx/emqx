@@ -38,7 +38,7 @@
 -type ts_precision() :: ns | us | ms | s.
 -type point_config() :: #{
     measurement := term(),
-    tags := map(),
+    tags := map() | emqx_bridge_influxdb_write:tags(),
     fields := map(),
     timestamp := term(),
     missing_timestamp => default | error | ignore,
@@ -288,14 +288,11 @@ line_to_point_1(
         precision := {_, ToPrecision} = Precision
     } = Item
 ) ->
-    FoldTagFn = fun(K, V, Acc) ->
-        maps_config_to_tag_data(K, V, Acc, DriverType)
-    end,
     FoldFieldFn = fun(K, V, Acc) ->
         maps_config_to_data(K, V, Acc, DriverType)
     end,
     maybe
-        {ok, {_, EncodedTags}} ?= maps:fold(FoldTagFn, {ok, {Data, #{}}}, Tags),
+        {ok, {_, EncodedTags}} ?= render_tags(Tags, Data, DriverType),
         {ok, {_, EncodedFields0}} ?= maps:fold(FoldFieldFn, {ok, {Data, #{}}}, Fields),
         EncodedFields = apply_field_types(EncodedFields0, FieldTypes),
         {ok, TimestampFields} ?=
@@ -362,12 +359,13 @@ parse_structured_point(Point, TargetPrecision) ->
         maps:get(timestamp, Point, undefined), TargetPrecision
     ),
     #{
-        measurement => {structured, structured_tmpl(maps:get(measurement, Point))},
+        measurement =>
+            {structured, emqx_bridge_influxdb_write:template(maps:get(measurement, Point))},
         timestamp => Timestamp,
         missing_timestamp => MissingTimestamp,
         precision => {SourcePrecision, TargetPrecision},
-        tags => structured_tags(maps:get(tags, Point, [])),
-        fields => structured_fields(maps:get(fields, Point))
+        tags => emqx_bridge_influxdb_write:tags(maps:get(tags, Point, [])),
+        fields => emqx_bridge_influxdb_write:fields(maps:get(fields, Point))
     }.
 
 parse_structured_write(Points, Precision) ->
@@ -379,41 +377,7 @@ structured_timestamp(undefined, TargetPrecision) ->
     {Ts, SourcePrecision, _} = preproc_tmpl_timestamp(undefined, TargetPrecision),
     {Ts, SourcePrecision, default};
 structured_timestamp(#{value := Value, source_precision := SourcePrecision}, _TargetPrecision) ->
-    {structured_tmpl(Value), SourcePrecision, error}.
-
-structured_tags(Tags) ->
-    lists:foldl(
-        fun(#{key := Key, value := Value}, Acc) ->
-            maps:put(
-                structured_tmpl(Key),
-                {structured_tag, structured_tmpl(Value)},
-                Acc
-            )
-        end,
-        #{},
-        Tags
-    ).
-
-structured_fields(Fields) ->
-    lists:foldl(
-        fun(#{key := Key, type := Type, value := Value}, Acc) ->
-            maps:put(
-                structured_tmpl(Key),
-                {typed, Type, structured_tmpl(Value)},
-                Acc
-            )
-        end,
-        #{},
-        Fields
-    ).
-
-structured_tmpl(Value) ->
-    Tokens = emqx_placeholder:preproc_tmpl(emqx_utils_conv:bin(Value)),
-    case Tokens of
-        [] -> Tokens;
-        [_] -> Tokens;
-        _ -> throw({mixed_structured_template, Value})
-    end.
+    {emqx_bridge_influxdb_write:template(Value), SourcePrecision, error}.
 
 %% pre-process the timestamp template
 %% returns a tuple of three elements:
@@ -465,7 +429,7 @@ maps_config_to_data(K, {typed, Type, Tmpl}, {ok, {Data, Res}}, DriverType) ->
             case typed_field_value(DriverType, Type, Tmpl, NV) of
                 {ok, Value} ->
                     Key = render_template_text(NK),
-                    {ok, {Data, put_structured_kv(field_key, Key, Value, Res)}};
+                    {ok, {Data, emqx_bridge_influxdb_write:put_field(Key, Value, Res)}};
                 {error, _} = Error ->
                     Error
             end
@@ -513,40 +477,51 @@ driver_value(native, #{value_data := {_Type, Value}}) ->
 driver_value(native, Float) when is_float(Float) ->
     Float.
 
+render_tags(Tags, Data, DriverType) when is_map(Tags) ->
+    FoldTagFn = fun(K, V, Acc) ->
+        maps_config_to_tag_data(K, V, Acc, DriverType)
+    end,
+    maps:fold(FoldTagFn, {ok, {Data, #{}}}, Tags);
+render_tags(Tags, Data, DriverType) ->
+    Encode = fun(_Key, Values) ->
+        case value_type_for_kind(Values, tag) of
+            {ok, Value} -> driver_value(DriverType, Value);
+            {error, Reason} -> throw(Reason)
+        end
+    end,
+    Encoded = emqx_bridge_influxdb_write:render_tags(Tags, Data, fun data_filter/1, Encode),
+    {ok, {Data, Encoded}}.
+
 maps_config_to_tag_data(_K, _V, {error, _} = Error, _DriverType) ->
     Error;
 maps_config_to_tag_data(K, Config, {ok, {Data, Res}}, DriverType) ->
-    {TagKind, Tmpl} = tag_template(Config),
+    Tmpl = tag_template(Config),
     KTransOptions = #{return => rawlist, var_trans => fun key_filter/1},
     VTransOptions = #{return => rawlist, var_trans => fun data_filter/1},
     NK0 = emqx_placeholder:proc_tmpl(K, Data, KTransOptions),
     ProcNV = proc_quoted(Tmpl, Data, VTransOptions),
     NV = unwrap_quoted_tag(ProcNV),
     SuffixType = tmpl_suffix_type(Tmpl),
-    case tag_input_missing(TagKind, NK0, ProcNV) of
+    case tag_input_missing(NK0, ProcNV) of
         true ->
             {ok, {Data, Res}};
         false ->
             convert_config_value(NK0, NV, SuffixType, DriverType, tag, Data, Res)
     end.
 
-tag_input_missing(structured, NK, NV) ->
-    has_undefined(NK) orelse has_undefined(NV);
-tag_input_missing(legacy, NK, {quoted, Tokens}) ->
+tag_input_missing(NK, {quoted, Tokens}) ->
     has_undefined(NK) orelse lists:member(undefined, Tokens);
-tag_input_missing(legacy, _NK, [undefined | _]) ->
+tag_input_missing(_NK, [undefined | _]) ->
     true;
-tag_input_missing(legacy, NK, _NV) ->
+tag_input_missing(NK, _NV) ->
     has_undefined(NK).
 
 %% Earlier releases stored legacy tags without the `legacy_tag' wrapper.
-%% Structured tags use their own wrapper. Both forms follow the same tag typing rules.
 tag_template({legacy_tag, Tmpl}) ->
-    {legacy, Tmpl};
-tag_template({structured_tag, Tmpl}) ->
-    {structured, Tmpl};
+    Tmpl;
 tag_template(Tmpl) ->
-    {legacy, Tmpl}.
+    Tmpl.
+
 typed_field_value(DriverType, auto, Tmpl, Values) ->
     case is_auto_text_template(Tmpl) of
         true -> typed_value(DriverType, string, Values);
@@ -735,16 +710,6 @@ render_template_text(Values) ->
 
 has_undefined(Values) ->
     lists:member(undefined, Values).
-
-put_structured_kv(KeyType, Key, Value, Acc) ->
-    case {Key, maps:is_key(Key, Acc)} of
-        {<<>>, _} ->
-            throw({empty_rendered_key, KeyType});
-        {_, true} ->
-            throw({duplicate_rendered_key, #{type => KeyType, key => Key}});
-        {_, false} ->
-            Acc#{Key => Value}
-    end.
 
 %% greptimedb stores timestamps as int64, so a value that overflows after the
 %% unit conversion is rejected rather than written wrapped.

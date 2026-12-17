@@ -42,7 +42,7 @@ write_syntax.label:
 """Write Syntax"""
 
 write.desc:
-"""Structured data points to write. Each item defines one InfluxDB line protocol point. This field is mutually exclusive with `write_syntax`, which remains available for legacy and raw line protocol configurations."""
+"""Structured data points to write. Each item defines one InfluxDB line protocol point. Line breaks are invalid. Measurement names, tag keys, tag values, and field keys cannot end in a backslash. This field is mutually exclusive with `write_syntax`, which remains available for legacy and raw line protocol configurations."""
 
 write.label:
 """Write Points"""
@@ -75,7 +75,7 @@ write_measurement.desc:
 """Measurement name. Placeholders are supported."""
 
 write_tags.desc:
-"""Tag set for this point. Tag keys and values support placeholders."""
+"""Tag set for this point. Tag keys and values support placeholders. If keys render to the same name, EMQX logs a warning and keeps the last non-empty value in configuration order."""
 
 write_fields.desc:
 """Non-empty field set for this point. Field keys and values support placeholders."""
@@ -87,16 +87,17 @@ write_field_type.desc:
 """InfluxDB field value type: `string`, `integer`, `uint`, `float`, `boolean`, or `auto`. Use `auto` only when the rendered value type is intentionally dynamic."""
 
 write_field_value.desc:
-"""Field value template. The rendered value must match the configured field type."""
+"""Field value template. The rendered value must match the configured field type. EMQX escapes literal backslashes and quotes in string fields."""
 
 write_tag_key.desc:
 """Tag key. Placeholders are supported."""
 
 write_tag_value.desc:
-"""Tag value template."""
+"""Tag value template. EMQX omits the tag if the value is missing or empty."""
 
 write_timestamp.desc:
-"""Point timestamp configuration. Set to `false` to omit the timestamp and let InfluxDB assign the server time."""
+"""EMQX uses the message timestamp by default. Only an explicit `false` lets InfluxDB assign the server time. Points in a batch can then share one timestamp.
+InfluxDB merges points with the same measurement, tag set, and timestamp. Later values overwrite matching fields. To keep events distinct, supply unique client timestamps and set both `source_precision` and the action’s `precision` high enough to preserve them."""
 
 write_timestamp_value.desc:
 """Timestamp template. The rendered value must be an integer Unix timestamp."""

@@ -1033,9 +1033,10 @@ structured_point_to_config(Point, TargetPrecision) ->
         maps:get(timestamp, Point, undefined), TargetPrecision
     ),
     #{
-        measurement => {structured, structured_tmpl(maps:get(measurement, Point))},
-        tags => structured_tags(maps:get(tags, Point, [])),
-        fields => structured_fields(maps:get(fields, Point)),
+        measurement =>
+            {structured, emqx_bridge_influxdb_write:template(maps:get(measurement, Point))},
+        tags => emqx_bridge_influxdb_write:tags(maps:get(tags, Point, [])),
+        fields => emqx_bridge_influxdb_write:fields(maps:get(fields, Point)),
         timestamp => Timestamp,
         missing_timestamp => MissingTimestamp,
         precision => {SourcePrecision, TargetPrecision}
@@ -1047,41 +1048,7 @@ structured_timestamp(undefined, TargetPrecision) ->
     {Ts, SourcePrecision, _} = preproc_tmpl_timestamp(undefined, TargetPrecision),
     {Ts, SourcePrecision, default};
 structured_timestamp(#{value := Value, source_precision := SourcePrecision}, _TargetPrecision) ->
-    {structured_tmpl(Value), SourcePrecision, error}.
-
-structured_tags(Tags) ->
-    lists:foldl(
-        fun(#{key := Key, value := Value}, Acc) ->
-            maps:put(
-                structured_tmpl(Key),
-                {structured_tag, structured_tmpl(Value)},
-                Acc
-            )
-        end,
-        #{},
-        Tags
-    ).
-
-structured_fields(Fields) ->
-    lists:foldl(
-        fun(#{key := Key, type := Type, value := Value}, Acc) ->
-            maps:put(
-                structured_tmpl(Key),
-                {typed, Type, structured_tmpl(Value)},
-                Acc
-            )
-        end,
-        #{},
-        Fields
-    ).
-
-structured_tmpl(Value) ->
-    Tokens = emqx_placeholder:preproc_tmpl(emqx_utils_conv:bin(Value)),
-    case Tokens of
-        [] -> Tokens;
-        [_] -> Tokens;
-        _ -> throw({mixed_structured_template, Value})
-    end.
+    {emqx_bridge_influxdb_write:template(Value), SourcePrecision, error}.
 
 %% pre-process the timestamp template
 %% returns a tuple of three elements:
@@ -1126,7 +1093,7 @@ proc_quoted(V, Data, TransOpts) ->
     #{
         fields := [{binary(), binary()}],
         measurement := binary(),
-        tags := [{binary(), binary()}],
+        tags := map() | emqx_bridge_influxdb_write:tags(),
         timestamp := emqx_placeholder:tmpl_token() | integer(),
         precision := {From :: ts_precision(), To :: ts_precision()}
     }
@@ -1278,7 +1245,7 @@ line_to_point_1(
         timestamp := Ts
     } = Item
 ) ->
-    {_, EncodedTags, _} = maps:fold(fun maps_config_to_data/3, {Data, #{}, ?set_tag}, Tags),
+    EncodedTags = render_tags(Tags, Data),
     {_, EncodedFields, _} = maps:fold(fun maps_config_to_data/3, {Data, #{}, ?set_field}, Fields),
     maps:without([precision, missing_timestamp], Item#{
         measurement => render_measurement(Measurement, Data),
@@ -1296,30 +1263,21 @@ render_measurement({structured, Tmpl}, Data) ->
         {false, <<>>} ->
             throw(empty_measurement);
         {false, Measurement} ->
-            Measurement
+            unquoted_text(measurement, Measurement)
     end;
 render_measurement(Tmpl, Data) ->
     emqx_placeholder:proc_tmpl(Tmpl, Data).
 
-maps_config_to_data(K, {structured_tag, Tmpl}, {Data, Res, ?set_tag}) ->
-    KTransOptions = #{return => rawlist, var_trans => fun key_filter/1},
-    VTransOptions = #{return => rawlist, var_trans => fun data_filter/1},
-    NK = emqx_placeholder:proc_tmpl(K, Data, KTransOptions),
-    NV = emqx_placeholder:proc_tmpl(Tmpl, Data, VTransOptions),
-    case {has_undefined(NK), has_undefined(NV)} of
-        {true, _} ->
-            {Data, Res, ?set_tag};
-        {_, true} ->
-            {Data, Res, ?set_tag};
-        _ ->
-            NRes = put_structured_kv(
-                tag_key,
-                render_template_text(NK),
-                render_template_text(NV),
-                Res
-            ),
-            {Data, NRes, ?set_tag}
-    end;
+render_tags(Tags, Data) when is_map(Tags) ->
+    {_, EncodedTags, _} = maps:fold(fun maps_config_to_data/3, {Data, #{}, ?set_tag}, Tags),
+    EncodedTags;
+render_tags(Tags, Data) ->
+    emqx_bridge_influxdb_write:render_tags(Tags, Data, fun data_filter/1, fun encode_tag/2).
+
+encode_tag(Key, Values) ->
+    unquoted_text(tag_key, Key),
+    unquoted_text(tag_value, render_template_text(Values)).
+
 maps_config_to_data(K, {typed, Type, Tmpl}, {Data, Res, _SetType}) ->
     KTransOptions = #{return => rawlist, var_trans => fun key_filter/1},
     VTransOptions = #{return => rawlist, var_trans => fun data_filter/1},
@@ -1343,12 +1301,8 @@ maps_config_to_data(K, {typed, Type, Tmpl}, {Data, Res, _SetType}) ->
                     _:_ ->
                         throw({invalid_field_value, #{type => Type, value => NV}})
                 end,
-            NRes = put_structured_kv(
-                field_key,
-                render_template_text(NK),
-                Value,
-                Res
-            ),
+            Key = unquoted_text(field_key, render_template_text(NK)),
+            NRes = emqx_bridge_influxdb_write:put_field(Key, encode_structured_field(Value), Res),
             {Data, NRes, ?set_field}
     end;
 maps_config_to_data(K, V, {Data, Res, SetType}) ->
@@ -1371,6 +1325,32 @@ maps_config_to_data(K, V, {Data, Res, SetType}) ->
                 })
             },
             {Data, NRes, SetType}
+    end.
+
+encode_structured_field({string, Value}) ->
+    {string, escape_string(Value)};
+encode_structured_field(Value) when is_binary(Value) ->
+    escape_string(Value);
+encode_structured_field({float, Value}) when is_binary(Value) ->
+    {float, single_line(field_value, Value)};
+encode_structured_field(Value) ->
+    Value.
+
+%% influxdb_line escapes double quotes in strings. Escape literal backslashes first.
+escape_string(Value) ->
+    binary:replace(single_line(field_value, Value), <<$\\>>, <<$\\, $\\>>, [global]).
+
+%% A trailing backslash in an unquoted token escapes the separator that follows it.
+unquoted_text(Kind, Text) ->
+    case Text =/= <<>> andalso binary:last(Text) =:= $\\ of
+        true -> throw({trailing_backslash, Kind});
+        false -> single_line(Kind, Text)
+    end.
+
+single_line(Kind, Text) ->
+    case binary:match(Text, [<<$\n>>, <<$\r>>]) of
+        nomatch -> Text;
+        _ -> throw({invalid_line_break, Kind})
     end.
 
 typed_field_value(float, [Value]) when is_number(Value) ->
@@ -1436,16 +1416,6 @@ render_template_text(Values) when is_list(Values) ->
 
 has_undefined(Values) ->
     lists:member(undefined, Values).
-
-put_structured_kv(KeyType, Key, Value, Acc) ->
-    case {Key, maps:is_key(Key, Acc)} of
-        {<<>>, _} ->
-            throw({empty_rendered_key, KeyType});
-        {_, true} ->
-            throw({duplicate_rendered_key, #{type => KeyType, key => Key}});
-        {_, false} ->
-            Acc#{Key => Value}
-    end.
 
 value_type({quoted, ValList}, _) ->
     {string_list, ValList};
@@ -1987,6 +1957,89 @@ structured_float_accepts_scientific_notation_test() ->
     ],
     {ok, [Point]} = run_structured_callback(Write, #{payload => #{f => <<"1e3">>}}),
     ?assertEqual(#{<<"f">> => {float, <<"1e3">>}}, maps:get(fields, Point)).
+
+structured_example_uses_message_timestamp_test() ->
+    [#{<<"influxdb">> := #{value := #{parameters := Params}}}] =
+        emqx_bridge_influxdb:bridge_v2_examples(post),
+    #{write := Write, precision := Precision} = Params,
+    Data = #{
+        timestamp => 123, topic => <<"t">>, payload => #{temperature => 1, status => <<"ok">>}
+    },
+    {ok, Points} = data_to_points(Data, to_config({structured, Write}, Precision)),
+    ?assertEqual([123000000, 123000000], [maps:get(timestamp, P) || P <- Points]).
+
+structured_string_escaping_test_() ->
+    [
+        ?_test(begin
+            Point = #{
+                measurement => <<"m">>,
+                fields => [#{key => <<"f">>, type => Type, value => <<"${path}">>}]
+            },
+            Path = ~B"""
+                C:\data\"log"\
+                """,
+            Data = #{timestamp => 1, path => Path},
+            {ok, Points} = data_to_points(Data, to_config({structured, [Point]}, ms)),
+            ?assertEqual(
+                ~B"""
+                m f="C:\\data\\\"log\"\\" 1
+
+                """,
+                iolist_to_binary(influxdb_line:encode(Points))
+            )
+        end)
+     || Type <- [string, auto]
+    ].
+
+structured_invalid_text_test_() ->
+    Field = #{key => <<"f">>, type => string, value => <<"text">>},
+    Point = #{measurement => <<"m">>, fields => [Field]},
+    Bad = <<"${bad}">>,
+    Unquoted = [
+        {measurement, Point#{measurement => Bad}},
+        {tag_key, Point#{tags => [#{key => Bad, value => <<"v">>}]}},
+        {tag_value, Point#{tags => [#{key => <<"k">>, value => Bad}]}},
+        {field_key, Point#{fields => [Field#{key => Bad}]}}
+    ],
+    Quoted = [
+        {field_value, Point#{fields => [Field#{type => Type, value => Bad}]}}
+     || Type <- [string, auto]
+    ],
+    [
+        ?_assertEqual(
+            {error, [{error, {Reason, Kind}}]},
+            data_to_points(#{bad => Value}, to_config({structured, [Write]}, ms))
+        )
+     || {Value, Reason, Cases} <- [
+            {<<"x", $\n, "other f=1">>, invalid_line_break, Unquoted ++ Quoted},
+            {<<"x", $\r>>, invalid_line_break, Unquoted ++ Quoted},
+            {<<"x", $\\>>, trailing_backslash, Unquoted}
+        ],
+        {Kind, Write} <- Cases
+    ].
+
+structured_tag_values_test_() ->
+    Tags = [
+        #{key => <<"${z}">>, value => <<"first">>},
+        #{key => <<"${a}">>, value => <<"${value}">>}
+    ],
+    Point = #{
+        measurement => <<"m">>,
+        tags => Tags,
+        fields => [#{key => <<"f">>, type => integer, value => <<"1">>}]
+    },
+    Syntax = to_config({structured, [Point]}, ms),
+    [
+        ?_assertMatch(
+            {ok, [#{tags := Expected}]},
+            data_to_points(#{z => <<"site">>, a => Key, value => Value}, Syntax)
+        )
+     || {Key, Value, Expected} <- [
+            {<<"other">>, <<>>, #{<<"site">> => <<"first">>}},
+            {<<"site">>, <<>>, #{<<"site">> => <<"first">>}},
+            {<<"site">>, <<"last">>, #{<<"site">> => <<"last">>}}
+        ]
+    ].
 
 structured_string_and_missing_field_test() ->
     Write = [

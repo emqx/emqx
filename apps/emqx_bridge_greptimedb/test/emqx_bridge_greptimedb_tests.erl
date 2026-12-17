@@ -1648,6 +1648,26 @@ expected_native_points() ->
         }
     ].
 
+structured_tag_values_test_() ->
+    Point = (simple_point(<<"m">>, <<"1">>))#{
+        tags => [
+            #{key => <<"${z}">>, value => <<"first">>},
+            #{key => <<"${a}">>, value => <<"last">>},
+            #{key => <<"empty">>, value => <<"${empty}">>}
+        ]
+    },
+    Data = #{z => <<"site">>, a => <<"site">>, empty => <<>>},
+    [
+        ?_test(begin
+            [{_, [#{tags := Tags}]}] = render_points(Driver, [Point], Data),
+            ?assertEqual(#{<<"site">> => Expected}, Tags)
+        end)
+     || {Driver, Expected} <- [
+            {erlang, greptimedb_values:string_value(<<"last">>)},
+            {native, <<"last">>}
+        ]
+    ].
+
 multiple_structured_points_preserve_order_test_() ->
     Write = [
         simple_point(<<"first">>, <<"${payload.first}">>),

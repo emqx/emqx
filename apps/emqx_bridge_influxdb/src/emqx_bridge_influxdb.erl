@@ -69,8 +69,7 @@ bridge_v2_examples(Method) ->
             ],
             fields => [
                 #{key => <<"status">>, type => string, value => <<"${payload.status}">>}
-            ],
-            timestamp => false
+            ]
         }
     ],
     ParamsExample = #{
