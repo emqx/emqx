@@ -14,6 +14,7 @@
 -include_lib("typerefl/include/types.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include_lib("emqx_resource/include/emqx_resource.hrl").
+-include_lib("emqx_connector/include/emqx_connector.hrl").
 
 -export([namespace/0, roots/0, fields/1, desc/1]).
 
@@ -203,7 +204,8 @@ on_start(
         {password, maps:get(password, Config, undefined)},
         {token, maps:get(token, Config, undefined)},
         {pool_size, PoolSize},
-        {pool, InstanceId}
+        {pool, InstanceId},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL}
         | Options0
     ],
     State = #{

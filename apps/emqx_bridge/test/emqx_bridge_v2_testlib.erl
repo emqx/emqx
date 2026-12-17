@@ -2590,6 +2590,62 @@ t_aggreg_different_namespaces(TCConfig, Opts) ->
     ok.
 
 -doc """
+For connectors that use `ecpool`.
+
+Checks that a pool worker connects a new client when its client exits, so that the pool
+keeps its configured size, and that the connector is still healthy after that.
+""".
+t_ecpool_client_exit_replaced(TCConfig) ->
+    t_ecpool_client_exit_replaced(TCConfig, #{}).
+
+t_ecpool_client_exit_replaced(TCConfig, Opts) ->
+    Overrides = maps:get(connector_overrides, Opts, #{<<"pool_size">> => 2}),
+    {201, #{<<"status">> := <<"connected">>}} =
+        simplify_result(create_connector_api(TCConfig, Overrides)),
+    ok = kill_ecpool_client_and_wait_replaced(connector_resource_id(TCConfig)),
+    ?retry(100, 50, ?assertMatch({ok, ?status_connected}, health_check_connector(TCConfig))),
+    ok.
+
+-doc """
+Kills the client of one worker of the `ecpool` pool. Then waits until the pool has as many
+workers as before, each with a live client.
+
+The worker can connect the new client itself. A health check that runs before that can also
+make the resource manager restart the whole pool. Both give a full pool, so this function does
+not check which one occurred.
+""".
+kill_ecpool_client_and_wait_replaced(PoolName) ->
+    Workers0 = ecpool:workers(PoolName),
+    PoolSize = length(Workers0),
+    ?assert(PoolSize > 0),
+    [{_, Worker} | _] = Workers0,
+    {ok, Client} = ecpool_worker:client(Worker),
+    MRef = monitor(process, Client),
+    exit(Client, kill),
+    receive
+        {'DOWN', MRef, process, Client, _} -> ok
+    after 5_000 ->
+        ct:fail({client_did_not_exit, Client})
+    end,
+    ?retry(
+        100,
+        100,
+        begin
+            Workers = ecpool:workers(PoolName),
+            ?assertEqual(PoolSize, length(Workers)),
+            lists:foreach(
+                fun({_, W}) ->
+                    {ok, C} = ecpool_worker:client(W),
+                    ?assertNotEqual(Client, C),
+                    ?assert(is_process_alive(C))
+                end,
+                Workers
+            )
+        end
+    ),
+    ok.
+
+-doc """
 A sanity check test to verify the reconnect callback of a connector is correctly set up.
 
 - `auto_reconnect` is set as an ecpool option.
