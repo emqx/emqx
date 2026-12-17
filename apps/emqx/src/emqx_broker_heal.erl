@@ -75,22 +75,14 @@ start_local(_) ->
 %% behavior callbacks
 %%================================================================================
 
--record(s, {iterator}).
-
 init(_) ->
     process_flag(trap_exit, true),
-    BatchSize = batch_size(),
-    %% Walk the connection table: it is an `ordered_set`, so its select
-    %% continuation holds the last key. The walk then continues when
-    %% channels unregister between two batches.
-    MS = {#chan_conn{pid = '$1', _ = '_'}, [], ['$1']},
-    case ets:select(?CHAN_CONN_TAB, [MS], BatchSize) of
+    case select_first_batch() of
         '$end_of_table' ->
             ignore;
         {Batch, Cont} ->
             emqx_alarm:safe_activate(?alarm, #{}, "Broker is recovering after a network partition"),
-            S = #s{iterator = Cont},
-            {ok, S, {continue, {first_batch, Batch}}}
+            {ok, #{iterator => Cont}, {continue, {first_batch, Batch}}}
     end.
 
 handle_continue({first_batch, Batch}, S) ->
@@ -105,14 +97,13 @@ handle_call(_Call, _From, S) ->
 handle_cast(_Cast, S) ->
     {noreply, S}.
 
-handle_info(?to_next, S = #s{iterator = It0}) ->
-    case ets:select(It0) of
-        {Batch, It} ->
-            process_batch(Batch),
-            {noreply, S#s{iterator = It}};
-        '$end_of_table' ->
-            {stop, normal, S}
-    end;
+handle_info(?to_next, #{iterator := It}) ->
+    handle_batch(ets:select(It));
+handle_info(?to_next, {s, _ChanTabIterator}) ->
+    %% The state of the code before 5.10.7, which walked the channel table.
+    %% This code was loaded during that walk. Walk the connection table
+    %% from its first key.
+    handle_batch(select_first_batch());
 handle_info({'EXIT', _, shutdown}, S) ->
     {stop, shutdown, S};
 handle_info(_Info, S) ->
@@ -133,6 +124,19 @@ start_link() ->
 %%================================================================================
 %% Internal functions
 %%================================================================================
+
+%% Walk the connection table: it is an `ordered_set`, so its select
+%% continuation holds the last key. The walk then continues when
+%% channels unregister between two batches.
+select_first_batch() ->
+    MS = {#chan_conn{pid = '$1', _ = '_'}, [], ['$1']},
+    ets:select(?CHAN_CONN_TAB, [MS], batch_size()).
+
+handle_batch({Batch, It}) ->
+    process_batch(Batch),
+    {noreply, #{iterator => It}};
+handle_batch('$end_of_table') ->
+    {stop, normal, #{}}.
 
 process_batch(Chans) ->
     [Pid ! heal_cluster_partition || Pid <- Chans],

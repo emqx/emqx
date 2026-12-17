@@ -284,19 +284,33 @@ t_heal_survives_mass_unregister(_Config) ->
 
 -doc """
 Verify that a heal scan that started before the new code of `emqx_broker_heal`
-is loaded continues with the new code. The scan state of the old code holds a
-select continuation of the channel table. The new `handle_info/2` must continue
-it to the end, and each channel must get `heal_cluster_partition`.
+was loaded continues with the new code. The old code kept the scan state
+`{s, Iterator}`, a select continuation of the channel table. The new
+`handle_info/2` must walk the connection table from its first key, so that the
+deletes of a mass disconnect do not affect the walk. Each remaining channel
+must get `heal_cluster_partition`, and the scan must stop with reason `normal`.
 """.
 t_heal_continues_after_hot_upgrade(_Config) ->
-    NChans = 1_000,
+    NChans = 20_000,
+    BatchSize = 100,
+    emqx_config:put([broker, heal, batch_size], BatchSize),
     emqx_config:put([broker, heal, interval], 1),
     Chans = [register_fake_channel(I) || I <- lists:seq(1, NChans)],
-    %% The scan state of the old code, after its first batch:
-    {Batch, Cont} = ets:select(?CHAN_TAB, [{{'_', '$1'}, [], ['$1']}], 100),
-    [Pid ! heal_cluster_partition || Pid <- Batch],
+    %% The scan state of the old code, after half of the channels:
+    {_, Cont0} = ets:select(?CHAN_TAB, [{{'_', '$1'}, [], ['$1']}], BatchSize),
+    Cont = lists:foldl(
+        fun(_, C0) ->
+            {_, C} = ets:select(C0),
+            C
+        end,
+        Cont0,
+        lists:seq(1, NChans div BatchSize div 2 - 1)
+    ),
+    %% Unregister all channels except each 100th one, as a mass disconnect does:
+    {Kept, Removed} = lists:partition(fun({I, _}) -> I rem 100 =:= 0 end, Chans),
+    lists:foreach(fun unregister_fake_channel/1, Removed),
     ?assertEqual(normal, heal_until_stop({s, Cont})),
-    ?assertEqual([], [Pid || {_, Pid} <- Chans, not is_healed(Pid)]),
+    ?assertEqual([], [Pid || {_, Pid} <- Kept, not is_healed(Pid)]),
     lists:foreach(
         fun({_, Pid}) ->
             unlink(Pid),
