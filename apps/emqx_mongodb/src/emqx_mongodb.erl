@@ -549,7 +549,7 @@ maybe_resolve_srv_and_txt_records1(
         srv_record := false
     } = Config
 ) ->
-    case Type =:= rs andalso maps:is_key(replica_set_name, Config) =:= false of
+    case Type =:= rs andalso not maps:is_key(replica_set_name, Config) of
         true ->
             throw(#{
                 reason => "missing_parameter",
