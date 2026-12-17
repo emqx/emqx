@@ -7,11 +7,16 @@
 
 -include("bpapi.hrl").
 
--export([introduced_in/0, members_of/2]).
+-export([introduced_in/0, send/6, delete_member/4]).
 
 introduced_in() ->
-    "6.3.4".
+    "6.0.6".
 
--spec members_of([node()], node()) -> emqx_rpc:erpc_multicall([tuple()]).
-members_of(Nodes, Owner) ->
-    erpc:multicall(Nodes, emqx_shared_sub, members_of, [Owner], 5_000).
+-spec send(node(), node(), pid(), emqx_types:group(), emqx_types:topic(), emqx_types:message()) ->
+    true.
+send(Node, Sender, Pid, Group, Topic, Msg) ->
+    emqx_rpc:cast(Topic, Node, emqx_shared_sub, send_local, [Sender, Pid, Group, Topic, Msg]).
+
+-spec delete_member(node(), pid(), emqx_types:group(), emqx_types:topic()) -> true.
+delete_member(Sender, Pid, Group, Topic) ->
+    emqx_rpc:cast(Sender, emqx_shared_sub, delete_member, [Pid, Group, Topic]).

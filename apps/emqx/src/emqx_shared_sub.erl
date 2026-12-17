@@ -71,10 +71,9 @@
 %% Internal exports
 -export([
     %% RPC Targets:
-    members_of/1,
+    send_local/5,
+    delete_member/3,
     init_monitors/0,
-    %% Mria callbacks:
-    delete_members/1,
     %% Other:
     update_stats/0
 ]).
@@ -136,33 +135,11 @@ start_link() ->
 
 -spec post_start() -> ignore.
 post_start() ->
+    %% There may be leftovers from older incarnation of this node, clean them up:
+    %% Might take lots of time.
     _ = mria:wait_for_tables([?SHARED_SUBSCRIPTION]),
     ok = purge_node(node()),
-    case mria_rlog:role() of
-        core -> purge_peer_records();
-        replicant -> ok
-    end,
     ignore.
-
-%% Listeners start after this step. Ask peers only for records left after
-%% the local purge. A late reply cannot remove a new subscription.
-purge_peer_records() ->
-    Supported = emqx_bpapi:nodes_supporting_bpapi_version(?MODULE, 2),
-    Peers = [N || N <- mria_mnesia:running_nodes() -- [node()], lists:member(N, Supported)],
-    Results = emqx_shared_sub_proto_v2:members_of(Peers, node()),
-    Records = lists:append(lists:zipwith(fun peer_members/2, Peers, Results)),
-    case Records of
-        [] ->
-            ok;
-        _ ->
-            mria:sync_dirty(?SHARED_SUB_SHARD, fun ?MODULE:delete_members/1, [lists:usort(Records)])
-    end.
-
-peer_members(_Peer, {ok, Members}) ->
-    Members;
-peer_members(Peer, Error) ->
-    ?SLOG(warning, #{msg => "shared_sub_lookup_failed", node => Peer, reason => Error}),
-    [].
 
 -spec subscribe(emqx_types:group(), emqx_types:topic(), pid()) -> ok.
 subscribe(Group, Topic, SubPid) when is_pid(SubPid) ->
@@ -279,19 +256,19 @@ do_dispatch(SubPid, _Group, Topic, Msg, _Type) when SubPid =:= self() ->
     SubPid ! {deliver, Topic, Msg},
     ok;
 %% return either 'ok' (when everything is fine) or 'error'
-do_dispatch(SubPid, _Group, Topic, #message{qos = ?QOS_0} = Msg, _Type) ->
+do_dispatch(SubPid, Group, Topic, #message{qos = ?QOS_0} = Msg, _Type) ->
     %% For QoS 0 message, send it as regular dispatch
-    send(SubPid, Topic, {deliver, Topic, Msg});
-do_dispatch(SubPid, _Group, Topic, Msg, retry) ->
+    send(SubPid, Group, Topic, Msg);
+do_dispatch(SubPid, Group, Topic, Msg, retry) ->
     %% Retry implies all subscribers nack:ed, send again without ack
-    send(SubPid, Topic, {deliver, Topic, Msg});
+    send(SubPid, Group, Topic, Msg);
 do_dispatch(SubPid, Group, Topic, Msg, fresh) ->
     case ack_enabled() of
         true ->
             %% TODO: delete this case after 5.1.0
             do_dispatch_with_ack(SubPid, Group, Topic, Msg);
         false ->
-            send(SubPid, Topic, {deliver, Topic, Msg})
+            send(SubPid, Group, Topic, Msg)
     end.
 
 -spec do_dispatch_with_ack(pid(), emqx_types:group(), emqx_types:topic(), emqx_types:message()) ->
@@ -301,7 +278,7 @@ do_dispatch_with_ack(SubPid, Group, Topic, Msg) ->
     Ref = erlang:monitor(process, SubPid),
     Sender = self(),
     %% FIXME: replace with regular send in 5.2
-    send(SubPid, Topic, {deliver, Topic, with_group_ack(Msg, Group, Sender, Ref)}),
+    _ = send(SubPid, Group, Topic, with_group_ack(Msg, Group, Sender, Ref)),
     Timeout =
         case Msg#message.qos of
             ?QOS_2 -> infinity;
@@ -487,9 +464,7 @@ do_pick_subscriber(Group, Topic, round_robin_per_group, _ClientId, _SourceTopic,
 
 %% Select ETS table to get all subscriber pids which are not down, and which
 %% are not on a node that is down or has left the cluster.
-%% A member on such a node stays in the shared subscription table until a core
-%% node purges it (see `emqx_router_helper'). Messages dispatched to it
-%% meanwhile are lost.
+%% With protocol v2, the owner checks the selected PID on delivery.
 subscribers(Group, Topic, FailedSubs) ->
     Unreachable = emqx_router_helper:unreachable_nodes(),
     lists:filter(
@@ -555,16 +530,38 @@ handle_info(_Info, State) ->
 %% Internal functions
 %%--------------------------------------------------------------------
 
-send(Pid, Topic, Msg) ->
+send(Pid, Group, Topic, Msg) when node(Pid) =:= node() ->
+    send_local(node(), Pid, Group, Topic, Msg);
+send(Pid, Group, Topic, Msg) ->
     Node = node(Pid),
-    _ =
-        case Node =:= node() of
-            true ->
-                Pid ! Msg;
-            false ->
-                emqx_shared_sub_proto_v1:send(Node, Pid, Topic, Msg)
-        end,
+    case emqx_bpapi:supported_version(Node, ?MODULE) of
+        Vsn when is_integer(Vsn), Vsn >= 2 ->
+            emqx_shared_sub_proto_v2:send(Node, node(), Pid, Group, Topic, Msg);
+        _ ->
+            emqx_shared_sub_proto_v1:send(Node, Pid, Topic, {deliver, Topic, Msg})
+    end,
     ok.
+
+%% Only the node that owns the PID can confirm that the process is dead.
+-spec send_local(node(), pid(), emqx_types:group(), emqx_types:topic(), emqx_types:message()) ->
+    ok | {error, noproc}.
+send_local(Sender, Pid, Group, Topic, Msg) when node(Pid) =:= node() ->
+    case is_process_alive(Pid) of
+        true ->
+            Pid ! {deliver, Topic, Msg},
+            ok;
+        false ->
+            case Sender =:= node() of
+                true -> unsubscribe_down(Group, Topic, Pid);
+                false -> emqx_shared_sub_proto_v2:delete_member(Sender, Pid, Group, Topic)
+            end,
+            {error, ?SUBSCRIBER_DOWN}
+    end.
+
+%% The sender can still have this record even when the owner has removed it.
+-spec delete_member(pid(), emqx_types:group(), emqx_types:topic()) -> ok.
+delete_member(Pid, Group, Topic) ->
+    mria:dirty_delete_object(?SHARED_SUBSCRIPTION, record(Group, Topic, Pid)).
 
 handle_subscribe(Group, Topic, SubPid) ->
     mria:dirty_write(?SHARED_SUBSCRIPTION, record(Group, Topic, SubPid)),
@@ -588,7 +585,7 @@ maybe_delete_round_robin_count({Group, _Topic} = GroupTopic) ->
 
 handle_unsubscribe(Group, Topic, SubPid) ->
     GroupTopic = {Group, Topic},
-    mria:dirty_delete_object(?SHARED_SUBSCRIPTION, record(Group, Topic, SubPid)),
+    delete_member(SubPid, Group, Topic),
     true = ets:delete_object(?SHARED_SUBSCRIBER, {GroupTopic, SubPid}),
     if_no_more_subscribers(GroupTopic, fun() ->
         maybe_delete_round_robin_count(GroupTopic),
@@ -602,30 +599,18 @@ if_no_more_subscribers(GroupTopic, Fn) ->
     end,
     ok.
 
--spec members_of(node()) -> [#?SHARED_SUBSCRIPTION{}].
-members_of(Node) ->
-    mnesia:dirty_select(
+handle_purge_node(Node) ->
+    Records = mnesia:dirty_select(
         ?SHARED_SUBSCRIPTION,
         ets:fun2ms(
             fun(Record = #?SHARED_SUBSCRIPTION{subpid = SubPid}) when node(SubPid) == Node ->
                 Record
             end
         )
-    ).
-
--doc """
-Delete the exact shared subscription records passed to `mria:sync_dirty/3`.
-This exported callback is an API contract. Keep its name, arity and record
-format compatible across rolling upgrades.
-""".
--spec delete_members([#?SHARED_SUBSCRIPTION{}]) -> ok.
-delete_members(Records) ->
-    lists:foreach(fun mnesia:delete_object/1, Records).
-
-handle_purge_node(Node) ->
+    ),
     lists:foreach(
         fun(Record) -> mria:dirty_delete_object(?SHARED_SUBSCRIPTION, Record) end,
-        members_of(Node)
+        Records
     ).
 
 update_stats() ->
