@@ -634,6 +634,33 @@ emqx_tables_structured_action_schema_test() ->
         check_action(<<"emqx_tables">>, structured_action_config())
     ).
 
+emqx_tables_structured_field_types_test() ->
+    Conf = structured_action_config(),
+    JsonPoint = #{
+        <<"measurement">> => <<"logs">>,
+        <<"fields">> => [
+            #{<<"key">> => <<"body">>, <<"type">> => <<"string">>, <<"value">> => <<"${body}">>}
+        ]
+    },
+    Params = #{
+        <<"write">> => [structured_point(), JsonPoint],
+        <<"field_types">> => #{<<"body">> => <<"json2">>}
+    },
+    Checked = check_action(<<"emqx_tables">>, Conf#{<<"parameters">> => Params}),
+    #{<<"actions">> := #{<<"emqx_tables">> := #{<<"test_action">> := Action}}} = Checked,
+    Parsed = emqx_utils_maps:unsafe_atom_key_map(maps:get(<<"parameters">>, Action)),
+    Syntax = emqx_bridge_greptimedb_utils:parse_action_parameters(Parsed, ms),
+    Data = #{topic => <<"t">>, payload => #{temperature => 1, ts => 1}, body => <<"{}">>},
+    ?assertMatch(
+        {ok, [
+            {_, [#{fields := #{<<"temperature">> := 1.0}}]},
+            {_, [#{fields := #{<<"body">> := {json2, <<"{}">>}}}]}
+        ]},
+        emqx_bridge_greptimedb_utils:parse_batch_data(
+            <<"conn">>, <<"db">>, [{channel, Data}], Syntax, maps:get(field_types, Parsed), native
+        )
+    ).
+
 mixed_structured_template_is_rejected_test_() ->
     Conf = structured_action_config(),
     [Point0] = maps:get(<<"write">>, maps:get(<<"parameters">>, Conf)),

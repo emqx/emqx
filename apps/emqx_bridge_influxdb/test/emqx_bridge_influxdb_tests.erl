@@ -118,9 +118,12 @@ check_connector(Conf) when is_map(Conf) ->
     hocon_tconf:check_plain(emqx_connector_schema, Conf, #{required => false}).
 
 check_action(InnerConfigMap) ->
+    check_action(<<"influxdb">>, InnerConfigMap).
+
+check_action(ActionType, InnerConfigMap) ->
     Conf = #{
         <<"actions">> => #{
-            <<"influxdb">> => #{
+            ActionType => #{
                 <<"test_action">> => InnerConfigMap
             }
         }
@@ -226,6 +229,46 @@ raw_line_write_syntax_schema_test() ->
             }
         })
     ).
+
+aws_timestream_invalid_write_config_test_() ->
+    Conf = structured_action_config(),
+    #{<<"parameters">> := #{<<"write">> := [Point]} = Params} = Conf,
+    [
+        ?_assertThrow(
+            {emqx_bridge_v2_schema, _},
+            check_action(<<"aws_timestream">>, Conf#{<<"parameters">> => Invalid})
+        )
+     || Invalid <- [
+            #{},
+            Params#{<<"write_syntax">> => <<"m f=1">>},
+            #{<<"write">> => [Point#{<<"measurement">> => <<"m-${topic}">>}]}
+        ]
+    ].
+
+numeric_raw_line_is_rejected_test_() ->
+    [
+        ?_assertThrow(
+            {emqx_bridge_v2_schema, _},
+            check_action(#{
+                <<"connector">> => <<"influxdb_connector">>,
+                <<"parameters">> => #{<<"write_syntax">> => Syntax}
+            })
+        )
+     || Syntax <- [
+            ~B"""
+            m,t=a f=1
+              ${timestamp}
+            """,
+            <<"${.timestamp}">>,
+            <<"${qos}">>,
+            <<"${publish_received_at}">>,
+            <<"${proto_ver}">>,
+            <<"${keepalive}">>,
+            <<"${expiry_interval}">>,
+            <<"${connected_at}">>,
+            <<"${disconnected_at}">>
+        ]
+    ].
 
 write_config_forms_are_mutually_exclusive_test() ->
     Conf = structured_action_config(),

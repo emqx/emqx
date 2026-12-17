@@ -1357,7 +1357,7 @@ typed_field_value(float, [Value]) when is_number(Value) ->
     {float, Value};
 typed_field_value(float, [Value]) when is_binary(Value) ->
     ok = valid_float_binary(Value),
-    {float, Value};
+    float_field(Value);
 typed_field_value(integer, [Value]) when
     is_integer(Value), Value >= ?MIN_INT64, Value =< ?MAX_INT64
 ->
@@ -1537,11 +1537,16 @@ checked_auto_integer(uint, Value) when
 checked_auto_integer(uint, Value) ->
     throw({invalid_unsigned_integer_value, Value}).
 
+%% Strip the leading plus without rounding the mantissa or changing the exponent.
+float_field(<<$+, Number/binary>>) ->
+    {float, Number};
+float_field(Number) ->
+    {float, Number}.
+
 maybe_convert_to_float_str(NumStr) ->
     try
         _ = binary_to_float(NumStr),
-        %% NOTE: return a {float, String} to avoid precision loss when converting to float
-        {float, NumStr}
+        float_field(NumStr)
     catch
         error:badarg ->
             maybe_convert_to_float_str_i(NumStr)
@@ -1550,7 +1555,7 @@ maybe_convert_to_float_str(NumStr) ->
 maybe_convert_to_float_str_i(NumStr) ->
     try
         _ = binary_to_integer(NumStr),
-        {float, NumStr}
+        float_field(NumStr)
     catch
         error:badarg ->
             NumStr
@@ -1957,6 +1962,33 @@ structured_float_accepts_scientific_notation_test() ->
     ],
     {ok, [Point]} = run_structured_callback(Write, #{payload => #{f => <<"1e3">>}}),
     ?assertEqual(#{<<"f">> => {float, <<"1e3">>}}, maps:get(fields, Point)).
+
+legacy_float_leading_plus_test() ->
+    Lines = emqx_bridge_influxdb:to_influx_lines(<<"m f=+1.5">>),
+    {ok, Points} = data_to_points(#{timestamp => 1}, to_config({legacy, Lines}, ms)),
+    ?assertEqual(<<"m f=1.5 1", $\n>>, iolist_to_binary(influxdb_line:encode(Points))).
+
+structured_float_leading_plus_test_() ->
+    [
+        ?_test(begin
+            Write = #{
+                measurement => <<"m">>,
+                fields => [#{key => <<"f">>, type => Type, value => Template}]
+            },
+            Data = #{timestamp => 1, v => <<"+", Number/binary>>},
+            {ok, Points} = data_to_points(Data, to_config({structured, [Write]}, ms)),
+            ?assertEqual(
+                <<"m f=", Number/binary, " 1", $\n>>,
+                iolist_to_binary(influxdb_line:encode(Points))
+            )
+        end)
+     || {Type, Template, Number} <- [
+            {float, <<"${v}">>, <<"1.5">>},
+            {float, <<"${v}">>, <<"1.123456789012345e+3">>},
+            {float, <<"+42">>, <<"42">>},
+            {auto, <<"+1.5">>, <<"1.5">>}
+        ]
+    ].
 
 structured_example_uses_message_timestamp_test() ->
     [#{<<"influxdb">> := #{value := #{parameters := Params}}}] =

@@ -221,22 +221,16 @@ has_placeholder(Name) ->
 validate_action_parameters(Parameters) when is_map(Parameters) ->
     case emqx_bridge_greptimedb:action_parameters_validator(Parameters) of
         ok ->
-            WriteSyntax = parameter_value(write_syntax, Parameters),
             FieldTypes = parameter_value(field_types, Parameters),
-            validate_field_types_usage(WriteSyntax, FieldTypes);
+            validate_field_types_usage(Parameters, FieldTypes);
         {error, _} = Error ->
             Error
     end;
 validate_action_parameters(_Parameters) ->
     ok.
 
-validate_field_types_usage(WriteSyntax, FieldTypes) when is_map(FieldTypes) ->
-    Lines = write_syntax_lines(WriteSyntax),
-    FieldsInTemplate = maps:from_list([
-        {emqx_utils_conv:bin(FieldName), true}
-     || #{fields := Fields} <- Lines,
-        {FieldName, _} <- Fields
-    ]),
+validate_field_types_usage(Parameters, FieldTypes) when map_size(FieldTypes) > 0 ->
+    FieldsInTemplate = maps:from_keys(write_field_names(Parameters), true),
     Missing = [
         FieldName
      || FieldName <- maps:keys(FieldTypes),
@@ -248,12 +242,27 @@ validate_field_types_usage(WriteSyntax, FieldTypes) when is_map(FieldTypes) ->
         _ ->
             {error,
                 io_lib:format(
-                    "field_types names must be fields in write_syntax: ~p",
+                    "field_types names must be fields in write or write_syntax: ~p",
                     [Missing]
                 )}
     end;
-validate_field_types_usage(_WriteSyntax, _FieldTypes) ->
+validate_field_types_usage(_Parameters, _FieldTypes) ->
     ok.
+
+write_field_names(Parameters) ->
+    case parameter_value(write, Parameters) of
+        undefined ->
+            Lines = write_syntax_lines(parameter_value(write_syntax, Parameters)),
+            [
+                emqx_utils_conv:bin(Name)
+             || #{fields := Fields} <- Lines, {Name, _} <- Fields
+            ];
+        Points ->
+            [
+                emqx_utils_conv:bin(parameter_value(key, Field))
+             || Point <- Points, Field <- parameter_value(fields, Point)
+            ]
+    end.
 
 parameter_value(Key, Parameters) ->
     maps:get(

@@ -36,7 +36,7 @@ TLDR:<br/>
 ```
 Please note that a placeholder for an integer value must be annotated with a suffix `i`. For example `${payload.int_value}i`.
 
-If a line consists of exactly one placeholder, the rendered value is written verbatim as a line protocol. This makes it possible to write a select result that is already a formatted line protocol, e.g. `write_syntax = "${payload.line}"`."""
+A standalone placeholder must produce a complete line of text. EMQX rejects numeric event fields such as `${timestamp}` on their own line. Reference preformatted line protocol with a text placeholder, for example `write_syntax = "${payload.line}"`."""
 
 write_syntax.label:
 """Write Syntax"""

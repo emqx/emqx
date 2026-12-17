@@ -437,7 +437,7 @@ write_syntax(type) ->
 write_syntax(required) ->
     false;
 write_syntax(validator) ->
-    [];
+    fun validate_raw_lines/1;
 write_syntax(converter) ->
     fun to_influx_lines_with_raw/1;
 write_syntax(desc) ->
@@ -446,6 +446,33 @@ write_syntax(format) ->
     <<"sql">>;
 write_syntax(_) ->
     undefined.
+
+validate_raw_lines(Lines) when is_list(Lines) ->
+    case [Line || #{line := Line} <- Lines, is_numeric_raw_line(Line)] of
+        [] ->
+            ok;
+        [Line | _] ->
+            {error, io_lib:format("Numeric placeholder ~ts cannot form a raw line", [Line])}
+    end;
+validate_raw_lines(_) ->
+    ok.
+
+is_numeric_raw_line(Line) ->
+    case emqx_placeholder:preproc_tmpl(unicode:characters_to_binary(Line)) of
+        [{var, [Name]}] ->
+            lists:member(Name, [
+                <<"timestamp">>,
+                <<"publish_received_at">>,
+                <<"qos">>,
+                <<"proto_ver">>,
+                <<"keepalive">>,
+                <<"expiry_interval">>,
+                <<"connected_at">>,
+                <<"disconnected_at">>
+            ]);
+        _ ->
+            false
+    end.
 
 %% Leave a missing value to the required-field check.
 to_influx_lines(undefined) ->
