@@ -128,6 +128,28 @@ t_timezone_daily_boundary(_Config) ->
     [#{period := <<"2026-04-19">>, high_watermark := 20}] =
         emqx_license_session_hwm:list_history(daily, 10).
 
+-doc "With a positive explicit offset, observed_at is RFC 3339 with milliseconds and offset.".
+t_observed_at_positive_offset(_Config) ->
+    emqx_config:put([license, high_watermark_timezone], <<"+02:00">>),
+    %% 2026-04-18T13:53:05.123Z
+    Ts = 1_776_520_385_123,
+    ok = emqx_license_session_hwm:observe(Ts, 7),
+    ok = emqx_license_session_hwm:sync(),
+    [#{observed_at := ObservedAt}] = emqx_license_session_hwm:list_history(daily, 10),
+    ?assertEqual(<<"2026-04-18T15:53:05.123+02:00">>, ObservedAt),
+    ?assertEqual(Ts, rfc3339_to_ms(ObservedAt)).
+
+-doc "With a negative explicit offset, observed_at is RFC 3339 with milliseconds and offset.".
+t_observed_at_negative_offset(_Config) ->
+    emqx_config:put([license, high_watermark_timezone], <<"-05:30">>),
+    %% 2026-04-18T13:53:05.007Z
+    Ts = 1_776_520_385_007,
+    ok = emqx_license_session_hwm:observe(Ts, 7),
+    ok = emqx_license_session_hwm:sync(),
+    [#{observed_at := ObservedAt}] = emqx_license_session_hwm:list_history(daily, 10),
+    ?assertEqual(<<"2026-04-18T08:23:05.007-05:30">>, ObservedAt),
+    ?assertEqual(Ts, rfc3339_to_ms(ObservedAt)).
+
 -doc "GC removes rows older than 24 months while retaining recent ones.".
 t_gc_retains_recent_months(_Config) ->
     %% 2024-03-30T00:00:00Z — should be GC'd when current month is 2026-04.
@@ -174,3 +196,6 @@ t_list_history_limit(_Config) ->
     ?assertEqual(3, length(emqx_license_session_hwm:list_history(daily, 10))),
     ?assertEqual(2, length(emqx_license_session_hwm:list_history(daily, 2))),
     ?assertEqual(1, length(emqx_license_session_hwm:list_history(daily, 1))).
+
+rfc3339_to_ms(Bin) ->
+    calendar:rfc3339_to_system_time(binary_to_list(Bin), [{unit, millisecond}]).
