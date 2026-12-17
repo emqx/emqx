@@ -12,6 +12,7 @@
 -include_lib("common_test/include/ct.hrl").
 -include("emqx_cm.hrl").
 -include("emqx_shared_sub.hrl").
+-include_lib("emqx_bpapi/include/emqx_bpapi.hrl").
 
 -define(GROUP, <<"heal_group">>).
 -define(TOPIC, <<"t/heal">>).
@@ -197,6 +198,87 @@ t_heal_shared_sub_on_core_partition(Config) ->
     ?assertMatch([_], receive_publishes(2_000)),
     [emqtt:stop(Conn) || Conn <- Clients],
     Config.
+
+-doc """
+Only one core and its downstream replicant retain a dead member after rejoin.
+The core has no local channels. Heal must still remove the dead member and
+keep the live members, including the new subscriber on the rejoined core.
+""".
+t_heal_stale_shared_sub_on_core_partition(Config) ->
+    Cluster = proplists:get_value(cluster, Config),
+    [C1, C2, R1, R2] = Nodes = emqx_cth_cluster:start(Cluster),
+    {ok, Core} = erpc:call(R2, mria_status, upstream_node, [?SHARED_SUB_SHARD]),
+    [Owner] = [C1, C2] -- [Core],
+    Old = connect(Owner),
+    {ok, _, [0]} = emqtt:subscribe(Old, ?SHARE, 0),
+    [Dead] = wait_shared_members(1, Nodes),
+    ok = emqtt:stop(Old),
+    [] = wait_shared_members(0, Nodes),
+    ?retry(100, 10, ?assertNot(erpc:call(Owner, erlang, is_process_alive, [Dead]))),
+    Clients = [connect(Node) || Node <- [Owner, R1]],
+    [{ok, _, [0]} = emqtt:subscribe(Conn, ?SHARE, 0) || Conn <- Clients],
+    Live = wait_shared_members(2, Nodes),
+    %% Insert the old row locally to reproduce the difference between copies.
+    Stale = {?SHARED_SUBSCRIPTION, ?GROUP, ?TOPIC, Dead},
+    Affected = [Core, R2],
+    [true = erpc:call(Node, ets, insert, [?SHARED_SUBSCRIPTION, Stale]) || Node <- Affected],
+    ?assertEqual(lists:sort([Dead | Live]), wait_shared_members(3, Affected)),
+    ok = erpc:call(Core, emqx_config, put, [[broker, heal, batch_size], 1]),
+    ok = erpc:call(Core, emqx_config, put, [[broker, heal, interval], 1]),
+    ok = erpc:call(Core, emqx_broker_heal, on_autoheal, [{[Core], [[Owner]]}]),
+    ?assertEqual(Live, wait_shared_members(2, Nodes)),
+    lists:foreach(fun check_round_robin_delivery/1, Affected),
+    [emqtt:stop(Conn) || Conn <- Clients],
+    ok.
+
+check_round_robin_delivery(Node) ->
+    %% Routes and shared members replicate on different shards.
+    ?retry(100, 100, ?assertMatch([_, _], erpc:call(Node, emqx_router, match_routes, [?TOPIC]))),
+    Payloads = [<<I>> || I <- lists:seq(1, 30)],
+    erpc:call(Node, fun() ->
+        ok = emqx_config:put([mqtt, shared_subscription_strategy], round_robin),
+        ok = emqx_config:put([broker, shared_dispatch_ack_enabled], false),
+        lists:foreach(
+            fun(P) ->
+                Msg = emqx_message:make(<<"heal">>, 1, ?TOPIC, P),
+                ?assertMatch([{share, ?TOPIC, {ok, 1}}], emqx:publish(Msg))
+            end,
+            Payloads
+        )
+    end),
+    Received = [P || #{payload := P} <- receive_publishes(2_000)],
+    ?assertEqual(Payloads, lists:sort(Received)).
+
+-doc """
+During a rolling upgrade, remove dead members of nodes that support the
+check and leave members of older nodes alone.
+""".
+t_heal_shared_sub_mixed_versions(Config) ->
+    Cluster = proplists:get_value(cluster, Config),
+    [Core, Older, Replicant, _] = Nodes = emqx_cth_cluster:start(Cluster),
+    Client = connect(Core),
+    {ok, _, [0]} = emqtt:subscribe(Client, ?SHARE, 0),
+    [Live] = wait_shared_members(1, Nodes),
+    Unknown = dead_pid(Older),
+    Stale = [
+        {?SHARED_SUBSCRIPTION, ?GROUP, ?TOPIC, Pid}
+     || Pid <- [Unknown, dead_pid(Core), dead_pid(Replicant)]
+    ],
+    [ok = erpc:call(Core, mria, dirty_write, [Record]) || Record <- Stale],
+    wait_shared_members(4, Nodes),
+    %% Only this core runs the check. Give it the older node's version.
+    true = erpc:call(Core, ets, update_element, [
+        bpapi, {Older, emqx_shared_sub}, {#bpapi.version, 1}
+    ]),
+    ok = erpc:call(Core, emqx_broker_heal, start_local, [{[Core], [[Older]]}]),
+    ?assertEqual(lists:sort([Live, Unknown]), wait_shared_members(2, Nodes)),
+    ok = emqtt:stop(Client).
+
+dead_pid(Node) ->
+    {Pid, Ref} = spawn_monitor(Node, fun() -> ok end),
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> Pid
+    end.
 
 %% This testcase verifies that the clients of a replicant write their
 %% shared subscriptions to the cluster again after mria re-bootstrap.

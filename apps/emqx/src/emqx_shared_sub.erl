@@ -33,6 +33,7 @@
     unsubscribe/3,
     unsubscribe_down/3,
     purge_node/1,
+    purge_dead_members/1,
     member_nodes/1,
     has_members_on/1
 ]).
@@ -71,6 +72,7 @@
 %% Internal exports
 -export([
     %% RPC Targets:
+    dead_pids/1,
     init_monitors/0,
     %% Other:
     update_stats/0
@@ -156,6 +158,69 @@ purge_node(Node) ->
     %% TODO: Refactor `emqx_router_helper` to avoid this hack.
     erlang:whereis(?SERVER) =/= undefined andalso
         gen_server:call(?SERVER, {purge, Node}, infinity).
+
+-doc """
+Check each core's own copy after a partition. A member can remain on one
+core even when the owner no longer has the record. Only the owner can
+confirm that the subscriber process has stopped.
+""".
+-spec purge_dead_members(pos_integer()) -> ok.
+purge_dead_members(BatchSize) ->
+    Nodes = emqx_bpapi:nodes_supporting_bpapi_version(?MODULE, 2),
+    ByNode = maps:groups_from_list(fun erlang:node/1, member_pids(BatchSize)),
+    Dead = lists:append([
+        check_pids(Node, Pids, BatchSize, [])
+     || {Node, Pids} <- maps:to_list(maps:with(Nodes, ByNode))
+    ]),
+    purge_dead_pids(Dead).
+
+%% Check each PID once, even if it has many subscriptions. Release the
+%% table before waiting for replies so deletes can reclaim memory.
+member_pids(BatchSize) ->
+    MS = [{#?SHARED_SUBSCRIPTION{subpid = '$1', _ = '_'}, [], ['$1']}],
+    true = ets:safe_fixtable(?SHARED_SUBSCRIPTION, true),
+    try
+        member_pids(ets:select(?SHARED_SUBSCRIPTION, MS, BatchSize), #{})
+    after
+        ets:safe_fixtable(?SHARED_SUBSCRIPTION, false)
+    end.
+
+member_pids('$end_of_table', Seen) ->
+    maps:keys(Seen);
+member_pids({Pids, Cont}, Seen) ->
+    Next = lists:foldl(fun(P, Acc) -> Acc#{P => true} end, Seen, Pids),
+    member_pids(ets:select(Cont), Next).
+
+check_pids(Node, Pids, _BatchSize, []) when Node =:= node() ->
+    dead_pids(Pids);
+check_pids(_Node, [], _BatchSize, Acc) ->
+    Acc;
+check_pids(Node, Pids, BatchSize, Acc) ->
+    {Batch, Rest} =
+        case emqx_utils_stream:consume(BatchSize, Pids) of
+            {_, _} = Split -> Split;
+            Last -> {Last, []}
+        end,
+    case emqx_shared_sub_proto_v2:dead_pids(Node, Batch) of
+        {badrpc, Reason} ->
+            ?SLOG(warning, #{
+                msg => "shared_sub_member_check_failed", node => Node, reason => Reason
+            }),
+            Acc;
+        Dead ->
+            check_pids(Node, Rest, BatchSize, Dead ++ Acc)
+    end.
+
+-spec dead_pids([pid()]) -> [pid()].
+dead_pids(Pids) ->
+    [P || P <- Pids, node(P) =:= node(), not is_process_alive(P)].
+
+purge_dead_pids([]) ->
+    ok;
+purge_dead_pids(Pids) ->
+    Dead = maps:from_keys(Pids, true),
+    Pat = #?SHARED_SUBSCRIPTION{subpid = '$1', _ = '_'},
+    purge_records([{Pat, [{is_map_key, '$1', {const, Dead}}], ['$_']}]).
 
 -doc """
 Return the nodes that own at least one member in the shared subscription table,
@@ -578,14 +643,16 @@ if_no_more_subscribers(GroupTopic, Fn) ->
     ok.
 
 handle_purge_node(Node) ->
-    Records = mnesia:dirty_select(
-        ?SHARED_SUBSCRIPTION,
+    purge_records(
         ets:fun2ms(
             fun(Record = #?SHARED_SUBSCRIPTION{subpid = SubPid}) when node(SubPid) == Node ->
                 Record
             end
         )
-    ),
+    ).
+
+purge_records(MS) ->
+    Records = mnesia:dirty_select(?SHARED_SUBSCRIPTION, MS),
     lists:foreach(
         fun(Record) -> mria:dirty_delete_object(?SHARED_SUBSCRIPTION, Record) end,
         Records
