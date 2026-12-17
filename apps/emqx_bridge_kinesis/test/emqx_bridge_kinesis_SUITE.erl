@@ -425,6 +425,13 @@ t_start_stop(TCConfig) when is_list(TCConfig) ->
 t_on_get_status(TCConfig) when is_list(TCConfig) ->
     emqx_bridge_v2_testlib:t_on_get_status(TCConfig).
 
+-doc """
+When a Kinesis client exits, its pool worker must start a new client, so that the pool keeps
+its size.
+""".
+t_client_exit_replaced(TCConfig) when is_list(TCConfig) ->
+    emqx_bridge_v2_testlib:t_ecpool_client_exit_replaced(TCConfig).
+
 t_rule_action() ->
     [{matrix, true}].
 t_rule_action(matrix) ->

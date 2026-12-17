@@ -9,6 +9,7 @@
 -include_lib("emqx/include/logger.hrl").
 -include_lib("emqx_resource/include/emqx_resource.hrl").
 -include_lib("emqx_resource/include/emqx_resource_runtime.hrl").
+-include_lib("emqx_connector/include/emqx_connector.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 
 %% `emqx_resource' API
@@ -93,7 +94,8 @@ on_start(
     Config = Config0#{instance_id => InstanceId},
     Options = [
         {config, Config},
-        {pool_size, PoolSize}
+        {pool_size, PoolSize},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL}
     ],
     HealthCheckTimeout = emqx_utils_maps:deep_get(
         [resource_opts, health_check_timeout],
