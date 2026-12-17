@@ -34,9 +34,9 @@ TLDR:<br/>
 ```
 <measurement>[,<tag_key>=<tag_value>[,<tag_key>=<tag_value>]] <field_key>=<field_value>[,<field_key>=<field_value>] [<timestamp>]
 ```
-Please note that a placeholder for an integer value must be annotated with a suffix `i`. For example `${payload.int_value}i`.
+Use a literal `i` or `u` after a placeholder for a signed or unsigned integer, for example `${payload.int_value}i`. A letter supplied by a placeholder is part of the text.
 
-A standalone placeholder must produce a complete line of text. EMQX rejects numeric event fields such as `${timestamp}` on their own line. Reference preformatted line protocol with a text placeholder, for example `write_syntax = "${payload.line}"`."""
+A standalone placeholder must produce a complete line of text. Use a binary string or a printable Unicode character list. A number such as `${timestamp}` cannot form a line on its own. Reference preformatted line protocol with a text placeholder, for example `write_syntax = "${payload.line}"`."""
 
 write_syntax.label:
 """Write Syntax"""
@@ -78,7 +78,7 @@ write_tags.desc:
 """Tag set for this point. Tag keys and values support placeholders. If keys render to the same name, EMQX logs a warning and keeps the last non-empty value in configuration order."""
 
 write_fields.desc:
-"""Non-empty field set for this point. Field keys and values support placeholders."""
+"""Non-empty field set for this point. Field keys and values support placeholders. Field names must be unique. Equivalent keys such as `${v}` and `${.v}` count as duplicates."""
 
 write_field_key.desc:
 """Field key. Placeholders are supported."""

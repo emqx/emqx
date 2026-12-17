@@ -406,18 +406,18 @@ is_single_segment_template_tokens([_]) -> true;
 is_single_segment_template_tokens(_) -> false.
 
 validate_point_entry_keys(Point) ->
-    case has_duplicate_entry_keys(config_value(Point, tags, [])) of
-        true ->
-            {error, <<"duplicate tag key in write point">>};
-        false ->
-            case has_duplicate_entry_keys(config_value(Point, fields, [])) of
-                true -> {error, <<"duplicate field key in write point">>};
-                false -> ok
-            end
+    Tags = [entry_key(Entry) || Entry <- config_value(Point, tags, [])],
+    Fields = [
+        emqx_bridge_influxdb_write:template(entry_key(Entry))
+     || Entry <- config_value(Point, fields, [])
+    ],
+    case {has_duplicates(Tags), has_duplicates(Fields)} of
+        {true, _} -> {error, <<"duplicate tag key in write point">>};
+        {_, true} -> {error, <<"duplicate field key in write point">>};
+        _ -> ok
     end.
 
-has_duplicate_entry_keys(Entries) ->
-    Keys = [entry_key(Entry) || Entry <- Entries],
+has_duplicates(Keys) ->
     length(Keys) =/= length(lists:usort(Keys)).
 
 entry_key(Entry) ->

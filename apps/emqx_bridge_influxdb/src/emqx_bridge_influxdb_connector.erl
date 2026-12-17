@@ -1114,8 +1114,7 @@ lines_to_points(_, [], Points, ErrorPoints) ->
     end;
 %% a raw line protocol template, the rendered value is written verbatim
 lines_to_points(Data, [#{line := Tmpl} | Rest], PointsAcc, ErrorPointsAcc) ->
-    TransOptions = #{return => rawlist, var_trans => fun data_filter/1},
-    case emqx_placeholder:proc_tmpl(Tmpl, Data, TransOptions) of
+    case emqx_placeholder:proc_tmpl(Tmpl, Data, #{return => rawlist}) of
         [undefined] ->
             lines_to_points(Data, Rest, PointsAcc, ErrorPointsAcc);
         [RawLine0] ->
@@ -1293,7 +1292,7 @@ maps_config_to_data(K, {typed, Type, Tmpl}, {Data, Res, _SetType}) ->
                 try
                     case Type of
                         auto ->
-                            auto_field_value(NV, Tmpl);
+                            value_type(NV, #{tmpl_type => tmpl_type(Tmpl), set_type => ?set_field});
                         _ ->
                             typed_field_value(Type, NV)
                     end
@@ -1331,6 +1330,8 @@ encode_structured_field({string, Value}) ->
     {string, escape_string(Value)};
 encode_structured_field(Value) when is_binary(Value) ->
     escape_string(Value);
+encode_structured_field({float, Value}) when is_float(Value) ->
+    {float, float_to_binary(Value, [short])};
 encode_structured_field({float, Value}) when is_binary(Value) ->
     {float, single_line(field_value, Value)};
 encode_structured_field(Value) ->
@@ -1423,14 +1424,12 @@ value_type(Values, #{set_type := ?set_tag}) when is_list(Values) ->
     %% Tags are strings in InfluxDB line protocol, including values that end
     %% with i or u.
     render_template_text(Values);
-value_type([Int, <<"i">>], #{set_type := ?set_field, tmpl_type := mixed}) when is_integer(Int) ->
-    checked_auto_integer(int, Int);
-value_type([UInt, <<"u">>], #{set_type := ?set_field, tmpl_type := mixed}) when is_integer(UInt) ->
-    checked_auto_integer(uint, UInt);
-value_type([Invalid, <<"i">>], #{set_type := ?set_field}) ->
-    throw({invalid_integer_value, Invalid});
-value_type([Invalid, <<"u">>], #{set_type := ?set_field}) ->
-    throw({invalid_unsigned_integer_value, Invalid});
+value_type([Value, _], #{tmpl_type := int}) ->
+    checked_auto_integer(int, Value);
+value_type([Value, _], #{tmpl_type := uint}) ->
+    checked_auto_integer(uint, Value);
+value_type(Values, #{tmpl_type := mixed}) ->
+    render_template_text(Values);
 %% write `1`, `1.0`, `-1.0` all as float
 %% see also: https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#float
 value_type([Number], #{set_type := ?set_field}) when is_number(Number) ->
@@ -1472,29 +1471,10 @@ value_type([Str], #{tmpl_type := literal, set_type := ?set_field}) when is_binar
 value_type(Str, _) ->
     Str.
 
-auto_field_value(Values, Tmpl) ->
-    TemplateType = tmpl_type(Tmpl),
-    Options = #{
-        tmpl_type => TemplateType,
-        set_type => ?set_field
-    },
-    case TemplateType of
-        mixed ->
-            case is_auto_integer_suffix_template(Tmpl) of
-                true -> value_type(Values, Options);
-                false -> render_template_text(Values)
-            end;
-        _ ->
-            value_type(Values, Options)
-    end.
-
-is_auto_integer_suffix_template([{var, _}, {str, <<"i">>}]) ->
-    true;
-is_auto_integer_suffix_template([{var, _}, {str, <<"u">>}]) ->
-    true;
-is_auto_integer_suffix_template(_) ->
-    false.
-
+tmpl_type([{var, _}, {str, <<"i">>}]) ->
+    int;
+tmpl_type([{var, _}, {str, <<"u">>}]) ->
+    uint;
 tmpl_type([{str, _}]) ->
     literal;
 tmpl_type([{var, _}]) ->
@@ -1525,13 +1505,13 @@ maybe_convert_to_integer_f(NumStr, String, Type) ->
     end.
 
 checked_auto_integer(int, Value) when
-    Value >= ?MIN_INT64, Value =< ?MAX_INT64
+    is_integer(Value), Value >= ?MIN_INT64, Value =< ?MAX_INT64
 ->
     {int, Value};
 checked_auto_integer(int, Value) ->
     throw({invalid_integer_value, Value});
 checked_auto_integer(uint, Value) when
-    Value >= 0, Value =< ?MAX_UINT64
+    is_integer(Value), Value >= 0, Value =< ?MAX_UINT64
 ->
     {uint, Value};
 checked_auto_integer(uint, Value) ->
@@ -1576,7 +1556,10 @@ data_filter(Data) -> bin(Data).
 raw_line_to_bin(<<_/binary>> = Raw) ->
     {ok, Raw};
 raw_line_to_bin(Raw) when is_list(Raw) ->
-    {ok, bin(Raw)};
+    case io_lib:printable_unicode_list(Raw) of
+        true -> {ok, unicode:characters_to_binary(Raw)};
+        false -> {error, Raw}
+    end;
 raw_line_to_bin(Raw) ->
     {error, Raw}.
 
@@ -1709,7 +1692,7 @@ structured_write_callback_test() ->
                         measurement => <<"sensors">>,
                         tags => #{<<"clientid">> => <<"client-1">>},
                         fields => #{
-                            <<"temperature">> => {float, 21.5},
+                            <<"temperature">> => {float, <<"21.5">>},
                             <<"count">> => {int, 2},
                             <<"unsigned">> => {uint, 3},
                             <<"online">> => true
@@ -1962,6 +1945,38 @@ structured_float_accepts_scientific_notation_test() ->
     ],
     {ok, [Point]} = run_structured_callback(Write, #{payload => #{f => <<"1e3">>}}),
     ?assertEqual(#{<<"f">> => {float, <<"1e3">>}}, maps:get(fields, Point)).
+
+legacy_dynamic_suffix_is_text_test_() ->
+    [
+        ?_test(begin
+            Lines = emqx_bridge_influxdb:to_influx_lines(<<"m f=h${suffix}">>),
+            Data = #{timestamp => 1, suffix => Suffix},
+            {ok, Points} = data_to_points(Data, to_config({legacy, Lines}, ms)),
+            ?assertEqual(
+                <<"m f=\"h", Suffix/binary, "\" 1\n">>,
+                iolist_to_binary(influxdb_line:encode(Points))
+            )
+        end)
+     || Suffix <- [<<"i">>, <<"u">>]
+    ].
+
+structured_float_round_trip_test_() ->
+    [
+        ?_test(begin
+            Write = #{
+                measurement => <<"m">>,
+                fields => [#{key => <<"f">>, type => Type, value => <<"${v}">>}]
+            },
+            Data = #{timestamp => 1, v => Value},
+            {ok, Points} = data_to_points(Data, to_config({structured, [Write]}, ms)),
+            Expected = float_to_binary(Value, [short]),
+            ?assertEqual(
+                <<"m f=", Expected/binary, " 1\n">>,
+                iolist_to_binary(influxdb_line:encode(Points))
+            )
+        end)
+     || Type <- [float, auto], Value <- [1.0e-14, 1.123456789012345]
+    ].
 
 legacy_float_leading_plus_test() ->
     Lines = emqx_bridge_influxdb:to_influx_lines(<<"m f=+1.5">>),
@@ -2470,6 +2485,16 @@ group_batch_by_effective_bucket_test_() ->
                 {ok, #{static => {Client, [<<"m f=1">>, <<"m f=1">>]}}, single},
                 prepare_batch(inst, BatchData, ChannelConfig, sync)
             )}
+    ].
+
+raw_line_non_text_test_() ->
+    Syntax = [#{line => emqx_placeholder:preproc_tmpl(<<"${line}">>)}],
+    [
+        ?_assertEqual(
+            {error, [{error, {non_textual_raw_line, Value}}]},
+            data_to_points(#{line => Value}, Syntax)
+        )
+     || Value <- [#{a => 1}, [1, 2, 3], [<<"m f=1">>], null]
     ].
 
 data_to_points_test_() ->

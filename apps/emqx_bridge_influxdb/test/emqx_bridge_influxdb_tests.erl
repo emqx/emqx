@@ -416,6 +416,24 @@ write_fields_must_not_be_empty_test() ->
         )
     ).
 
+equivalent_tag_templates_are_allowed_test() ->
+    Conf = structured_action_config(),
+    [Point] = maps:get(<<"write">>, maps:get(<<"parameters">>, Conf)),
+    Tags = [
+        #{<<"key">> => <<"${v}">>, <<"value">> => <<"first">>},
+        #{<<"key">> => <<"${.v}">>, <<"value">> => <<"last">>}
+    ],
+    Params = #{<<"write">> => [Point#{<<"tags">> => Tags}]},
+    ?assertMatch(#{<<"actions">> := _}, check_action(Conf#{<<"parameters">> => Params})).
+
+duplicate_normalized_field_keys_are_rejected_test() ->
+    Conf = structured_action_config(),
+    [Point] = maps:get(<<"write">>, maps:get(<<"parameters">>, Conf)),
+    [Field] = maps:get(<<"fields">>, Point),
+    Fields = [Field#{<<"key">> => Key} || Key <- [<<"${v}">>, <<"${.v}">>]],
+    Params = #{<<"write">> => [Point#{<<"fields">> => Fields}]},
+    ?assertThrow({emqx_bridge_v2_schema, _}, check_action(Conf#{<<"parameters">> => Params})).
+
 duplicate_static_field_keys_are_rejected_test() ->
     Conf = structured_action_config(),
     [Point0] = maps:get(<<"write">>, maps:get(<<"parameters">>, Conf)),
