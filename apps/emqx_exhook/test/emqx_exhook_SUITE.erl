@@ -13,6 +13,7 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("emqx/include/emqx_hooks.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
+-include_lib("emqx_exhook/include/emqx_exhook.hrl").
 
 -define(OTHER_CLUSTER_NAME_STRING, "test_emqx_cluster").
 
@@ -94,6 +95,9 @@ init_per_testcase(TC, Config) ->
 
 end_per_testcase(t_health_check = TC, Config) ->
     common_stop(TC, Config);
+end_per_testcase(t_health_check_reload_timer = TC, Config) ->
+    ok = emqx_exhook_demo_svr:stop(),
+    common_stop(TC, Config);
 end_per_testcase(t_update_order_with_unhealthy_server = TC, Config) ->
     common_stop(TC, Config),
     ok = emqx_exhook_demo_svr:stop(<<"test1">>),
@@ -113,6 +117,7 @@ common_init(TC, Config) ->
     ExHookConf =
         case TC of
             t_update_order_with_unhealthy_server -> ?CONF_TWO_SERVERS;
+            t_health_check_reload_timer -> #{};
             _ -> ?CONF_DEFAULT
         end,
     Apps = emqx_cth_suite:start(
@@ -471,6 +476,48 @@ t_health_check(_Config) ->
 
     ok.
 
+-doc """
+Attempts to reproduce the scenario in https://github.com/emqx/emqx/issues/20458
+
+Previously, each the reload timer fired, it would reload the servers, and that would
+blindly update the hookpoint counter, leaking it.
+""".
+t_health_check_reload_timer(_TCConfig) ->
+    %% sanity checks: no hooks nor servers configured
+    ?assertMatch([], emqx_hooks:lookup('message.publish')),
+    ?assertMatch([], emqx_exhook_mgr:list()),
+
+    Name = ~"to_be_removed",
+    Cfg = #{~"name" => Name, ~"url" => "http://127.0.0.1:9000"},
+    {ok, _} = emqx_exhook_mgr:update_config([exhook, servers], {add, Cfg}),
+    ?retry(200, 10, ?assertMatch(#{status := connected}, emqx_exhook_mgr:lookup(Name))),
+
+    %% stop server
+    _ = emqx_exhook_demo_svr:stop(),
+    erlang:send(erlang:whereis(emqx_exhook_mgr), refresh_tick),
+    ?assertMatch(#{status := connecting}, emqx_exhook_mgr:lookup(Name)),
+
+    %% let a reload timer "fire"
+    erlang:send(erlang:whereis(emqx_exhook_mgr), {timeout, mocked, {reload, Name}}),
+    ?assertMatch(#{status := connecting}, emqx_exhook_mgr:lookup(Name)),
+
+    %% restart
+    _ = emqx_exhook_demo_svr:start(),
+    erlang:send(erlang:whereis(emqx_exhook_mgr), {timeout, mocked, {reload, Name}}),
+    ?assertMatch(#{status := connected}, emqx_exhook_mgr:lookup(Name)),
+
+    %% remove server
+    {ok, _} = emqx_exhook_mgr:update_config(
+        [exhook, servers],
+        {delete, Name}
+    ),
+
+    %% should have correctly removed hooks
+    ?assertMatch(not_found, emqx_exhook_mgr:lookup(Name)),
+    ?assertMatch([], emqx_exhook_mgr:list()),
+    ?assertMatch([], emqx_hooks:lookup('message.publish')),
+    ok.
+
 t_error_update_conf(_) ->
     Path = [exhook, servers],
     Name = <<"error_update">>,
@@ -778,7 +825,7 @@ t_stop_timeout(_) ->
 
     %% stop application
     ok = application:stop(emqx_exhook),
-    ?block_until(#{?snk_kind := exhook_mgr_terminated}, 20000),
+    {ok, _} = ?block_until(#{?snk_kind := exhook_mgr_terminated}, 20000),
     receive
         {Ref, CallbackPid} -> CallbackPid ! Ref
     after 1000 ->
