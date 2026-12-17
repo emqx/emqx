@@ -10,7 +10,7 @@
 -export([introduced_in/0, dead_pids/2]).
 
 introduced_in() ->
-    "6.0.6, 6.1.7, 6.2.5, 6.3.5, 7.0.0".
+    "6.3.4".
 
 -spec dead_pids(node(), [pid()]) -> [pid()] | {badrpc, term()}.
 dead_pids(Node, Pids) ->
