@@ -80,8 +80,11 @@ start_local(_) ->
 init(_) ->
     process_flag(trap_exit, true),
     BatchSize = batch_size(),
-    MS = {{'_', '$1'}, [], ['$1']},
-    case ets:select(?CHAN_TAB, [MS], BatchSize) of
+    %% Walk the connection table: it is an `ordered_set`, so its select
+    %% continuation holds the last key. The walk then continues when
+    %% channels unregister between two batches.
+    MS = {#chan_conn{pid = '$1', _ = '_'}, [], ['$1']},
+    case ets:select(?CHAN_CONN_TAB, [MS], BatchSize) of
         '$end_of_table' ->
             ignore;
         {Batch, Cont} ->
@@ -103,7 +106,7 @@ handle_cast(_Cast, S) ->
     {noreply, S}.
 
 handle_info(?to_next, S = #s{iterator = It0}) ->
-    case ets:match(It0) of
+    case ets:select(It0) of
         {Batch, It} ->
             process_batch(Batch),
             {noreply, S#s{iterator = It}};
