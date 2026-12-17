@@ -425,38 +425,31 @@ prepare_table_rows(Client, IndexedPoints, Failed) ->
     Tables = lists:usort([Table || {_, {#{table := Table}, _}} <- IndexedPoints]),
     maybe
         {ok, Units} ?= table_time_units(Client, Tables),
-        {Rows, Errors} = lists:foldr(
-            fun(IndexedPoint, Acc) -> prepare_row(IndexedPoint, Units, Acc) end,
-            {[], #{}},
-            IndexedPoints
-        ),
-        %% A conversion error invalidates every point from that message.
-        Valid = [Row || {I, _, _} = Row <- Rows, not is_map_key(I, Errors)],
-        case {Valid, map_size(Errors)} of
-            {[], N} when N > 0 ->
-                {error, {unrecoverable_error, points_trans_failed}};
-            _ ->
+        Errors =
+            #{
+                I =>
+                    {error,
+                        {unrecoverable_error, {timestamp_precision_mismatch, Table, Unit, Target}}}
+             || {I, {#{table := Table, timeunit := Unit}, _}} <- IndexedPoints,
+                Target <- [maps:get(Table, Units, ms)],
+                Unit =/= Target
+            },
+        %% Reject all points of a message before writing any of them.
+        Valid = [
+            {I, Table, Point}
+         || {I, {#{table := Table}, [Point]}} <- IndexedPoints, not is_map_key(I, Errors)
+        ],
+        case {Valid, maps:to_list(Errors) ++ Failed} of
+            {[], [{_, Error}]} ->
+                Error;
+            {_, Failures} ->
                 Grouped = maps:groups_from_list(
                     fun({_, Table, _}) -> Table end,
                     fun({I, _, Row}) -> {I, Row} end,
                     Valid
                 ),
-                {ok, Grouped, maps:to_list(Errors) ++ Failed}
+                {ok, Grouped, Failures}
         end
-    end.
-
-prepare_row({I, {#{table := Table, timeunit := Unit}, [Point]}}, Units, {Rows, Errors}) ->
-    Target = maps:get(Table, Units, ms),
-    case Point of
-        #{timestamp := Ts} when Target =/= Unit ->
-            case emqx_bridge_greptimedb_utils:convert_timestamp(Ts, {Unit, Target}) of
-                {ok, Value} ->
-                    {[{I, Table, Point#{timestamp := Value}} | Rows], Errors};
-                {error, Reason} ->
-                    {Rows, Errors#{I => {error, {unrecoverable_error, Reason}}}}
-            end;
-        _ ->
-            {[{I, Table, Point} | Rows], Errors}
     end.
 
 table_time_units(_Client, []) ->

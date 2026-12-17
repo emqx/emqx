@@ -114,6 +114,7 @@ init_per_testcase(TestCase, TCConfig) ->
     ActionName = ConnectorName,
     ActionConfig = action_config(#{
         <<"connector">> => ConnectorName,
+        <<"parameters">> => #{<<"precision">> => <<"ms">>},
         <<"resource_opts">> => #{
             <<"batch_size">> => get_config(batch_size, TCConfig, 1),
             <<"batch_time">> => get_config(batch_time, TCConfig, <<"0ms">>),
@@ -964,7 +965,9 @@ t_native_timestamp_precision() ->
 t_native_timestamp_precision(matrix) ->
     [[?tcp, ?sync, ?without_batch], [?tcp, ?async, ?with_batch]];
 t_native_timestamp_precision(TCConfig) when is_list(TCConfig) ->
+    on_exit(fun() -> drop_table(<<"existing_ms">>, TCConfig) end),
     on_exit(fun() -> drop_table(<<"auto_ms">>, TCConfig) end),
+    {ok, _} = create_simple_table2(<<"existing_ms">>, TCConfig),
     {ok, _} = query_by_sql(
         <<"create table mqtt (event_time timestamp(6) time index, val double)">>, TCConfig
     ),
@@ -973,26 +976,41 @@ t_native_timestamp_precision(TCConfig) when is_list(TCConfig) ->
         <<"parameters">> => #{
             <<"precision">> => <<"us">>,
             <<"write_syntax">> =>
-                <<"mqtt val=${payload.val} ${payload.ts}\nauto_ms val=${payload.val} ${payload.ts}">>
-        }
+                <<"${payload.table} val=${payload.val} ${payload.ts}">>
+        },
+        <<"resource_opts">> => #{<<"metrics_flush_interval">> => <<"100ms">>}
     }),
     #{topic := Topic} = simple_create_rule_api(TCConfig),
     C = start_client(#{clientid => atom_to_binary(?FUNCTION_NAME)}),
-    Payload = json_encode(#{ts => 1700000000123456, val => 1.0}),
-    emqtt:publish(C, Topic, Payload, [{qos, 1}]),
+    lists:foreach(
+        fun(Table) ->
+            Payload = json_encode(#{table => Table, ts => 1700000000123456, val => 1.0}),
+            emqtt:publish(C, Topic, Payload, [{qos, 1}])
+        end,
+        [<<"mqtt">>, <<"existing_ms">>, <<"auto_ms">>]
+    ),
     ?retry(
         200,
         20,
-        begin
-            ?assertMatch(
-                #{<<"t">> := 1700000000123456},
-                query_by_sql(<<"select cast(event_time as bigint) as t from mqtt">>, TCConfig)
-            ),
-            ?assertMatch(
-                #{<<"t">> := 1700000000123},
-                query_by_sql(<<"select cast(ts as bigint) as t from auto_ms">>, TCConfig)
-            )
-        end
+        ?assertMatch(
+            #{counters := #{success := 1, failed := 2}},
+            action_metrics(TCConfig)
+        )
+    ),
+    ?assertMatch(
+        #{<<"t">> := 1700000000123456},
+        query_by_sql(<<"select cast(event_time as bigint) as t from mqtt">>, TCConfig)
+    ),
+    ?assertEqual(
+        #{<<"c">> => 0},
+        query_by_sql(<<"select count(*) as c from existing_ms">>, TCConfig)
+    ),
+    ?assertEqual(
+        #{<<"c">> => 0},
+        query_by_sql(
+            <<"select count(*) as c from information_schema.tables where table_name = 'auto_ms'">>,
+            TCConfig
+        )
     ).
 
 -doc "Write structured points through the native action API.".

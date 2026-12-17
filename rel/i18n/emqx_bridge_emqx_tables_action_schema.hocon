@@ -7,7 +7,7 @@ emqx_bridge_emqx_tables_action_schema {
 
   parameters {
     label: "Action Parameters"
-    desc: "EMQX Tables converts timestamps to the time index precision of each existing table. Automatically created tables use milliseconds."
+    desc: """The action precision must match the time index of every target table. A mismatch rejects the entire message before writing any rows. Automatic table creation requires millisecond precision. For seconds, microseconds, or nanoseconds, create the table with the matching precision before sending data."""
   }
 
   field_types.desc:

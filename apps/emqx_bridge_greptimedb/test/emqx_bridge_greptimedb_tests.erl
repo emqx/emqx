@@ -1002,31 +1002,40 @@ native_timestamp_lookup_failure_test() ->
         ?assertNot(meck:called(greptimedb_rs, insert, '_'))
     end).
 
-native_auto_created_table_uses_millisecond_timestamp_test() ->
-    Write = [
-        #{
-            measurement => <<"mqtt">>,
-            fields => [
-                #{key => <<"value">>, type => integer, value => <<"1">>}
-            ],
-            timestamp => #{
-                value => <<"${payload.ts}">>,
-                source_precision => ms
-            }
-        }
-    ],
-    State = structured_rs_state(Write, ns),
-    Insert = fun(_Client, <<"mqtt">>, [Point]) ->
-        ?assertEqual(1700000000123, maps:get(timestamp, Point)),
-        {ok, 1}
-    end,
+native_auto_create_rejects_non_ms_precision_test_() ->
+    [
+        ?_test(begin
+            State = structured_rs_state(native_test_write(<<"mqtt">>, 1), Unit),
+            with_rs_insert_mock(fun(_, _, _) -> {ok, 1} end, fun() ->
+                ?assertEqual(
+                    {error,
+                        {unrecoverable_error, {timestamp_precision_mismatch, <<"mqtt">>, Unit, ms}}},
+                    emqx_bridge_greptimedb_rs_impl:on_query(connector, {channel, #{}}, State)
+                ),
+                ?assertNot(meck:called(greptimedb_rs, insert, '_'))
+            end)
+        end)
+     || Unit <- [s, us, ns]
+    ].
+
+native_precision_mismatch_rejects_whole_message_test() ->
+    Write = [native_test_point(<<"first">>, 1), native_test_point(<<"${table}">>, 2)],
+    State = structured_rs_state(Write),
+    Batch = [{channel, #{table => <<"fine">>}}, {channel, #{table => <<"second">>}}],
+    Insert = fun(_, _, Points) -> {ok, length(Points)} end,
     with_rs_insert_mock(Insert, fun() ->
+        ok = meck:expect(greptimedb_rs, query, fun(_, _) ->
+            {ok, [[<<"fine">>, <<"TimestampMicrosecond">>]]}
+        end),
         ?assertEqual(
-            {ok, 1},
-            emqx_bridge_greptimedb_rs_impl:on_query(
-                connector, {channel, #{payload => #{ts => 1700000000123}}}, State
-            )
-        )
+            [
+                {error, {unrecoverable_error, {timestamp_precision_mismatch, <<"fine">>, ms, us}}},
+                {ok, 2}
+            ],
+            emqx_bridge_greptimedb_rs_impl:on_batch_query(connector, Batch, State)
+        ),
+        ?assertNot(meck:called(greptimedb_rs, insert, ['_', <<"fine">>, '_'])),
+        ?assert(meck:called(greptimedb_rs, insert, ['_', <<"first">>, ['_']]))
     end).
 
 native_batch_query_returns_one_result_per_message_test() ->

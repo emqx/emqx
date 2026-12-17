@@ -9,12 +9,12 @@
     parse_action_parameters/2,
     parse_batch_data/5,
     parse_batch_data/6,
-    parse_single_data/5,
-    convert_timestamp/2
+    parse_single_data/5
 ]).
 
 -ifdef(TEST).
 -export([
+    convert_timestamp/2,
     data_to_points/4,
     value_type/1,
     value_type/3,
