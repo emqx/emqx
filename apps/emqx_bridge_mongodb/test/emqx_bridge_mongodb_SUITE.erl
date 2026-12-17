@@ -470,6 +470,20 @@ t_on_get_status(matrix) ->
 t_on_get_status(TCConfig) when is_list(TCConfig) ->
     emqx_bridge_v2_testlib:t_on_get_status(TCConfig).
 
+-doc """
+When a MongoDB topology client exits, its pool worker must connect a new client, so that the
+pool keeps its size.
+""".
+t_client_exit_replaced() ->
+    [{matrix, true}].
+t_client_exit_replaced(matrix) ->
+    [
+        [Type, ?sync]
+     || Type <- [?single, ?rs, ?sharded]
+    ];
+t_client_exit_replaced(TCConfig) when is_list(TCConfig) ->
+    emqx_bridge_v2_testlib:t_ecpool_client_exit_replaced(TCConfig).
+
 t_rule_action() ->
     [{matrix, true}].
 t_rule_action(matrix) ->

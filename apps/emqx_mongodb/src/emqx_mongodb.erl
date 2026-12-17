@@ -199,6 +199,7 @@ on_start(
         {mongo_type, init_type(NConfig)},
         {hosts, Hosts},
         {pool_size, PoolSize},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL},
         {options, init_topology_options(maps:to_list(Topology), [])},
         {worker_options, init_worker_options(maps:to_list(NConfig), SslOpts)}
     ],
