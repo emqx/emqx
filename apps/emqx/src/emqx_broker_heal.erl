@@ -75,8 +75,6 @@ start_local(_) ->
 %% behavior callbacks
 %%================================================================================
 
--record(s, {iterator}).
-
 init(_) ->
     process_flag(trap_exit, true),
     BatchSize = batch_size(),
@@ -89,8 +87,7 @@ init(_) ->
             ignore;
         {Batch, Cont} ->
             emqx_alarm:safe_activate(?alarm, #{}, "Broker is recovering after a network partition"),
-            S = #s{iterator = Cont},
-            {ok, S, {continue, {first_batch, Batch}}}
+            {ok, #{iterator => Cont}, {continue, {first_batch, Batch}}}
     end.
 
 handle_continue({first_batch, Batch}, S) ->
@@ -105,11 +102,11 @@ handle_call(_Call, _From, S) ->
 handle_cast(_Cast, S) ->
     {noreply, S}.
 
-handle_info(?to_next, S = #s{iterator = It0}) ->
+handle_info(?to_next, S = #{iterator := It0}) ->
     case ets:select(It0) of
         {Batch, It} ->
             process_batch(Batch),
-            {noreply, S#s{iterator = It}};
+            {noreply, S#{iterator := It}};
         '$end_of_table' ->
             {stop, normal, S}
     end;
