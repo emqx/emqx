@@ -228,6 +228,36 @@ t_on_get_status(TCConfig) when is_list(TCConfig) ->
         failure_status => ?status_connecting
     }).
 
+-doc """
+When a client exits, its pool worker must start a new client, so that the pool keeps its
+size.
+""".
+t_client_exit_replaced(TCConfig) when is_list(TCConfig) ->
+    emqx_bridge_v2_testlib:t_ecpool_client_exit_replaced(TCConfig).
+
+-doc """
+A message sent while the only pool worker waits to reconnect its client must be retried and
+written, not dropped.
+""".
+t_write_while_reconnecting(TCConfig) when is_list(TCConfig) ->
+    Value = 13,
+    emqx_bridge_v2_testlib:t_ecpool_write_while_reconnecting(TCConfig, #{
+        rule_sql => default_rule_sql(),
+        payload_fn => fun() ->
+            emqx_utils_json:encode(#{
+                <<"metric">> => atom_to_binary(?FUNCTION_NAME),
+                <<"tags">> => #{<<"host">> => <<"serverA">>},
+                <<"value">> => Value
+            })
+        end,
+        post_publish_fn => fun(_Payload) ->
+            ?retry(200, 10, begin
+                [#{<<"dps">> := Dps}] = opentsdb_query(TCConfig),
+                ?assertMatch([Value | _], maps:values(Dps))
+            end)
+        end
+    }).
+
 t_rule_action(TCConfig) when is_list(TCConfig) ->
     Value = 12,
     PayloadFn = fun() ->
