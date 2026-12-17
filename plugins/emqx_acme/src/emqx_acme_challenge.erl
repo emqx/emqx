@@ -231,13 +231,16 @@ terminate(_Reason, _State) ->
 %%--------------------------------------------------------------------
 
 %% An esockd listener that runs cowboy, like the other EMQX HTTP listeners.
-%% It listens on all addresses.
+%% It listens on all addresses. It runs only while a certificate order waits
+%% for the CA's HTTP-01 validation, so a small connection limit is enough.
 do_start_listener(Port) ->
     Dispatch = cowboy_router:compile([
         {'_', [{"/.well-known/acme-challenge/:token", ?MODULE, []}]}
     ]),
     ProtoOpts = #{env => #{dispatch => Dispatch}},
-    Opts = emqx_cowboy_esockd:esockd_options(?LISTENER_NAME, ProtoOpts, [{acceptors, 4}]),
+    Opts = emqx_cowboy_esockd:esockd_options(
+        ?LISTENER_NAME, ProtoOpts, [{acceptors, 4}, {max_connections, 64}]
+    ),
     case emqx_cowboy_esockd:open(?LISTENER_NAME, Port, Opts) of
         {ok, _Pid} ->
             ?LOG(info, #{msg => "acme_challenge_listener_started", port => Port}),
