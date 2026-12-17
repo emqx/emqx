@@ -489,20 +489,10 @@ handle_result({error, {econnrefused = Reason, _}}, Requests, InstanceId) ->
         reason => Reason
     }),
     {error, {recoverable_error, Reason}};
-handle_result({error, Reason}, Requests, InstanceId) when
-    Reason =:= ecpool_empty; Reason =:= disconnected
-->
-    %% `ecpool' did not send the request: the pool has no worker, or the picked worker waits
-    %% to reconnect its client.
-    %% TODO: ecpool 0.7.0 (dev-63 and later) returns `{disconnected, LastError}` here. Match
-    %% that shape when this is synced there.
-    ?SLOG(warning, #{
-        msg => "kinesis_pool_worker_not_connected",
-        request => Requests,
-        connector => InstanceId,
-        reason => Reason
-    }),
-    {error, {recoverable_error, Reason}};
+handle_result({error, ecpool_empty}, Requests, InstanceId) ->
+    handle_pool_error(ecpool_empty, Requests, InstanceId);
+handle_result({error, {disconnected, _} = Reason}, Requests, InstanceId) ->
+    handle_pool_error(Reason, Requests, InstanceId);
 handle_result({error, Reason} = Error, Requests, InstanceId) ->
     ?SLOG(error, #{
         msg => "kinesis_error_response",
@@ -511,6 +501,17 @@ handle_result({error, Reason} = Error, Requests, InstanceId) ->
         reason => Reason
     }),
     Error.
+
+handle_pool_error(Reason, Requests, InstanceId) ->
+    %% `ecpool' did not send the request: the pool has no worker, or the picked worker waits
+    %% to reconnect its client.
+    ?SLOG(warning, #{
+        msg => "kinesis_pool_worker_not_connected",
+        request => Requests,
+        connector => InstanceId,
+        reason => Reason
+    }),
+    {error, {recoverable_error, Reason}}.
 
 on_format_query_result({ok, Result}) ->
     #{result => ok, info => Result};
