@@ -72,12 +72,13 @@
 -export([
     %% RPC Targets:
     members_of/1,
+    delete_members/1,
     init_monitors/0,
     %% Other:
     update_stats/0
 ]).
 
--export_type([strategy/0]).
+-export_type([strategy/0, member/0]).
 
 -type strategy() ::
     random
@@ -109,6 +110,8 @@
 -record(state, {pmon}).
 
 -record(?SHARED_SUBSCRIPTION, {group, topic, subpid}).
+
+-type member() :: #?SHARED_SUBSCRIPTION{}.
 
 %%--------------------------------------------------------------------
 %% Mnesia bootstrap
@@ -153,9 +156,7 @@ purge_peer_records() ->
         [] ->
             ok;
         _ ->
-            mria:sync_dirty(?SHARED_SUB_SHARD, fun() ->
-                lists:foreach(fun mnesia:delete_object/1, lists:usort(Records))
-            end)
+            emqx_shared_sub_proto_v2:delete_members(lists:usort(Records))
     end.
 
 peer_members(_Peer, {ok, Members}) ->
@@ -602,7 +603,7 @@ if_no_more_subscribers(GroupTopic, Fn) ->
     end,
     ok.
 
--spec members_of(node()) -> [#?SHARED_SUBSCRIPTION{}].
+-spec members_of(node()) -> [member()].
 members_of(Node) ->
     mnesia:dirty_select(
         ?SHARED_SUBSCRIPTION,
@@ -612,6 +613,10 @@ members_of(Node) ->
             end
         )
     ).
+
+-spec delete_members([member()]) -> ok.
+delete_members(Records) ->
+    lists:foreach(fun mnesia:delete_object/1, Records).
 
 handle_purge_node(Node) ->
     lists:foreach(
