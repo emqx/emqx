@@ -26,26 +26,6 @@ Only one process may use a `tls()` at a time. Use the `tls()` that the last call
 %% The largest input of one NIF call on a normal scheduler.
 -define(CHUNK, 16384).
 
-%% Options that change the Rustls configuration.
--define(HONORED_OPTS, [
-    cert,
-    certfile,
-    key,
-    keyfile,
-    password,
-    cacerts,
-    cacertfile,
-    verify,
-    fail_if_no_peer_cert,
-    versions,
-    session_tickets,
-    early_data,
-    ciphers,
-    supported_groups,
-    alpn_preferred_protocols,
-    honor_cipher_order
-]).
-
 %% The caller applies the timeouts. Rustls never renegotiates and has a fixed chain depth.
 %% This backend disables TLS 1.2 session reuse.
 -define(IGNORED_OPTS, [
@@ -103,7 +83,7 @@ info() ->
 
 -doc """
 Make a Rustls server configuration from a map of OTP ssl server options.
-All connections of a listener share it.
+All connections of a listener share it. A value of `undefined` omits the option.
 
 When adapting `emqx_tls_lib:to_server_opts/2`, remove the default PSK callback
 (`user_lookup_fun`) and restrict the default cipher list to suites that Rustls supports.
@@ -122,8 +102,7 @@ PSK (`user_lookup_fun`), TLS 1.0 and 1.1, a cipher suite or a group that Rustls 
 config(Opts0) when is_map(Opts0) ->
     Opts = maps:filter(fun(_K, V) -> V =/= undefined end, Opts0),
     maybe
-        ok ?= check_keys(Opts),
-        {ok, VerifyPeer} ?= verify_peer(maps:get(verify, Opts0, verify_none)),
+        ok ?= check_options(lists:sort(maps:to_list(Opts))),
         {ok, Certs} ?= certs(Opts),
         {ok, Key} ?= key(Opts),
         ok ?= check_key_match(Certs, Key),
@@ -136,7 +115,7 @@ config(Opts0) when is_map(Opts0) ->
             certs => Certs,
             key => Key,
             cacerts => CACerts,
-            verify_peer => VerifyPeer,
+            verify_peer => maps:get(verify, Opts, verify_none) =:= verify_peer,
             fail_if_no_peer_cert => maps:get(fail_if_no_peer_cert, Opts, false),
             tls12 => Tls12,
             tls13 => Tls13,
@@ -268,16 +247,62 @@ to_list(Bin) -> binary_to_list(Bin).
 otp_cipher_name("TLS13_" ++ Rest) -> "TLS_" ++ Rest;
 otp_cipher_name(Name) -> Name.
 
-check_keys(Opts) ->
-    Known = ?HONORED_OPTS ++ ?IGNORED_OPTS,
-    case [K || K <- lists:sort(maps:keys(Opts)), not lists:member(K, Known)] of
-        [] -> ok;
-        [K | _] -> {error, #{reason => unsupported_option, option => K}}
+check_options([]) ->
+    ok;
+check_options([{Option, Value} | Rest]) ->
+    maybe
+        ok ?= check_option(Option, Value),
+        check_options(Rest)
     end.
 
-verify_peer(verify_peer) -> {ok, true};
-verify_peer(verify_none) -> {ok, false};
-verify_peer(Value) -> {error, #{reason => invalid_verify, value => Value}}.
+check_option(verify, verify_peer) ->
+    ok;
+check_option(verify, verify_none) ->
+    ok;
+check_option(verify, Value) ->
+    {error, #{reason => invalid_verify, value => Value}};
+check_option(Option, Value) when Option =:= fail_if_no_peer_cert; Option =:= honor_cipher_order ->
+    require_type(Option, Value, is_boolean(Value));
+check_option(Option, Value) when Option =:= session_tickets; Option =:= early_data ->
+    require_type(Option, Value, is_atom(Value));
+check_option(Option, Value) when Option =:= versions; Option =:= supported_groups ->
+    require_type(Option, Value, list_of(fun is_atom/1, Value));
+check_option(ciphers, Value) ->
+    require_type(ciphers, Value, list_of(fun is_cipher/1, Value));
+check_option(cert, Value) when is_binary(Value) ->
+    ok;
+check_option(Option, Value) when
+    Option =:= cert; Option =:= cacerts; Option =:= alpn_preferred_protocols
+->
+    require_type(Option, Value, list_of(fun is_binary/1, Value));
+check_option(Option, Value) when
+    Option =:= certfile; Option =:= keyfile; Option =:= cacertfile
+->
+    require_type(Option, Value, is_binary(Value) orelse io_lib:char_list(Value));
+check_option(key, {Type, Der}) when is_atom(Type), is_binary(Der) ->
+    ok;
+check_option(key, _) ->
+    require_type(key, <<"******">>, false);
+check_option(password, Value) ->
+    Valid = is_function(Value, 0) orelse is_binary(Value) orelse io_lib:char_list(Value),
+    require_type(password, <<"******">>, Valid);
+check_option(Option, _) ->
+    case lists:member(Option, ?IGNORED_OPTS) of
+        true -> ok;
+        false -> {error, #{reason => unsupported_option, option => Option}}
+    end.
+
+require_type(_, _, true) ->
+    ok;
+require_type(Option, Value, false) ->
+    {error, #{reason => invalid_option, option => Option, value => Value}}.
+
+list_of(_, []) -> true;
+list_of(Pred, [Item | Rest]) -> Pred(Item) andalso list_of(Pred, Rest);
+list_of(_, _) -> false.
+
+is_cipher(Value) ->
+    is_map(Value) orelse is_binary(Value) orelse io_lib:char_list(Value).
 
 session_tickets(#{early_data := Value}, _) when Value =/= disabled ->
     {error, #{reason => unsupported_option, option => early_data}};
@@ -294,7 +319,7 @@ certs(#{cert := []}) ->
     {error, #{reason => no_certificate}};
 certs(#{cert := Der}) when is_binary(Der) ->
     {ok, [Der]};
-certs(#{cert := Ders}) when is_list(Ders) ->
+certs(#{cert := Ders}) ->
     {ok, Ders};
 certs(#{certfile := File}) ->
     maybe
@@ -307,13 +332,11 @@ certs(#{certfile := File}) ->
 certs(_) ->
     {error, #{reason => no_certificate}}.
 
-key(#{key := {Type, Der}}) when is_binary(Der) ->
+key(#{key := {Type, Der}}) ->
     case lists:member(Type, ?KEY_TYPES) of
         true -> {ok, {Type, Der}};
         false -> {error, #{reason => unsupported_key_type, type => Type}}
     end;
-key(#{key := _}) ->
-    {error, #{reason => unsupported_option, option => key}};
 key(#{keyfile := File} = Opts) ->
     maybe
         {ok, Entries} ?= read_pem(keyfile, File),
@@ -328,8 +351,9 @@ key(_) ->
 decode_key({Type, Der, not_encrypted}, _Password, _File) ->
     {ok, {Type, Der}};
 decode_key(Entry, Password, File) ->
-    try public_key:pem_entry_decode(Entry, password(Password)) of
-        Key -> encode_key(Key, File)
+    try
+        Key = public_key:pem_entry_decode(Entry, password(Password)),
+        encode_key(Key, File)
     catch
         _:_ -> {error, #{reason => bad_private_key_password, file => File}}
     end.
@@ -378,7 +402,7 @@ password(Fun) when is_function(Fun, 0) -> Fun();
 password(Password) when is_binary(Password) -> binary_to_list(Password);
 password(Password) -> Password.
 
-cacerts(#{cacerts := Ders}) when is_list(Ders) ->
+cacerts(#{cacerts := Ders}) ->
     {ok, Ders};
 cacerts(#{cacertfile := File}) ->
     maybe
@@ -390,8 +414,14 @@ cacerts(_) ->
 
 read_pem(Option, File) ->
     case file:read_file(File) of
-        {ok, Pem} -> {ok, public_key:pem_decode(Pem)};
-        {error, Reason} -> {error, #{reason => Reason, option => Option, file => File}}
+        {ok, Pem} ->
+            try
+                {ok, public_key:pem_decode(Pem)}
+            catch
+                error:_ -> {error, #{reason => invalid_pem, option => Option, file => File}}
+            end;
+        {error, Reason} ->
+            {error, #{reason => Reason, option => Option, file => File}}
     end.
 
 versions(Versions) ->
@@ -418,8 +448,7 @@ ciphers(Ciphers) ->
 
 cipher_suite(Suite) when is_map(Suite) -> Suite;
 cipher_suite(Name) when is_binary(Name) -> cipher_suite(binary_to_list(Name));
-cipher_suite(Name) when is_list(Name) -> ssl:str_to_suite(Name);
-cipher_suite(Other) -> Other.
+cipher_suite(Name) when is_list(Name) -> ssl:str_to_suite(Name).
 
 groups(Groups) ->
     Supported = [

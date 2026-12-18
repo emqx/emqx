@@ -294,6 +294,80 @@ t_empty_cert(Config) ->
     Base = default_server_opts(Config),
     ?assertEqual({error, #{reason => no_certificate}}, emqx_tls:config(Base#{cert => []})).
 
+-doc "Treat an undefined verification mode like an omitted option.".
+t_undefined_verify(Config) ->
+    Base = default_server_opts(Config),
+    ?assertMatch({ok, _}, emqx_tls:config(Base#{verify => undefined})).
+
+-doc "Reject malformed options before loading certificates or calling Rustls.".
+t_invalid_option_types(Config) ->
+    Base = ?config(openssl_rsa, Config),
+    lists:foreach(
+        fun({Option, Value}) ->
+            ?assertEqual(
+                {error, #{reason => invalid_option, option => Option, value => Value}},
+                emqx_tls:config(Base#{Option => Value})
+            )
+        end,
+        invalid_options()
+    ),
+    ?assertMatch(
+        {error, #{reason := invalid_option, option := cacerts}},
+        emqx_tls:config(Base#{verify => verify_peer, cacerts => foo})
+    ).
+
+invalid_options() ->
+    [
+        {fail_if_no_peer_cert, yes},
+        {honor_cipher_order, 1},
+        {alpn_preferred_protocols, foo},
+        {alpn_preferred_protocols, [foo]},
+        {alpn_preferred_protocols, [<<"mqtt">> | foo]},
+        {versions, foo},
+        {versions, ['tlsv1.3' | foo]},
+        {ciphers, foo},
+        {ciphers, [<<"TLS_AES_128_GCM_SHA256">> | foo]},
+        {supported_groups, foo},
+        {supported_groups, [x25519 | foo]},
+        {cacerts, [foo]},
+        {cacerts, foo},
+        {cert, foo},
+        {cert, [foo]},
+        {cert, [<<>> | foo]},
+        {certfile, 42},
+        {keyfile, [foo]},
+        {cacertfile, #{}},
+        {session_tickets, 1},
+        {early_data, 1}
+    ].
+
+-doc "Keep secret values out of option errors.".
+t_invalid_secrets(Config) ->
+    Base = ?config(openssl_rsa, Config),
+    lists:foreach(
+        fun(Option) ->
+            ?assertEqual(
+                {error, #{reason => invalid_option, option => Option, value => <<"******">>}},
+                emqx_tls:config(Base#{Option => {<<"secret">>, <<"private">>}})
+            )
+        end,
+        [key, password]
+    ).
+
+-doc "Report a malformed PEM file as a configuration error.".
+t_invalid_pem(Config) ->
+    Base = ?config(openssl_rsa, Config),
+    File = filename:join(?config(priv_dir, Config), "invalid.pem"),
+    ok = file:write_file(File, <<"""
+    -----BEGIN CERTIFICATE-----
+    A
+    -----END CERTIFICATE-----
+    """>>),
+    ?assertMatch(
+        {error, #{reason := invalid_pem, option := certfile, file := File}},
+        emqx_tls:config(Base#{certfile => File})
+    ).
+
 -doc "Options that Rustls cannot honor fail with an error that names the option.".
 t_config_errors(Config) ->
     Base = default_server_opts(Config),
