@@ -99,9 +99,7 @@ struct ConfOpts<'a> {
 }
 
 fn make_bin<'a>(env: Env<'a>, data: &[u8]) -> Term<'a> {
-    let mut bin = OwnedBinary::new(data.len()).expect("binary allocation");
-    bin.as_mut_slice().copy_from_slice(data);
-    bin.release(env).encode(env)
+    OwnedBinary::from_slice(data).release(env).encode(env)
 }
 
 fn error_term<'a>(env: Env<'a>, reason: impl std::fmt::Display) -> Term<'a> {
