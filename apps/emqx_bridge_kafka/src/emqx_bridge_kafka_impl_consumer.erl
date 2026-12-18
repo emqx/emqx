@@ -635,17 +635,21 @@ check_client_connectivity(ClientPid) ->
             {?status_disconnected, maybe_clean_error(Reason)};
         {error, Reason} ->
             %% `brod' should have already logged the client being down.
-            case maybe_clean_error(Reason) of
-                {group_authorization_failed, _} ->
-                    %% We're connected.
+            case is_group_acl_denied(Reason) of
+                true ->
+                    %% We're connected. Classify the original reply, not the display text.
                     ?tp("kafka_consumer_hc_group_acl_deny", #{}),
                     ?status_connected;
-                CleanReason ->
-                    {?status_disconnected, CleanReason}
+                false ->
+                    {?status_disconnected, maybe_clean_error(Reason)}
             end;
         {ok, _Metadata} ->
             ?status_connected
     end.
+
+is_group_acl_denied([{error_code, group_authorization_failed}, {error_msg, _} | _]) -> true;
+is_group_acl_denied({group_authorization_failed, _}) -> true;
+is_group_acl_denied(_) -> false.
 
 %% Attempt to make the returned error a bit more friendly.
 maybe_clean_error({client_down, Reason}) ->
@@ -708,7 +712,7 @@ clean_kpro_reason(Reason) ->
     Reason.
 
 is_stacktrace([_ | _] = Stack) ->
-    lists:all(fun is_stack_item/1, Stack);
+    all_list(fun is_stack_item/1, Stack);
 is_stacktrace(_) ->
     false.
 
@@ -742,7 +746,12 @@ try_format_host(_) ->
     error.
 
 is_byte_list(List) ->
-    lists:all(fun(C) -> is_integer(C) andalso C >= 0 andalso C =< 255 end, List).
+    all_list(fun(C) -> is_integer(C) andalso C >= 0 andalso C =< 255 end, List).
+
+%% Broken library error terms are still diagnostics, not health check crashes.
+all_list(Pred, [Value | Rest]) -> Pred(Value) andalso all_list(Pred, Rest);
+all_list(_Pred, []) -> true;
+all_list(_Pred, _Tail) -> false.
 
 format_host_port(HostBin, Port) ->
     PortBin = integer_to_binary(Port),

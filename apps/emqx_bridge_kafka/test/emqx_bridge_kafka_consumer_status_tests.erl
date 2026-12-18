@@ -124,6 +124,21 @@ status_reason_test_() ->
                 connected,
                 status({error, [{error_code, group_authorization_failed}, {error_msg, ~"acl"}]})
             )},
+        {"stack-wrapped group ACL reason does not promote transport failure to connected",
+            ?_assertEqual(
+                {disconnected, {group_authorization_failed, ~"acl"}},
+                status({error, {{group_authorization_failed, ~"acl"}, Stack}})
+            )},
+        {"an improper stack-like list is kept as data",
+            ?_assertEqual(
+                {disconnected, {custom_error, [hd(Stack) | unexpected_tail]}},
+                status({error, {custom_error, [hd(Stack) | unexpected_tail]}})
+            )},
+        {"a malformed broker host retains the original diagnostic",
+            ?_assertEqual(
+                {disconnected, [{{[$a | unexpected_tail], 9092}, {econnrefused, Stack}}]},
+                status({error, [{{[$a | unexpected_tail], 9092}, {econnrefused, Stack}}]})
+            )},
         {"bare client_down reason unchanged",
             ?_assertEqual(
                 {disconnected, client_down},
