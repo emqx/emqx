@@ -77,7 +77,7 @@ on:
       builder_vsn:
         required: false
         type: string
-        default: '6.3-7'
+        default: '6.4-0'
 
 permissions:
   contents: read
