@@ -90,7 +90,7 @@ t_membership_cluster_autoclean(Config) when is_list(Config) ->
         erpc:call(Core, fun() -> mria_schema:is_merge_table(emqx_shared_sub:membership_table()) end)
     ),
     Members = fun(Node) ->
-        lists:sort(erpc:call(Node, emqx_shared_sub, subscribers, [Group, Filter]))
+        lists:sort(erpc:call(Node, emqx_shared_sub, list_subscribers, [Group, Filter]))
     end,
     CoreSub = start_remote_member(Core, Share),
     ReplSub1 = start_remote_member(Replicant, Share),
@@ -163,13 +163,13 @@ t_round_robin_per_group_even_distribution_one_group(Config) when is_list(Config)
     Group = <<"group2">>,
     ClientId1 = ?CLIENTID(1),
     ClientId2 = ?CLIENTID(2),
-    {ok, ConnPid1} = emqtt:start_link([{clientid, ClientId1}]),
-    {ok, ConnPid2} = emqtt:start_link([{clientid, ClientId2}]),
-    {ok, _} = emqtt:connect(ConnPid1),
-    {ok, _} = emqtt:connect(ConnPid2),
+    {ok, C1} = emqtt:start_link([{clientid, ClientId1}]),
+    {ok, C2} = emqtt:start_link([{clientid, ClientId2}]),
+    {ok, _} = emqtt:connect(C1),
+    {ok, _} = emqtt:connect(C2),
 
-    emqtt:subscribe(ConnPid1, {<<"$share/", Group/binary, "/", Topic/binary>>, 0}),
-    emqtt:subscribe(ConnPid2, {<<"$share/", Group/binary, "/", Topic/binary>>, 0}),
+    emqtt:subscribe(C1, {<<"$share/", Group/binary, "/", Topic/binary>>, 0}),
+    emqtt:subscribe(C2, {<<"$share/", Group/binary, "/", Topic/binary>>, 0}),
 
     %% publisher with persistent connection
     {ok, PublisherPid} = emqtt:start_link([{clientid, ?CLIENTID(3)}]),
@@ -187,6 +187,7 @@ t_round_robin_per_group_even_distribution_one_group(Config) when is_list(Config)
         fun(#{client_pid := SubscriberPid, payload := Payload}) -> {SubscriberPid, Payload} end,
         lists:reverse(recv_msgs(10))
     ),
+    {ConnPid1, ConnPid2} = round_robin_order(C1, C2, AllReceivedMessages),
     MessagesReceivedSubscriber1 = lists:filter(
         fun({P, _Payload}) -> P == ConnPid1 end, AllReceivedMessages
     ),
@@ -226,19 +227,19 @@ t_round_robin_per_group_even_distribution_one_group(Config) when is_list(Config)
 t_round_robin_per_group_even_distribution_two_groups(Config) when is_list(Config) ->
     ok = ensure_config(round_robin_per_group),
     Topic = <<"foo/bar">>,
-    {ok, ConnPid1} = emqtt:start_link([{clientid, ?CLIENTID(1)}]),
-    {ok, ConnPid2} = emqtt:start_link([{clientid, ?CLIENTID(2)}]),
-    {ok, ConnPid3} = emqtt:start_link([{clientid, ?CLIENTID(3)}]),
-    {ok, ConnPid4} = emqtt:start_link([{clientid, ?CLIENTID(4)}]),
-    ConnPids = [ConnPid1, ConnPid2, ConnPid3, ConnPid4],
-    lists:foreach(fun(P) -> emqtt:connect(P) end, ConnPids),
+    {ok, C1} = emqtt:start_link([{clientid, ?CLIENTID(1)}]),
+    {ok, C2} = emqtt:start_link([{clientid, ?CLIENTID(2)}]),
+    {ok, C3} = emqtt:start_link([{clientid, ?CLIENTID(3)}]),
+    {ok, C4} = emqtt:start_link([{clientid, ?CLIENTID(4)}]),
+    ConnPids = [C1, C2, C3, C4],
+    lists:foreach(fun emqtt:connect/1, ConnPids),
 
     %% group1 subscribers
-    emqtt:subscribe(ConnPid1, {<<"$share/group1/", Topic/binary>>, 0}),
-    emqtt:subscribe(ConnPid2, {<<"$share/group1/", Topic/binary>>, 0}),
+    emqtt:subscribe(C1, {<<"$share/group1/", Topic/binary>>, 0}),
+    emqtt:subscribe(C2, {<<"$share/group1/", Topic/binary>>, 0}),
     %% group2 subscribers
-    emqtt:subscribe(ConnPid3, {<<"$share/group2/", Topic/binary>>, 0}),
-    emqtt:subscribe(ConnPid4, {<<"$share/group2/", Topic/binary>>, 0}),
+    emqtt:subscribe(C3, {<<"$share/group2/", Topic/binary>>, 0}),
+    emqtt:subscribe(C4, {<<"$share/group2/", Topic/binary>>, 0}),
 
     lists:foreach(
         fun(I) ->
@@ -255,6 +256,8 @@ t_round_robin_per_group_even_distribution_two_groups(Config) when is_list(Config
         fun(#{client_pid := SubscriberPid, payload := Payload}) -> {SubscriberPid, Payload} end,
         lists:reverse(recv_msgs(20))
     ),
+    {ConnPid1, ConnPid2} = round_robin_order(C1, C2, AllReceivedMessages),
+    {ConnPid3, ConnPid4} = round_robin_order(C3, C4, AllReceivedMessages),
     MessagesReceivedSubscriber1 = lists:filter(
         fun({P, _Payload}) -> P == ConnPid1 end, AllReceivedMessages
     ),
@@ -318,8 +321,25 @@ t_round_robin_per_group_even_distribution_two_groups(Config) when is_list(Config
     ),
     ok.
 
+round_robin_order(Pid1, Pid2, Received) ->
+    case emqx_shared_sub:get_schema_vsn() of
+        v1 ->
+            %% V1 starts with the first subscriber.
+            {Pid1, Pid2};
+        v2 ->
+            %% V2 starts at a random member of each group.
+            case lists:member({Pid2, <<"0">>}, Received) of
+                true -> {Pid2, Pid1};
+                false -> {Pid1, Pid2}
+            end
+    end.
+
 t_sticky(Config) when is_list(Config) ->
     ok = ensure_config(sticky),
+    test_two_messages(sticky).
+
+t_sticky_initial_pick_local(Config) when is_list(Config) ->
+    ok = ensure_config(sticky, local),
     test_two_messages(sticky).
 
 t_sticky_initial_pick_hash_clientid(Config) when is_list(Config) ->
@@ -363,6 +383,23 @@ t_sticky_unsubscribe(Config) when is_list(Config) ->
     kill_process(ConnPid2, fun(_) -> emqtt:stop(ConnPid2) end),
     ok.
 
+t_sticky_resubscribe(Config) when is_list(Config) ->
+    Group = <<"sticky_resubscribe">>,
+    Topic = <<"t/sticky">>,
+    ok = ensure_group_config(#{Group => sticky}),
+    Delivery = #delivery{message = emqx_message:make(<<"publisher">>, Topic, <<"sticky">>)},
+    try
+        ok = emqx_shared_sub:subscribe(Group, Topic, self()),
+        ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, Delivery)),
+        ?assertReceive({deliver, Topic, #message{payload = <<"sticky">>}}),
+        ok = emqx_shared_sub:unsubscribe(Group, Topic, self()),
+        ok = emqx_shared_sub:subscribe(Group, Topic, self()),
+        ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, Delivery)),
+        ?assertReceive({deliver, Topic, #message{payload = <<"sticky">>}})
+    after
+        ok = emqx_shared_sub:unsubscribe(Group, Topic, self())
+    end.
+
 t_hash(Config) when is_list(Config) ->
     ok = ensure_config(hash_clientid),
     test_two_messages(hash_clientid).
@@ -380,37 +417,17 @@ t_hash_topic(Config) when is_list(Config) ->
     {ok, ConnPid2} = emqtt:start_link([{clientid, ClientId2}]),
     {ok, _} = emqtt:connect(ConnPid2),
 
-    Topic1 = <<"foo/bar1">>,
-    Topic2 = <<"foo/bar2">>,
-    ?assert(erlang:phash2(Topic1) rem 2 =/= erlang:phash2(Topic2) rem 2),
-    Message1 = emqx_message:make(ClientId1, 0, Topic1, <<"hello1">>),
-    Message2 = emqx_message:make(ClientId1, 0, Topic2, <<"hello2">>),
+    Topic = <<"foo/bar1">>,
+    Message1 = emqx_message:make(ClientId1, 0, Topic, <<"hello1">>),
+    Message2 = emqx_message:make(ClientId2, 0, Topic, <<"hello2">>),
     emqtt:subscribe(ConnPid1, {<<"$share/group1/foo/#">>, 0}),
     emqtt:subscribe(ConnPid2, {<<"$share/group1/foo/#">>, 0}),
-    ct:sleep(100),
+    wait_for_sub(<<"group1">>, <<"foo/#">>, 2),
     emqx:publish(Message1),
-    Me = self(),
-    WaitF = fun(ExpectedPayload) ->
-        case last_message(ExpectedPayload, [ConnPid1, ConnPid2]) of
-            {true, Pid} ->
-                Me ! {subscriber, Pid},
-                true;
-            Other ->
-                Other
-        end
-    end,
-    WaitF(<<"hello1">>),
-    UsedSubPid1 =
-        receive
-            {subscriber, P1} -> P1
-        end,
+    {true, UsedSubPid1} = last_message(<<"hello1">>, [ConnPid1, ConnPid2]),
     emqx_broker:publish(Message2),
-    WaitF(<<"hello2">>),
-    UsedSubPid2 =
-        receive
-            {subscriber, P2} -> P2
-        end,
-    ?assert(UsedSubPid1 =/= UsedSubPid2),
+    {true, UsedSubPid2} = last_message(<<"hello2">>, [ConnPid1, ConnPid2]),
+    ?assertEqual(UsedSubPid1, UsedSubPid2),
     emqtt:stop(ConnPid1),
     emqtt:stop(ConnPid2),
     ok.
@@ -456,8 +473,13 @@ test_two_messages(Strategy, Group) ->
     emqtt:subscribe(ConnPid2, {<<"$share/", Group/binary, "/", Topic/binary>>, 0}),
 
     Message1 = emqx_message:make(ClientId1, 0, Topic, <<"hello1">>),
-    Message2 = emqx_message:make(ClientId2, 0, Topic, <<"hello2">>),
-    wait_for_sub(Group, 2),
+    From2 =
+        case Strategy of
+            hash_clientid -> ClientId1;
+            _ -> ClientId2
+        end,
+    Message2 = emqx_message:make(From2, 0, Topic, <<"hello2">>),
+    wait_for_sub(Group, Topic, 2),
 
     emqx:publish(Message1),
     {true, UsedSubPid1} = last_message(<<"hello1">>, [ConnPid1, ConnPid2]),
@@ -475,38 +497,38 @@ test_two_messages(Strategy, Group) ->
         hash_clientid -> ?assertEqual(UsedSubPid1, UsedSubPid2);
         _ -> ok
     end,
-    wait_for_unsub(Group),
+    wait_for_unsub(Group, Topic),
     ok.
 
-wait_for_sub(Group, N) ->
-    wait_for_sub(Group, N, 10).
+wait_for_sub(Group, Topic, N) ->
+    wait_for_sub(Group, Topic, N, 10).
 
-wait_for_sub(_Group, _N, 0) ->
+wait_for_sub(_Group, _Topic, _N, 0) ->
     error(timeout);
-wait_for_sub(Group, N, T) ->
-    Subs = ets:lookup(emqx_shared_sub:membership_table(), Group),
+wait_for_sub(Group, Topic, N, T) ->
+    Subs = emqx_shared_sub:list_subscribers(Group, Topic),
     case length(Subs) of
         N ->
             ok;
         X when X < N ->
             timer:sleep(100),
-            wait_for_sub(Group, N, T - 1);
+            wait_for_sub(Group, Topic, N, T - 1);
         _ ->
             error({unexpected_number_of_subs, #{expected => N, got => Subs}})
     end.
 
-wait_for_unsub(Group) ->
-    wait_for_unsub(Group, 10).
+wait_for_unsub(Group, Topic) ->
+    wait_for_unsub(Group, Topic, 10).
 
-wait_for_unsub(Group, 0) ->
-    error({timeout, Group});
-wait_for_unsub(Group, N) ->
-    case ets:lookup(emqx_shared_sub:membership_table(), Group) of
+wait_for_unsub(Group, Topic, 0) ->
+    error({timeout, {Group, Topic}});
+wait_for_unsub(Group, Topic, N) ->
+    case emqx_shared_sub:list_subscribers(Group, Topic) of
         [] ->
             ok;
         [_ | _] ->
             timer:sleep(100),
-            wait_for_unsub(Group, N - 1)
+            wait_for_unsub(Group, Topic, N - 1)
     end.
 
 last_message(ExpectedPayload, Pids) ->
@@ -592,7 +614,8 @@ t_local(Config) when is_list(Config) ->
 
     {ok, ConnPid1} = emqtt:start_link([{clientid, ClientId1}]),
     {ok, ConnPid2} = emqtt:start_link([
-        {clientid, ClientId2}, {port, emqx_cth_cluster:get_tcp_mqtt_port(Node)}
+        {clientid, ClientId2},
+        {port, emqx_cth_cluster:get_tcp_mqtt_port(Node)}
     ]),
 
     {ok, _} = emqtt:connect(ConnPid1),
@@ -601,7 +624,8 @@ t_local(Config) when is_list(Config) ->
     emqtt:subscribe(ConnPid1, {<<"$share/local_group/", Topic/binary>>, 0}),
     emqtt:subscribe(ConnPid2, {<<"$share/local_group/", Topic/binary>>, 0}),
 
-    ct:sleep(100),
+    Group = <<"local_group">>,
+    ?retry(100, 10, ?assertEqual(2, length(emqx_shared_sub:list_subscribers(Group, Topic)))),
 
     Message1 = emqx_message:make(ClientId1, 0, Topic, <<"hello1">>),
     Message2 = emqx_message:make(ClientId2, 0, Topic, <<"hello2">>),
@@ -611,6 +635,10 @@ t_local(Config) when is_list(Config) ->
 
     rpc:call(Node, emqx, publish, [Message2]),
     {true, UsedSubPid2} = last_message(<<"hello2">>, [ConnPid1, ConnPid2]),
+    [Local] = [Pid || Pid <- emqx_shared_sub:list_subscribers(Group, Topic), node(Pid) =:= node()],
+    Fallback = emqx_message:make(ClientId1, Topic, <<"fallback">>),
+    ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, Fallback, [Local])),
+    {true, ConnPid2} = last_message(<<"fallback">>, [ConnPid2]),
     RemoteLocalGroupStrategy = rpc:call(Node, emqx_shared_sub, strategy, [<<"local_group">>]),
 
     emqtt:stop(ConnPid1),
@@ -999,7 +1027,7 @@ t_session_takeover(Config) when is_list(Config) ->
         50,
         begin
             [ChanPid] = emqx_cm:lookup_channels(ClientId),
-            [ChanPid] = emqx_shared_sub:subscribers(<<"t1">>, Topic)
+            [ChanPid] = emqx_shared_sub:list_subscribers(<<"t1">>, Topic)
         end
     ),
     ?assertMatch([_], emqx:publish(Message3)),
@@ -1330,7 +1358,7 @@ ensure_group_config(Node, Group2Strategy) ->
     ).
 
 subscribed(Group, Topic, Pid) ->
-    lists:member(Pid, emqx_shared_sub:subscribers(Group, Topic)).
+    lists:member(Pid, emqx_shared_sub:list_subscribers(Group, Topic)).
 
 recv_msgs(Count) ->
     recv_msgs(Count, []).
