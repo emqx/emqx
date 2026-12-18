@@ -457,7 +457,7 @@ t_zone_config_change(Config) ->
 -doc "A new connection uses the default minimum heap size.".
 t_connection_min_heap_size(Config) ->
     C = connect(Config, v5),
-    ?assertEqual({min_heap_size, 610}, process_info(conn_pid(C), min_heap_size)),
+    ?assertEqual({min_heap_size, 233}, process_info(conn_pid(C), min_heap_size)),
     ok = emqtt:stop(C).
 
 -doc "Session retry intervals normalize zero to infinity and preserve other values.".
