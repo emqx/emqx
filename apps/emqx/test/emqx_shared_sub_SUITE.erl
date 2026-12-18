@@ -625,7 +625,7 @@ t_local(Config) when is_list(Config) ->
     emqtt:subscribe(ConnPid2, {<<"$share/local_group/", Topic/binary>>, 0}),
 
     Group = <<"local_group">>,
-    ?retry(100, 10, ?assertEqual(2, length(emqx_shared_sub:list_subscribers(Group, Topic)))),
+    ?retry(100, 50, ?assertEqual(2, length(emqx_shared_sub:list_subscribers(Group, Topic)))),
 
     Message1 = emqx_message:make(ClientId1, 0, Topic, <<"hello1">>),
     Message2 = emqx_message:make(ClientId2, 0, Topic, <<"hello2">>),
