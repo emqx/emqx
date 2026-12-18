@@ -45,7 +45,14 @@ init_per_group(Schema, Config) ->
     WorkDir = emqx_cth_suite:work_dir(Config),
     Apps = emqx_cth_suite:start(
         [
-            {mria, #{override_env => [{node_role, core}, {db_backend, rlog}]}},
+            {mria, #{
+                %% NOTE
+                %% Create v1 shared membership tables before EMQX starts, so test groups
+                %% exercise the router helper legacy membership cleanup.
+                after_start => fun() ->
+                    mria:wait_for_tables(emqx_shared_sub:create_tables(v1))
+                end
+            }},
             {emqx, #{
                 config => schema_config(Schema),
                 override_env => [{boot_modules, [broker]}]

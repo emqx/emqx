@@ -19,16 +19,49 @@
 
 suite() -> [{timetrap, {minutes, 2}}].
 
-all() -> emqx_common_test_helpers:all(?MODULE).
+all() ->
+    [
+        {group, channel_registry},
+        {group, legacy_shared_membership}
+    ].
+
+groups() ->
+    [
+        {channel_registry, [], [
+            t_heal_on_core_partition,
+            t_heal_on_replicant_bootstrap
+        ]},
+        {legacy_shared_membership, [], [
+            t_heal_shared_sub_on_core_partition,
+            t_heal_shared_sub_on_replicant_bootstrap
+        ]}
+    ].
+
+init_per_group(channel_registry, Config) ->
+    [{core_apps, [emqx]} | Config];
+init_per_group(legacy_shared_membership, Config) ->
+    [
+        {core_apps, [
+            %% NOTE
+            %% Create v1 table before EMQX starts so schema discovery selects legacy v1 schema
+            %% for shared subscriptions.
+            {mria, #{after_start => fun() -> emqx_shared_sub:create_tables(v1) end}},
+            emqx
+        ]}
+        | Config
+    ].
+
+end_per_group(_, _Config) ->
+    ok.
 
 init_per_testcase(Name, Config) ->
-    Apps = [emqx],
+    CoreApps = ?config(core_apps, Config),
     Cluster = emqx_cth_cluster:mk_nodespecs(
         [
-            {core1, #{role => core, apps => Apps}},
-            {core2, #{role => core, apps => Apps}},
-            {repl1, #{role => replicant, apps => Apps}},
-            {repl2, #{role => replicant, apps => Apps}}
+            {core1, #{role => core, apps => CoreApps}},
+            {core2, #{role => core, apps => CoreApps}},
+            {repl1, #{role => replicant, apps => [emqx]}},
+            {repl2, #{role => replicant, apps => [emqx]}}
         ],
         #{work_dir => emqx_cth_suite:work_dir(Name, Config)}
     ),
@@ -174,7 +207,7 @@ t_heal_shared_sub_on_core_partition(Config) ->
     %% 2. Emulate the loss of the members from the cluster:
     ?assertEqual(
         {atomic, ok},
-        erpc:call(N1, mria, clear_table, [?SHARED_SUBSCRIPTION])
+        erpc:call(N1, mria, clear_table, [?SHARED_SUBSCRIPTION_V1])
     ),
     ?assertEqual([], wait_shared_members(0, Nodes)),
     %% 3. Trigger heal:
@@ -213,7 +246,7 @@ t_heal_shared_sub_on_replicant_bootstrap(Config) ->
             %% the purge of the members of a replicant that is down:
             ?assertEqual(
                 {atomic, ok},
-                erpc:call(C1, mria, clear_table, [?SHARED_SUBSCRIPTION])
+                erpc:call(C1, mria, clear_table, [?SHARED_SUBSCRIPTION_V1])
             ),
             ?assertEqual([], wait_shared_members(0, [C1, C2])),
             %% Restart replication. R1 should re-boostrap, and its
@@ -251,7 +284,7 @@ wait_shared_members(N, Nodes) ->
         begin
             [Members | _] =
                 All = [
-                    lists:sort(erpc:call(Node, emqx_shared_sub, subscribers, [?GROUP, ?TOPIC]))
+                    lists:sort(erpc:call(Node, emqx_shared_sub, list_subscribers, [?GROUP, ?TOPIC]))
                  || Node <- Nodes
                 ],
             ?assertEqual(N, length(Members)),

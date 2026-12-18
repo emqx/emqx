@@ -13,9 +13,11 @@
 start_link() ->
     %% Init and log routing table type
     ok = emqx_router:init_schema(),
+    ok = emqx_shared_sub:init_schema(),
     ok = mria:wait_for_tables(
         emqx_router:create_tables() ++
-            emqx_router_helper:create_tables()
+            emqx_router_helper:create_tables() ++
+            emqx_shared_sub:create_tables()
     ),
     case supervisor:start_link({local, ?MODULE}, ?MODULE, []) of
         {ok, _} = Ret ->
@@ -62,10 +64,10 @@ init([]) ->
         {emqx_router, start_link, []}
     ]),
     Children =
-        case emqx_router:get_schema_vsn() of
-            v3 ->
-                [Helper, RouterPool];
-            v2 ->
+        case {emqx_router:get_schema_vsn(), emqx_shared_sub:get_schema_vsn()} of
+            {v3, v2} ->
+                [RouterPool];
+            _ ->
                 [Helper, HelperPostStart, RouterPool]
         end,
     SupFlags = #{
