@@ -228,7 +228,7 @@ validate_ciphers_accepts_both_formats_test_() ->
         )
     ].
 
--doc "MQTT connection heap sizes default to 610 words and accept integers of at least 200.".
+-doc "MQTT connection heap sizes default to 233 words and accept integers of at least 200.".
 mqtt_min_heap_size_test() ->
     Schema = #{
         roots => [mqtt],
@@ -237,7 +237,7 @@ mqtt_min_heap_size_test() ->
     Check = fun(Conf) ->
         hocon_tconf:check_plain(Schema, #{<<"mqtt">> => Conf}, #{required => false})
     end,
-    ?assertMatch(#{<<"mqtt">> := #{<<"min_heap_size">> := 610}}, Check(#{})),
+    ?assertMatch(#{<<"mqtt">> := #{<<"min_heap_size">> := 233}}, Check(#{})),
     ?assertMatch(
         #{<<"mqtt">> := #{<<"min_heap_size">> := 1598}},
         Check(#{<<"min_heap_size">> => 1598})
