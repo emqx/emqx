@@ -385,7 +385,7 @@ t_offline_message_queueing(_) ->
     %%
     %% Read live stats straight from the channel process. emqx_cm:get_chan_stats/1
     %% returns a cached snapshot from ?CHAN_INFO_TAB that is only refreshed by the
-    %% channel's emit_stats timer (default mqtt.stats_emit_interval = 60s). Once c1
+    %% channel's emit_stats timer (default mqtt.stats_emit_interval = 15s). Once c1
     %% disconnects the channel hibernates and stops emitting stats, so the cached
     %% mqueue_len can lag reality for the whole retry budget.
     ?WAIT(?assertEqual(3, emqx_cth_broker:connection_stat(mqueue_len, <<"c1">>)), 30),
