@@ -22,9 +22,9 @@ one Redis Cluster slot:
 
 The client hash `{base62(Namespace).base62(ClientId)}:client` maps topics to subscription options
 for restore. Outside Redis Cluster, the subscribe and unsubscribe scripts update it together with
-the slab. In Redis Cluster it lives in another slot and is written after the slab, so a failure
-between the two writes can leave a subscription that restore does not return. The slab keys hold
-everything needed to rebuild the client hashes by hand.
+the slab. In Redis Cluster it lives in another slot and is written after the slab. Restore
+checks each client hash entry against the slab and removes stale entries. Subscriptions missing
+from the client hash must be recovered manually.
 A failed command, including a cluster redirection, fails the operation.
 
 Each pool worker opens its own connection: one `eredis` client for a single server or Sentinel,
@@ -387,8 +387,19 @@ subscription_cursor(Conn, Namespace, ClientId, Topic) ->
 -spec restore(connection(), namespace(), emqx_types:clientid()) ->
     {ok, [emqx_omp_backend:subscription_row()]}.
 restore(Conn, Namespace, ClientId) ->
-    {ok, Fields} = query(Conn, [<<"HGETALL">>, client_key(Namespace, ClientId)]),
-    {ok, pairs(Fields)}.
+    ClientKey = client_key(Namespace, ClientId),
+    {ok, Fields} = query(Conn, [<<"HGETALL">>, ClientKey]),
+    Rows = pairs(Fields),
+    case is_cluster(Conn) of
+        true ->
+            {ok, [
+                Row
+             || {Topic, _} = Row <- Rows,
+                check_and_prune_subscription(Conn, Namespace, ClientId, ClientKey, Topic)
+            ]};
+        false ->
+            {ok, Rows}
+    end.
 
 -doc """
 Delete the subscription of a client to a topic. Outside Redis Cluster one script updates the
@@ -686,6 +697,17 @@ slabs(Conn) ->
     case is_cluster(Conn) of
         true -> ?CLUSTER_SLABS;
         false -> 1
+    end.
+
+-doc "Remove a stale client hash entry when the slab confirms the subscription is gone.".
+check_and_prune_subscription(Conn, Namespace, ClientId, ClientKey, Topic) ->
+    Subs = topic_key(Conn, Namespace, Topic, subs),
+    case query(Conn, [<<"HEXISTS">>, Subs, ClientId]) of
+        {ok, <<"1">>} ->
+            true;
+        {ok, <<"0">>} ->
+            {ok, _} = query(Conn, [<<"HDEL">>, ClientKey, Topic]),
+            false
     end.
 
 -doc "Run a client hash command in Redis Cluster, where the scripts cannot update the hash.".

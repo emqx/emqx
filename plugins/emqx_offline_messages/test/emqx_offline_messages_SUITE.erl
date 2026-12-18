@@ -24,7 +24,12 @@ groups() ->
     ],
     %% Commands without keys, such as SCRIPT FLUSH, need a single Redis server.
     RedisSingleOnly = [t_redis_script_cache],
-    RedisClusterOnly = [t_redis_cluster_stop, t_redis_cluster_shrink],
+    RedisClusterOnly = [
+        t_redis_cluster_stop,
+        t_redis_cluster_shrink,
+        t_cluster_restore_stale_entry,
+        t_cluster_restore_lookup_error
+    ],
     [{Id, [], Cases -- (RedisSingleOnly ++ RedisClusterOnly)} || Id <- [postgresql, mysql, mariadb]] ++
         [
             {redis, [], Cases -- (SQLOnly ++ RedisClusterOnly)},
@@ -359,6 +364,41 @@ cluster_pools(Parsed) ->
      || Role <- [message_publish, message_read, subscription_meta],
         {_, Worker} <- ecpool:workers(emqx_omp_store:pool(Role, Parsed))
     ].
+
+-doc "Restore removes a stale client hash entry while keeping the client's other subscriptions.".
+t_cluster_restore_stale_entry(Config) ->
+    Namespace = ?config(namespace, Config),
+    ClientId = <<"cluster-sub">>,
+    Topic = <<"contract/keep">>,
+    Stale = <<"contract/removed">>,
+    subscribe_earliest(Config, ClientId, Topic),
+    subscribe_earliest(Config, <<"other">>, Stale),
+    %% Simulate a failed HDEL after unsubscribe removed this client from the slab.
+    Key = redis_client_key(Namespace, ClientId),
+    _ = redis(Config, [<<"HSET">>, Key, Stale, emqx_utils_json:encode(#{qos => 1})]),
+    ?assertMatch(
+        {ok, [{Topic, _}]},
+        emqx_omp_redis_backend:restore(?config(db, Config), Namespace, ClientId)
+    ),
+    ?assertEqual([Topic], redis(Config, [<<"HKEYS">>, Key])).
+
+-doc "A failed slab lookup must leave the client hash entry intact.".
+t_cluster_restore_lookup_error(Config) ->
+    Namespace = ?config(namespace, Config),
+    ClientId = <<"cluster-sub">>,
+    Topic = <<"contract/lookup-error">>,
+    subscribe_earliest(Config, ClientId, Topic),
+    %% Make the slab lookup return WRONGTYPE instead of a missing field.
+    _ = redis(Config, [<<"SET">>, redis_key(Config, Topic, <<"subs">>), <<"invalid">>]),
+    ?assertError(
+        {redis, <<"WRONGTYPE", _/binary>>},
+        emqx_omp_redis_backend:restore(?config(db, Config), Namespace, ClientId)
+    ),
+    ?assertEqual([Topic], redis(Config, [<<"HKEYS">>, redis_client_key(Namespace, ClientId)])).
+
+redis_client_key(Namespace, ClientId) ->
+    Tag = [emqx_base62:encode(Namespace), $., emqx_base62:encode(ClientId)],
+    iolist_to_binary([<<"omp:{">>, Tag, <<"}:client">>]).
 
 -doc "Run Redis scripts by hash, and send a script again after Redis lost its script cache.".
 t_redis_script_cache(Config) ->

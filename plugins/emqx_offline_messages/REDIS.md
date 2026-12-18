@@ -76,9 +76,14 @@ the keys of such a namespace by hand, for example with `SCAN` and the pattern `o
 
 On a single server or a Sentinel master, one script updates the slab and the client hash of a
 subscribe or unsubscribe. In Redis Cluster the client hash is in another slot, so subscribe and
-unsubscribe write the slab first and the client hash second. A failure between the two writes
-leaves a subscription in the slab that restore does not return, and that keeps the topic from
-being deleted until the client unsubscribes from it again.
+unsubscribe write the slab first and the client hash second. If the second write fails:
+
+- After subscribe, a subscription can be missing from the client hash. Restore misses it and
+  the slab entry can prevent topic cleanup. Rebuild the missing entry as described below.
+- After unsubscribe, the client hash can still list the topic. On reconnect, the plugin runs
+  one `HEXISTS` per topic to check the client's subscription in the slab. If it is absent,
+  the plugin removes the client hash entry and skips the topic. A lookup error fails restore
+  without deleting the entry.
 
 ### Rebuilding the client hashes
 
@@ -92,7 +97,10 @@ after a data loss or, in Redis Cluster, a failed write, for each slab of the nam
 3. For each client ID and options, write
    `HSET omp:{<namespace>.<base62(client ID)>}:client <topic> <options>`.
 
-The plugin does not run this procedure.
+This procedure does not remove stale fields. To clean them up without waiting for reconnect,
+pause subscription changes and scan the affected client hashes with `HSCAN`. For each topic,
+run `HEXISTS omp:{<namespace>.<slab>}:subs:<topic> <client ID>`. Remove the topic from the
+client hash with `HDEL` only if `HEXISTS` returns `0`.
 
 ## Failures
 
