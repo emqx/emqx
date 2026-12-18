@@ -1327,6 +1327,35 @@ t_drop_before_puback(Config) ->
     ?retry(50, 100, ?assertEqual(3, cursor(Config, ClientId, Topic))),
     ok = emqtt:disconnect(Sub1).
 
+-doc "Checkpoint a filtered tail only after the client acknowledges the preceding delivery.".
+t_checkpoint_filtered_tail(Config) ->
+    Mqtt = emqx_config:get_zone_conf(default, [mqtt]),
+    ok = emqx_config:put_zone_conf(default, [mqtt], Mqtt#{subscription_message_filter => enable}),
+    emqx_common_test_helpers:on_exit(fun() ->
+        emqx_config:put_zone_conf(default, [mqtt], Mqtt)
+    end),
+    ClientId = <<"filtered-tail">>,
+    Topic = <<"offline/filtered-tail">>,
+    Sub = client(Config, ClientId, [{auto_ack, false}]),
+    {ok, _, [1]} = emqtt:subscribe(Sub, <<Topic/binary, "?location=roomA">>, 1),
+    Pub = client(Config, <<"tail-pub">>, []),
+    Props = #{'User-Property' => [{<<"location">>, <<"roomA">>}]},
+    {ok, _} = emqtt:publish(Pub, Topic, Props, <<"first">>, [{qos, 1}]),
+    [#{packet_id := PacketId, payload := <<"first">>}] = receive_messages(1),
+
+    %% Read several pages without the required user property while PUBACK is pending.
+    ?assertWaitEvent(
+        append(Config, Topic, lists:duplicate(6, <<"filtered">>)),
+        #{?snk_kind := omp_page, clientid := ClientId, cursor := 7},
+        5000
+    ),
+    no_messages(),
+    ?assertEqual(0, cursor(Config, ClientId, Topic)),
+    emqtt:puback(Sub, PacketId),
+    ?retry(50, 100, ?assertEqual(7, cursor(Config, ClientId, Topic))),
+    ok = emqtt:disconnect(Sub),
+    ok = emqtt:disconnect(Pub).
+
 -doc "Check that no-local, expired, malformed and rejected messages do not block later deliveries.".
 t_settlement(Config) ->
     Backend = ?config(backend, Config),
@@ -1360,10 +1389,10 @@ t_settlement(Config) ->
     [#{packet_id := Valid, payload := <<"valid">>}] = receive_messages(1),
     emqtt:puback(Sub, Valid),
     ?retry(50, 100, ?assertEqual(5, cursor(Config, <<"settler">>, Topic))),
-    %% A no-local drop does not advance the checkpoint.
+    %% A no-local drop advances the checkpoint when no delivery is outstanding.
     {ok, _} = emqtt:publish(Sub, Topic, <<"own-live">>, 1),
     no_messages(),
-    ?assertEqual(5, cursor(Config, <<"settler">>, Topic)),
+    ?retry(50, 100, ?assertEqual(6, cursor(Config, <<"settler">>, Topic))),
     ok = emqtt:disconnect(Sub).
 
 -doc "Check that replay skips rows deleted by count retention or by hand.".

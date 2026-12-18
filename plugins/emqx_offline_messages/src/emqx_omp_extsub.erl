@@ -34,9 +34,11 @@
     subscription_id,
     %% Last offset passed to ExtSub or skipped.
     offset_cursor = 0,
-    %% Latest acknowledged offset, including negative acknowledgements.
+    %% Latest offset eligible for a checkpoint.
     offset_acked = 0,
-    %% Latest acknowledged offset sent to the database as a checkpoint. The write is asynchronous.
+    %% Highest offset the session reported as dropped.
+    offset_dropped = 0,
+    %% Latest offset sent to the database as a checkpoint. The write is asynchronous.
     offset_sent_to_commit = 0,
     %% Database catch-up is required.
     dirty = true,
@@ -54,7 +56,7 @@
     %% Keeps reference to the current async read request (at most one may be pending).
     %% `{Ref, initialize | page, Timer}`.
     pending,
-    %% Armed only while acknowledgements are unsent.
+    %% Armed only while progress is unsaved.
     flush_timer,
     retry_timer,
     retry_delay,
@@ -125,25 +127,22 @@ handle_terminate(#h{pending = Pending} = Handler) ->
     end,
     ok.
 
--doc "Record an acknowledged offset and save progress when enough acknowledgements are unsent.".
-handle_delivered(Handler, _Context, _Msg, {dropped, _Reason}) ->
-    %% A drop frees demand while earlier messages can still be awaiting PUBACK.
-    {ok, nudge(Handler)};
-handle_delivered(Handler0, _Context, Msg, Ack) ->
+-doc "Record delivery progress and save it when the pending offset limit is reached.".
+handle_delivered(Handler0, #{delivering_count := Delivering}, Msg, Ack) ->
     #h{
-        config =
-            #{namespace := Namespace, backend_id := BackendId, checkpoint := #{max_pending := Max}} =
-                Config,
+        config = #{
+            namespace := Namespace, backend_id := BackendId, checkpoint := #{max_pending := Max}
+        },
         topic_id = Id
     } =
         Handler0,
     {{BackendId, Namespace}, Id, Offset} = emqx_message:get_header(?OMP_POSITION, Msg),
-    register_ack(Ack, Config),
-    Handler1 = Handler0#h{offset_acked = max(Handler0#h.offset_acked, Offset)},
+    Handler1 = record_delivery(Ack, Offset, Handler0),
+    Handler2 = advance_dropped(Delivering, Handler1),
     Handler =
-        case unsent_ack_count(Handler1) >= Max of
-            true -> checkpoint(Handler1);
-            false -> ensure_flush_timer(Handler1)
+        case unsent_ack_count(Handler2) >= Max of
+            true -> checkpoint(Handler2);
+            false -> ensure_flush_timer(Handler2)
         end,
     {ok, nudge(Handler)}.
 
@@ -520,14 +519,26 @@ row(Row, {Handler0, Messages}) ->
             {Handler, Messages}
     end.
 
--doc "Save unsent acknowledgements. The flush timer is not armed again until a new acknowledgement.".
+record_delivery({dropped, _Reason}, Offset, Handler) ->
+    Handler#h{offset_dropped = max(Handler#h.offset_dropped, Offset)};
+record_delivery(Ack, Offset, Handler) ->
+    register_ack(Ack, Handler#h.config),
+    Handler#h{offset_acked = max(Handler#h.offset_acked, Offset)}.
+
+%% Earlier messages may still be buffered or waiting for PUBACK.
+advance_dropped(0, #h{offset_acked = Acked, offset_dropped = Dropped} = Handler) ->
+    Handler#h{offset_acked = max(Acked, Dropped)};
+advance_dropped(_Delivering, Handler) ->
+    Handler.
+
+-doc "Save progress if the checkpoint has advanced.".
 flush(Handler) ->
     case unsent_ack_count(Handler) > 0 of
         true -> checkpoint(Handler);
         false -> Handler
     end.
 
--doc "Arm the flush timer while acknowledgements are unsent.".
+-doc "Arm the flush timer while progress is unsaved.".
 ensure_flush_timer(
     #h{flush_timer = undefined, config = #{checkpoint := #{interval := Interval}}, target = Target} =
         Handler
