@@ -12,8 +12,6 @@
 -include("logger.hrl").
 -include("types.hrl").
 
--include_lib("stdlib/include/ms_transform.hrl").
-
 %% Mnesia bootstrap
 -export([
     create_tables/0,
@@ -28,9 +26,9 @@
 
 -export([
     subscribe/3,
-    subscribers/2,
     unsubscribe/3,
-    unsubscribe_down/3
+    unsubscribe_down/3,
+    list_subscribers/2
 ]).
 
 -export([
@@ -55,12 +53,14 @@
     do_dispatch_with_ack/4
 ]).
 
+%% Used by the membership implementations
+-export([strategy/1]).
+
 %% for testing
 -ifdef(TEST).
 -export([
     create_tables/1,
     membership_table/0,
-    strategy/1,
     initial_sticky_pick/1
 ]).
 -endif.
@@ -94,16 +94,45 @@
     | hash_clientid
     | hash_topic.
 
+-export_type([selection/0]).
+
+%% Schema-specific membership operations.
+-type local_state() :: emqx_shared_sub_v1:local_state() | emqx_shared_sub_v2:local_state().
+
+-callback create_tables() ->
+    [mria:table()].
+-callback init_local() ->
+    local_state().
+
+-callback subscribe(emqx_types:group(), emqx_types:topic(), pid(), local_state()) ->
+    {_FirstLocal :: boolean(), local_state()}.
+-callback unsubscribe(emqx_types:group(), emqx_types:topic(), pid(), local_state()) ->
+    {_LastLocal :: boolean(), local_state()}.
+
+-callback list_subscribers(emqx_types:group(), emqx_types:topic()) ->
+    [pid()].
+-callback subscription_count() ->
+    non_neg_integer().
+
+-type selection() ::
+    random
+    | local
+    | {hash, term()}
+    | round_robin
+    | round_robin_per_group.
+
+-type member() :: emqx_shared_sub_v1:member() | emqx_shared_sub_v2:member().
+
+-callback member_pick(selection(), emqx_types:group(), emqx_types:topic(), [pid()]) ->
+    member() | false.
+-callback member_validate(emqx_types:group(), emqx_types:topic(), member()) ->
+    boolean().
+-callback member_pidof(member()) ->
+    pid().
+
 -define(SERVER, ?MODULE).
 
--define(SUBSCRIBER_DOWN, noproc).
-
 -type redispatch_to() :: ?REDISPATCH_TO(emqx_types:group(), emqx_types:topic()).
-
--record(state, {pmon}).
-
--record(?SHARED_SUBSCRIPTION_V1, {group, topic, subpid}).
--record(?SHARED_SUBSCRIPTION_V2, {group, topic, subpid, owner}).
 
 -define(PT_SCHEMA_VSN, emqx_shared_sub_pt_schema_vsn).
 
@@ -139,8 +168,10 @@ get_schema_vsn() ->
 create_tables() ->
     create_tables(get_schema_vsn()).
 
+-ifdef(TEST).
 membership_table() ->
     membership_table(get_schema_vsn()).
+-endif.
 
 membership_table(v1) ->
     ?SHARED_SUBSCRIPTION_V1;
@@ -148,29 +179,13 @@ membership_table(v2) ->
     ?SHARED_SUBSCRIPTION_V2.
 
 create_tables(SchemaVsn) ->
-    Tab = membership_table(SchemaVsn),
-    Options = [
-        {type, bag},
-        {storage, ram_copies}
-        | membership_table_options(SchemaVsn)
-    ],
-    ok = mria:create_table(Tab, Options),
-    [Tab].
+    Mod = get_impl_mod(SchemaVsn),
+    Mod:create_tables().
 
-membership_table_options(v2) ->
-    [
-        {rlog_shard, ?SHARED_SUB_SHARD_V2},
-        {merge_table, true},
-        {auto_clean, true},
-        {node_pattern, #?SHARED_SUBSCRIPTION_V2{owner = '$1', _ = '_'}},
-        {attributes, record_info(fields, ?SHARED_SUBSCRIPTION_V2)}
-    ];
-membership_table_options(v1) ->
-    [
-        {rlog_shard, ?SHARED_SUB_SHARD_V1},
-        {record_name, ?SHARED_SUBSCRIPTION_V1},
-        {attributes, record_info(fields, ?SHARED_SUBSCRIPTION_V1)}
-    ].
+get_impl_mod(v1) ->
+    emqx_shared_sub_v1;
+get_impl_mod(v2) ->
+    emqx_shared_sub_v2.
 
 %%--------------------------------------------------------------------
 %% API
@@ -201,12 +216,10 @@ unsubscribe_down(Group, Topic, SubPid) when is_pid(SubPid) ->
 Return the subscriber PIDs recorded in the membership table for this group and
 topic filter.
 """.
--spec subscribers(emqx_types:group(), emqx_types:topic()) -> [pid()].
-subscribers(Group, Topic) ->
-    case get_schema_vsn() of
-        v1 -> subscribers_v1(Group, Topic);
-        v2 -> subscribers_v2(Group, Topic)
-    end.
+-spec list_subscribers(emqx_types:group(), emqx_types:topic()) -> [pid()].
+list_subscribers(Group, Topic) ->
+    Mod = get_impl_mod(get_schema_vsn()),
+    Mod:list_subscribers(Group, Topic).
 
 -doc """
 Write the shared subscriptions of the local subscriber `SubPid` to the cluster again
@@ -244,7 +257,7 @@ Return nodes outside `Exclude` whose shared memberships require explicit cleanup
 -spec orphan_nodes([node()]) -> [node()].
 orphan_nodes(Exclude) ->
     case get_schema_vsn() of
-        v1 -> member_nodes_v1(Exclude, []);
+        v1 -> emqx_shared_sub_v1:orphan_nodes(Exclude);
         v2 -> []
     end.
 
@@ -254,7 +267,7 @@ Return whether the node has shared memberships that require explicit cleanup.
 -spec needs_purge(node()) -> boolean().
 needs_purge(Node) ->
     case get_schema_vsn() of
-        v1 -> has_members_on_v1(Node);
+        v1 -> emqx_shared_sub_v1:needs_purge(Node);
         v2 -> false
     end.
 
@@ -267,39 +280,19 @@ purge_node(Node) ->
             gen_server:call(?SERVER, {purge, Node}, infinity)
     end.
 
-%% Each scan stops at the first matching row. The final scan finds no more nodes.
-member_nodes_v1(Exclude, Acc) ->
-    Pat = #?SHARED_SUBSCRIPTION_V1{subpid = '$1', _ = '_'},
-    NodeBinding = {node, '$1'},
-    Guard = lists:foldl(
-        fun(Node, G) -> {'andalso', {'=/=', NodeBinding, {const, Node}}, G} end,
-        true,
-        Exclude
-    ),
-    MS = [{Pat, [Guard], [NodeBinding]}],
-    case ets:select(?SHARED_SUBSCRIPTION_V1, MS, 1) of
-        {[Node], _Continuation} ->
-            member_nodes_v1([Node | Exclude], [Node | Acc]);
-        '$end_of_table' ->
-            lists:reverse(Acc)
-    end.
-
-has_members_on_v1(Node) ->
-    Pat = #?SHARED_SUBSCRIPTION_V1{subpid = '$1', _ = '_'},
-    MS = [{Pat, [{'=:=', {node, '$1'}, {const, Node}}], [true]}],
-    ets:select(?SHARED_SUBSCRIPTION_V1, MS, 1) =/= '$end_of_table'.
-
 -spec dispatch(emqx_types:group(), emqx_types:topic(), emqx_types:delivery()) ->
     emqx_types:deliver_result().
-dispatch(Group, Topic, Delivery) ->
-    dispatch(Group, Topic, Delivery, _FailedSubs = #{}).
+dispatch(Group, Topic, #delivery{message = Msg}) ->
+    dispatch(Group, Topic, Msg, []).
 
-dispatch(Group, Topic, #delivery{message = Msg}, FailedSubs) ->
-    #message{from = ClientId, topic = SourceTopic} = Msg,
-    case pick(strategy(Group), ClientId, SourceTopic, Group, Topic, FailedSubs) of
+-spec dispatch(emqx_types:group(), emqx_types:topic(), emqx_types:message(), [pid()]) ->
+    emqx_types:deliver_result().
+dispatch(Group, Topic, Msg, Excludes) when is_list(Excludes) ->
+    case pick(strategy(Group), Msg, Group, Topic, Excludes) of
         false ->
             {error, no_subscribers};
-        SubPid ->
+        Member ->
+            SubPid = member_pidof(Member),
             ok = send(SubPid, Topic, #deliver{
                 topic = Topic,
                 message = with_redispatch_to(Msg, Group, Topic)
@@ -371,98 +364,67 @@ redispatch_shared_message(#message{} = Msg) ->
     %% As long as it's still a #message{} record in inflight,
     %% we should try to re-dispatch
     ?REDISPATCH_TO(Group, Topic) = get_redispatch_to(Msg),
-    %% Note that dispatch is called with self() in failed subs
-    %% This is done to avoid dispatching back to caller
-    Delivery = #delivery{sender = self(), message = Msg},
-    %% Self is terminating, it makes no sense to loop-back the dispatch
-    FailedSubs = #{self() => ?SUBSCRIBER_DOWN},
-    dispatch(Group, Topic, Delivery, FailedSubs).
+    %% Exclude the terminating session from its own redispatch.
+    dispatch(Group, Topic, Msg, [self()]).
 
-%% @hidden Return the `redispatch_to` group-topic in the message header.
-%% `false` is returned if the message is not a shared dispatch.
-%% or when it's a QoS 0 message.
+%% Return the shared subscription group and topic filter
+%% from the `redispatch_to` header, or `false` if absent.
 -spec get_redispatch_to(emqx_types:message()) -> redispatch_to() | false.
 get_redispatch_to(Msg) ->
     emqx_message:get_header(redispatch_to, Msg, false).
 
-pick(sticky, ClientId, SourceTopic, Group, Topic, FailedSubs) ->
-    Sub0 = erlang:get({shared_sub_sticky, Group, Topic}),
-    All = subscribers(Group, Topic, FailedSubs),
-    case is_active_sub(Sub0, FailedSubs, All) of
-        true ->
-            %% the old subscriber is still alive
-            %% keep using it for sticky strategy
-            Sub0;
-        false ->
-            %% pick the initial subscriber by the configured strategy
-            InitialStrategy = initial_sticky_pick(Group),
-            FailedSubs1 = FailedSubs#{Sub0 => ?SUBSCRIBER_DOWN},
-            Res = do_pick(All, InitialStrategy, ClientId, SourceTopic, Group, Topic, FailedSubs1),
-            case Res of
-                Sub when is_pid(Sub) ->
-                    %% stick to whatever pick result
-                    erlang:put({shared_sub_sticky, Group, Topic}, Sub);
-                _ ->
-                    ok
-            end,
-            Res
+-spec pick(strategy(), emqx_types:message(), emqx_types:group(), emqx_types:topic(), [pid()]) ->
+    member() | false.
+pick(sticky, Msg, Group, Topic, Excludes) ->
+    Key = {shared_sub_sticky, Group, Topic},
+    case erlang:get(Key) of
+        Stick when Stick =/= undefined ->
+            Pid = member_pidof(Stick),
+            Alive = is_alive_sub(Pid),
+            case
+                Alive andalso
+                    not lists:member(Pid, Excludes) andalso
+                    member_validate(Group, Topic, Stick)
+            of
+                true ->
+                    Stick;
+                false ->
+                    %% NOTE
+                    %% Dead subscriber can still be present until `unsubscribe_down`.
+                    erlang:erase(Key),
+                    pick(sticky, Msg, Group, Topic, [Pid || not Alive] ++ Excludes)
+            end;
+        undefined ->
+            Pick = pick(initial_sticky_pick(Group), Msg, Group, Topic, Excludes),
+            case Pick of
+                M when M =/= false ->
+                    erlang:put(Key, Pick),
+                    Pick;
+                false ->
+                    false
+            end
     end;
-pick(Strategy, ClientId, SourceTopic, Group, Topic, FailedSubs) ->
-    All = subscribers(Group, Topic, FailedSubs),
-    do_pick(All, Strategy, ClientId, SourceTopic, Group, Topic, FailedSubs).
+pick(hash_clientid, Msg, Group, Topic, Excludes) ->
+    member_pick({hash, Msg#message.from}, Group, Topic, Excludes);
+pick(hash_topic, Msg, Group, Topic, Excludes) ->
+    member_pick({hash, Msg#message.topic}, Group, Topic, Excludes);
+pick(Strategy, _Msg, Group, Topic, Excludes) ->
+    member_pick(Strategy, Group, Topic, Excludes).
 
-subscribers(Group, Topic, FailedSubs) ->
-    case get_schema_vsn() of
-        v1 -> subscribers_v1(Group, Topic, FailedSubs);
-        v2 -> subscribers_v2(Group, Topic, FailedSubs)
-    end.
+is_alive_sub(Pid) ->
+    node(Pid) =/= node() orelse erlang:is_process_alive(Pid).
 
-do_pick([], _Strategy, _ClientId, _SourceTopic, _Group, _Topic, _FailedSubs) ->
-    false;
-do_pick(All, Strategy, ClientId, SourceTopic, Group, Topic, FailedSubs) ->
-    case lists:filter(fun(Sub) -> not maps:is_key(Sub, FailedSubs) end, All) of
-        [] ->
-            %% All offline? pick one anyway
-            pick_subscriber(Group, Topic, Strategy, ClientId, SourceTopic, All);
-        Subs ->
-            %% More than one available
-            pick_subscriber(Group, Topic, Strategy, ClientId, SourceTopic, Subs)
-    end.
+member_pick(Selection, Group, Topic, Excludes) ->
+    Mod = get_impl_mod(get_schema_vsn()),
+    Mod:member_pick(Selection, Group, Topic, Excludes).
 
-pick_subscriber(_Group, _Topic, _Strategy, _ClientId, _SourceTopic, [Sub]) ->
-    Sub;
-pick_subscriber(Group, Topic, local, ClientId, SourceTopic, Subs) ->
-    case lists:filter(fun(Pid) -> erlang:node(Pid) =:= node() end, Subs) of
-        [_ | _] = LocalSubs ->
-            pick_subscriber(Group, Topic, random, ClientId, SourceTopic, LocalSubs);
-        [] ->
-            pick_subscriber(Group, Topic, random, ClientId, SourceTopic, Subs)
-    end;
-pick_subscriber(Group, Topic, Strategy, ClientId, SourceTopic, Subs) ->
-    Nth = do_pick_subscriber(Group, Topic, Strategy, ClientId, SourceTopic, length(Subs)),
-    lists:nth(Nth, Subs).
+member_validate(Group, Topic, Member) ->
+    Mod = get_impl_mod(get_schema_vsn()),
+    Mod:member_validate(Group, Topic, Member).
 
-do_pick_subscriber(_Group, _Topic, random, _ClientId, _SourceTopic, Count) ->
-    rand:uniform(Count);
-do_pick_subscriber(_Group, _Topic, hash_clientid, ClientId, _SourceTopic, Count) ->
-    1 + erlang:phash2(ClientId) rem Count;
-do_pick_subscriber(_Group, _Topic, hash_topic, _ClientId, SourceTopic, Count) ->
-    1 + erlang:phash2(SourceTopic) rem Count;
-do_pick_subscriber(Group, Topic, round_robin, _ClientId, _SourceTopic, Count) ->
-    Rem =
-        case erlang:get({shared_sub_round_robin, Group, Topic}) of
-            undefined -> rand:uniform(Count) - 1;
-            N -> (N + 1) rem Count
-        end,
-    _ = erlang:put({shared_sub_round_robin, Group, Topic}, Rem),
-    Rem + 1;
-do_pick_subscriber(Group, Topic, round_robin_per_group, _ClientId, _SourceTopic, Count) ->
-    %% reset the counter to 1 if counter > subscriber count to avoid the counter to grow larger
-    %% than the current subscriber count.
-    %% if no counter for the given group topic exists - due to a configuration change - create a new one starting at 0
-    ets:update_counter(?SHARED_SUBS_ROUND_ROBIN_COUNTER, {Group, Topic}, {2, 1, Count, 1}, {
-        {Group, Topic}, 0
-    }).
+member_pidof(Member) ->
+    Mod = get_impl_mod(get_schema_vsn()),
+    Mod:member_pidof(Member).
 
 %%--------------------------------------------------------------------
 %% gen_server callbacks
@@ -470,27 +432,19 @@ do_pick_subscriber(Group, Topic, round_robin_per_group, _ClientId, _SourceTopic,
 
 init([]) ->
     %% Set up tables:
-    ok = mria:wait_for_tables([membership_table()]),
-    ok = emqx_utils_ets:new(?SHARED_SUBSCRIBER, [protected, bag]),
-    ok = emqx_utils_ets:new(?SHARED_SUBS_ROUND_ROBIN_COUNTER, [
-        public, set, {write_concurrency, true}
-    ]),
+    Schema = get_schema_vsn(),
+    Mod = get_impl_mod(Schema),
+    LocalState = Mod:init_local(),
     %% Let `emqx_stats` periodically update stats instead of relying on mnesia events:
-    ok = emqx_stats:update_interval(?MODULE, fun() -> update_stats(get_schema_vsn()) end),
-    {ok, #state{}}.
+    ok = emqx_stats:update_interval(?MODULE, fun() -> update_stats(Schema) end),
+    {ok, LocalState}.
 
 handle_call({subscribe, Group, Topic, SubPid}, _From, State) ->
-    SchemaVsn = get_schema_vsn(),
-    handle_subscribe(SchemaVsn, Group, Topic, SubPid),
-    update_stats(SchemaVsn),
-    {reply, ok, State};
+    {reply, ok, handle_subscribe(Group, Topic, SubPid, State)};
 handle_call({unsubscribe, Group, Topic, SubPid}, _From, State) ->
-    SchemaVsn = get_schema_vsn(),
-    handle_unsubscribe(SchemaVsn, Group, Topic, SubPid),
-    update_stats(SchemaVsn),
-    {reply, ok, State};
+    {reply, ok, handle_unsubscribe(Group, Topic, SubPid, State)};
 handle_call({purge, Node}, _From, State) ->
-    handle_purge_node(Node),
+    emqx_shared_sub_v1:purge_node(Node),
     update_stats(v1),
     {reply, ok, State};
 handle_call(Req, _From, State) ->
@@ -498,10 +452,7 @@ handle_call(Req, _From, State) ->
     {reply, ignored, State}.
 
 handle_cast({unsubscribe, Group, Topic, SubPid}, State) ->
-    SchemaVsn = get_schema_vsn(),
-    handle_unsubscribe(SchemaVsn, Group, Topic, SubPid),
-    update_stats(SchemaVsn),
-    {noreply, State};
+    {noreply, handle_unsubscribe(Group, Topic, SubPid, State)};
 handle_cast(Msg, State) ->
     ?SLOG(error, #{msg => "unexpected_cast", req => Msg}),
     {noreply, State}.
@@ -620,107 +571,33 @@ send(Pid, Topic, Msg) ->
         end,
     ok.
 
-record(v2, Group, Topic, SubPid) ->
-    #?SHARED_SUBSCRIPTION_V2{group = Group, topic = Topic, subpid = SubPid, owner = node(SubPid)};
-record(v1, Group, Topic, SubPid) ->
-    #?SHARED_SUBSCRIPTION_V1{group = Group, topic = Topic, subpid = SubPid}.
+handle_subscribe(Group, Topic, Pid, Local) ->
+    Schema = get_schema_vsn(),
+    Mod = get_impl_mod(Schema),
+    {First, NewLocal} = Mod:subscribe(Group, Topic, Pid, Local),
+    First andalso add_route(Group, Topic),
+    update_stats(Schema),
+    NewLocal.
 
-subscribers_v1(Group, Topic, FailedSubs) ->
-    %% The legacy table can retain unreachable members until a core purges them.
-    Unreachable = emqx_router_helper:unreachable_nodes(),
-    [
-        Pid
-     || Pid <- subscribers_v1(Group, Topic),
-        maps:get(Pid, FailedSubs, false) =/= ?SUBSCRIBER_DOWN,
-        not lists:member(node(Pid), Unreachable)
-    ].
+handle_unsubscribe(Group, Topic, Pid, Local) ->
+    Schema = get_schema_vsn(),
+    Mod = get_impl_mod(Schema),
+    {Last, NewLocal} = Mod:unsubscribe(Group, Topic, Pid, Local),
+    Last andalso delete_route(Group, Topic),
+    update_stats(Schema),
+    NewLocal.
 
-subscribers_v1(Group, Topic) ->
-    Pattern = #?SHARED_SUBSCRIPTION_V1{group = Group, topic = Topic, subpid = '$1'},
-    ets:select(?SHARED_SUBSCRIPTION_V1, [{Pattern, [], ['$1']}]).
-
-subscribers_v2(Group, Topic, FailedSubs) ->
-    %% Mria removes unreachable owners from the merge table.
-    [
-        Pid
-     || Pid <- subscribers_v2(Group, Topic),
-        maps:get(Pid, FailedSubs, false) =/= ?SUBSCRIBER_DOWN
-    ].
-
-subscribers_v2(Group, Topic) ->
-    Pattern = #?SHARED_SUBSCRIPTION_V2{group = Group, topic = Topic, subpid = '$1', owner = '_'},
-    ets:select(?SHARED_SUBSCRIPTION_V2, [{Pattern, [], ['$1']}]).
-
-handle_subscribe(SchemaVsn, Group, Topic, SubPid) ->
-    mria:dirty_write(record(SchemaVsn, Group, Topic, SubPid)),
-    case ets:member(?SHARED_SUBSCRIBER, {Group, Topic}) of
-        true ->
-            ok;
-        false ->
-            ok = emqx_router:do_add_route(Topic, {Group, node()}),
-            emqx_external_broker:add_shared_route(Topic, Group)
-    end,
-    maybe_insert_round_robin_count({Group, Topic}),
-    ets:insert(?SHARED_SUBSCRIBER, {{Group, Topic}, SubPid}).
-
-maybe_insert_round_robin_count({Group, _Topic} = GroupTopic) ->
-    strategy(Group) =:= round_robin_per_group andalso
-        ets:insert(?SHARED_SUBS_ROUND_ROBIN_COUNTER, {GroupTopic, 0}).
-
-maybe_delete_round_robin_count({Group, _Topic} = GroupTopic) ->
-    strategy(Group) =:= round_robin_per_group andalso
-        ets:delete(?SHARED_SUBS_ROUND_ROBIN_COUNTER, GroupTopic).
-
-handle_unsubscribe(SchemaVsn, Group, Topic, SubPid) ->
-    GroupTopic = {Group, Topic},
-    mria:dirty_delete_object(record(SchemaVsn, Group, Topic, SubPid)),
-    true = ets:delete_object(?SHARED_SUBSCRIBER, {GroupTopic, SubPid}),
-    if_no_more_subscribers(GroupTopic, fun() ->
-        maybe_delete_round_robin_count(GroupTopic),
-        delete_route(Group, Topic)
-    end).
-
-if_no_more_subscribers(GroupTopic, Fn) ->
-    case ets:member(?SHARED_SUBSCRIBER, GroupTopic) of
-        true -> ok;
-        false -> Fn()
-    end,
-    ok.
-
-handle_purge_node(Node) ->
-    Records = mnesia:dirty_select(
-        ?SHARED_SUBSCRIPTION_V1,
-        ets:fun2ms(
-            fun(Record = #?SHARED_SUBSCRIPTION_V1{subpid = SubPid}) when node(SubPid) == Node ->
-                Record
-            end
-        )
-    ),
-    lists:foreach(
-        fun(Record) -> mria:dirty_delete_object(?SHARED_SUBSCRIPTION_V1, Record) end,
-        Records
-    ).
+add_route(Group, Topic) ->
+    ok = emqx_router:do_add_route(Topic, {Group, node()}),
+    emqx_external_broker:add_shared_route(Topic, Group).
 
 update_stats(SchemaVsn) ->
+    Mod = get_impl_mod(SchemaVsn),
     emqx_stats:setstat(
         'subscriptions.shared.count',
         'subscriptions.shared.max',
-        ets:info(membership_table(SchemaVsn), size)
+        Mod:subscription_count()
     ).
-
-%% Return 'true' if the subscriber process is alive AND not in the failed list
-is_active_sub(Pid, FailedSubs, All) ->
-    lists:member(Pid, All) andalso
-        (not maps:is_key(Pid, FailedSubs)) andalso
-        is_alive_sub(Pid).
-
-%% erlang:is_process_alive/1 does not work with remote pid.
-is_alive_sub(Pid) when node(Pid) == node() ->
-    %% The race is when the pid is actually down cleanup_down is not evaluated yet.
-    erlang:is_process_alive(Pid);
-is_alive_sub(Pid) ->
-    %% When process is not local, the best guess is it's alive.
-    emqx_router_helper:is_routable(node(Pid)).
 
 delete_route(Group, Topic) ->
     delete_route(Group, Topic, node()).

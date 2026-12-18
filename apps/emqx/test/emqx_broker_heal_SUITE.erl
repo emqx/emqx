@@ -429,7 +429,7 @@ wait_shared_members(N, Nodes) ->
         begin
             [Members | _] =
                 All = [
-                    lists:sort(erpc:call(Node, emqx_shared_sub, subscribers, [?GROUP, ?TOPIC]))
+                    lists:sort(erpc:call(Node, emqx_shared_sub, list_subscribers, [?GROUP, ?TOPIC]))
                  || Node <- Nodes
                 ],
             ?assertEqual(N, length(Members)),
