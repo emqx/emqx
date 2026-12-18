@@ -4366,7 +4366,7 @@ mqtt_general() ->
             sc(
                 timeout_duration(),
                 #{
-                    default => <<"60s">>,
+                    default => <<"15s">>,
                     importance => ?IMPORTANCE_LOW,
                     desc => ?DESC(mqtt_stats_emit_interval)
                 }
