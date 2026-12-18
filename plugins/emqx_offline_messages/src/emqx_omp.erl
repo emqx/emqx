@@ -41,6 +41,8 @@ PostgreSQL, MySQL and Redis share the delivery runtime.
 
 -export_type([backend_id/0, config/0, update/0]).
 
+-define(STORED_SUBOPTS, [qos, nl, rap, rh, subid, sub_filter_raw]).
+
 -define(METRICS, [
     write_failed, rejected, skipped, live_delivered, live_buffered, live_dropped, pages_read
 ]).
@@ -284,7 +286,7 @@ on_connected(_ClientInfo, _ConnInfo) ->
 -spec on_subscribed(emqx_types:clientinfo(), emqx_types:topic(), emqx_types:subopts()) -> ok.
 on_subscribed(ClientInfo, Topic, Options) ->
     #{clientid := ClientId} = ClientInfo,
-    SubOpts = maps:with([qos, nl, rap, rh, subid], Options),
+    SubOpts = maps:with(?STORED_SUBOPTS, Options),
     lists:foreach(
         fun(#{namespace := Namespace, new_subscription_start := Start} = Config) ->
             case is_unsupported(ClientInfo, Options, Topic, Config) of
@@ -384,9 +386,12 @@ restore(ClientId, ClientInfo, #{namespace := Namespace, backend_id := BackendId}
                 {ok, Rows} ->
                     %% Skip stored subscriptions that no longer overlap the managed topics.
                     [
-                        {unmount(ClientInfo, Topic), subopts(Options)}
+                        Subscription
                      || {Topic, Options} <- Rows,
-                        is_restorable(Topic, Config)
+                        is_restorable(Topic, Config),
+                        Subscription <- restore_subscription(
+                            unmount(ClientInfo, Topic), subopts(Options)
+                        )
                     ];
                 {error, Reason} ->
                     ?SLOG_THROTTLE(error, #{
@@ -515,6 +520,26 @@ subopts(JSON) ->
     Raw = emqx_utils_json:decode(JSON),
     maps:from_list([
         {Key, Value}
-     || Key <- [qos, nl, rap, rh, subid],
+     || Key <- ?STORED_SUBOPTS,
         {ok, Value} <- [maps:find(atom_to_binary(Key), Raw)]
     ]).
+
+-doc "Rebuild the message filter. Skip the subscription if the stored expression is invalid.".
+restore_subscription(Topic, #{sub_filter_raw := Expr} = Options) when is_binary(Expr) ->
+    Source = <<Topic/binary, "?", Expr/binary>>,
+    case emqx_subscription_filter:validate_subscription(Source) of
+        {ok, #{base_topic := Topic, ast := AST}} ->
+            [
+                {Topic, Options#{
+                    sub_filter_ast => AST,
+                    sub_filter_enabled => true,
+                    sub_filter_source => Source
+                }}
+            ];
+        _ ->
+            []
+    end;
+restore_subscription(_Topic, #{sub_filter_raw := _}) ->
+    [];
+restore_subscription(Topic, Options) ->
+    [{Topic, Options}].

@@ -1199,6 +1199,51 @@ t_restore_and_unsubscribe(Config) ->
     no_messages(),
     ok = emqtt:disconnect(Sub2).
 
+-doc "Restore a message filter on clean start and apply it to replay and live delivery.".
+t_restore_message_filter(Config) ->
+    Mqtt = emqx_config:get_zone_conf(default, [mqtt]),
+    ok = emqx_config:put_zone_conf(default, [mqtt], Mqtt#{subscription_message_filter => enable}),
+    emqx_common_test_helpers:on_exit(fun() ->
+        emqx_config:put_zone_conf(default, [mqtt], Mqtt)
+    end),
+    ClientId = <<"filtered">>,
+    Topic = <<"offline/filtered">>,
+    Sub0 = client(Config, ClientId, []),
+    {ok, _, [1]} = emqtt:subscribe(Sub0, <<Topic/binary, "?location=roomA">>, 1),
+    ok = emqtt:disconnect(Sub0),
+    ?retry(20, 100, ?assertEqual([], emqx_cm_registry:lookup_all_channels(ClientId))),
+
+    %% Replay skips the first message and checkpoints the matching message.
+    Pub = client(Config, <<"filter-pub">>, []),
+    RoomA = #{'User-Property' => [{<<"location">>, <<"roomA">>}]},
+    RoomB = #{'User-Property' => [{<<"location">>, <<"roomB">>}]},
+    {ok, _} = emqtt:publish(Pub, Topic, RoomB, <<"skip">>, [{qos, 1}]),
+    {ok, _} = emqtt:publish(Pub, Topic, RoomA, <<"replay">>, [{qos, 1}]),
+    Sub1 = client(Config, ClientId, [{clean_start, true}]),
+    ?assertEqual([<<"replay">>], payloads(receive_messages(1))),
+    ?retry(50, 100, ?assertEqual(2, cursor(Config, ClientId, Topic))),
+
+    %% The restored subscription also filters new messages.
+    {ok, _} = emqtt:publish(Pub, Topic, RoomB, <<"skip">>, [{qos, 1}]),
+    {ok, _} = emqtt:publish(Pub, Topic, RoomA, <<"live">>, [{qos, 1}]),
+    ?assertEqual([<<"live">>], payloads(receive_messages(1))),
+    ok = emqtt:disconnect(Sub1),
+    ok = emqtt:disconnect(Pub).
+
+-doc "Skip a malformed stored filter while restoring the client's other subscriptions.".
+t_restore_invalid_message_filter(Config) ->
+    Parsed = ?config(parsed, Config),
+    Namespace = ?config(namespace, Config),
+    ClientId = <<"invalid-filter">>,
+    Topic = <<"offline/valid">>,
+    Invalid = #{qos => 1, sub_filter_raw => <<"location">>},
+    {ok, _} = emqx_omp_store:subscribe(
+        Namespace, ClientId, <<"offline/bad">>, Invalid, earliest, Parsed
+    ),
+    {ok, _} = emqx_omp_store:subscribe(Namespace, ClientId, Topic, #{qos => 1}, earliest, Parsed),
+    ok = emqx_omp:on_connected(#{clientid => ClientId, protocol => mqtt}, #{}),
+    ?assertReceive({subscribe, [{Topic, #{qos := 1}}]}).
+
 -doc "Check that a failed or empty append rolls back the counter and message rows.".
 t_append_failure(Config) ->
     Backend = ?config(backend, Config),
