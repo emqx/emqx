@@ -284,8 +284,15 @@ pool_spec(Role, Size, Config) ->
         {auto_reconnect, 1},
         {worker_prefix, pool_prefix(Role, Config)},
         {config, Config}
+        | disconnect_options(Config)
     ],
     ecpool:pool_spec(Pool, Pool, ?MODULE, Options).
+
+%% Redis Cluster supervises its private pools separately from the ecpool workers.
+disconnect_options(#{backend := emqx_omp_redis_backend, connection := #{type := cluster}}) ->
+    [{on_disconnect, {emqx_omp_redis_backend, close, []}}];
+disconnect_options(_) ->
+    [].
 
 -doc "Run a statement on the pool worker selected by `Key` and wait for the result.".
 call(Role, Key, Fun, Args, #{request_timeout := Timeout, backend := Backend} = Config) ->

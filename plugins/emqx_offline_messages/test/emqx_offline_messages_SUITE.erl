@@ -24,8 +24,12 @@ groups() ->
     ],
     %% Commands without keys, such as SCRIPT FLUSH, need a single Redis server.
     RedisSingleOnly = [t_redis_script_cache],
-    [{Id, [], Cases -- RedisSingleOnly} || Id <- [postgresql, mysql, mariadb]] ++
-        [{redis, [], Cases -- SQLOnly}, {redis_cluster, [], Cases -- (SQLOnly ++ RedisSingleOnly)}].
+    RedisClusterOnly = [t_redis_cluster_stop, t_redis_cluster_shrink],
+    [{Id, [], Cases -- (RedisSingleOnly ++ RedisClusterOnly)} || Id <- [postgresql, mysql, mariadb]] ++
+        [
+            {redis, [], Cases -- (SQLOnly ++ RedisClusterOnly)},
+            {redis_cluster, [], Cases -- (SQLOnly ++ RedisSingleOnly)}
+        ].
 
 init_per_group(Id, Config) ->
     init_sql_group(Id, Config).
@@ -324,6 +328,37 @@ t_special_names(Config) ->
     {ok, {Id1, 1}} = Backend:append(Conn, <<Namespace/binary, "a">>, <<"contract/b">>, [Msg]),
     {ok, {Id2, 1}} = Backend:append(Conn, Namespace, <<"acontract/b">>, [Msg]),
     ?assertNotEqual(Id1, Id2).
+
+-doc "Stopping the backend closes the private Redis Cluster pools of all three roles.".
+t_redis_cluster_stop(Config) ->
+    Pools = cluster_pools(?config(parsed, Config)),
+    ?assertEqual(6, length(Pools)),
+    ok = emqx_omp:stop(redis),
+    ?assertEqual([], lists:filter(fun eredis_cluster:pool_exists/1, Pools)).
+
+-doc "Shrinking the worker pools closes the removed workers' private Redis Cluster pools.".
+t_redis_cluster_shrink(Config) ->
+    Pools0 = cluster_pools(?config(parsed, Config)),
+    ?assertEqual(6, length(Pools0)),
+    ok = restart_with(Config, #{
+        <<"message_publish_pool_size">> => 1,
+        <<"message_read_pool_size">> => 1,
+        <<"subscription_meta_pool_size">> => 1
+    }),
+    Pools1 = cluster_pools(emqx_omp:config(redis)),
+    ?assertEqual(3, length(Pools1)),
+    ?assertEqual([], lists:filter(fun eredis_cluster:pool_exists/1, Pools0 -- Pools1)),
+    ?assert(lists:all(fun eredis_cluster:ping_all/1, Pools1)).
+
+cluster_pools(Parsed) ->
+    [
+        begin
+            {ok, {cluster, Name}} = ecpool_worker:client(Worker),
+            Name
+        end
+     || Role <- [message_publish, message_read, subscription_meta],
+        {_, Worker} <- ecpool:workers(emqx_omp_store:pool(Role, Parsed))
+    ].
 
 -doc "Run Redis scripts by hash, and send a script again after Redis lost its script cache.".
 t_redis_script_cache(Config) ->
