@@ -113,11 +113,8 @@
     channel :: emqx_channel:channel(),
     %% FIXME
     thresholds :: #thresholds{},
-    %% Stats Timer
-    %% When `disabled` stats are never reported.
-    %% Until complete CONNECT packet received acts as idle timer, which shuts
-    %% the connection down once triggered.
-    stats_timer :: disabled | option(reference()) | {idle, reference()},
+    %% The idle timer ends at CONNECT. Keep stats paused until the connected event.
+    stats_timer :: {idle, option(reference())} | paused | disabled | option(reference()),
 
     %% Conf tuple, rarely changes:
     conf :: #conf{},
@@ -499,18 +496,11 @@ wakeup_from_hib(Parent, State = #state{channel = Channel}) ->
 %%--------------------------------------------------------------------
 %% Ensure/cancel stats timer
 
-init_stats_timer(#state{conf = #conf{zone = Zone}}) ->
-    case emqx_config:get_zone_conf(Zone, [stats, enable]) of
-        true -> undefined;
-        false -> disabled
-    end.
-
 -compile({inline, [ensure_stats_timer/1]}).
 ensure_stats_timer(
     State = #state{stats_timer = undefined, conf = #conf{zone = Zone}}
 ) ->
-    Timeout = emqx_channel:get_mqtt_conf(Zone, stats_emit_interval),
-    State#state{stats_timer = start_timer(Timeout, emit_stats)};
+    State#state{stats_timer = emqx_connection_util:start_stats_timer(Zone)};
 ensure_stats_timer(State) ->
     %% Either already active, disabled, or paused.
     State.
@@ -683,7 +673,8 @@ handle_msg(
     ClientId = emqx_channel:info(clientid, Channel),
     ok = set_chan_stats(State),
     emqx_cm:insert_channel_info(ClientId, info(State), emqx_chan_stats:ref()),
-    {ok, ensure_stats_timer(State)};
+    Timer = emqx_connection_util:init_stats_timer(info(zone, State)),
+    {ok, State#state{stats_timer = Timer}};
 handle_msg({event, disconnected}, State = #state{channel = Channel}) ->
     ClientId = emqx_channel:info(clientid, Channel),
     emqx_cm:set_chan_info(ClientId, info(State)),
@@ -1055,7 +1046,7 @@ handle_incoming(Packet = ?PACKET(Type), #state{quic_conn_ss = QSS} = State) ->
             NState = State#state{
                 parser = Parser,
                 serialize = Serialize,
-                stats_timer = init_stats_timer(State)
+                stats_timer = paused
             },
             with_channel(handle_in, [Packet], NState);
         _ ->
