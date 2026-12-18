@@ -76,7 +76,9 @@ which names the worker, to the configuration.
     {ok, connection()} | {ok, connection(), #{supervisees := [pid()]}} | error().
 connect(Options) when is_list(Options) ->
     Config = proplists:get_value(config, Options),
-    Worker = {proplists:get_value(pool, Options), proplists:get_value(ecpool_worker_id, Options)},
+    Worker = {
+        proplists:get_value(worker_prefix, Options), proplists:get_value(ecpool_worker_id, Options)
+    },
     connect(Config#{pool_worker => Worker});
 connect(#{backend := Backend} = Config) ->
     Backend:connect(Config).
@@ -277,7 +279,11 @@ decode(
 pool_spec(Role, Size, Config) ->
     Pool = pool(Role, Config),
     Options = [
-        {pool_size, Size}, {pool_type, hash}, {auto_reconnect, 1}, {pool, Pool}, {config, Config}
+        {pool_size, Size},
+        {pool_type, hash},
+        {auto_reconnect, 1},
+        {worker_prefix, pool_prefix(Role, Config)},
+        {config, Config}
     ],
     ecpool:pool_spec(Pool, Pool, ?MODULE, Options).
 
@@ -312,9 +318,13 @@ async(Role, Key, Fun, Args, Callback, #{backend := Backend} = Config) ->
             ok
     end.
 
--doc "Return the backend-scoped pool name.".
+-doc "Bind each store request to the pool of its configuration instance.".
 -spec pool(atom(), config()) -> binary().
-pool(Role, #{backend_id := BackendId}) ->
+pool(Role, #{instance := Instance} = Config) ->
+    iolist_to_binary([pool_prefix(Role, Config), $_, ref_to_list(Instance)]).
+
+%% Redis Cluster workers reuse their private pool names across backend restarts.
+pool_prefix(Role, #{backend_id := BackendId}) ->
     <<"omp_", (atom_to_binary(BackendId))/binary, "_", (atom_to_binary(Role))/binary>>.
 
 sender(From) when is_atom(From) -> atom_to_binary(From);

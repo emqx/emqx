@@ -1702,6 +1702,28 @@ t_async_missing_pool(Config) ->
     ok = emqx_omp_store:page_async(key, Ref, 0, 1, Callback, ?config(parsed, Config)),
     ?assertReceive({error, no_such_pool}).
 
+-doc "A checkpoint from the previous configuration cannot advance a replacement pool's cursor.".
+t_checkpoint_after_reload(Config) ->
+    Parsed0 = ?config(parsed, Config),
+    Namespace = ?config(namespace, Config),
+    Topic = <<"offline/checkpoint-reload">>,
+    ClientId = <<"checkpoint-reload">>,
+    {ok, {Id, 1}} = emqx_omp_store:append_batch(Namespace, Topic, encoded(Topic, [1]), Parsed0),
+    {ok, #{subscription_id := Sub}} = emqx_omp_store:subscribe(
+        Namespace, ClientId, Topic, #{qos => 1}, earliest, Parsed0
+    ),
+    %% Reuse the database so both configurations see the same subscription ID.
+    Parsed1 = parse(?config(sql_fixture, Config), ?config(raw, Config)),
+    ok = emqx_omp:start(Parsed1),
+    Ref = {Namespace, Topic, Id},
+    ok = emqx_omp_store:checkpoint(ClientId, Ref, Sub, 1, Parsed0),
+    %% A synchronous call on the same client worker waits for any queued checkpoint.
+    {ok, _} = emqx_omp_store:restore(Namespace, ClientId, Parsed1),
+    ?assertEqual(0, cursor(Config, ClientId, Topic)),
+    ok = emqx_omp_store:checkpoint(ClientId, Ref, Sub, 1, Parsed1),
+    {ok, _} = emqx_omp_store:restore(Namespace, ClientId, Parsed1),
+    ?assertEqual(1, cursor(Config, ClientId, Topic)).
+
 -doc "Check that a configuration reload keeps durable progress and resumes live delivery.".
 t_reload(Config) ->
     %% Acknowledge one message before replacing the database pools.
