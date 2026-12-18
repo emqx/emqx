@@ -230,8 +230,8 @@ t_update_conf(_Conf) ->
     ?assertEqual(0, current_conns(<<"tcp:default">>, BindTcp)),
     ?assertEqual(0, current_conns(<<"ssl:default">>, BindSsl)),
 
-    ?assertEqual({0, 0, 0, 0}, maps:get(ip, ranch:info('ws:default'))),
-    ?assertEqual({127, 0, 0, 1}, maps:get(ip, ranch:info('wss:default'))),
+    ?assertMatch({{0, 0, 0, 0}, _}, emqx_common_test_helpers:esockd_bound_addr('ws:default')),
+    ?assertMatch({{127, 0, 0, 1}, _}, emqx_common_test_helpers:esockd_bound_addr('wss:default')),
     ?assert(is_running('ws:default')),
     ?assert(is_running('wss:default')),
     ok.
@@ -497,8 +497,8 @@ t_update_empty_ssl_options_conf(_Conf) ->
     ?assertEqual(0, current_conns(<<"tcp:default">>, BindTcp)),
     ?assertEqual(0, current_conns(<<"ssl:default">>, BindSsl)),
 
-    ?assertEqual({0, 0, 0, 0}, maps:get(ip, ranch:info('ws:default'))),
-    ?assertEqual({127, 0, 0, 1}, maps:get(ip, ranch:info('wss:default'))),
+    ?assertMatch({{0, 0, 0, 0}, _}, emqx_common_test_helpers:esockd_bound_addr('ws:default')),
+    ?assertMatch({{127, 0, 0, 1}, _}, emqx_common_test_helpers:esockd_bound_addr('wss:default')),
     ?assert(is_running('ws:default')),
     ?assert(is_running('wss:default')),
 

@@ -11,6 +11,7 @@
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include_lib("emqx/include/emqx_schema.hrl").
 -include_lib("common_test/include/ct.hrl").
+-include_lib("esockd/include/esockd.hrl").
 
 %%--------------------------------------------------------------------
 %% setups
@@ -218,31 +219,31 @@ stop_ppv2_listener({Type, Name}) ->
 
 %%
 
+%% The WebSocket client cannot send a PROXY header, so the listener gets one
+%% from a mock of the esockd proxy protocol parser.
 meck_recv_proxy_header() ->
-    ok = meck:new(ranch_tcp, [passthrough, no_history, no_link]),
+    ok = meck:new(esockd_proxy_protocol, [passthrough, no_history, no_link]),
     ok = meck:expect(
-        ranch_tcp,
-        recv_proxy_header,
-        fun(Socket, _Timeout) ->
+        esockd_proxy_protocol,
+        recv,
+        fun(_Transport, Socket, _Timeout) ->
             SNI = persistent_term:get(current_client_sni, undefined),
             {ok, {SrcAddr, SrcPort}} = esockd_transport:peername(Socket),
             {ok, {DstAddr, DstPort}} = esockd_transport:sockname(Socket),
-            {ok, #{
-                authority => SNI,
-                command => proxy,
-                dest_address => DstAddr,
-                dest_port => DstPort,
-                src_address => SrcAddr,
-                src_port => SrcPort,
-                transport_family => ipv4,
-                transport_protocol => stream,
-                version => 2
+            {ok, #proxy_socket{
+                inet = inet4,
+                socket = Socket,
+                src_addr = SrcAddr,
+                src_port = SrcPort,
+                dst_addr = DstAddr,
+                dst_port = DstPort,
+                pp2_additional_info = [{pp2_authority, SNI}]
             }}
         end
     ).
 
 unmeck_recv_proxy_header() ->
-    ok = meck:unload(ranch_tcp).
+    ok = meck:unload(esockd_proxy_protocol).
 
 %% emqtt connect module
 

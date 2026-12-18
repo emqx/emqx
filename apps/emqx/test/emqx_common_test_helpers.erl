@@ -26,7 +26,8 @@
     flush/0,
     flush/1,
     load/1,
-    copy_acl_conf/0
+    copy_acl_conf/0,
+    esockd_bound_addr/1
 ]).
 
 -export([
@@ -1685,3 +1686,13 @@ seed_defaults_for_all_roots_namespaced_cluster(SchemaMod, Namespace) ->
         seed_defaults_for_all_roots_namespaced,
         [SchemaMod, Namespace]
     ).
+
+-doc """
+Return the address that the listen socket of the running esockd listener `Id`
+is bound to, for example `{{0, 0, 0, 0}, 8083}` for a bare-port bind.
+""".
+esockd_bound_addr(Id) ->
+    [LSup] = [Pid || {{I, _ListenOn}, Pid} <- esockd:listeners(), I =:= Id],
+    {_Mod, Listener} = esockd_listener_sup:listener(LSup),
+    {ok, Addr} = inet:sockname(gen_server:call(Listener, get_lsock)),
+    Addr.

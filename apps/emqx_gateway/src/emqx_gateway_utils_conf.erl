@@ -81,9 +81,6 @@ This module provides functions make such transformations.
 
 -type gw_name() :: atom().
 
--type ranch_opts() :: term().
--type ws_opts() :: term().
-
 -type socket_opts() :: list(tuple()).
 -type listen_on() :: term().
 
@@ -101,10 +98,10 @@ This module provides functions make such transformations.
     socket_opts => socket_opts(),
     mfa => {atom(), atom(), list()}
 }.
+%% `socket_opts' are the complete esockd options, connection_mfargs included.
 -type cowboy_opts() :: #{
     type => cowboy_type(),
-    ranch_opts => ranch_opts(),
-    ws_opts => ws_opts()
+    socket_opts => socket_opts()
 }.
 
 -type listener_opts() :: {esockd, esockd_opts()} | {cowboy, cowboy_opts()}.
@@ -138,9 +135,7 @@ This module provides functions make such transformations.
     socket_opts/0,
     %% cowboy options
     cowboy_opts/0,
-    cowboy_type/0,
-    ranch_opts/0,
-    ws_opts/0
+    cowboy_type/0
 ]).
 
 %% Helper macros
@@ -243,9 +238,10 @@ to_rt_listener_configs(GwName, GwConfig0, ModConfig0, Ctx, RtOpts) ->
                     T when ?IS_COWBOY_LISTENER(T) ->
                         {cowboy, #{
                             type => Type,
-                            ranch_opts => cowboy_ranch_opts(Type, ListenOn, ListenerConfig, RtOpts),
-                            ws_opts => cowboy_ws_opts(
-                                ListenerConfig, CallbackModule, CallbackConfig
+                            socket_opts => emqx_cowboy_esockd:esockd_options(
+                                ListenerId,
+                                cowboy_ws_opts(ListenerConfig, CallbackModule, CallbackConfig),
+                                esockd_opts(Type, ListenerConfig, RtOpts)
                             )
                         }}
                 end,
@@ -430,7 +426,7 @@ get_effective_mod_config(Type, ModConfig0) ->
 listener_id(GwName, Type, LisName) ->
     emqx_gateway_utils:listener_id(GwName, Type, LisName).
 
-esockd_opts(Type, Opts0, RtOpts) when ?IS_ESOCKD_LISTENER(Type) ->
+esockd_opts(Type, Opts0, RtOpts) ->
     Opts1 = maps:with(
         [
             acceptors,
@@ -447,6 +443,13 @@ esockd_opts(Type, Opts0, RtOpts) when ?IS_ESOCKD_LISTENER(Type) ->
     },
     maps:to_list(
         case Type of
+            ws ->
+                Opts2#{tcp_options => tcp_opts(Opts0)};
+            wss ->
+                Opts2#{
+                    tcp_options => tcp_opts(Opts0),
+                    ssl_options => ssl_opts(ssl_options, Opts0, RtOpts)
+                };
             tcp ->
                 Opts2#{tcp_options => tcp_opts_with_defaults(Opts0)};
             ssl ->
@@ -465,25 +468,6 @@ esockd_opts(Type, Opts0, RtOpts) when ?IS_ESOCKD_LISTENER(Type) ->
                 }
         end
     ).
-
-cowboy_ranch_opts(Type, ListenOn, Opts, RtOpts) ->
-    NumAcceptors = maps:get(acceptors, Opts, 4),
-    MaxConnections = maps:get(max_connections, Opts, 1024),
-    SocketOpts1 =
-        case Type of
-            wss ->
-                tcp_opts(Opts) ++
-                    proplists:delete(handshake_timeout, ssl_opts(ssl_options, Opts, RtOpts));
-            ws ->
-                tcp_opts(Opts)
-        end,
-    SocketOpts = ip_port(ListenOn) ++ proplists:delete(reuseaddr, SocketOpts1),
-    #{
-        num_acceptors => NumAcceptors,
-        max_connections => MaxConnections,
-        handshake_timeout => maps:get(handshake_timeout, Opts, 15000),
-        socket_opts => SocketOpts
-    }.
 
 cowboy_ws_opts(ListenerConfig, CallbackModule, CallbackConfig) ->
     WsPaths = [

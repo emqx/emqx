@@ -12,7 +12,7 @@ all() ->
     ].
 
 init_per_suite(Config) ->
-    {ok, _} = application:ensure_all_started(cowboy),
+    {ok, _} = application:ensure_all_started([cowboy, esockd]),
     {ok, _} = application:ensure_all_started(inets),
     %% The challenge responder is the gen_server that owns the ETS
     %% table and the cowboy listener; in production it's started under
