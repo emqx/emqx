@@ -2149,7 +2149,7 @@ t_subscribe_shared_topic(Config) ->
     ?retry(
         200,
         10,
-        ?assertMatch([_], emqx_shared_sub:subscribers(<<"group">>, <<"testtopic">>))
+        ?assertMatch([_], emqx_shared_sub:list_subscribers(<<"group">>, <<"testtopic">>))
     ),
 
     %% assert subscription virtual
@@ -2177,7 +2177,7 @@ t_subscribe_shared_topic(Config) ->
     %% assert subscription
     ?retry(200, 10, ?assertEqual([], ets:tab2list(?SUBSCRIPTION))),
     ?assertEqual([], ets:tab2list(?SUBOPTION)),
-    ?assertEqual([], emqx_shared_sub:subscribers(<<"group">>, <<"testtopic">>)),
+    ?assertEqual([], emqx_shared_sub:list_subscribers(<<"group">>, <<"testtopic">>)),
     %% Routing is torn down asynchronously by the router syncer, after the local
     %% subscription tables are cleared. Wait until no route matches the topics,
     %% otherwise a late-routed publish races the assertNotReceive below.
