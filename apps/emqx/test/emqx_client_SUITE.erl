@@ -1380,18 +1380,20 @@ t_congestion_qos0_publish_storm(Config) ->
             false
         )
     ),
-    %% Publish them all at once:
+    %% Keep the socket unread, but let the channel process each burst before
+    %% publishing the next one. Otherwise a stalled scheduler can put the
+    %% entire storm in the mailbox before the channel can shed QoS0 messages.
     emqx_utils_stream:foreach(
         fun
             (Msg = #message{}) ->
                 emqx:publish(Msg);
-            (sleep) ->
-                timer:sleep(1)
+            (sync) ->
+                _ = sys:get_state(ConnPid, 5_000)
         end,
         emqx_utils_stream:interleave(
             [
                 {100, Stream},
-                emqx_utils_stream:const(sleep)
+                emqx_utils_stream:const(sync)
             ],
             false
         )
