@@ -343,9 +343,9 @@ t_connect_will_message(Config) ->
     ?assertEqual([], MsgRecv),
     ok = emqtt:disconnect(Client4).
 
-%% [MQTT-3.1.2-8]: the Will is published on any termination other than a normal
-%% DISCONNECT, including a DISCONNECT that the server rejects as a Protocol Error
-%% (non-zero Session Expiry Interval when CONNECT had 0, MQTT 5.0 section 3.14.2.2.2).
+%% A DISCONNECT that the server rejects as a Protocol Error (non-zero Session Expiry
+%% Interval when CONNECT had 0, MQTT 5.0 section 3.14.2.2.2) does not discard the
+%% Will, so the Will is published [MQTT-3.1.2-8].
 t_disconnect_protocol_error_publishes_will(Config) ->
     ConnFun = ?config(conn_fun, Config),
     Topic = nth(1, ?TOPICS),
