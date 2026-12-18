@@ -912,7 +912,7 @@ list_clients_query(QString) ->
                     Options = #{},
                     list_clients_node_query(Node1, QStringWithoutNode, Options);
                 {error, _} ->
-                    {error, Node0, {badrpc, <<"invalid node">>}}
+                    {error, invalid_query_string_param, {<<"node">>, atom, Node0}}
             end
     end.
 
@@ -932,7 +932,7 @@ list_clients_by_id(ClientIds, QString) ->
                 {ok, Node} ->
                     do_list_clients_by_id(Node, ClientIds, QString);
                 {error, _} ->
-                    {error, Node0, {badrpc, <<"invalid node">>}}
+                    {error, invalid_query_string_param, {<<"node">>, atom, Node0}}
             end
     end.
 
@@ -1541,14 +1541,21 @@ list_clients_node_query(Node, QString, Options) ->
         false ->
             {error, page_limit_invalid};
         Meta = #{} ->
-            {_CodCnt, NQString} = emqx_mgmt_api:parse_qstring(QString, ?CLIENT_QSCHEMA),
-            ResultAcc = emqx_mgmt_api:init_query_result(),
-            QueryState = emqx_mgmt_api:init_query_state(
-                ?CHAN_INFO_TAB, NQString, fun ?MODULE:qs2ms/2, Meta, Options
-            ),
-            Res = do_list_clients_node_query(Node, QueryState, ResultAcc),
-            Opts = #{fields => maps:get(<<"fields">>, QString, all)},
-            emqx_mgmt_api:format_query_result(fun ?MODULE:format_channel_info/3, Meta, Res, Opts)
+            try
+                {_CodCnt, NQString} = emqx_mgmt_api:parse_qstring(QString, ?CLIENT_QSCHEMA),
+                ResultAcc = emqx_mgmt_api:init_query_result(),
+                QueryState = emqx_mgmt_api:init_query_state(
+                    ?CHAN_INFO_TAB, NQString, fun ?MODULE:qs2ms/2, Meta, Options
+                ),
+                Res = do_list_clients_node_query(Node, QueryState, ResultAcc),
+                Opts = #{fields => maps:get(<<"fields">>, QString, all)},
+                emqx_mgmt_api:format_query_result(
+                    fun ?MODULE:format_channel_info/3, Meta, Res, Opts
+                )
+            catch
+                throw:{bad_value_type, {Key, ExpectedType, AcutalValue}} ->
+                    {error, invalid_query_string_param, {Key, ExpectedType, AcutalValue}}
+            end
     end.
 
 add_persistent_session_count(QueryState0 = #{total := Totals0, qs := Qs}) ->

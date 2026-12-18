@@ -7,6 +7,7 @@
 -include_lib("emqx/include/logger.hrl").
 -include_lib("emqx_resource/include/emqx_resource.hrl").
 -include_lib("emqx_resource/include/emqx_resource_runtime.hrl").
+-include_lib("emqx_connector/include/emqx_connector.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 
 %% `emqx_resource' API
@@ -91,7 +92,8 @@ on_start(
     Config = Config0#{instance_id => InstanceId},
     Options = [
         {config, Config},
-        {pool_size, PoolSize}
+        {pool_size, PoolSize},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL}
     ],
     HealthCheckTimeout = emqx_utils_maps:deep_get(
         [resource_opts, health_check_timeout],
@@ -487,6 +489,10 @@ handle_result({error, {econnrefused = Reason, _}}, Requests, InstanceId) ->
         reason => Reason
     }),
     {error, {recoverable_error, Reason}};
+handle_result({error, ecpool_empty}, Requests, InstanceId) ->
+    handle_pool_error(ecpool_empty, Requests, InstanceId);
+handle_result({error, {disconnected, _} = Reason}, Requests, InstanceId) ->
+    handle_pool_error(Reason, Requests, InstanceId);
 handle_result({error, Reason} = Error, Requests, InstanceId) ->
     ?SLOG(error, #{
         msg => "kinesis_error_response",
@@ -495,6 +501,17 @@ handle_result({error, Reason} = Error, Requests, InstanceId) ->
         reason => Reason
     }),
     Error.
+
+handle_pool_error(Reason, Requests, InstanceId) ->
+    %% `ecpool' did not send the request: the pool has no worker, or the picked worker waits
+    %% to reconnect its client.
+    ?SLOG(warning, #{
+        msg => "kinesis_pool_worker_not_connected",
+        request => Requests,
+        connector => InstanceId,
+        reason => Reason
+    }),
+    {error, {recoverable_error, Reason}}.
 
 on_format_query_result({ok, Result}) ->
     #{result => ok, info => Result};

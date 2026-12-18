@@ -39,7 +39,8 @@ groups() ->
         t_setup_proxy_via_http_api,
         t_setup_forwarder_via_config,
         t_setup_forwarder_via_http_api,
-        t_get_status
+        t_get_status,
+        t_client_exit_replaced
     ],
     Write = TCs -- Lifecycle,
     BatchingGroups = [{group, with_batch}, {group, without_batch}],
@@ -364,6 +365,43 @@ t_get_status(Config) ->
             health_check(syskeeper_forwarder, ?SYSKEEPER_NAME)
         )
     ).
+
+-doc """
+When a forwarder client exits, its pool worker must connect a new client, so that the pool
+keeps its size and the connector stays connected.
+""".
+t_client_exit_replaced(Config) ->
+    create_both_bridges(Config),
+    ConnResId = emqx_connector_resource:resource_id(
+        ?global_ns, syskeeper_forwarder, ?SYSKEEPER_NAME
+    ),
+    ok = emqx_bridge_v2_testlib:kill_ecpool_client_and_wait_replaced(ConnResId),
+    ?retry(100, 50, ?assertMatch({ok, connected}, emqx_resource_manager:health_check(ConnResId))).
+
+-doc """
+A message sent while the only pool worker waits to reconnect its client must be retried and
+forwarded, not dropped.
+""".
+t_write_while_reconnecting(Config) ->
+    emqx_broker:subscribe(?TOPIC),
+    emqx_common_test_helpers:on_exit(fun() -> emqx_broker:unsubscribe(?TOPIC) end),
+    {ProxyName, ProxyConf} = syskeeper_proxy_config(Config),
+    {ConnectorName, ConnectorConf} = syskeeper_connector_config(Config),
+    {Name, Conf0} = syskeeper_config(Config),
+    %% The default TTL of this suite is shorter than the reconnect interval.
+    Conf = emqx_utils_maps:deep_put([<<"resource_opts">>, <<"request_ttl">>], Conf0, <<"15s">>),
+    ?assertMatch({ok, _}, create_connectors(syskeeper_proxy, ProxyName, ProxyConf)),
+    ?assertMatch({ok, _}, create_connectors(syskeeper_forwarder, ConnectorName, ConnectorConf)),
+    ConnResId = emqx_connector_resource:resource_id(
+        ?global_ns, syskeeper_forwarder, ?SYSKEEPER_NAME
+    ),
+    ?retry(100, 50, ?assertMatch({ok, connected}, emqx_resource_manager:health_check(ConnResId))),
+    ?assertMatch({ok, _}, create_bridge(syskeeper_forwarder, Name, Conf)),
+    [{_, Worker}] = ecpool:workers(ConnResId),
+    _ = emqx_bridge_v2_testlib:kill_ecpool_worker_client(Worker),
+    emqx_bridge_v2_testlib:wait_ecpool_worker_disconnected(Worker),
+    ?assertNotMatch({error, _}, send_message(Config, make_message())),
+    ?retry(500, 10, ?assertMatch({ok, _}, receive_msg())).
 
 t_write_failure(Config) ->
     create_both_bridges(Config),

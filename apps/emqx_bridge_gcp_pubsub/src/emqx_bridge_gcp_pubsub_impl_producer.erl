@@ -496,7 +496,7 @@ handle_result({error, Reason}, _Request, QueryMode, ConnResId) when
     ),
     {error, {recoverable_error, Reason}};
 handle_result(
-    {error, #{status_code := StatusCode, body := RespBody} = Resp},
+    {error, #{status_code := StatusCode} = Resp},
     Request,
     QueryMode,
     ConnResId
@@ -507,6 +507,7 @@ handle_result(
     StatusCode =:= 503;
     StatusCode =:= 504
 ->
+    RespBody = maps:get(body, Resp, ~""),
     ?tp(info, "gcp_pubsub_backoff_error_response", #{
         query_mode => QueryMode,
         request => redact_request(Request),
@@ -540,14 +541,6 @@ handle_result({error, #{status_code := StatusCode} = Resp}, Request, QueryMode, 
         status_code => StatusCode
     }),
     {error, {recoverable_error, Resp}};
-handle_result({error, #{status_code := StatusCode}} = Result, Request, _QueryMode, ConnResId) ->
-    ?SLOG(error, #{
-        msg => "gcp_pubsub_error_response",
-        request => redact_request(Request),
-        connector => ConnResId,
-        status_code => StatusCode
-    }),
-    Result;
 handle_result({error, Reason} = Result, _Request, QueryMode, ConnResId) ->
     ?tp(
         error,

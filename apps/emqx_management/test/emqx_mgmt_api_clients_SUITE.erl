@@ -1608,6 +1608,45 @@ old_style_chan_info(ClientId, Stats) ->
 get_clients_all_fields(Auth, Qs) ->
     get_clients(Auth, Qs, false, false).
 
+%% `GET /clients' answers a node name that is not an existing atom with 400, and creates
+%% no atom.
+t_list_clients_unknown_node(_Config) ->
+    Unknown = <<"t_list_clients_unknown_node_never_exists@127.0.1.2">>,
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
+    ?assertMatch(
+        {400, #{<<"code">> := <<"INVALID_PARAMETER">>}}, list_clients_qs([{<<"node">>, Unknown}])
+    ),
+    ?assertError(badarg, binary_to_existing_atom(Unknown)).
+
+%% `GET /clients' answers a filter value that does not convert with 400, with and without
+%% the `node' filter.
+t_list_clients_invalid_filter_with_node(_Config) ->
+    Node = atom_to_binary(node()),
+    lists:foreach(
+        fun(QS) ->
+            ?assertMatch(
+                {400, #{<<"code">> := <<"INVALID_PARAMETER">>}}, list_clients_qs(QS), #{query => QS}
+            )
+        end,
+        [
+            [{<<"ip_address">>, <<"not_an_ip">>}],
+            [{<<"node">>, Node}, {<<"ip_address">>, <<"not_an_ip">>}],
+            [{<<"proto_ver">>, <<"not_a_version">>}],
+            [{<<"node">>, Node}, {<<"proto_ver">>, <<"not_a_version">>}]
+        ]
+    ).
+
+list_clients_qs(QS) ->
+    Path = emqx_mgmt_api_test_util:api_path(["clients"]),
+    Auth = emqx_mgmt_api_test_util:auth_header_(),
+    Opts = #{return_all => true},
+    case
+        emqx_mgmt_api_test_util:request_api(get, Path, uri_string:compose_query(QS), Auth, [], Opts)
+    of
+        {ok, {{_, Status, _}, _, Body}} -> {Status, emqx_utils_json:decode(Body)};
+        {error, {{_, Status, _}, _, Body}} -> {Status, emqx_utils_json:decode(Body)}
+    end.
+
 get_clients_expect_error(Auth, Qs) ->
     get_clients(Auth, Qs, true, true).
 
@@ -1687,6 +1726,48 @@ t_keepalive(Config) ->
         request(put, Path, #{interval => 65536}, Config)
     ),
     ok = emqtt:disconnect(C1).
+
+-doc "Verify PUT /clients/:clientid/keepalive updates a WebSocket client.".
+t_keepalive_ws(Config) ->
+    ClientId = "client_keepalive_ws",
+    ClientIdBin = list_to_binary(ClientId),
+    Path = emqx_mgmt_api_test_util:api_path(["clients", ClientId, "keepalive"]),
+    WsPort = get_mqtt_port(node(), ws),
+    {ok, C} = emqtt:start_link(#{port => WsPort, clientid => ClientId, keepalive => 30}),
+    try
+        {ok, _} = emqtt:ws_connect(C),
+        [Pid] = emqx_cm:lookup_channels(ClientIdBin),
+        ?assertMatch(
+            #{conninfo := #{conn_mod := emqx_ws_connection, keepalive := 30}},
+            emqx_ws_connection:info(Pid)
+        ),
+        ?retry(200, 10, begin
+            ?assertMatch(
+                {ok, {?HTTP200, _, #{<<"keepalive">> := 11}}},
+                request(put, Path, #{interval => 11}, Config)
+            )
+        end),
+        ?retry(200, 10, begin
+            ?assertMatch(
+                #{conninfo := #{keepalive := 11}},
+                emqx_ws_connection:info(Pid)
+            )
+        end),
+        ?retry(200, 10, begin
+            ?assertMatch(
+                {ok, {?HTTP200, _, #{<<"keepalive">> := 0}}},
+                request(put, Path, #{interval => 0}, Config)
+            )
+        end),
+        ?retry(200, 10, begin
+            ?assertMatch(
+                #{conninfo := #{keepalive := 0}},
+                emqx_ws_connection:info(Pid)
+            )
+        end)
+    after
+        emqtt:stop(C)
+    end.
 
 t_client_id_not_found(Config) ->
     Body = #{
@@ -2331,11 +2412,14 @@ t_list_clients_exact_lookup_node(Config) ->
         {error, {{_, 500, _}, _, #{<<"code">> := <<"NODE_DOWN">>}}},
         list_request(#{clientid => ClientId, node => <<"nonode@nohost">>}, Config)
     ),
-    %% Unknown node name (atom does not exist).
+    %% Reject an unknown node before issuing an RPC, just as in a full scan.
+    Unknown = <<"no_such_node@no.such.host">>,
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
     ?assertMatch(
-        {error, {{_, 500, _}, _, #{<<"code">> := <<"NODE_DOWN">>}}},
-        list_request(#{clientid => ClientId, node => <<"no_such_node@no.such.host">>}, Config)
+        {error, {{_, 400, _}, _, #{<<"code">> := <<"INVALID_PARAMETER">>}}},
+        list_request(#{clientid => ClientId, node => Unknown}, Config)
     ),
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
     ok = emqtt:disconnect(C).
 
 %% Checks that we can use the bulk subscribe API on a different node than the one a client
@@ -3200,8 +3284,8 @@ time_string_to_epoch(DateTime, Unit) when is_binary(DateTime) ->
     end.
 
 get_mqtt_port(Node, Type) ->
-    {_IP, Port} = erpc:call(Node, emqx_config, get, [[listeners, Type, default, bind]]),
-    Port.
+    Bind = erpc:call(Node, emqx_config, get, [[listeners, Type, default, bind]]),
+    emqx_common_test_helpers:listener_port(Bind).
 
 request(Method, Path, Config) ->
     request(Method, Path, _Params = [], _QueryParams = "", Config).
