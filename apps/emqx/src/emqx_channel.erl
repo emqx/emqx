@@ -1088,7 +1088,37 @@ process_puback(
 %%--------------------------------------------------------------------
 
 process_pubrec(
-    %% TODO: Why discard the Reason Code?
+    ?PUBREC_PACKET(PacketId, ReasonCode, _Properties),
+    Channel =
+        #channel{clientinfo = ClientInfo, session = Session0, conn_flags = Flags}
+) when ReasonCode >= ?RC_UNSPECIFIED_ERROR ->
+    %% A PUBREC with a failure reason code ends the QoS 2 flow:
+    %% no PUBREL is sent and the message is removed from the inflight window.
+    case emqx_session:pubrec(ClientInfo, PacketId, Session0) of
+        {ok, _Msg, Session1} ->
+            case emqx_session:pubcomp(ClientInfo, PacketId, ReasonCode, Flags, Session1) of
+                {ok, [], NSession} ->
+                    {ok, Channel#channel{session = NSession}};
+                {OkEffects, Publishes, NSession} ->
+                    NChannel = apply_session_effects(
+                        OkEffects, Channel#channel{session = NSession}
+                    ),
+                    handle_out(publish, Publishes, NChannel);
+                {error, _} ->
+                    handle_out(disconnect, ?RC_PROTOCOL_ERROR, Channel)
+            end;
+        {error, RC = ?RC_PROTOCOL_ERROR} ->
+            handle_out(disconnect, RC, Channel);
+        {error, ?RC_PACKET_IDENTIFIER_IN_USE} ->
+            ?SLOG(warning, #{msg => "pubrec_packetId_inuse", packetId => PacketId}),
+            ok = inc_metrics('packets.pubrec.inuse', Channel),
+            {ok, Channel};
+        {error, ?RC_PACKET_IDENTIFIER_NOT_FOUND} ->
+            ?TRACE("MQTT", "pubrec_packetId_not_found", #{packetId => PacketId}),
+            ok = inc_metrics('packets.pubrec.missed', Channel),
+            {ok, Channel}
+    end;
+process_pubrec(
     ?PUBREC_PACKET(PacketId, _ReasonCode, Properties),
     Channel =
         #channel{clientinfo = ClientInfo, session = Session}
