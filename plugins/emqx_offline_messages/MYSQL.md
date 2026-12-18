@@ -1,9 +1,7 @@
 # MySQL backend
 
-The MySQL backend uses the same delivery runtime as PostgreSQL.
-It stores QoS 1/2 publishes and delivers them at QoS 1 in per-topic offset order.
-Each subscriber has independent progress. An acknowledgement does not delete another subscriber's messages.
-See [PostgreSQL](POSTGRESQL.md) for the shared subscription, replay, batching and retention semantics.
+See [How it works](README.md#how-it-works) for subscription, replay, batching and retention behavior
+shared by all backends.
 
 ## Requirements
 
@@ -55,8 +53,7 @@ mysql {
 ```
 
 Connection settings are `host`, `port`, `database`, `username`, `password`, `ssl` and `query_timeout`.
-Delivery settings match PostgreSQL: `namespace`, `topics`, `async_batched`, `max_topic_length`,
-`new_subscription_start`, `writer`, `read`, `checkpoint` and `retention`.
+See [Delivery settings](README.md#delivery-settings) for the shared configuration.
 The three connection pool settings are `message_publish_pool_size`, `message_read_pool_size`
 and `subscription_meta_pool_size`.
 MySQL does not have the PostgreSQL `set_statement_timeout` setting.
@@ -80,9 +77,6 @@ MySQL limits the size of one statement with `max_allowed_packet`.
 A batch of messages is sent in one multi-statement query with base64-encoded payloads.
 Set `max_allowed_packet` above 1.4 times `writer.flush_max_bytes` plus the largest expected payload.
 
-PostgreSQL, MySQL and Redis can run simultaneously.
-The plugin rejects a configuration in which the topic filters of two backends overlap.
-
 ## Upgrade from plugin versions before 3.0.0
 
 Version 3.0.0 is a major upgrade. Stop the old plugin version on all nodes before you start
@@ -99,12 +93,12 @@ Subscription behavior changes for MySQL-managed topics:
 - An acknowledgement advances the progress of one subscriber. It does not delete the message for others.
 - Authorization denies exact-topic subscriptions to managed topics with QoS other than 1, and
   subscriptions with client IDs longer than 2048 bytes.
-- With a durable session, a message counts as acknowledged when it is sent to the client (see
-  POSTGRESQL.md).
+- With a durable session, a message counts as acknowledged when it is sent to the client.
+  See [Delivery](README.md#delivery).
 - Exact-topic subscriptions receive messages at QoS 1.
 - Wildcard filters that overlap managed topics are accepted at any QoS. They are stored and
   restored on connect, and they receive live messages only. Stored messages are not replayed to them.
-  See [PostgreSQL](POSTGRESQL.md#subscribing).
+  See [Subscribing](README.md#subscribing).
 
 To retain data from the default legacy schema:
 

@@ -1,9 +1,7 @@
 # Redis backend
 
-The Redis backend uses the same delivery runtime as PostgreSQL and MySQL.
-It stores QoS 1/2 publishes and delivers them at QoS 1 in per-topic offset order.
-Each subscriber has independent progress. An acknowledgement does not delete another subscriber's messages.
-See [PostgreSQL](POSTGRESQL.md) for the shared subscription, replay, batching and retention semantics.
+See [How it works](README.md#how-it-works) for subscription, replay, batching and retention behavior
+shared by all backends.
 
 ## Requirements
 
@@ -36,8 +34,7 @@ Connection settings are `redis_type`, `servers`, `database`, `username`, `passwo
   `sentinel_username` and `sentinel_password` authenticate to the Sentinel servers.
 - `redis_type = cluster`: `servers` lists some of the cluster nodes. `database` is not used.
 
-Delivery settings match PostgreSQL: `namespace`, `topics`, `async_batched`, `max_topic_length`,
-`new_subscription_start`, `writer`, `read`, `checkpoint` and `retention`.
+See [Delivery settings](README.md#delivery-settings) for the shared configuration.
 
 Every worker of the three connection pools (`message_publish_pool_size`, `message_read_pool_size`
 and `subscription_meta_pool_size`) and the cleanup job opens its own connection. With Redis

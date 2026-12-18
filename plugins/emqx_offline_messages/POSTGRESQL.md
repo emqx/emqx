@@ -1,24 +1,7 @@
 # PostgreSQL backend
 
-The PostgreSQL backend stores MQTT messages for a set of topics in PostgreSQL.
-It delivers them to subscribers that connect later, and it delivers them to online subscribers too.
-Each client keeps its own progress for each topic.
-A client that acknowledges a message does not remove that message for other clients.
-
-The configured topics are called *managed topics* in this document.
-
-## How it works
-
-1. A client publishes a QoS 1 or QoS 2 message to a managed topic.
-2. The plugin writes the message to PostgreSQL. The message gets the next number in the topic's sequence.
-   This number is the message *offset*.
-3. The plugin sends the stored message to the subscribers of the topic that are online.
-4. A subscriber that was offline receives the messages it missed when it connects again.
-5. When a subscriber acknowledges a message, the plugin saves the offset of that message for that client.
-   After a reconnect, delivery continues after the saved offset.
-6. A cleanup job deletes old messages by age and by count.
-
-QoS 0 messages to managed topics are not stored. The broker delivers them as usual.
+See [How it works](README.md#how-it-works) for subscription, replay, batching and retention behavior
+shared by all backends.
 
 ## Requirements
 
@@ -57,124 +40,10 @@ QoS 0 messages to managed topics are not stored. The broker delivers them as usu
 
 Clients that were connected before the backend started must connect or subscribe again.
 
-## Subscribing
-
-A subscription that overlaps the managed topics must meet these conditions:
-
-- The client uses MQTT.
-- The topic or filter is not longer than `max_topic_length`.
-- A subscription to an exact topic, without `+` or `#`, uses QoS 1.
-
-The broker rejects other subscriptions that overlap the managed topics with reason code `0x87` (not authorized).
-This includes exact-topic subscriptions with QoS 0 or QoS 2, and gateway clients.
-
-Durable sessions do not report the client's acknowledgements to the plugin. For them, a message
-counts as acknowledged when it is sent to the client, so progress advances on the send. A message
-that was sent but not acknowledged when the client disconnects can be lost: the session does not
-keep it, and the plugin does not deliver it again.
-
-The two kinds of subscription behave differently:
-
-| | Exact topic, for example `offline/device-1` | Wildcard filter, for example `offline/#` or `#` |
-| --- | --- | --- |
-| QoS | 1 | Any |
-| Stored and restored on connect | Yes | Yes |
-| Replays stored messages | Yes, with independent progress | No |
-| Live messages | Yes, in offset order | Yes, through normal session delivery and queue limits. |
-
-A wildcard filter receives live managed messages after their database commit. The session applies
-its normal delivery and queue limits. The plugin does not replay stored messages for wildcard filters.
-A filter such as `#` also receives unmanaged messages through regular routing.
-A client with several matching subscriptions receives one copy per subscription.
-
-Some subscriptions cannot be easily checked by the plugin and receive no stored messages:
-
-- Shared subscriptions (`$share/...`) to an exact managed topic are accepted but receive nothing.
-- Subscriptions created through the REST API or auto-subscribe skip the check. Do not use them for managed topics.
-
-Subscriptions are stored in PostgreSQL:
-
-- When a client connects, the plugin restores its subscriptions to managed topics and its
-  wildcard filters that overlap them. This also happens after a clean start.
-- An explicit UNSUBSCRIBE deletes the stored subscription.
-- A repeated SUBSCRIBE keeps the stored progress.
-- A disconnect keeps the stored subscription. The plugin does not delete subscriptions of
-  clients that do not connect again.
-
-A new subscription starts according to `new_subscription_start`:
-
-- `earliest` (default): the client receives all stored messages of the topic.
-- `latest`: the client receives only messages published after it subscribed.
-
-## Publishing
-
-Publishers can use any QoS.
-Only QoS 1 and QoS 2 messages are stored. QoS 0 messages are delivered by the broker as usual.
-
-The `async_batched` setting chooses when the publisher receives its acknowledgement (PUBACK or PUBREC):
-
-| `async_batched` | Acknowledgement | Risk |
-| --- | --- | --- |
-| `false` (default) | After the database write succeeds or fails | If a write times out but commits, a client retry can store a duplicate. |
-| `true` | When the plugin accepts the message into its write buffer | The message is lost if the buffered write later fails. |
-
-With `async_batched = true`, the plugin writes buffered messages in batches.
-This gives higher throughput because many messages share one database transaction.
-The `writer.*` settings control the batch size and delay.
-
-If a QoS 1/2 publish fails before acknowledgement, the plugin does not deliver it to subscribers.
-MQTT 5 publishers receive an error PUBACK or PUBREC and stay connected.
-MQTT 3.x has no publish error reason code, so publishers receive a normal acknowledgement and
-do not learn that the message failed. The plugin logs and counts the failure.
-
-The HTTP publish API reports a stored message as a success, even when the topic has no subscribers.
-
-The retain flag gets no special handling. The broker's retainer stores retained messages as usual,
-and the plugin stores them as regular messages.
-
-## Delivery
-
-Subscribers receive every stored message at QoS 1, in offset order.
-
-Ordering follows the MQTT rules: messages from one publisher at one QoS keep their order.
-Messages from different publishers, or at different QoS levels, can be stored in any order.
-QoS 0 messages are not stored, so they can arrive before an earlier QoS 1/2 message.
-
-Delivery is at least once:
-
-- A client can receive a message again after a reconnect or a session takeover.
-  The plugin saves progress periodically, so the last acknowledged messages may be sent again.
-- The plugin skips expired messages and rows that it cannot decode.
-
-For in-memory sessions, each PUBACK advances progress, even when it carries an error reason code.
-When the session drops a message, for example because of the no-local option, progress stays at
-the last acknowledged offset. The plugin can read the dropped message again on reconnect until
-the client acknowledges a later message.
-
-## Retention
-
-The cleanup job deletes old messages for each topic. A message is deleted when any of these is true:
-
-- The message is older than `retention.max_age` (7 days by default).
-- The topic has more than `retention.max_messages` newer messages (1,000,000 by default).
-- `new_subscription_start = latest`, and every subscription of the topic has acknowledged the message.
-
-With `earliest`, acknowledged messages stay until the age or count limit removes them, because a new subscriber reads them.
-With `latest`, a topic without subscriptions keeps no messages.
-With `latest`, a subscription of a client that does not connect again keeps the messages that
-it has not acknowledged until the age or count limit removes them. Delete such subscriptions in SQL to release them earlier.
-With `latest`, the cleanup job can delete messages that are published while a new subscription is being created,
-before the new subscriber reads them.
-
-The cleanup job also deletes the row of a topic that has no messages and no subscriptions,
-when the one-day lease of the row has ended. Creating the topic, subscribing to it and publishing to it renew the lease.
-A topic that is used again after its row was deleted starts with offset 1.
-
-The cleanup job runs every `retention.interval` (1 minute by default) on one node of the cluster.
-
 ## Configuration
 
-Durations are in milliseconds. Sizes are in bytes. The defaults are in `priv/config.hocon`.
+See [Delivery settings](README.md#delivery-settings) for the shared configuration.
+Durations are in milliseconds. The defaults are in `priv/config.hocon`.
 
 ### Connection
 
@@ -187,53 +56,18 @@ Durations are in milliseconds. Sizes are in bytes. The defaults are in `priv/con
 | `message_publish_pool_size` | Connections for writing messages |
 | `message_read_pool_size` | Connections for reading messages for subscribers |
 | `subscription_meta_pool_size` | Connections for subscription changes and saved progress |
-
-### Topics and behavior
-
-| Setting | Description |
-| --- | --- |
-| `namespace` | Name that separates deployments that share one database |
-| `topics` | Topic filters of the managed topics. With a mountpoint, use the full topic name including the mountpoint |
-| `max_topic_length` | Maximum length of a managed topic name |
-| `new_subscription_start` | Where a new subscription starts: `earliest` or `latest` |
-| `async_batched` | Acknowledge publishers before the write. See [Publishing](#publishing) |
 | `init_default_schema` | Create the schema at startup. Use for development only |
 
-### Write batching (`async_batched = true` only)
+### Connection pools
 
-| Setting | Description |
-| --- | --- |
-| `writer.pool_size` | Number of batch writers. Each topic always uses the same writer |
-| `writer.min_flush_timeout` | Write a batch when no new message arrives for this time |
-| `writer.max_flush_timeout` | Write a batch at the latest this long after its first message |
-| `writer.flush_max_messages`, `writer.flush_max_bytes` | Write a batch when it reaches this size |
-| `writer.call_timeout` | How long a publisher waits for the writer to accept a message |
+The plugin uses three connection pools, so that one kind of load does not delay another:
 
-### Delivery tuning
+- writes of messages, with connections selected by topic,
+- reads of messages for subscribers,
+- subscription changes and saved progress, with connections selected by client ID.
+  Changes of one client therefore run in order.
 
-| Setting | Description |
-| --- | --- |
-| `read.page_max_messages` | Maximum number of messages read from PostgreSQL at once |
-| `read.idle_poll_interval` | How often an idle subscription checks PostgreSQL for missed messages |
-| `read.reorder_timeout` | How long to wait for a missing message before reading PostgreSQL |
-| `read.reorder_max_distance`, `read.reorder_max_messages` | Minimum and maximum number of messages ahead of the last delivered one that a reader keeps while it waits |
-| `checkpoint.interval` | How long acknowledged progress can stay unsaved, 5 seconds by default |
-| `checkpoint.max_pending` | Save progress earlier after this many acknowledgements |
-
-### Retention
-
-| Setting | Description |
-| --- | --- |
-| `retention.max_age` | Delete messages older than this |
-| `retention.max_messages` | Keep at most this many messages per topic |
-| `retention.interval` | How often the cleanup job runs |
-
-PostgreSQL, MySQL and Redis can run simultaneously.
-The plugin rejects a configuration in which the topic filters of two backends overlap.
-
-The SQL backends share MQTT delivery, batch writing, checkpoints and retention policy.
-Each backend has separate connection pools, writers and metrics.
-Changing one backend's configuration restarts only that backend.
+The cleanup job uses its own connection.
 
 ## Operations
 
@@ -256,12 +90,6 @@ The plugin reports these counters:
 When `pages_read` grows with the message rate, subscribers are reading from storage instead of
 receiving live copies.
 
-### Configuration changes
-
-A configuration change restarts the backend.
-During the restart, QoS 1/2 publishes to managed topics fail without disconnecting the publisher.
-If the backend fails to start, it keeps failing these publishes and the health check until the next configuration change.
-
 ### Connection poolers
 
 The plugin uses regular queries only. It does not use `LISTEN`/`NOTIFY`.
@@ -272,6 +100,12 @@ If a pooler does not keep session settings, set `set_statement_timeout = false` 
 ALTER ROLE emqx SET statement_timeout = '5s';
 ```
 
+### Topic cleanup
+
+In addition to [message retention](README.md#retention), the cleanup job deletes the row of a topic
+that has no messages and no subscriptions once its one-day lease ends.
+Creating the topic, subscribing to it and publishing to it renew the lease.
+
 ### Resetting a topic
 
 The plugin does not support resetting a topic.
@@ -280,77 +114,6 @@ To start a topic from scratch, delete its message, subscription and topic rows w
 ### Schema version
 
 The plugin checks the schema version at startup.
-
-## Technical details
-
-### Live delivery and recovery
-
-After the plugin writes a message, it sends the stored message to the subscribers on all nodes.
-Each subscriber connection has a reader for each managed subscription.
-The reader keeps the offset of the last message it delivered.
-
-- When the next message arrives in order, the reader delivers it immediately, without a database read.
-- The plugin sends the messages of one write as one batch. When a batch arrives ahead of a missing
-  message, the reader holds it for up to `read.reorder_timeout`. If the missing messages do not
-  arrive, the reader reads them from PostgreSQL.
-- The reader holds batches that end at most a window of messages ahead of the last delivered one.
-  Each running node is a source of batches, so the window is sized in recent batches per node:
-  two per node. It is at least `read.reorder_max_distance` and at most
-  `read.reorder_max_messages`. When a batch ends further ahead, the reader drops the held batches
-  and reads from PostgreSQL immediately.
-- An idle reader reads from PostgreSQL every `read.idle_poll_interval`. This finds messages whose live copy
-  was lost.
-- A failed read is retried with exponential backoff from 1 second up to `read.idle_poll_interval`.
-
-### Flow control
-
-The reader takes new messages only while the connection can accept them.
-The broker allows about 100 undelivered or unacknowledged messages per subscription.
-When this limit is reached, the reader drops new live messages and reads them from PostgreSQL later.
-Messages already queued for a stalled connection are limited by the broker's `force_shutdown` settings.
-
-### Progress
-
-The reader saves the latest acknowledged offset `checkpoint.interval` after an acknowledgement,
-after `checkpoint.max_pending` acknowledgements, and on disconnect.
-A subscription without new acknowledgements does not run this timer.
-Saving progress does not wait for the database. A failed save is not retried.
-After a crash, a client can receive again the messages acknowledged since the last save.
-
-Session hooks wait for the database when saving subscriptions on SUBSCRIBE or deleting them on
-UNSUBSCRIBE. They log failed writes without retrying them. The replay reader only reads the
-saved starting offset and checkpoints delivery progress. Changing the backend or namespace
-does not copy existing subscriptions. Subscribe again to save them under the new configuration.
-Retention covers only the configured namespace, so the rows of an old namespace stay until they
-are deleted by hand.
-
-### Connection pools
-
-The plugin uses three connection pools, so that one kind of load does not delay another:
-
-- writes of messages, with connections selected by topic,
-- reads of messages for subscribers,
-- subscription changes and saved progress, with connections selected by client ID.
-  Changes of one client therefore run in order.
-
-The cleanup job uses its own connection.
-
-### Message hook
-
-The plugin handles publishes in a `message.publish` hook with priority -1, after hooks with the default priority 0.
-Register message transformations before this hook, so that the stored message is the transformed one.
-The hook skips messages that an earlier hook rejected.
-For a stored message, the broker does not route the original message, and it counts the publish once in `messages.publish`.
-
-### Asynchronous writing
-
-With `async_batched = true`:
-
-- Each topic is assigned to one batch writer. Writes of one writer run one after another.
-  Many busy topics on one writer can delay acceptance beyond `writer.call_timeout`, which fails the publish.
-  A message whose acceptance timed out can still be stored later.
-- Stopping the backend writes the buffered messages within `writer.call_timeout`.
-- If a writer crashes, its buffered messages are dropped and counted in `write_failed`. No message is stored twice.
 
 ## Tests
 
