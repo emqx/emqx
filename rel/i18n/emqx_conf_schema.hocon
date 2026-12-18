@@ -763,6 +763,31 @@ Each run walks all processes and forces a garbage collection on each process tha
 node_global_gc_interval.label:
 """Global GC Interval"""
 
+node_secret_file_allow_list.desc:
+"""The files that a secret can read its value from.
+A secret field, for example a password, accepts the form `file://<path>`. EMQX then reads the value from that file each time it needs the secret.
+This setting is a list of path patterns. A secret can read a file only when its path matches one of the patterns.
+
+In a pattern:
+- `*` matches any number of characters inside one path component.
+- `?` matches one character inside one path component.
+- `**`, as a whole path component, matches any number of components. For example, `/run/secrets/**` matches every file below `/run/secrets`.
+
+A pattern must be an absolute path, or start with `**`. The pattern `**` on its own allows every path. An empty list allows no file.
+Path separators are `/`.
+
+EMQX compares a pattern with the real path of the file. It makes the path absolute, and it resolves the symbolic links and the `..` components in it first. So a symbolic link in an allowed directory does not give access to a file outside that directory. The directory at the start of a pattern, up to its first wildcard, can be a symbolic link too.
+In a mounted secret volume, for example in Kubernetes, each file is a symbolic link to a file in a subdirectory of the volume. Use a pattern that ends with `/**` for such a volume, for example `/run/secrets/**`. The pattern `/run/secrets/*` does not match these files.
+
+EMQX does not check the path when the secret is set. When the file matches no pattern, EMQX does not read it when it needs the secret. The component that uses the secret, for example a connector, fails with the error `secret_file_rejected`, the path and the reason `not_in_allow_list`.
+
+One more rule does not depend on this setting: the file that `node.cookie` points to is never read as a secret. The error is the same, with the reason `node_cookie_file`.
+
+This setting does not apply to `license.key`. A license file needs no pattern in the list."""
+
+node_secret_file_allow_list.label:
+"""Secret File Allow List"""
+
 node_secret_file_max_size.desc:
 """The maximum size of a file that a <code>file://</code> secret refers to.<br/>
 EMQX reads the file each time it uses the secret. When the file is larger than this size, or its content is not UTF-8 text, EMQX does not use the content. The component that uses the secret, for example a connector, fails with the error <code>secret_file_rejected</code>, the path and the reason."""

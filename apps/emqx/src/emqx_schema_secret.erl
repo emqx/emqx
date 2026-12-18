@@ -11,6 +11,7 @@
 
 -export([mk/1]).
 -export([check_opts/1]).
+-export([is_file/1]).
 
 %% HOCON Schema API
 -export([convert_secret/2, source/1]).
@@ -35,7 +36,7 @@
 
 -dialyzer({nowarn_function, source/1}).
 %% The `is_function/2` guard in `convert_secret/2` hides the opaque `emqx_secret:t/1` type.
--dialyzer({no_opaque, check_closure/2}).
+-dialyzer({no_opaque, [check_closure/2, is_file/1]}).
 
 -define(FILE_SECRET_OPT, file_secret).
 -define(FILE_SECRET_DENIED, <<
@@ -97,6 +98,21 @@ check_closure(Secret, #{?FILE_SECRET_OPT := deny} = Opts) ->
     Secret;
 check_closure(Secret, #{}) ->
     Secret.
+
+-doc """
+Tell whether `Secret` reads its value from a file. The file is not read.
+
+A schema validator uses it to skip the check of the value: no secret file is read
+in a config check.
+""".
+-spec is_file(emqx_secret:t(t()) | term()) -> boolean().
+is_file(Secret) when is_function(Secret, 0) ->
+    case emqx_secret:term_safe(Secret) of
+        {ok, {file, _Source}} -> true;
+        _ -> false
+    end;
+is_file(_Value) ->
+    false.
 
 -spec wrap(source()) -> emqx_secret:t(t()).
 wrap(<<"file://", _Filename/binary>> = Secret) ->
