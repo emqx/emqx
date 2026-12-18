@@ -2135,6 +2135,83 @@ t_mailbox_overload(Config) ->
     end,
     ?assertEqual(100, length(messages(Config, Topic))).
 
+-doc "Skip expired live copies without changing the offsets of later messages.".
+t_live_expiry(Config) ->
+    restart_with(Config, #{<<"read">> => #{<<"idle_poll_interval">> => 60000}}),
+    Topic = <<"offline/live-expiry">>,
+    ClientId = <<"live-expiry">>,
+    Sub = client(Config, ClientId, []),
+    subscribe_caught_up(Sub, ClientId, Topic),
+    Metrics0 = delivery_metrics(Config),
+    [First, Last] = live_messages(Topic, [<<"first">>, <<"last">>]),
+    Expired = expiring_message(Topic, erlang:system_time(millisecond) - 2500),
+    Batch = [Expired, First, Expired],
+    {Identity, 1} = store_live_batch(Config, Topic, Batch),
+    ok = emqx_omp_store:dispatch(Batch, Identity, 1),
+    ?assertEqual([<<"first">>], payloads(receive_messages(1))),
+    ?retry(50, 100, ?assertEqual(2, cursor(Config, ClientId, Topic))),
+
+    %% The skipped tail must not leave a gap before the next batch.
+    {Identity, 4} = store_live_batch(Config, Topic, [Last]),
+    ok = emqx_omp_store:dispatch([Last], Identity, 4),
+    ?assertEqual([<<"last">>], payloads(receive_messages(1))),
+    ?retry(50, 100, ?assertEqual(4, cursor(Config, ClientId, Topic))),
+    ?assertMatch(#{live_delivered := 2, pages_read := 0}, delivery_delta(Config, Metrics0)),
+    ok = emqtt:disconnect(Sub).
+
+-doc "Skip a live message that expires while the reader waits for a missing offset.".
+t_live_reorder_expiry(Config) ->
+    restart_with(Config, #{
+        <<"read">> => #{<<"reorder_timeout">> => 5000, <<"idle_poll_interval">> => 60000}
+    }),
+    Topic = <<"offline/reorder-expiry">>,
+    ClientId = <<"reorder-expiry">>,
+    Sub = client(Config, ClientId, []),
+    subscribe_caught_up(Sub, ClientId, Topic),
+    Metrics0 = delivery_metrics(Config),
+    [First, Last] = live_messages(Topic, [<<"first">>, <<"last">>]),
+    Expiring = expiring_message(Topic, erlang:system_time(millisecond)),
+    {Identity, 1} = store_live_batch(Config, Topic, [First, Expiring, Last]),
+    ok = emqx_omp_store:dispatch([Expiring], Identity, 2),
+    ?retry(10, 50, ?assertMatch(#{live_buffered := 1}, delivery_delta(Config, Metrics0))),
+    ?assertNot(emqx_message:is_expired(Expiring, default)),
+
+    %% Fill the gap only after the buffered message expires.
+    ?retry(50, 40, ?assert(emqx_message:is_expired(Expiring, default))),
+    ok = emqx_omp_store:dispatch([First], Identity, 1),
+    ok = emqx_omp_store:dispatch([Last], Identity, 3),
+    ?assertEqual([<<"first">>, <<"last">>], payloads(receive_messages(2))),
+    ?retry(50, 100, ?assertEqual(3, cursor(Config, ClientId, Topic))),
+    ?assertMatch(#{live_delivered := 2, pages_read := 0}, delivery_delta(Config, Metrics0)),
+    ok = emqtt:disconnect(Sub).
+
+-doc "Exclude expired messages from live wildcard delivery.".
+t_wildcard_expiry(Config) ->
+    Topic = <<"offline/wildcard-expiry">>,
+    Sub = client(Config, <<"wildcard-expiry">>, []),
+    {ok, _, [1]} = emqtt:subscribe(Sub, <<"offline/+">>, 1),
+    Expired = expiring_message(Topic, erlang:system_time(millisecond) - 2500),
+    Batch = [Expired | live_messages(Topic, [<<"fresh">>])],
+    {Identity, 1} = store_live_batch(Config, Topic, Batch),
+    ok = emqx_omp_store:dispatch(Batch, Identity, 1),
+    ?assertEqual([<<"fresh">>], payloads(receive_messages(1))),
+    no_messages(),
+    ok = emqtt:disconnect(Sub).
+
+expiring_message(Topic, Timestamp) ->
+    Msg = emqx_message:make(<<"publisher">>, 1, Topic, <<"expiring">>),
+    Msg#message{
+        timestamp = Timestamp,
+        headers = #{properties => #{'Message-Expiry-Interval' => 1}}
+    }.
+
+store_live_batch(Config, Topic, Messages) ->
+    Backend = ?config(backend, Config),
+    Namespace = ?config(namespace, Config),
+    Encoded = [emqx_omp_store:encode(Msg) || Msg <- Messages],
+    {ok, {Id, Offset}} = Backend:append(?config(db, Config), Namespace, Topic, Encoded),
+    {{{backend_id(Config), Namespace}, Id}, Offset}.
+
 -doc "Deliver live copies that arrive out of order in offset order without a database read.".
 t_live_reorder(Config) ->
     restart_with(Config, #{

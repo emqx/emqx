@@ -122,7 +122,8 @@ QoS 0 messages can arrive before an earlier QoS 1/2 message.
 
 In-memory sessions provide at-least-once delivery. A client can receive messages again after
 a reconnect or session takeover because the plugin saves progress periodically.
-Replay skips expired messages and messages the plugin cannot decode.
+Live delivery and replay skip messages whose MQTT 5 `Message Expiry Interval` has elapsed.
+The reader checks buffered messages when it releases them. Replay also skips messages the plugin cannot decode.
 
 Durable sessions do not report the client's acknowledgements to the plugin.
 The plugin advances progress when the session sends the message.

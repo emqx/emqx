@@ -21,6 +21,7 @@ The backend uses three pools:
 -export([pool_specs/1, connect/1, install/1, encode/1, decode/3, dispatch/3, pool/2]).
 -export([
     health/1,
+    is_expired/1,
     append/3,
     append_sync/3,
     append_batch/4,
@@ -203,23 +204,28 @@ dispatch([#message{topic = Topic} | _] = Messages, {Namespace, Id}, Offset) ->
         })
     ).
 
+-doc "Check a live copy against the same MQTT expiry deadline stored for replay.".
+-spec is_expired(emqx_types:message()) -> boolean().
+is_expired(Msg) ->
+    case expires_at(Msg) of
+        null -> false;
+        Expiry -> Expiry =< erlang:system_time(millisecond)
+    end.
+
 -doc "Encode MQTT fields and binary properties for the versioned JSON append format.".
 -spec encode(emqx_types:message()) -> emqx_omp_backend:encoded_message().
-encode(#message{
-    id = Id,
-    from = From,
-    qos = QoS,
-    flags = Flags,
-    payload = Payload,
-    timestamp = Published,
-    headers = Headers
-}) ->
+encode(
+    #message{
+        id = Id,
+        from = From,
+        qos = QoS,
+        flags = Flags,
+        payload = Payload,
+        timestamp = Published,
+        headers = Headers
+    } = Msg
+) ->
     Props = maps:get(properties, Headers, #{}),
-    Expiry =
-        case Props of
-            #{'Message-Expiry-Interval' := Seconds} -> Published + Seconds * 1000;
-            _ -> null
-        end,
     #{
         message_id => base64:encode(Id),
         sender => sender(From),
@@ -228,7 +234,7 @@ encode(#message{
         payload => base64:encode(Payload),
         properties => #{version => 1, values => encode_properties(Props)},
         published_at => Published,
-        expires_at => Expiry
+        expires_at => expires_at(Msg)
     }.
 
 -doc "Decode a stored row and validate its MQTT properties before replay.".
@@ -333,6 +339,13 @@ pool(Role, #{instance := Instance} = Config) ->
 %% Redis Cluster workers reuse their private pool names across backend restarts.
 pool_prefix(Role, #{backend_id := BackendId}) ->
     <<"omp_", (atom_to_binary(BackendId))/binary, "_", (atom_to_binary(Role))/binary>>.
+
+expires_at(#message{
+    timestamp = Published, headers = #{properties := #{'Message-Expiry-Interval' := Seconds}}
+}) ->
+    Published + Seconds * 1000;
+expires_at(_) ->
+    null.
 
 sender(From) when is_atom(From) -> atom_to_binary(From);
 sender(From) when is_binary(From) -> From.

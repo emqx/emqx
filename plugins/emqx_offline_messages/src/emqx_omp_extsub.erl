@@ -297,13 +297,14 @@ live_batch(#batch{first = First0, count = Count0} = Batch0, HasDemand, Handler0)
             case {HasDemand, IsNext} of
                 {true, true} ->
                     %% The next batch: deliver it and the buffered batches that follow it.
-                    #batch{messages = Messages0} = with_headers(Batch1, Handler1),
-                    {Handler, Messages, Released} = drain(
-                        Handler1#h{offset_cursor = Last, last_activity = now_ms()},
-                        lists:reverse(Messages0),
+                    {Handler, Messages, Released} = release_live(
+                        Batch1#batch.messages,
+                        First,
+                        Handler1#h{last_activity = now_ms()},
+                        [],
                         0
                     ),
-                    emqx_omp:count(live_delivered, Count + Released, Config),
+                    emqx_omp:count(live_delivered, Released, Config),
                     {ensure_reorder_timer(Handler), lists:reverse(Messages)};
                 {false, _} ->
                     %% No ExtSub demand: drop the batch and recover it from the database.
@@ -315,9 +316,7 @@ live_batch(#batch{first = First0, count = Count0} = Batch0, HasDemand, Handler0)
                             %% A gap or a pending read: keep the batch until the gap is filled.
                             emqx_omp:count(live_buffered, Count, Config),
                             Handler = Handler1#h{
-                                reorder_buffer = ReorderBuffer#{
-                                    First => with_headers(Batch1, Handler1)
-                                },
+                                reorder_buffer = ReorderBuffer#{First => Batch1},
                                 reorder_buffered = Handler1#h.reorder_buffered + Count,
                                 last_activity = now_ms()
                             },
@@ -360,15 +359,17 @@ recent_batch(Size, #h{recent_batch = Recent}) ->
 node_count() ->
     length(emqx:running_nodes()).
 
--doc "Set the delivery headers on the copies of a batch.".
-with_headers(#batch{first = First, count = Count, messages = Messages} = Batch, Handler) ->
-    Batch#batch{
-        messages = lists:zipwith(
-            fun(Offset, Msg) -> message(Offset, Msg, Handler) end,
-            lists:seq(First, First + Count - 1),
-            Messages
-        )
-    }.
+-doc "Check expiry at release and advance the offset even for skipped copies.".
+release_live([Msg | Rest], Offset, Handler, Messages, Released) ->
+    case emqx_omp_store:is_expired(Msg) of
+        true ->
+            release_live(Rest, Offset + 1, Handler, Messages, Released);
+        false ->
+            Live = message(Offset, Msg, Handler),
+            release_live(Rest, Offset + 1, Handler, [Live | Messages], Released + 1)
+    end;
+release_live([], Offset, Handler, Messages, Released) ->
+    drain(Handler#h{offset_cursor = Offset - 1}, Messages, Released).
 
 message(Offset, Msg, #h{
     config = #{namespace := Namespace, backend_id := BackendId}, topic = Topic, topic_id = Id
@@ -385,14 +386,15 @@ the returned messages are in reverse offset order. `Released` counts the release
 drain(#h{offset_cursor = Cursor, reorder_buffer = ReorderBuffer0} = Handler, Messages, Released) ->
     case maps:take(Cursor + 1, ReorderBuffer0) of
         {#batch{count = Count, messages = Batch}, ReorderBuffer} ->
-            drain(
+            release_live(
+                Batch,
+                Cursor + 1,
                 Handler#h{
-                    offset_cursor = Cursor + Count,
                     reorder_buffer = ReorderBuffer,
                     reorder_buffered = Handler#h.reorder_buffered - Count
                 },
-                lists:reverse(Batch, Messages),
-                Released + Count
+                Messages,
+                Released
             );
         error ->
             {Handler, Messages, Released}

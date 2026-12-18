@@ -227,9 +227,11 @@ on_info(
 ) when is_binary(Filter) ->
     case emqx_topic:wildcard(Filter) of
         true ->
-            {ok, Acc#{
-                deliver := [#deliver{topic = Filter, message = Msg} || Msg <- Batch] ++ Delivers
-            }};
+            Live = [
+                #deliver{topic = Filter, message = Msg}
+             || Msg <- Batch, not emqx_omp_store:is_expired(Msg)
+            ],
+            {ok, Acc#{deliver := Live ++ Delivers}};
         false ->
             {ok, Acc}
     end;
