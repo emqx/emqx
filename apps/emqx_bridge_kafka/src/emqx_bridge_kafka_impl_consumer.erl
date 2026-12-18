@@ -5,6 +5,13 @@
 
 -behaviour(emqx_resource).
 
+%% `brod' requires an atom client ID; dry runs use a fixed atom.
+-elvis([
+    {elvis_style, no_common_caveats_call, #{
+        ignore => [{emqx_bridge_kafka_impl_consumer, make_client_id, 1}]
+    }}
+]).
+
 %% `emqx_resource' API
 -export([
     resource_type/0,
@@ -34,6 +41,7 @@
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 %% needed for the #kafka_message record definition
 -include_lib("brod/include/brod.hrl").
+-include_lib("kafka_protocol/include/kpro.hrl").
 -include_lib("emqx_resource/include/emqx_resource.hrl").
 
 -type connector_config() :: #{
@@ -529,7 +537,7 @@ do_get_status(ClientID, [KafkaTopic | RestTopics], SubscriberId) ->
                 "Unauthorized topic. Please check your configurations and Kafka ACLs",
             {?status_disconnected, Message};
         {error, Reason} ->
-            {?status_disconnected, Reason}
+            {?status_disconnected, maybe_clean_error(Reason)}
     end;
 do_get_status(_ClientID, _KafkaTopics = [], SubscriberId) ->
     %% After all kafka topics are checked, check group subscriber
@@ -578,8 +586,8 @@ get_topics_connectivity_status(ClientID, [KafkaTopic | Rest]) ->
         ok ->
             get_topics_connectivity_status(ClientID, Rest);
         {error, Reason} ->
-            Msg = io_lib:format("Failed to connect partition 0; topic=~s; error=~p", [
-                KafkaTopic, Reason
+            Msg = io_lib:format("Failed to connect partition 0; topic=~s; error=~0p", [
+                KafkaTopic, maybe_clean_error(Reason)
             ]),
             {?status_disconnected, iolist_to_binary(Msg)}
     end.
@@ -627,28 +635,133 @@ check_client_connectivity(ClientPid) ->
             {?status_disconnected, maybe_clean_error(Reason)};
         {error, Reason} ->
             %% `brod' should have already logged the client being down.
-            case maybe_clean_error(Reason) of
-                {group_authorization_failed, _} ->
-                    %% We're connected.
+            case is_group_acl_denied(Reason) of
+                true ->
+                    %% We're connected. Classify the original reply, not the display text.
                     ?tp("kafka_consumer_hc_group_acl_deny", #{}),
                     ?status_connected;
-                CleanReason ->
-                    {?status_disconnected, CleanReason}
+                false ->
+                    {?status_disconnected, maybe_clean_error(Reason)}
             end;
         {ok, _Metadata} ->
             ?status_connected
     end.
 
+is_group_acl_denied([{error_code, group_authorization_failed}, {error_msg, _} | _]) -> true;
+is_group_acl_denied({group_authorization_failed, _}) -> true;
+is_group_acl_denied(_) -> false.
+
 %% Attempt to make the returned error a bit more friendly.
+maybe_clean_error({client_down, Reason}) ->
+    {client_down, maybe_clean_error(Reason)};
+maybe_clean_error({connection_down, Reason}) ->
+    {connection_down, clean_connection_down_reason(Reason)};
+maybe_clean_error([{error_code, Code}, {error_msg, Msg} | _]) ->
+    {Code, Msg};
 maybe_clean_error(Reason) ->
-    case Reason of
-        [{{Host, Port}, {nxdomain, _Stacktrace}} | _] when is_integer(Port) ->
-            HostPort = iolist_to_binary([Host, ":", integer_to_binary(Port)]),
-            {HostPort, nxdomain};
-        [{error_code, Code}, {error_msg, Msg} | _] ->
-            {Code, Msg};
-        _ ->
-            Reason
+    case maybe_clean_broker_errors(Reason) of
+        {ok, Cleaned} ->
+            Cleaned;
+        error ->
+            clean_kpro_error(Reason)
+    end.
+
+maybe_clean_broker_errors([_ | _] = Errors) ->
+    clean_broker_errors(Errors, []);
+maybe_clean_broker_errors(_) ->
+    error.
+
+clean_broker_errors([], Acc) ->
+    {ok, unwrap_single(lists:usort(Acc))};
+clean_broker_errors([{{Host, Port}, Err} | Rest], Acc) when
+    is_integer(Port), Port >= 0, Port =< 65535
+->
+    case try_format_host(Host) of
+        {ok, HostBin} ->
+            Endpoint = format_host_port(HostBin, Port),
+            clean_broker_errors(Rest, [{Endpoint, clean_kpro_error(Err)} | Acc]);
+        error ->
+            error
+    end;
+clean_broker_errors(_, _Acc) ->
+    error.
+
+unwrap_single([Single]) -> Single;
+unwrap_single(Many) -> Many.
+
+clean_connection_down_reason({shutdown, [{api, _}, {vsn, _}, {caller, _}, {reason, Reason}]}) ->
+    clean_kpro_error(Reason);
+clean_connection_down_reason({shutdown, Reason}) ->
+    clean_kpro_error(Reason);
+clean_connection_down_reason(Reason) ->
+    clean_kpro_error(Reason).
+
+clean_kpro_error({Reason, Stacktrace}) ->
+    case is_stacktrace(Stacktrace) of
+        true -> clean_kpro_reason(Reason);
+        false -> {clean_kpro_reason(Reason), Stacktrace}
+    end;
+clean_kpro_error(Reason) ->
+    clean_kpro_reason(Reason).
+
+clean_kpro_reason({#kpro_req{}, Reason}) ->
+    clean_kpro_error(Reason);
+clean_kpro_reason({sasl_auth_error, Reason}) ->
+    {sasl_auth_error, clean_kpro_error(Reason)};
+clean_kpro_reason(Reason) ->
+    Reason.
+
+is_stacktrace([_ | _] = Stack) ->
+    all_list(fun is_stack_item/1, Stack);
+is_stacktrace(_) ->
+    false.
+
+is_stack_item({Mod, Fun, ArityOrArgs, Loc}) ->
+    is_atom(Mod) andalso
+        is_atom(Fun) andalso
+        (is_integer(ArityOrArgs) orelse is_list(ArityOrArgs)) andalso
+        is_list(Loc);
+is_stack_item({Fun, ArityOrArgs, Loc}) ->
+    is_function(Fun) andalso
+        (is_integer(ArityOrArgs) orelse is_list(ArityOrArgs)) andalso
+        is_list(Loc);
+is_stack_item(_) ->
+    false.
+
+try_format_host(Host) when is_binary(Host), Host =/= <<>> ->
+    {ok, Host};
+try_format_host(Host) when is_atom(Host) ->
+    {ok, atom_to_binary(Host, utf8)};
+try_format_host([_ | _] = Host) ->
+    case is_byte_list(Host) of
+        true -> {ok, list_to_binary(Host)};
+        false -> error
+    end;
+try_format_host(Host) when is_tuple(Host) ->
+    case inet:ntoa(Host) of
+        {error, _} -> error;
+        Addr -> {ok, list_to_binary(Addr)}
+    end;
+try_format_host(_) ->
+    error.
+
+is_byte_list(List) ->
+    all_list(fun(C) -> is_integer(C) andalso C >= 0 andalso C =< 255 end, List).
+
+%% Broken library error terms are still diagnostics, not health check crashes.
+all_list(Pred, [Value | Rest]) -> Pred(Value) andalso all_list(Pred, Rest);
+all_list(_Pred, []) -> true;
+all_list(_Pred, _Tail) -> false.
+
+format_host_port(HostBin, Port) ->
+    PortBin = integer_to_binary(Port),
+    case {HostBin, binary:match(HostBin, <<":">>)} of
+        {<<"[", _/binary>>, _} ->
+            <<HostBin/binary, ":", PortBin/binary>>;
+        {_, nomatch} ->
+            <<HostBin/binary, ":", PortBin/binary>>;
+        {_, _} ->
+            <<"[", HostBin/binary, "]:", PortBin/binary>>
     end.
 
 %% Client ID is better to be unique to make it easier for Kafka side trouble shooting.
