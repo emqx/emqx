@@ -96,8 +96,9 @@ esockd_options_test() ->
     TcpOpts = proplists:get_value(tcp_options, Opts),
     ?assertEqual(10, proplists:get_value(backlog, TcpOpts)),
     ?assertEqual(true, proplists:get_value(nodelay, TcpOpts)),
+    %% No ALPN: a WebSocket client that prefers h2 must get HTTP/1.1.
     ?assertEqual(
-        [<<"h2">>, <<"http/1.1">>],
+        undefined,
         proplists:get_value(alpn_preferred_protocols, proplists:get_value(ssl_options, Opts))
     ).
 

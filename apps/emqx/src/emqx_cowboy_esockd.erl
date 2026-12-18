@@ -41,9 +41,6 @@ module. The proxy protocol information goes to cowboy in the format of
     {send_timeout_close, true}
 ]).
 
-%% The ALPN list that `cowboy:start_tls/3' adds to every TLS listener.
--define(ALPN, [<<"h2">>, <<"http/1.1">>]).
-
 %% The time a connection gets to stop when the listener stops, the same as the
 %% ranch default.
 -define(SHUTDOWN, 5000).
@@ -56,25 +53,21 @@ with the cowboy protocol options `ProtoOpts`.
 proxy protocol, `tcp_options` and, for TLS, `ssl_options`. The function adds:
 
 - the TCP defaults that ranch gives a cowboy listener, below `tcp_options`;
-- the ALPN list `h2, http/1.1` that cowboy gives a TLS listener, unless
-  `ssl_options` already has one;
 - `proxy_header` in `ProtoOpts`, from the esockd `proxy_protocol` option, so the
   two cannot disagree;
 - `{classify_shutdown, fun classify_shutdown/1}`: cowboy connections exit with
   `{shutdown, Reason}` on every close, and esockd would report each one at
   error level.
+
+It adds no ALPN list, unlike `cowboy:start_tls/3`. A TLS listener speaks HTTP/2
+only when its `ssl_options` offer `h2` in `alpn_preferred_protocols`. A
+WebSocket listener must not offer it: cowboy refuses a WebSocket upgrade over
+HTTP/2, so a client that prefers `h2` could not connect.
 """.
 -spec esockd_options(atom(), cowboy:opts(), [esockd:option()]) -> [esockd:option()].
 esockd_options(Ref, ProtoOpts0, Opts0) ->
     TcpOpts = emqx_utils:merge_opts(?TCP_DEFAULTS, proplists:get_value(tcp_options, Opts0, [])),
-    Opts1 = lists:keystore(tcp_options, 1, Opts0, {tcp_options, TcpOpts}),
-    Opts =
-        case lists:keyfind(ssl_options, 1, Opts1) of
-            {ssl_options, SslOpts} ->
-                lists:keystore(ssl_options, 1, Opts1, {ssl_options, ensure_alpn(SslOpts)});
-            false ->
-                Opts1
-        end,
+    Opts = lists:keystore(tcp_options, 1, Opts0, {tcp_options, TcpOpts}),
     ProtoOpts = ProtoOpts0#{
         proxy_header => proplists:get_bool(proxy_protocol, Opts),
         ranch_remove_connection => false
@@ -117,12 +110,6 @@ listen_on(Id) ->
     case [ListenOn || {{ListenerId, ListenOn}, _Pid} <- esockd:listeners(), ListenerId =:= Id] of
         [ListenOn | _] -> {ok, ListenOn};
         [] -> error
-    end.
-
-ensure_alpn(SslOpts) ->
-    case lists:keymember(alpn_preferred_protocols, 1, SslOpts) of
-        true -> SslOpts;
-        false -> [{alpn_preferred_protocols, ?ALPN} | SslOpts]
     end.
 
 -doc "The esockd `connection_mfargs` callback. Starts one connection process.".
@@ -264,6 +251,7 @@ ssl_tlv(_, SSL) -> SSL.
 
 %% The same exits as `emqx_connection', so esockd counts the same shutdown
 %% reasons for every listener type.
+-spec exit_on_sock_error(term()) -> no_return().
 exit_on_sock_error(Reason) when
     Reason =:= closed; Reason =:= einval; Reason =:= enotconn
 ->

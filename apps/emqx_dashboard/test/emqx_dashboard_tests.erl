@@ -30,3 +30,37 @@ ensure_ssl_cert_reports_a_missing_certificate_test() ->
     after
         meck:unload(emqx_default_cert)
     end.
+
+%% The resolved HTTPS options offer HTTP/2, as `cowboy:start_tls/3' does.
+ensure_ssl_cert_offers_http2_test() ->
+    Dir = string:trim(os:cmd("mktemp -d")),
+    CertFile = filename:join(Dir, "cert.pem"),
+    KeyFile = filename:join(Dir, "key.pem"),
+    ok = file:write_file(CertFile, <<>>),
+    ok = file:write_file(KeyFile, <<>>),
+    try
+        SslOpts0 = #{certfile => CertFile, keyfile => KeyFile},
+        {ok, #{https := #{ssl_options := SslOpts}}} =
+            emqx_dashboard:ensure_ssl_cert(#{https => #{bind => 18084, ssl_options => SslOpts0}}),
+        ?assertEqual(
+            [<<"h2">>, <<"http/1.1">>], proplists:get_value(alpn_preferred_protocols, SslOpts)
+        ),
+        ?assert(lists:all(fun is_tuple/1, SslOpts))
+    after
+        file:del_dir_r(Dir)
+    end.
+
+%% list_listeners/0 reads the config as it is, HTTPS included.
+list_listeners_with_https_test() ->
+    meck:new(emqx_conf, [passthrough, no_link, no_history]),
+    meck:expect(emqx_conf, get, fun([dashboard, listeners], _) ->
+        #{https => #{bind => 18084, ssl_options => #{certfile => "cert.pem"}}}
+    end),
+    try
+        [{'https:dashboard', https, 18084, EsockdOpts, _}] = emqx_dashboard:list_listeners(),
+        ?assertEqual(
+            #{certfile => "cert.pem"}, proplists:get_value(ssl_options, EsockdOpts)
+        )
+    after
+        meck:unload(emqx_conf)
+    end.

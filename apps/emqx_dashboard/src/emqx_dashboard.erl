@@ -554,8 +554,11 @@ ensure_ssl_cert(Listeners = #{https := Https0 = #{ssl_options := SslOpts0}}) ->
     maybe
         {ok, SslOpts} ?= emqx_tls_lib:ensure_default_certs(SslOpts0),
         %% The resolved `ssl' options, for esockd_opts/1. No TLS-PSK on the
-        %% Dashboard.
-        SslOpts1 = proplists:delete(user_lookup_fun, emqx_tls_lib:to_server_opts(tls, SslOpts)),
+        %% Dashboard. HTTP/2 is offered as `cowboy:start_tls/3' offers it.
+        SslOpts1 = [
+            {alpn_preferred_protocols, [<<"h2">>, <<"http/1.1">>]}
+            | proplists:delete(user_lookup_fun, emqx_tls_lib:to_server_opts(tls, SslOpts))
+        ],
         {ok, Listeners#{https => Https0#{ssl_options => SslOpts1}}}
     end;
 ensure_ssl_cert(Listeners) ->
