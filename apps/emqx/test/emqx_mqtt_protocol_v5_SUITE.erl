@@ -939,7 +939,7 @@ t_connect_emit_stats_timeout(init, Config) ->
     [{stats_emit_interval, NewInterval} | Config];
 t_connect_emit_stats_timeout('end', _Config) ->
     snabbkaffe:stop(),
-    emqx_config:put_zone_conf(default, [mqtt, stats_emit_interval], 60000),
+    emqx_config:put_zone_conf(default, [mqtt, stats_emit_interval], 15000),
     ok.
 
 t_connect_emit_stats_timeout(Config) ->
@@ -1010,7 +1010,7 @@ t_stats_timer_period(init, Config) ->
     emqx_config:put_zone_conf(default, [mqtt, idle_timeout], 60000),
     Config;
 t_stats_timer_period('end', _Config) ->
-    emqx_config:put_zone_conf(default, [mqtt, stats_emit_interval], 60000),
+    emqx_config:put_zone_conf(default, [mqtt, stats_emit_interval], 15000),
     emqx_config:put_zone_conf(default, [mqtt, idle_timeout], 15000),
     ok.
 
