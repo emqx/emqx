@@ -14,7 +14,7 @@
 -include("emqx_omp.hrl").
 
 all() ->
-    [{group, postgresql}, {group, mysql}, {group, mariadb}, {group, redis}, {group, redis_cluster}].
+    [{group, Id} || Id <- [postgresql, mysql, mariadb, redis, redis_sentinel, redis_cluster]].
 
 groups() ->
     Cases = emqx_common_test_helpers:all(?MODULE),
@@ -34,6 +34,7 @@ groups() ->
     [{Id, [], Cases -- (RedisSingleOnly ++ RedisClusterOnly)} || Id <- [postgresql, mysql, mariadb]] ++
         [
             {redis, [], Cases -- (SQLOnly ++ RedisClusterOnly)},
+            {redis_sentinel, [], Cases -- (SQLOnly ++ RedisClusterOnly)},
             {redis_cluster, [], Cases -- (SQLOnly ++ RedisSingleOnly)}
         ].
 
@@ -1142,6 +1143,14 @@ raw(Id, Namespace) ->
             };
         redis ->
             Common#{<<"servers">> => <<"redis:6379">>, <<"password">> => <<"public">>};
+        redis_sentinel ->
+            Common#{
+                <<"redis_type">> => <<"sentinel">>,
+                <<"servers">> => <<"redis-sentinel:26379">>,
+                <<"sentinel">> => <<"mytcpmaster">>,
+                <<"sentinel_password">> => <<"public">>,
+                <<"password">> => <<"public">>
+            };
         redis_cluster ->
             Common#{
                 <<"redis_type">> => <<"cluster">>,
@@ -1151,9 +1160,11 @@ raw(Id, Namespace) ->
             }
     end.
 
-parse(postgresql, Raw) -> emqx_omp_pg_config:parse(Raw);
+parse(postgresql, Raw) ->
+    emqx_omp_pg_config:parse(Raw);
 parse(Id, Raw) when Id =:= mysql; Id =:= mariadb -> emqx_omp_mysql_config:parse(Raw);
-parse(Id, Raw) when Id =:= redis; Id =:= redis_cluster -> emqx_omp_redis_config:parse(Raw).
+parse(Id, Raw) when Id =:= redis; Id =:= redis_sentinel; Id =:= redis_cluster ->
+    emqx_omp_redis_config:parse(Raw).
 
 encoded(Topic, Payloads) ->
     [
