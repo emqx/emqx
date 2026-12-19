@@ -110,10 +110,24 @@ cleanup(Conn, #{config := Config, cursor := Cursor} = State) ->
 
 -doc "Trim the messages of a topic, then delete the topic row if its lease ended and it is unused.".
 cleanup_topic(Conn, {TopicRef, Next, IsExpired}, #{backend := Backend} = Config) ->
-    trim(Conn, TopicRef, Next, Config),
-    case IsExpired of
-        true -> {ok, _} = Backend:drop_topic(Conn, TopicRef);
-        false -> ok
+    try
+        trim(Conn, TopicRef, Next, Config),
+        case IsExpired of
+            true -> {ok, _} = Backend:drop_topic(Conn, TopicRef);
+            false -> ok
+        end
+    catch
+        Class:Reason ->
+            %% Continue the scan and retry this topic in the next retention cycle.
+            #{backend_id := BackendId} = Config,
+            {Namespace, Topic, _} = TopicRef,
+            ?SLOG_THROTTLE(warning, #{
+                msg => offline_messages_cleanup_failed,
+                backend => BackendId,
+                namespace => Namespace,
+                topic => Topic,
+                reason => {Class, Reason}
+            })
     end.
 
 -doc "Combine age, count and consumed offsets to select the prefix eligible for deletion.".

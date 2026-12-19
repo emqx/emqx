@@ -2060,6 +2060,28 @@ t_cleanup_batches(Config) ->
         Topics
     ).
 
+-doc "A failed trim does not block later topics. The next cycle retries the failed topic.".
+t_cleanup_topic_failure(Config) ->
+    Backend = ?config(backend, Config),
+    Namespace = ?config(namespace, Config),
+    append(Config, <<"offline/cleanup/a">>, [<<"old">>, <<"new">>]),
+    append(Config, <<"offline/cleanup/b">>, [<<"old">>, <<"new">>]),
+    %% Use the backend's scan order because Redis Cluster scans one slab at a time.
+    [{{_, First, _}, _, _}, {{_, Second, _}, _, _}] = all_topics(Config, Namespace),
+    ok = meck:new(Backend, [passthrough, no_link]),
+    ok = meck:expect(Backend, trim, fun
+        (_, {_, Topic, _}, _, _) when Topic =:= First -> meck:exception(error, trim_failed);
+        (Conn, Ref, Cutoff, Batch) -> meck:passthrough([Conn, Ref, Cutoff, Batch])
+    end),
+    ok = restart_with(Config, #{
+        <<"retention">> => #{<<"max_messages">> => 1, <<"interval">> => 100}
+    }),
+    ?retry(100, 50, ?assertEqual([{2, <<"new">>}], messages(Config, Second))),
+    ?assertEqual([{1, <<"old">>}, {2, <<"new">>}], messages(Config, First)),
+    %% Allow the first topic to recover without restarting the worker.
+    ok = meck:delete(Backend, trim, 4),
+    ?retry(100, 50, ?assertEqual([{2, <<"new">>}], messages(Config, First))).
+
 -doc "Check that age retention removes the expired prefix and stops at the first recent row.".
 t_age_retention(Config) ->
     Backend = ?config(backend, Config),
