@@ -101,34 +101,46 @@
             }
           },
           {"name": "namespace", "type": "string", "default": "",
-           "$ui": {"component": "input", "label": "$postgresql_namespace_label"}},
+           "$ui": {"component": "input", "label": "$postgresql_namespace_label",
+                   "description": "$namespace_desc"}},
           {"name": "async_batched", "type": "boolean", "default": false,
            "$ui": {"component": "switch", "label": "$postgresql_async_batched_label", "description": "$mysql_async_batched_desc"}},
           {"name": "max_topic_length", "type": "int", "default": 1024,
-           "$ui": {"component": "input-number", "label": "$postgresql_max_topic_length_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_max_topic_length_label",
+                   "description": "$max_topic_length_desc"}},
           {"name": "new_subscription_start", "type": "string", "default": "earliest",
            "$ui": {"component": "select", "label": "$postgresql_new_subscription_start_label",
+                   "description": "$new_subscription_start_desc",
                    "options": [{"label": "earliest", "value": "earliest"}, {"label": "latest", "value": "latest"}]}},
           {"name": "query_timeout", "type": "int", "default": 5000,
-           "$ui": {"component": "input-number", "label": "$postgresql_query_timeout_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_query_timeout_label",
+                   "description": "$mysql_query_timeout_desc"}},
           {"name": "message_publish_pool_size", "type": "int", "default": 8,
-           "$ui": {"component": "input-number", "label": "$postgresql_message_publish_pool_size_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_message_publish_pool_size_label",
+                   "description": "$message_publish_pool_size_desc"}},
           {"name": "message_read_pool_size", "type": "int", "default": 8,
-           "$ui": {"component": "input-number", "label": "$postgresql_message_read_pool_size_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_message_read_pool_size_label",
+                   "description": "$message_read_pool_size_desc"}},
           {"name": "subscription_meta_pool_size", "type": "int", "default": 8,
-           "$ui": {"component": "input-number", "label": "$postgresql_subscription_meta_pool_size_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_subscription_meta_pool_size_label",
+                   "description": "$subscription_meta_pool_size_desc"}},
           {"name": "writer", "default": {}, "$ui": {"label": "$postgresql_writer_label"}, "type": {
             "type": "record", "name": "MySQLWriterRecord", "fields": [
               {"name": "pool_size", "type": "int", "default": 4,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_pool_size_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_pool_size_label",
+                       "description": "$writer_pool_size_desc"}},
               {"name": "min_flush_timeout", "type": "int", "default": 5,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_min_flush_timeout_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_min_flush_timeout_label",
+                       "description": "$writer_min_flush_timeout_desc"}},
               {"name": "max_flush_timeout", "type": "int", "default": 50,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_max_flush_timeout_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_max_flush_timeout_label",
+                       "description": "$writer_max_flush_timeout_desc"}},
               {"name": "flush_max_messages", "type": "int", "default": 1000,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_messages_label",
+                       "description": "$writer_flush_max_messages_desc"}},
               {"name": "flush_max_bytes", "type": "int", "default": 1048576,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_bytes_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_bytes_label",
+                       "description": "$writer_flush_max_bytes_desc"}},
               {"name": "call_timeout", "type": "int", "default": 5000,
                "$ui": {"component": "input-number", "label": "$postgresql_writer_call_timeout_label",
                        "description": "$writer_call_timeout_desc"}}
@@ -137,33 +149,43 @@
           {"name": "read", "default": {}, "$ui": {"label": "$postgresql_read_label"}, "type": {
             "type": "record", "name": "MySQLReadRecord", "fields": [
               {"name": "page_max_messages", "type": "int", "default": 100,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_page_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_page_max_messages_label",
+                       "description": "$read_page_max_messages_desc"}},
               {"name": "reorder_max_distance", "type": "int", "default": 32,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_distance_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_distance_label",
+                       "description": "$read_reorder_max_distance_desc"}},
               {"name": "reorder_max_messages", "type": "int", "default": 1000,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_messages_label",
+                       "description": "$read_reorder_max_messages_desc"}},
               {"name": "reorder_timeout", "type": "int", "default": 50,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_timeout_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_timeout_label",
+                       "description": "$read_reorder_timeout_desc"}},
               {"name": "idle_poll_interval", "type": "int", "default": 30000,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_idle_poll_interval_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_read_idle_poll_interval_label",
+                       "description": "$read_idle_poll_interval_desc"}}
             ]
           }},
           {"name": "checkpoint", "default": {}, "$ui": {"label": "$postgresql_checkpoint_label"}, "type": {
             "type": "record", "name": "MySQLCheckpointRecord", "fields": [
               {"name": "interval", "type": "int", "default": 5000,
-               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_interval_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_interval_label",
+                       "description": "$checkpoint_interval_desc"}},
               {"name": "max_pending", "type": "int", "default": 100,
-               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_max_pending_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_max_pending_label",
+                       "description": "$checkpoint_max_pending_desc"}}
             ]
           }},
           {"name": "retention", "default": {}, "$ui": {"label": "$postgresql_retention_label"}, "type": {
             "type": "record", "name": "MySQLRetentionRecord", "fields": [
               {"name": "max_age", "type": "long", "default": 604800000,
-               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_age_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_age_label",
+                       "description": "$retention_max_age_desc"}},
               {"name": "max_messages", "type": "long", "default": 1000000,
-               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_messages_label",
+                       "description": "$retention_max_messages_desc"}},
               {"name": "interval", "type": "int", "default": 60000,
-               "$ui": {"component": "input-number", "label": "$postgresql_retention_interval_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_interval_label",
+                       "description": "$retention_interval_desc"}}
             ]
           }},
           {
@@ -379,34 +401,46 @@
             }
           },
           {"name": "namespace", "type": "string", "default": "",
-           "$ui": {"component": "input", "label": "$postgresql_namespace_label"}},
+           "$ui": {"component": "input", "label": "$postgresql_namespace_label",
+                   "description": "$namespace_desc"}},
           {"name": "async_batched", "type": "boolean", "default": false,
            "$ui": {"component": "switch", "label": "$postgresql_async_batched_label", "description": "$redis_async_batched_desc"}},
           {"name": "max_topic_length", "type": "int", "default": 1024,
-           "$ui": {"component": "input-number", "label": "$postgresql_max_topic_length_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_max_topic_length_label",
+                   "description": "$max_topic_length_desc"}},
           {"name": "new_subscription_start", "type": "string", "default": "earliest",
            "$ui": {"component": "select", "label": "$postgresql_new_subscription_start_label",
+                   "description": "$new_subscription_start_desc",
                    "options": [{"label": "earliest", "value": "earliest"}, {"label": "latest", "value": "latest"}]}},
           {"name": "query_timeout", "type": "int", "default": 5000,
-           "$ui": {"component": "input-number", "label": "$postgresql_query_timeout_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_query_timeout_label",
+                   "description": "$redis_query_timeout_desc"}},
           {"name": "message_publish_pool_size", "type": "int", "default": 8,
-           "$ui": {"component": "input-number", "label": "$postgresql_message_publish_pool_size_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_message_publish_pool_size_label",
+                   "description": "$message_publish_pool_size_desc"}},
           {"name": "message_read_pool_size", "type": "int", "default": 8,
-           "$ui": {"component": "input-number", "label": "$postgresql_message_read_pool_size_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_message_read_pool_size_label",
+                   "description": "$message_read_pool_size_desc"}},
           {"name": "subscription_meta_pool_size", "type": "int", "default": 8,
-           "$ui": {"component": "input-number", "label": "$postgresql_subscription_meta_pool_size_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_subscription_meta_pool_size_label",
+                   "description": "$subscription_meta_pool_size_desc"}},
           {"name": "writer", "default": {}, "$ui": {"label": "$postgresql_writer_label"}, "type": {
             "type": "record", "name": "RedisWriterRecord", "fields": [
               {"name": "pool_size", "type": "int", "default": 4,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_pool_size_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_pool_size_label",
+                       "description": "$writer_pool_size_desc"}},
               {"name": "min_flush_timeout", "type": "int", "default": 5,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_min_flush_timeout_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_min_flush_timeout_label",
+                       "description": "$writer_min_flush_timeout_desc"}},
               {"name": "max_flush_timeout", "type": "int", "default": 50,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_max_flush_timeout_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_max_flush_timeout_label",
+                       "description": "$writer_max_flush_timeout_desc"}},
               {"name": "flush_max_messages", "type": "int", "default": 1000,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_messages_label",
+                       "description": "$writer_flush_max_messages_desc"}},
               {"name": "flush_max_bytes", "type": "int", "default": 1048576,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_bytes_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_bytes_label",
+                       "description": "$writer_flush_max_bytes_desc"}},
               {"name": "call_timeout", "type": "int", "default": 5000,
                "$ui": {"component": "input-number", "label": "$postgresql_writer_call_timeout_label",
                        "description": "$writer_call_timeout_desc"}}
@@ -415,33 +449,43 @@
           {"name": "read", "default": {}, "$ui": {"label": "$postgresql_read_label"}, "type": {
             "type": "record", "name": "RedisReadRecord", "fields": [
               {"name": "page_max_messages", "type": "int", "default": 100,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_page_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_page_max_messages_label",
+                       "description": "$read_page_max_messages_desc"}},
               {"name": "reorder_max_distance", "type": "int", "default": 32,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_distance_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_distance_label",
+                       "description": "$read_reorder_max_distance_desc"}},
               {"name": "reorder_max_messages", "type": "int", "default": 1000,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_messages_label",
+                       "description": "$read_reorder_max_messages_desc"}},
               {"name": "reorder_timeout", "type": "int", "default": 50,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_timeout_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_timeout_label",
+                       "description": "$read_reorder_timeout_desc"}},
               {"name": "idle_poll_interval", "type": "int", "default": 30000,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_idle_poll_interval_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_read_idle_poll_interval_label",
+                       "description": "$read_idle_poll_interval_desc"}}
             ]
           }},
           {"name": "checkpoint", "default": {}, "$ui": {"label": "$postgresql_checkpoint_label"}, "type": {
             "type": "record", "name": "RedisCheckpointRecord", "fields": [
               {"name": "interval", "type": "int", "default": 5000,
-               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_interval_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_interval_label",
+                       "description": "$checkpoint_interval_desc"}},
               {"name": "max_pending", "type": "int", "default": 100,
-               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_max_pending_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_max_pending_label",
+                       "description": "$checkpoint_max_pending_desc"}}
             ]
           }},
           {"name": "retention", "default": {}, "$ui": {"label": "$postgresql_retention_label"}, "type": {
             "type": "record", "name": "RedisRetentionRecord", "fields": [
               {"name": "max_age", "type": "long", "default": 604800000,
-               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_age_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_age_label",
+                       "description": "$retention_max_age_desc"}},
               {"name": "max_messages", "type": "long", "default": 1000000,
-               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_messages_label",
+                       "description": "$retention_max_messages_desc"}},
               {"name": "interval", "type": "int", "default": 60000,
-               "$ui": {"component": "input-number", "label": "$postgresql_retention_interval_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_interval_label",
+                       "description": "$retention_interval_desc"}}
             ]
           }},
           {
@@ -554,7 +598,8 @@
           {"name": "password", "type": "string", "default": "public",
            "$ui": {"component": "input-password", "label": "$postgresql_password_label"}},
           {"name": "namespace", "type": "string", "default": "",
-           "$ui": {"component": "input", "label": "$postgresql_namespace_label"}},
+           "$ui": {"component": "input", "label": "$postgresql_namespace_label",
+                   "description": "$namespace_desc"}},
           {"name": "topics", "type": {"type": "array", "items": "string"}, "default": [],
            "$ui": {"component": "input-array", "label": "$postgresql_topics_label"}},
           {"name": "init_default_schema", "type": "boolean", "default": false,
@@ -562,20 +607,27 @@
           {"name": "async_batched", "type": "boolean", "default": false,
            "$ui": {"component": "switch", "label": "$postgresql_async_batched_label", "description": "$postgresql_async_batched_desc"}},
           {"name": "max_topic_length", "type": "int", "default": 1024,
-           "$ui": {"component": "input-number", "label": "$postgresql_max_topic_length_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_max_topic_length_label",
+                   "description": "$max_topic_length_desc"}},
           {"name": "new_subscription_start", "type": "string", "default": "earliest",
            "$ui": {"component": "select", "label": "$postgresql_new_subscription_start_label",
+                   "description": "$new_subscription_start_desc",
                    "options": [{"label": "earliest", "value": "earliest"}, {"label": "latest", "value": "latest"}]}},
           {"name": "query_timeout", "type": "int", "default": 5000,
-           "$ui": {"component": "input-number", "label": "$postgresql_query_timeout_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_query_timeout_label",
+                   "description": "$postgresql_query_timeout_desc"}},
           {"name": "set_statement_timeout", "type": "boolean", "default": true,
-           "$ui": {"component": "switch", "label": "$postgresql_set_statement_timeout_label"}},
+           "$ui": {"component": "switch", "label": "$postgresql_set_statement_timeout_label",
+                   "description": "$postgresql_set_statement_timeout_desc"}},
           {"name": "message_publish_pool_size", "type": "int", "default": 8,
-           "$ui": {"component": "input-number", "label": "$postgresql_message_publish_pool_size_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_message_publish_pool_size_label",
+                   "description": "$message_publish_pool_size_desc"}},
           {"name": "message_read_pool_size", "type": "int", "default": 8,
-           "$ui": {"component": "input-number", "label": "$postgresql_message_read_pool_size_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_message_read_pool_size_label",
+                   "description": "$message_read_pool_size_desc"}},
           {"name": "subscription_meta_pool_size", "type": "int", "default": 8,
-           "$ui": {"component": "input-number", "label": "$postgresql_subscription_meta_pool_size_label"}},
+           "$ui": {"component": "input-number", "label": "$postgresql_subscription_meta_pool_size_label",
+                   "description": "$subscription_meta_pool_size_desc"}},
           {"name": "ssl", "default": {}, "$ui": {"label": "$postgresql_ssl_label"}, "type": {
             "type": "record", "name": "PostgreSQLSSLRecord", "fields": [
               {"name": "enable", "type": "boolean", "default": false,
@@ -596,15 +648,20 @@
           {"name": "writer", "default": {}, "$ui": {"label": "$postgresql_writer_label"}, "type": {
             "type": "record", "name": "PostgreSQLWriterRecord", "fields": [
               {"name": "pool_size", "type": "int", "default": 4,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_pool_size_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_pool_size_label",
+                       "description": "$writer_pool_size_desc"}},
               {"name": "min_flush_timeout", "type": "int", "default": 5,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_min_flush_timeout_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_min_flush_timeout_label",
+                       "description": "$writer_min_flush_timeout_desc"}},
               {"name": "max_flush_timeout", "type": "int", "default": 50,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_max_flush_timeout_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_max_flush_timeout_label",
+                       "description": "$writer_max_flush_timeout_desc"}},
               {"name": "flush_max_messages", "type": "int", "default": 1000,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_messages_label",
+                       "description": "$writer_flush_max_messages_desc"}},
               {"name": "flush_max_bytes", "type": "int", "default": 1048576,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_bytes_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_bytes_label",
+                       "description": "$writer_flush_max_bytes_desc"}},
               {"name": "call_timeout", "type": "int", "default": 5000,
                "$ui": {"component": "input-number", "label": "$postgresql_writer_call_timeout_label",
                        "description": "$writer_call_timeout_desc"}}
@@ -613,33 +670,43 @@
           {"name": "read", "default": {}, "$ui": {"label": "$postgresql_read_label"}, "type": {
             "type": "record", "name": "PostgreSQLReadRecord", "fields": [
               {"name": "page_max_messages", "type": "int", "default": 100,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_page_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_page_max_messages_label",
+                       "description": "$read_page_max_messages_desc"}},
               {"name": "reorder_max_distance", "type": "int", "default": 32,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_distance_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_distance_label",
+                       "description": "$read_reorder_max_distance_desc"}},
               {"name": "reorder_max_messages", "type": "int", "default": 1000,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_max_messages_label",
+                       "description": "$read_reorder_max_messages_desc"}},
               {"name": "reorder_timeout", "type": "int", "default": 50,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_timeout_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_read_reorder_timeout_label",
+                       "description": "$read_reorder_timeout_desc"}},
               {"name": "idle_poll_interval", "type": "int", "default": 30000,
-               "$ui": {"component": "input-number", "label": "$postgresql_read_idle_poll_interval_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_read_idle_poll_interval_label",
+                       "description": "$read_idle_poll_interval_desc"}}
             ]
           }},
           {"name": "checkpoint", "default": {}, "$ui": {"label": "$postgresql_checkpoint_label"}, "type": {
             "type": "record", "name": "PostgreSQLCheckpointRecord", "fields": [
               {"name": "interval", "type": "int", "default": 5000,
-               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_interval_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_interval_label",
+                       "description": "$checkpoint_interval_desc"}},
               {"name": "max_pending", "type": "int", "default": 100,
-               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_max_pending_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_checkpoint_max_pending_label",
+                       "description": "$checkpoint_max_pending_desc"}}
             ]
           }},
           {"name": "retention", "default": {}, "$ui": {"label": "$postgresql_retention_label"}, "type": {
             "type": "record", "name": "PostgreSQLRetentionRecord", "fields": [
               {"name": "max_age", "type": "long", "default": 604800000,
-               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_age_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_age_label",
+                       "description": "$retention_max_age_desc"}},
               {"name": "max_messages", "type": "long", "default": 1000000,
-               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_messages_label"}},
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_max_messages_label",
+                       "description": "$retention_max_messages_desc"}},
               {"name": "interval", "type": "int", "default": 60000,
-               "$ui": {"component": "input-number", "label": "$postgresql_retention_interval_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_retention_interval_label",
+                       "description": "$retention_interval_desc"}}
             ]
           }}
         ]
