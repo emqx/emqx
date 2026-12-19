@@ -256,7 +256,13 @@ t_verify_cacertfile(Config) ->
     validate_https(MaxConnection, DefaultSSLCert, verify_peer),
 
     VerifyPeerConf3 = emqx_utils_maps:deep_put(
-        [<<"dashboard">>, <<"listeners">>, <<"https">>, <<"ssl_options">>, <<"fail_if_no_peer_cert">>],
+        [
+            <<"dashboard">>,
+            <<"listeners">>,
+            <<"https">>,
+            <<"ssl_options">>,
+            <<"fail_if_no_peer_cert">>
+        ],
         VerifyPeerConf2,
         true
     ),
