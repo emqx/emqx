@@ -7,6 +7,9 @@ shared by all backends.
 
 - EMQX 7.0 or later on every node.
 - Redis 6.2 or later, as a single server, with Sentinel, or as a Redis Cluster.
+- Set `maxmemory-policy noeviction` on every Redis data node. The plugin stores messages,
+  offsets and subscriptions in separate keys. If Redis evicts the offset counter but keeps
+  the message stream, it can reject new writes because the stream IDs repeat.
 - The same plugin version, namespace and topic configuration on all nodes serving those topics.
 - Topic names of at most 2048 bytes.
 
