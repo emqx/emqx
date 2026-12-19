@@ -205,7 +205,8 @@ The reader starts a `checkpoint.interval` timer when progress advances.
 It saves progress when the timer expires, when the offset advances by `checkpoint.max_pending`
 since the last save, or on disconnect.
 The reader sends checkpoints asynchronously. It does not retry failed saves.
-After a crash, a client can receive messages it acknowledged since the last save.
+After a crash or a configuration reload, a client can receive messages again if it acknowledged
+them after the last saved checkpoint.
 
 Session hooks wait for the database when saving subscriptions on SUBSCRIBE or deleting them
 on UNSUBSCRIBE. They log failed writes without retrying them.

@@ -1965,18 +1965,23 @@ t_reload(Config) ->
     ?assertEqual([<<"before">>], payloads(receive_messages(1))),
     ?retry(50, 100, ?assertEqual(1, cursor(Config, <<"reload">>, Topic))),
     %% Reload configuration and verify continued delivery through the recreated reader.
-    Raw = ?config(raw, Config),
+    Raw0 = ?config(raw, Config),
+    Raw1 = Raw0#{<<"message_read_pool_size">> := 3},
+    Id = backend_id(Config),
+    #{instance := Instance0} = emqx_omp:config(Id),
     ok = emqx_omp:apply_changes([
         #config_change{
-            id = backend_id(Config),
+            id = Id,
             module = config_module(Config),
-            old = Raw,
-            new = Raw#{<<"message_read_pool_size">> => 2}
+            old = Raw0,
+            new = Raw1
         }
     ]),
+    #{instance := Instance1} = emqx_omp:config(Id),
+    ?assertNotEqual(Instance0, Instance1),
     append(Config, Topic, [<<"after">>]),
     ?assertEqual([<<"after">>], payloads(receive_messages(1))),
-    ?assertEqual(ok, emqx_omp:on_health_check(backend_id(Config), Raw)),
+    ?assertEqual(ok, emqx_omp:on_health_check(Id, Raw1)),
     ok = emqtt:disconnect(Sub).
 
 -doc "Fail the plugin health check within the time limit when both SQL databases stall.".
