@@ -37,6 +37,14 @@ Connection settings are `redis_type`, `servers`, `database`, `username`, `passwo
   `sentinel_username` and `sentinel_password` authenticate to the Sentinel servers.
 - `redis_type = cluster`: `servers` lists some of the cluster nodes. `database` is not used.
 
+`query_timeout` defaults to 5000 ms. It sets the TCP connection timeout for a single server
+or a primary discovered through Sentinel. Redis Cluster uses its own connection timeout.
+
+The plugin waits `query_timeout` plus 1000 ms for synchronous pool requests and
+`query_timeout` plus 5000 ms for asynchronous replay reads. The Redis driver waits up to
+5000 ms per command attempt regardless of `query_timeout`. A write can still complete
+after the plugin stops waiting.
+
 See [Delivery settings](README.md#delivery-settings) for the shared configuration.
 
 Every worker of the three connection pools (`message_publish_pool_size`, `message_read_pool_size`
@@ -111,7 +119,7 @@ Redis acknowledges a write when it reaches the memory of the primary. Replicatio
 asynchronous, so a failover can lose acknowledged messages, also with `async_batched = false`.
 Configure Redis persistence and replication for the durability that you need.
 
-The Redis Cluster driver retries `MOVED` and `tcp_closed` errors.
+The Redis Cluster driver retries `MOVED`, `no_connection` and `tcp_closed` errors.
 If Redis stored a batch before the connection closed, the retry can store the entire batch twice.
 Errors such as `ASK`, `TRYAGAIN` and `CLUSTERDOWN` fail the operation. Readers retry failed reads.
 

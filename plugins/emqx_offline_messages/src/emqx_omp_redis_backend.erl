@@ -25,7 +25,8 @@ for restore. Outside Redis Cluster, the subscribe and unsubscribe scripts update
 the slab. In Redis Cluster it lives in another slot and is written after the slab. Restore
 checks each client hash entry against the slab and removes stale entries. Subscriptions missing
 from the client hash must be recovered manually.
-A failed command, including a cluster redirection, fails the operation.
+The cluster driver retries `MOVED`, `no_connection` and `tcp_closed` errors.
+An `ASK` redirection fails the operation.
 
 Each pool worker opens its own connection: one `eredis` client for a single server or Sentinel,
 or a private `eredis_cluster` pool with one connection per master.
