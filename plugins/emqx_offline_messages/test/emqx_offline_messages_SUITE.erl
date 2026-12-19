@@ -2105,6 +2105,22 @@ t_age_retention(Config) ->
     ?assertEqual([2, 3, 4], [N || {N, _} <- messages(Config, Topic)]),
     ?assertEqual({ok, 5}, Backend:age_cutoff(Conn, Ref, 5, Now + 5000)).
 
+-doc "Find the first recent message after several batches of expired messages.".
+t_age_retention_batches(Config) ->
+    Backend = ?config(backend, Config),
+    Conn = ?config(db, Config),
+    Namespace = ?config(namespace, Config),
+    Topic = <<"offline/age-batches">>,
+    Now = erlang:system_time(millisecond),
+    Msg = emqx_message:make(<<"p">>, 1, Topic, <<"payload">>),
+    Old = emqx_omp_store:encode(published_at(Msg, Now - 10000)),
+    Recent = emqx_omp_store:encode(published_at(Msg, Now)),
+    Messages = lists:duplicate(2100, Old) ++ [Recent, Old],
+    {ok, {Id, 1}} = Backend:append(Conn, Namespace, Topic, Messages),
+    Ref = {Namespace, Topic, Id},
+    ?assertEqual({ok, 2101}, Backend:age_cutoff(Conn, Ref, 2103, Now)),
+    ?assertEqual({ok, 2103}, Backend:age_cutoff(Conn, Ref, 2103, Now + 1)).
+
 published_at(Msg, Timestamp) ->
     Msg#message{timestamp = Timestamp}.
 

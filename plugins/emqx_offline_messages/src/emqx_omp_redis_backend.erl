@@ -61,7 +61,7 @@ or a private `eredis_cluster` pool with one connection per master.
 -define(RECONNECT_INTERVAL, 2).
 %% Number of slabs of a namespace in Redis Cluster. Changing it moves topics to other slabs.
 -define(CLUSTER_SLABS, 64).
-%% Entries that one age cutoff call reads at most.
+%% Maximum entries per Lua call.
 -define(AGE_SCAN_LIMIT, 1000).
 
 %% Creates the topic when missing and appends the messages with consecutive offsets.
@@ -180,14 +180,13 @@ return {current[2] - 1, redis.call('XRANGE', log_key, '(' .. cursor .. '-0', '+'
 """
 ).
 
-%% Returns the offset of the first entry not older than ARGV[1], or false when all of the
-%% first ARGV[2] entries are older, with the offset of the last of them.
-%% KEYS: log. ARGV: oldest published_at, scan limit.
+%% Return the first recent ID, the last expired ID of a full page, or false at the end.
+%% KEYS: log. ARGV: oldest published_at, scan limit, range start, range end.
 -define(AGE_CUTOFF,
     ~"""
 local log_key = KEYS[1]
-local oldest, limit = tonumber(ARGV[1]), ARGV[2]
-local entries = redis.call('XRANGE', log_key, '-', '+', 'COUNT', limit)
+local oldest, limit = tonumber(ARGV[1]), tonumber(ARGV[2])
+local entries = redis.call('XRANGE', log_key, ARGV[3], ARGV[4], 'COUNT', limit)
 for _, entry in ipairs(entries) do
   local id, fields = entry[1], entry[2]
   -- fields[14] is the value of 'pub', the publication time.
@@ -195,7 +194,7 @@ for _, entry in ipairs(entries) do
     return {1, id}
   end
 end
-if #entries == 0 then
+if #entries < limit then
   return {0, false}
 end
 return {0, entries[#entries][1]}
@@ -492,16 +491,19 @@ drop_topic(Conn, {Namespace, Topic, Id}) ->
 
 -doc """
 Return the first offset that is not older than `Oldest`, or `Next` when all are older.
-One call reads a bounded number of entries. When all of them are older, return the offset
-after the last one, and the next cleanup cycle continues from there.
+Scan in pages up to `Next` so concurrent appends cannot extend the scan.
 """.
 -spec age_cutoff(connection(), topic_ref(), offset(), integer()) -> {ok, offset()}.
 age_cutoff(Conn, {Namespace, Topic, _Id}, Next, Oldest) ->
     Key = topic_key(Conn, Namespace, Topic, log),
-    case eval(Conn, age_cutoff, [Key], [Oldest, ?AGE_SCAN_LIMIT]) of
+    age_cutoff(Conn, Key, Next, Oldest, <<"-">>).
+
+age_cutoff(Conn, Key, Next, Oldest, Start) ->
+    End = <<"(", (entry_id(Next))/binary>>,
+    case eval(Conn, age_cutoff, [Key], [Oldest, ?AGE_SCAN_LIMIT, Start, End]) of
         [<<"1">>, EntryId] -> {ok, entry_offset(EntryId)};
         [<<"0">>, undefined] -> {ok, Next};
-        [<<"0">>, EntryId] -> {ok, entry_offset(EntryId) + 1}
+        [<<"0">>, EntryId] -> age_cutoff(Conn, Key, Next, Oldest, <<"(", EntryId/binary>>)
     end.
 
 -doc "Return the first offset that some subscription has not acknowledged.".
