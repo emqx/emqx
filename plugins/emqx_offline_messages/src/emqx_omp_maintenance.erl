@@ -81,7 +81,8 @@ failed(Reason) ->
 
 -doc "Reuse the current connection or report a failed reconnect without stopping cleanup.".
 connection(undefined, Config) ->
-    try emqx_omp_store:connect(Config) of
+    %% Redis Cluster retains the slot map for each pool name after the pool closes.
+    try emqx_omp_store:connect(Config#{pool_worker => maintenance}) of
         {ok, Conn} -> {ok, Conn};
         {ok, Conn, #{supervisees := _}} -> {ok, Conn};
         {error, Reason} -> {error, Reason}

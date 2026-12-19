@@ -63,8 +63,8 @@
     backend := module(),
     backend_id := postgresql | mysql | redis,
     instance := reference(),
-    %% Set for the connection of a pool worker: the pool and the worker index.
-    pool_worker => {binary(), pos_integer()},
+    %% Stable connection owner for the cleanup worker or an indexed pool worker.
+    pool_worker => maintenance | {binary(), pos_integer()},
     %% Fields of the selected backend, such as `host` and `port`.
     _ => _
 }.

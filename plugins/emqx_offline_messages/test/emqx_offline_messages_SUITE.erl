@@ -25,6 +25,7 @@ groups() ->
     %% Commands without keys, such as SCRIPT FLUSH, need a single Redis server.
     RedisSingleOnly = [t_redis_script_cache],
     RedisClusterOnly = [
+        t_redis_cluster_cleanup_pool,
         t_redis_cluster_stop,
         t_redis_cluster_shrink,
         t_cluster_restore_stale_entry,
@@ -377,6 +378,27 @@ t_special_names(Config) ->
     {ok, {Id1, 1}} = Backend:append(Conn, <<Namespace/binary, "a">>, <<"contract/b">>, [Msg]),
     {ok, {Id2, 1}} = Backend:append(Conn, Namespace, <<"acontract/b">>, [Msg]),
     ?assertNotEqual(Id1, Id2).
+
+-doc "The cleanup worker reuses its Redis Cluster pool name across backend restarts.".
+t_redis_cluster_cleanup_pool(Config) ->
+    {cluster, TestPool} = ?config(db, Config),
+    Pool0 = cleanup_pool(),
+    ?assertNotEqual(TestPool, Pool0),
+    ?assertNot(lists:member(Pool0, cluster_pools(?config(parsed, Config)))),
+    ok = emqx_omp:stop(redis),
+    ?assertNot(eredis_cluster:pool_exists(Pool0)),
+    ok = restart_with(Config, #{}),
+    Pool1 = cleanup_pool(),
+    ?assertEqual(Pool0, Pool1),
+    ?assert(eredis_cluster:ping_all(Pool1)),
+    ?assert(eredis_cluster:ping_all(TestPool)).
+
+cleanup_pool() ->
+    {redis, Sup, _, _} = lists:keyfind(redis, 1, supervisor:which_children(emqx_omp_sup)),
+    {maintenance, Worker, _, _} = lists:keyfind(maintenance, 1, supervisor:which_children(Sup)),
+    Worker ! cleanup,
+    #{conn := {cluster, Pool}} = sys:get_state(Worker),
+    Pool.
 
 -doc "Stopping the backend closes the private Redis Cluster pools of all three roles.".
 t_redis_cluster_stop(Config) ->
