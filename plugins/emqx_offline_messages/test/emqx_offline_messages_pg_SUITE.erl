@@ -281,7 +281,11 @@ t_storage(Config) ->
         [{<<"mqtt_omp_subscription_subscription_id_key">>}, {<<"mqtt_omp_subscription_topic">>}],
         sql(
             Conn,
-            "SELECT indexname FROM pg_indexes WHERE tablename = 'mqtt_omp_subscription' AND indexname <> 'mqtt_omp_subscription_pkey' ORDER BY 1",
+            """
+            SELECT indexname FROM pg_indexes
+            WHERE tablename = 'mqtt_omp_subscription' AND indexname <> 'mqtt_omp_subscription_pkey'
+            ORDER BY 1
+            """,
             []
         )
     ),

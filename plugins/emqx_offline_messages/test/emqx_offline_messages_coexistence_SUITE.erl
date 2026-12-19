@@ -8,6 +8,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("emqx/include/emqx.hrl").
 -include_lib("emqx/include/asserts.hrl").
+-include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -import(emqx_offline_messages_SUITE, [client/3, parse/2, payloads/1, raw/2, receive_messages/1]).
 
 all() -> emqx_common_test_helpers:all(?MODULE).
@@ -63,9 +64,9 @@ t_topic_move(Config) ->
     %% Publish continuously while the topic moves to MySQL.
     Parent = self(),
     Publisher = spawn_link(fun() -> publish_loop(Parent, Topic, 0, 0) end),
-    ct:sleep(100),
+    ?retry(50, 100, ?assert(count_messages(postgresql, Pg, Topic) > 0)),
     ok = emqx_offline_messages:on_config_changed(Old, New),
-    ct:sleep(100),
+    ?retry(50, 100, ?assert(count_messages(mysql, Mysql0, Topic) > 0)),
     Publisher ! stop,
     {Published, Rejected} =
         receive
@@ -75,8 +76,7 @@ t_topic_move(Config) ->
     %% Each publish is stored in one backend or rejected, and none is routed without storage.
     ?assertNotReceive({deliver, Topic, _}),
     Stored = count_messages(postgresql, Pg, Topic) + count_messages(mysql, Mysql0, Topic),
-    ?assertEqual(Published, Stored + Rejected),
-    ?assert(count_messages(mysql, Mysql0, Topic) > 0).
+    ?assertEqual(Published, Stored + Rejected).
 
 -doc "Reject an invalid PostgreSQL configuration without changing the running MySQL backend.".
 t_invalid_change(Config) ->
