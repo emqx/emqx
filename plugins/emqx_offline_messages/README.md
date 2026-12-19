@@ -136,7 +136,9 @@ The `writer.*` settings control batch size and delay.
 - Each topic uses one batch writer. Writes on that writer run in sequence.
   Many busy topics on one writer can delay acceptance beyond `writer.call_timeout`, which fails the publish.
   A message whose acceptance timed out can still be stored later.
-- When the backend stops, it flushes buffered messages within `writer.call_timeout`.
+- When the backend stops or restarts after a configuration change, each writer has up to
+  `writer.call_timeout` to flush its buffer. If the database is slow, the writer can time out
+  and lose messages that the broker already acknowledged.
 - If a writer crashes, the plugin drops its buffered messages and counts them in `write_failed`.
   It does not retry the batch.
 
@@ -231,7 +233,7 @@ These settings apply only when `async_batched = true`.
 | `writer.min_flush_timeout` | Write a batch when no new message arrives for this time |
 | `writer.max_flush_timeout` | Maximum time from the first message until the batch is written |
 | `writer.flush_max_messages`, `writer.flush_max_bytes` | Write a batch when it reaches this size |
-| `writer.call_timeout` | How long a publisher waits for the writer to accept a message |
+| `writer.call_timeout` | Timeout for accepting a message and for stopping each writer |
 
 ### Replay and checkpoints
 
