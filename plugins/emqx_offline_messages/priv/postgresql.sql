@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS mqtt_omp_topic (
     deadline bigint NOT NULL,
     UNIQUE (namespace, topic)
 );
+-- When several namespaces share this table, uncomment the index to speed up cleanup.
+-- CREATE INDEX IF NOT EXISTS mqtt_omp_topic_namespace_id ON mqtt_omp_topic (namespace, topic_id);
 
 -- Stored messages, ordered by msg_offset within a topic.
 -- Cleanup reads and deletes primary key ranges only.

@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS mqtt_omp_topic (
     next_offset BIGINT NOT NULL DEFAULT 1,
     -- End of the lease, in Unix seconds of the database clock.
     deadline BIGINT NOT NULL,
+    -- When several namespaces share this table, uncomment the index to speed up cleanup.
+    -- KEY namespace_topic_id (namespace, topic_id),
     UNIQUE KEY namespace_topic (namespace, topic)
 ) ENGINE=InnoDB;
 
