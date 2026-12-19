@@ -2520,6 +2520,55 @@ t_live_batch_over_demand(Config) ->
         delivery_delta(Config, Metrics0)
     ).
 
+-doc "Ignore live copies from another backend, namespace or topic ID at the expected offset.".
+t_live_identity(Config) ->
+    restart_with(Config, #{<<"read">> => #{<<"idle_poll_interval">> => 60000}}),
+    Topic = <<"offline/live-identity">>,
+    Sub = client(Config, <<"live-identity">>, []),
+    subscribe_caught_up(Sub, <<"live-identity">>, Topic),
+    Metrics0 = delivery_metrics(Config),
+    {{{Backend, Namespace}, Id} = Identity, 1} = store_batch(Config, Topic, [<<"valid">>]),
+    %% Send every copy from the same process so the valid copy arrives last.
+    lists:foreach(
+        fun(Foreign) ->
+            ok = emqx_omp_store:dispatch(live_messages(Topic, [<<"foreign">>]), Foreign, 1)
+        end,
+        [
+            {{other, Namespace}, Id},
+            {{Backend, <<Namespace/binary, "-other">>}, Id},
+            {{Backend, Namespace}, Id + 1}
+        ]
+    ),
+    ok = emqx_omp_store:dispatch(live_messages(Topic, [<<"valid">>]), Identity, 1),
+    ?assertEqual([<<"valid">>], payloads(receive_messages(1))),
+    ?assertMatch(#{live_delivered := 1, pages_read := 0}, delivery_delta(Config, Metrics0)).
+
+-doc "Recover a dropped live copy only after an acknowledgement restores ExtSub demand.".
+t_no_demand(Config) ->
+    restart_with(Config, #{<<"read">> => #{<<"idle_poll_interval">> => 60000}}),
+    Topic = <<"offline/no-demand">>,
+    ClientId = <<"no-demand">>,
+    Sub = client(Config, ClientId, [{auto_ack, false}, {properties, #{'Receive-Maximum' => 1}}]),
+    subscribe_caught_up(Sub, ClientId, Topic),
+    Metrics0 = delivery_metrics(Config),
+    %% Fill the ExtSub buffer and hold the first acknowledgement.
+    Payloads = [integer_to_binary(N) || N <- lists:seq(1, 100)],
+    {Identity, 1} = store_batch(Config, Topic, Payloads),
+    ok = emqx_omp_store:dispatch(live_messages(Topic, Payloads), Identity, 1),
+    [#{packet_id := PacketId, payload := <<"1">>}] = receive_messages(1),
+    {Identity, 101} = store_batch(Config, Topic, [<<"last">>]),
+    ok = emqx_omp_store:dispatch(live_messages(Topic, [<<"last">>]), Identity, 101),
+    ?retry(20, 100, ?assertMatch(#{live_dropped := 1}, delivery_delta(Config, Metrics0))),
+    no_messages(),
+    ?assertMatch(#{pages_read := 0}, delivery_delta(Config, Metrics0)),
+    %% The next read recovers the missing offset from storage.
+    ?assertWaitEvent(
+        emqtt:puback(Sub, PacketId),
+        #{?snk_kind := omp_page, clientid := ClientId, cursor := 101},
+        5000
+    ),
+    ?assertEqual(tl(Payloads) ++ [<<"last">>], receive_slowly(Sub, 100)).
+
 -doc "Ignore a delayed live batch after replay has passed its last offset.".
 t_stale_live_batch(Config) ->
     Topic = <<"offline/stale-batch">>,
