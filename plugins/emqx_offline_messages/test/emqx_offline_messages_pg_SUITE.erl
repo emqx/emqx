@@ -22,6 +22,7 @@ init_per_suite(Config) ->
             {emqx_conf, #{
                 config => #{
                     authorization => #{no_match => allow},
+                    durable_sessions => #{enable => true},
                     listeners => #{
                         tcp => #{default => #{bind => Port}},
                         ssl => #{default => #{bind => 0}},
@@ -30,12 +31,14 @@ init_per_suite(Config) ->
                     }
                 }
             }},
+            emqx_durable_storage,
             {emqx, #{config => false}},
             emqx_extsub,
             emqx_offline_messages
         ],
         #{work_dir => emqx_cth_suite:work_dir(Config)}
     ),
+    ok = emqx_persistent_message:wait_readiness(15_000),
     ok = drop_schema(),
     [{apps, Apps}, {port, Port} | Config].
 
@@ -86,6 +89,30 @@ end_per_testcase(_Case, Config) ->
     meck:unload(),
     snabbkaffe:stop(),
     ok.
+
+-doc "DS can deliver an admitted message while the plugin's batch write is blocked.".
+t_durable_async(Config) ->
+    Raw = ?config(raw, Config),
+    ok = emqx_offline_messages:on_config_changed(
+        #{<<"postgresql">> => Raw},
+        #{<<"postgresql">> => Raw#{<<"async_batched">> => true}}
+    ),
+    Topic = <<"offline/async">>,
+    Sub = durable_client(Config, <<"durable-async">>),
+    {ok, _, [1]} = emqtt:subscribe(Sub, <<"offline/async/#">>, 1),
+    Pub = client(Config, <<"publisher">>, []),
+    Conn = ?config(db, Config),
+    sql(Conn, "BEGIN", []),
+    sql(Conn, "LOCK TABLE mqtt_omp_topic IN ACCESS EXCLUSIVE MODE", []),
+    try
+        {ok, _} = emqtt:publish(Pub, Topic, <<"admitted">>, 1),
+        ?assertEqual([<<"admitted">>], payloads(receive_messages(1)))
+    after
+        sql(Conn, "ROLLBACK", [])
+    end.
+
+durable_client(Config, Id) ->
+    client(Config, Id, [{clean_start, false}, {properties, #{'Session-Expiry-Interval' => 60}}]).
 
 -doc "Check counter locks, rollback with consecutive offsets, independent topics and paging.".
 t_transaction_ordering(Config) ->

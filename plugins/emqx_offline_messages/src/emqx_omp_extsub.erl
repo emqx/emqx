@@ -71,15 +71,10 @@
 %% Handler callbacks
 %%------------------------------------------------------------------------------
 
--doc """
-Create a reader for an exact managed QoS 1 subscription. Durable sessions do not report
-acknowledgements, so their messages count as acknowledged when they are sent to the client.
-""".
+-doc "Create a reader for an in-memory session's exact managed QoS 1 subscription.".
 handle_subscribe(_Type, _Context, _State, #share{}) ->
     ignore;
 handle_subscribe(_Type, #{subopts := #{qos := QoS}}, _State, _Topic) when QoS =/= ?QOS_1 ->
-    %% Authorization denies these subscriptions. Subscriptions that skip authorization
-    %% receive no managed messages.
     ignore;
 handle_subscribe(_Type, Context, undefined, Topic) ->
     #{message_target := Target, clientinfo := #{clientid := ClientId}} =
@@ -87,7 +82,8 @@ handle_subscribe(_Type, Context, undefined, Topic) ->
     Config = emqx_omp:find(Topic),
     %% A resumed session can hold a subscription that authorization would deny now.
     CanReplay =
-        emqx_omp:is_managed(Topic, Config) andalso not emqx_topic:wildcard(Topic) andalso
+        emqx_offline_messages:need_handle_persistence() andalso
+            emqx_omp:is_managed(Topic, Config) andalso not emqx_topic:wildcard(Topic) andalso
             emqx_omp:is_client_id_supported(ClientId, Config),
     case CanReplay of
         true ->

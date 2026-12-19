@@ -6,5 +6,6 @@
 
 -define(METRICS_WORKER, emqx_offline_messages_metrics_worker).
 -define(PLUGIN_NAME, emqx_offline_messages).
+-define(SESSION_IMPL_PD_KEY, {?PLUGIN_NAME, session_impl}).
 
 -endif.

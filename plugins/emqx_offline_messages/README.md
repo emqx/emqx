@@ -27,6 +27,9 @@ Each backend has separate connection pools, writers and metrics.
 The following behavior applies to all three backends. A *managed topic* matches one of the
 filters in a backend's `topics` setting.
 
+Reconnect clients that were already online when the plugin started.
+The plugin ignores their subscriptions until they reconnect.
+
 1. A client publishes a QoS 1 or QoS 2 message to a managed topic.
 2. The plugin stores the message with the next number in the topic's sequence, called its *offset*.
 3. The plugin sends the stored message to online subscribers.
@@ -34,6 +37,20 @@ filters in a backend's `topics` setting.
    Acknowledging a message does not remove it for other subscribers.
 5. When the client reconnects, replay starts after the saved offset.
 6. A cleanup job deletes old messages according to the [retention policy](#retention).
+
+## Durable sessions
+
+EMQX manages subscriptions, acknowledgements and replay for durable sessions.
+The plugin does not store or restore their subscriptions. The subscription limits
+and replay settings below apply to in-memory sessions.
+
+For managed QoS 1/2 publishes, the plugin also submits the message to EMQX durable storage
+when a durable route matches. It does this after the database commit in synchronous mode
+or after the writer accepts the message in asynchronous mode. The two stores commit independently.
+If a buffered write fails later, durable subscribers can still receive the message.
+
+Durable sessions use direct delivery for QoS 0 subscriptions. These receive live copies
+after the plugin commits the message, without replay.
 
 ## Subscribing
 
@@ -124,11 +141,6 @@ In-memory sessions provide at-least-once delivery. A client can receive messages
 a reconnect or session takeover because the plugin saves progress periodically.
 Live delivery and replay skip messages whose MQTT 5 `Message Expiry Interval` has elapsed.
 The reader checks buffered messages when it releases them. Replay also skips messages the plugin cannot decode.
-
-Durable sessions do not report the client's acknowledgements to the plugin.
-The plugin advances progress when the session sends the message.
-If the client disconnects before acknowledging it, the session does not keep the message
-and the plugin does not deliver it again.
 
 ### Live delivery and recovery
 

@@ -32,6 +32,7 @@ PostgreSQL, MySQL and Redis share the delivery runtime.
 -export([
     on_publish/1,
     on_publish_ack/4,
+    on_session/2,
     on_connected/2,
     on_authorize/4,
     on_info/3,
@@ -218,14 +219,14 @@ count(Name, N, #{backend_id := BackendId}) ->
 %% Hooks
 %%------------------------------------------------------------------------------
 
--doc "Pass committed wildcard batches to normal session delivery with their matching filter.".
+-doc "Deliver committed batches to wildcard subscribers and direct QoS 0 subscriptions.".
 -spec on_info(emqx_types:clientinfo(), term(), map()) -> {ok, map()}.
 on_info(
     _ClientInfo,
     #dispatch_info{topic = Filter, info = #omp_live{messages = Batch}},
     #{deliver := Delivers} = Acc
 ) when is_binary(Filter) ->
-    case emqx_topic:wildcard(Filter) of
+    case emqx_offline_messages:need_direct_delivery(Filter) of
         true ->
             Live = [
                 #deliver{topic = Filter, message = Msg}
@@ -273,13 +274,20 @@ on_publish_ack(_PacketId, #message{headers = #{omp_publish_failed := true}}, _Pu
 on_publish_ack(_PacketId, _Msg, _PubRes, RC) ->
     {ok, RC}.
 
+-doc "Record the session implementation before ExtSub restores subscriptions.".
+-spec on_session(emqx_types:clientinfo(), #{impl := module(), _ => _}) -> ok.
+on_session(_ClientInfo, #{impl := Impl}) ->
+    put(?SESSION_IMPL_PD_KEY, Impl),
+    ok.
+
 -doc """
 Restore stored subscriptions for MQTT clients.
 A wildcard filter over the topics of both backends is stored in both and restored once.
 """.
 -spec on_connected(emqx_types:clientinfo(), emqx_types:conninfo()) -> ok.
 on_connected(#{clientid := ClientId, protocol := mqtt} = ClientInfo, _ConnInfo) ->
-    Subs = lists:append([restore(ClientId, ClientInfo, Config) || Config <- configs()]),
+    Configs = subscription_configs(ClientInfo),
+    Subs = lists:append([restore(ClientId, ClientInfo, Config) || Config <- Configs]),
     emqx_offline_messages_utils:induce_subscriptions(lists:ukeysort(1, Subs));
 on_connected(_ClientInfo, _ConnInfo) ->
     ok.
@@ -334,7 +342,7 @@ on_authorize(ClientInfo, #{action_type := subscribe} = Action, Topic0, Result) -
         fun(Config) ->
             is_overlapping(Topic, Config) andalso is_unsupported(ClientInfo, Action, Topic, Config)
         end,
-        configs()
+        subscription_configs(ClientInfo)
     ),
     case Denied of
         true -> {stop, #{result => deny, from => ?MODULE, is_cacheable => false}};
@@ -349,6 +357,8 @@ on_authorize(_ClientInfo, _Action, _Topic, Result) ->
 
 -doc "Suppress regular dispatch after admission or commit, or reject a failed publish.".
 publish_result(ok, Msg, _Config) ->
+    %% Suppressing regular broker routing also skips the broker's DS write.
+    _ = emqx_persistent_message:persist(Msg, #{sync => noreply}),
     {stop, persisted(Msg)};
 publish_result({error, Reason}, Msg, #{backend_id := BackendId} = Config) ->
     count(write_failed, 1, Config),
@@ -360,10 +370,21 @@ publish_result({error, Reason}, Msg, #{backend_id := BackendId} = Config) ->
 persisted(Msg) ->
     emqx_message:set_headers(#{allow_publish => false, message_persisted => true}, Msg).
 
-subscription_backends(#{clientid := ClientId, protocol := mqtt}, Topic) when is_binary(Topic) ->
+subscription_configs(#{protocol := mqtt}) ->
+    case emqx_offline_messages:need_handle_persistence() of
+        true -> configs();
+        false -> []
+    end;
+subscription_configs(_) ->
+    %% Keep rejecting gateway subscriptions that overlap managed topics.
+    configs().
+
+subscription_backends(#{clientid := ClientId, protocol := mqtt} = ClientInfo, Topic) when
+    is_binary(Topic)
+->
     [
         Config
-     || Config <- configs(),
+     || Config <- subscription_configs(ClientInfo),
         is_client_id_supported(ClientId, Config),
         is_restorable(Topic, Config)
     ];
@@ -477,6 +498,8 @@ hooks() ->
         {'message.publish', on_publish, ?HP_LOWEST - 1},
         {'message.puback', on_publish_ack, ?HP_LOWEST},
         {'message.pubrec', on_publish_ack, ?HP_LOWEST},
+        {'session.created', on_session, ?HP_LOWEST + 1},
+        {'session.resumed', on_session, ?HP_LOWEST + 1},
         {'session.subscribed', on_subscribed, ?HP_HIGHEST},
         {'session.unsubscribed', on_unsubscribed, ?HP_HIGHEST},
         {'client.handle_info', on_info, ?HP_LOWEST},

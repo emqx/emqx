@@ -8,7 +8,8 @@
 - Replace custom MySQL queries with a fixed schema. Provide schema installation and legacy conversion SQL files.
 - Allow PostgreSQL, MySQL and Redis to run simultaneously. Reject a configuration in which the
   topic filters of two backends overlap.
-- Accept wildcard subscriptions over managed topics at any QoS. They are stored and restored
+- Use EMQX durable storage for durable sessions on managed topics.
+- Accept wildcard subscriptions over managed topics at any QoS. For in-memory sessions, they are stored and restored
   on connect, and they receive live messages without replay.
 - Replace MySQL `pool_size`, `batch_size` and `batch_time` with separate connection pool and writer settings.
 - Add counters that show how messages reach subscribers: live copies delivered, buffered and
@@ -23,9 +24,8 @@ Breaking changes:
 - MySQL replaces `server` with separate `host` and `port` settings.
 - MySQL no longer accepts custom SQL settings.
 - A MySQL acknowledgement advances the progress of one subscriber instead of deleting the message.
-- Authorization denies exact-topic subscriptions to MySQL-managed topics with QoS other than 1,
-  and subscriptions with client IDs longer than 2048 bytes. With a durable session, a message
-  counts as acknowledged when it is sent to the client. Exact-topic
+- For in-memory sessions, authorization denies exact-topic subscriptions to MySQL-managed topics with QoS other than 1,
+  and subscriptions with client IDs longer than 2048 bytes. Exact-topic
   subscriptions receive messages at QoS 1. Wildcard subscriptions receive live messages only.
 - MySQL requires MySQL 8.0 or MariaDB 10.6 or later.
 - MySQL TLS verifies the server certificate and host name by default. Without `cacertfile`, it

@@ -245,27 +245,71 @@ sql(Config, Conn, PostgreSQL, Params) ->
     Result.
 
 start_broker(Config) ->
-    Port = emqx_common_test_helpers:select_free_port(tcp),
+    %% Takeover tests need in-memory sessions even with a nonzero session expiry.
+    [Port, DurablePort] = emqx_common_test_helpers:select_free_ports(tcp, 2),
     Apps = emqx_cth_suite:start(
         [
             {emqx_conf, #{
                 config => #{
                     authorization => #{no_match => allow},
+                    zones => #{durable => #{durable_sessions => #{enable => true}}},
                     listeners => #{
-                        tcp => #{default => #{bind => Port}},
+                        tcp => #{
+                            default => #{bind => Port},
+                            durable => #{bind => DurablePort, zone => durable}
+                        },
                         ssl => #{default => #{bind => 0}},
                         ws => #{default => #{bind => 0}},
                         wss => #{default => #{bind => 0}}
                     }
                 }
             }},
+            emqx_durable_storage,
             {emqx, #{config => false}},
             emqx_extsub,
             emqx_offline_messages
         ],
         #{work_dir => emqx_cth_suite:work_dir(Config)}
     ),
-    [{apps, Apps}, {port, Port} | Config].
+    ok = emqx_persistent_message:wait_readiness(15_000),
+    [{apps, Apps}, {port, Port}, {durable_port, DurablePort} | Config].
+
+-doc "A durable subscriber receives managed messages through DS without a plugin checkpoint.".
+t_durable_exact(Config) ->
+    Topic = <<"offline/durable/exact">>,
+    Id = ?config(namespace, Config),
+    Sub = durable_client(Config),
+    {ok, _, [1]} = emqtt:subscribe(Sub, Topic, 1),
+    Pub = client(Config, <<"publisher">>, []),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"live">>, 1),
+    ?assertEqual([<<"live">>], payloads(receive_messages(1))),
+    ?assertEqual(undefined, cursor(Config, Id, Topic)),
+    ?assertEqual([{1, <<"live">>}], messages(Config, Topic)),
+    no_messages().
+
+-doc "DS replays managed messages published while a wildcard subscriber was offline.".
+t_durable_wildcard(Config) ->
+    Id = ?config(namespace, Config),
+    Sub0 = durable_client(Config),
+    {ok, _, [1]} = emqtt:subscribe(Sub0, <<"offline/durable/wildcard/#">>, 1),
+    ok = emqtt:disconnect(Sub0),
+    ?retry(50, 100, ?assertEqual([], emqx_cm:lookup_channels(Id))),
+    Pub = client(Config, <<"publisher">>, []),
+    {ok, _} = emqtt:publish(Pub, <<"offline/durable/wildcard/a">>, <<"offline">>, 1),
+    Sub1 = durable_client(Config),
+    ?assertEqual([<<"offline">>], payloads(receive_messages(1))),
+    {ok, _, [2]} = emqtt:subscribe(Sub1, <<"offline/durable/other">>, 2),
+    Backend = ?config(backend, Config),
+    ?assertEqual({ok, []}, Backend:restore(?config(db, Config), ?config(namespace, Config), Id)).
+
+-doc "Direct QoS 0 subscriptions in durable sessions receive live managed messages.".
+t_durable_direct(Config) ->
+    Topic = <<"offline/durable/direct">>,
+    Sub = durable_client(Config),
+    {ok, _, [0]} = emqtt:subscribe(Sub, Topic, 0),
+    Pub = client(Config, <<"publisher">>, []),
+    {ok, _} = emqtt:publish(Pub, Topic, <<"direct">>, 1),
+    ?assertMatch([#{qos := 0, payload := <<"direct">>}], receive_messages(1)).
 
 -doc "Check page boundaries, binary fields, rollback and monotonic subscriber progress on both backends.".
 t_storage_contract(Config) ->
@@ -467,6 +511,7 @@ t_batch_append(Config) ->
 
 -doc "Deny MySQL-managed subscriptions for client IDs longer than 2048 bytes.".
 t_long_client_id(Config) ->
+    ok = emqx_omp:on_session(#{}, #{impl => emqx_session_mem}),
     #{backend_id := BackendId} = ?config(parsed, Config),
     Topic = <<"contract/long-client-id">>,
     lists:foreach(
@@ -1307,6 +1352,7 @@ t_restore_message_filter(Config) ->
 
 -doc "Skip a malformed stored filter while restoring the client's other subscriptions.".
 t_restore_invalid_message_filter(Config) ->
+    ok = emqx_omp:on_session(#{}, #{impl => emqx_session_mem}),
     Parsed = ?config(parsed, Config),
     Namespace = ?config(namespace, Config),
     ClientId = <<"invalid-filter">>,
@@ -1653,6 +1699,7 @@ t_async_ack_before_commit(Config) ->
 
 -doc "Check that authorization mounts the topic once with and without `include_mountpoint`.".
 t_authorize_include_mountpoint(Config) ->
+    ok = emqx_omp:on_session(#{}, #{impl => emqx_session_mem}),
     %% Manage a mounted topic filter and prepare an unsupported QoS 0 subscribe action.
     Raw = ?config(raw, Config),
     ok = emqx_omp:apply_changes([
@@ -2557,6 +2604,10 @@ t_backend_runtime_isolation(Config) ->
     ?assertEqual([<<"after">>], payloads(receive_messages(1))),
     ok = emqtt:disconnect(Sub),
     ok = emqtt:disconnect(Pub).
+
+durable_client(Config) ->
+    Options = [{clean_start, false}, {properties, #{'Session-Expiry-Interval' => 60}}],
+    client([{port, ?config(durable_port, Config)} | Config], ?config(namespace, Config), Options).
 
 client(Config, Id, Options) ->
     {ok, Client} = emqtt:start_link(

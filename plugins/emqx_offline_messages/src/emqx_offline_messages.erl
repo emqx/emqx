@@ -13,6 +13,8 @@
 %% API
 -export([
     current_config/0,
+    need_handle_persistence/0,
+    need_direct_delivery/1,
     start_link/0,
     child_spec/0,
     validate_backends/1,
@@ -74,6 +76,22 @@ child_spec() ->
 -spec current_config() -> map().
 current_config() ->
     emqx_plugins:get_config(name_vsn(), #{}).
+
+-doc "Check whether the plugin should manage subscriptions and replay for this channel.".
+-spec need_handle_persistence() -> boolean().
+need_handle_persistence() ->
+    %% Deliberately ignore sessions opened before the plugin started until they reconnect.
+    get(?SESSION_IMPL_PD_KEY) =:= emqx_session_mem.
+
+-doc "Check whether a live batch should go directly to the session.".
+-spec need_direct_delivery(emqx_types:topic()) -> boolean().
+need_direct_delivery(Filter) ->
+    %% Durable sessions register only QoS 0 subscriptions with the direct router.
+    case get(?SESSION_IMPL_PD_KEY) of
+        emqx_session_mem -> emqx_topic:wildcard(Filter);
+        emqx_persistent_session_ds -> true;
+        undefined -> false
+    end.
 
 -doc "Reject intersecting topic filters before changing any storage runtime.".
 -spec validate_backends(map()) -> ok | {error, term()}.
@@ -229,6 +247,18 @@ name_vsn() ->
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
+
+%% Only in-memory sessions need plugin persistence.
+need_handle_persistence_test() ->
+    ClientInfo = #{clientid => <<"session">>, protocol => mqtt},
+    ?assertNot(need_handle_persistence()),
+    ?assertNot(need_direct_delivery(<<"offline/#">>)),
+    ok = emqx_omp:on_session(ClientInfo, #{impl => emqx_session_mem}),
+    ?assert(need_handle_persistence()),
+    ok = emqx_omp:on_session(ClientInfo, #{impl => emqx_persistent_session_ds}),
+    ?assertNot(need_handle_persistence()),
+    erase(?SESSION_IMPL_PD_KEY),
+    ok.
 
 main_callbacks_handle_stopped_server_test() ->
     ?assertEqual(ok, on_config_changed(#{}, #{})),
