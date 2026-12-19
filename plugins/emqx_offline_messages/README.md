@@ -91,6 +91,13 @@ For a new exact-topic subscription, `new_subscription_start` determines where re
 - `earliest` (default): the client receives all stored messages that match the subscription.
 - `latest`: the client receives only messages published after it subscribed.
 
+### Subscription write failures
+
+For in-memory sessions, SUBACK and UNSUBACK can report success even if the database write fails.
+An unsaved exact subscription misses managed QoS 1/2 messages. An unsaved wildcard receives live
+messages only until disconnect. A failed deletion can restore the subscription on reconnect.
+After the database recovers, repeat SUBSCRIBE or unsubscribe again if the subscription returns.
+
 ## Publishing
 
 Publishers can use any QoS. The plugin stores only QoS 1 and QoS 2 messages.
