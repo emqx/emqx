@@ -110,7 +110,10 @@ The `async_batched` setting determines when the publisher receives PUBACK or PUB
 | `false` (default) | After the database write succeeds or fails | If a write times out but commits, a client retry can store a duplicate. |
 | `true` | When the plugin accepts the message into its write buffer | The message is lost if the buffered write later fails. |
 
-If a QoS 1/2 publish fails before acknowledgement, the plugin does not deliver it to subscribers.
+If the connection drops after the database commits a write, a retry can store the message twice.
+The Redis Cluster driver can retry automatically, even when the publisher sees no error.
+
+If the plugin reports a QoS 1/2 publish failure, it skips live delivery.
 MQTT 5 publishers receive an error PUBACK or PUBREC and stay connected.
 MQTT 3.x has no publish error reason code, so publishers receive a normal acknowledgement.
 The plugin logs and counts the failure.

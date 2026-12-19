@@ -108,9 +108,10 @@ Redis acknowledges a write when it reaches the memory of the primary. Replicatio
 asynchronous, so a failover can lose acknowledged messages, also with `async_batched = false`.
 Configure Redis persistence and replication for the durability that you need.
 
-A failed command fails the operation. This includes the redirections and errors of a Redis
-Cluster during resharding or failover, for example `ASK`, `TRYAGAIN` and `CLUSTERDOWN`.
-The publisher receives an error acknowledgement, and readers retry their reads.
+The Redis Cluster driver retries `MOVED` and `tcp_closed` errors.
+If Redis stored a batch before the connection closed, the retry can store the entire batch twice.
+Errors such as `ASK`, `TRYAGAIN` and `CLUSTERDOWN` fail the operation. Readers retry failed reads.
+
 A batch that fails in the middle, for example when Redis runs out of memory, keeps the messages
 that it wrote. The offsets of the missing messages stay unused, and readers skip them.
 
