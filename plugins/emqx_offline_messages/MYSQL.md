@@ -10,6 +10,9 @@ shared by all backends.
   Tables use no JSON column type and no foreign keys. The schema has no stored routines.
   The test suite runs against MySQL 8.4. The schema, queries and legacy conversion
   were also checked manually on MariaDB 10.6 and 10.11. Other servers are not tested.
+- If binary logging is enabled, use `binlog_format=ROW` or `MIXED`.
+  The plugin uses `READ COMMITTED` isolation. InnoDB rejects writes with `binlog_format=STATEMENT`
+  at this isolation level.
 - The same plugin version, namespace and topic configuration on all nodes serving those topics.
 - Topic names of at most 2048 bytes.
 - Client IDs of at most 2048 bytes. Authorization denies a client with a longer client ID
