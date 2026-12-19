@@ -69,6 +69,12 @@ If a buffered write fails later, durable subscribers can still receive the messa
 Durable sessions use direct delivery for QoS 0 subscriptions. These receive live copies
 after the plugin commits the message, without replay.
 
+Before switching a client to a durable session, unsubscribe from managed topics and filters
+while the client still uses its in-memory session. Otherwise, the plugin keeps the old
+subscriptions indefinitely. An UNSUBSCRIBE in the durable session does not remove them.
+They prevent cleanup from deleting empty topics. With `new_subscription_start = latest`,
+they can also keep messages until the age or count limit removes them.
+
 ## Subscribing
 
 A subscription that overlaps the managed topics must meet these conditions:
