@@ -82,8 +82,8 @@ Set `max_allowed_packet` above 1.4 times `writer.flush_max_bytes` plus the large
 
 ## Upgrade from plugin versions before 3.0.0
 
-Version 3.0.0 is a major upgrade. Stop the old plugin version on all nodes before you start
-version 3.0.0. Do not run both versions in one cluster.
+Follow the [upgrade steps](README.md#upgrade-to-300). Pause publishers before stopping
+the old plugin. Complete any data conversion before enabling the new backend.
 
 The new backend uses fresh `mqtt_omp_*` tables. It does not read `mqtt_msg` or `mqtt_sub`.
 Version 3.0.0 starts with its default configuration. Configure it again. Do not copy the old configuration.
@@ -118,7 +118,7 @@ To retain data from the default legacy schema:
      -e "SET @omp_namespace = 'production'; SOURCE priv/mysql-convert-legacy.sql;"
    ```
 
-6. Configure version 3.0.0 with the same namespace and enable the MySQL backend.
+6. Use the same namespace when you configure the MySQL backend in version 3.0.0.
 
 The conversion assigns offsets within each topic in legacy `id` order.
 It converts exact subscriptions to QoS 1 and starts their progress at zero.

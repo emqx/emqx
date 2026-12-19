@@ -22,6 +22,23 @@ MySQL, PostgreSQL and Redis can run simultaneously.
 The plugin rejects a configuration in which the topic filters of two backends overlap.
 Each backend has separate connection pools, writers and metrics.
 
+## Upgrade to 3.0.0
+
+While the plugin is stopped, EMQX can accept publishes to managed topics without storing
+them in MySQL or Redis. The plugin cannot replay those messages after the upgrade.
+
+1. Pause publishers on managed topics. Stop the old plugin on every node and keep it stopped
+   throughout the EMQX upgrade.
+2. If you run EMQX 6.x, upgrade all nodes to EMQX 7.0 or later before installing plugin 3.0.0.
+   Do not run both plugin versions in the same cluster.
+3. Prepare the backend before enabling it. To keep legacy MySQL data, follow the
+   [MySQL conversion steps](MYSQL.md#upgrade-from-plugin-versions-before-300).
+   The [Redis backend](REDIS.md#upgrade-from-plugin-versions-before-300) ignores legacy keys.
+4. Install plugin 3.0.0, configure the backends again and start the plugin on all nodes.
+   Check that each enabled backend is healthy.
+5. Reconnect subscribers that were online when the plugin started. Subscribe again to any
+   topics whose subscriptions were not migrated. Resume publishing.
+
 ## How it works
 
 The following behavior applies to all three backends. A *managed topic* matches one of the

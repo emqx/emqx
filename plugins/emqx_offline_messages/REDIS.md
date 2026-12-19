@@ -120,8 +120,8 @@ that it wrote. The offsets of the missing messages stay unused, and readers skip
 
 ## Upgrade from plugin versions before 3.0.0
 
-Version 3.0.0 is a major upgrade. Stop the old plugin version on all nodes before you start
-version 3.0.0. Do not run both versions in one cluster.
+Follow the [upgrade steps](README.md#upgrade-to-300). Pause publishers before stopping
+the old plugin. Subscribe again before you resume publishing.
 
 The new backend uses new `omp:*` keys. It does not read the `mqtt:msg:*` and `mqtt:sub:*` keys
 of earlier versions, and it does not delete them. There is no conversion.
