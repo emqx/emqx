@@ -1134,10 +1134,12 @@ raw(Id, Namespace) ->
     case Id of
         postgresql ->
             Common#{<<"host">> => <<"pgsql">>};
-        mysql ->
-            Common#{<<"host">> => <<"mysql">>};
-        mariadb ->
-            Common#{<<"host">> => <<"mariadb">>};
+        _ when Id =:= mysql; Id =:= mariadb ->
+            Common#{
+                <<"host">> => atom_to_binary(Id),
+                <<"username">> => <<"root">>,
+                <<"database">> => <<"mqtt">>
+            };
         redis ->
             Common#{<<"servers">> => <<"redis:6379">>, <<"password">> => <<"public">>};
         redis_cluster ->
@@ -2026,6 +2028,29 @@ t_gateway_policy(_Config) ->
         end,
         [stomp, mqttsn, coap, nats]
     ).
+
+-doc "The packaged configuration, Avro schema and parser use the same backend defaults.".
+t_config_defaults(Config) ->
+    Id = backend_id(Config),
+    Name = atom_to_binary(Id),
+    Priv = code:priv_dir(emqx_offline_messages),
+    {ok, Defaults} = hocon:load(filename:join(Priv, "config.hocon")),
+    {ok, Schema} = file:read_file(filename:join(Priv, "config_schema.avsc")),
+    Store = avro_schema_store:import_schema_json(
+        <<"offline_messages">>, Schema, avro_schema_store:new([map])
+    ),
+    %% Supply only the required TLS record so Avro fills in the field defaults.
+    Input = emqx_utils_json:encode(Defaults#{Name := #{<<"ssl">> => #{}}}),
+    Options = avro:make_decoder_options([{map_type, map}, {record_type, map}, {encoding, avro_json}]),
+    #{Name := Avro} = avro_json_decoder:decode_value(
+        Input, <<"offline_messages">>, Store, Options#{
+            is_wrapped => false
+        }
+    ),
+    #{Name := Packaged} = Defaults,
+    Expected = maps:remove(instance, parse(Id, Avro)),
+    ?assertEqual(Expected, maps:remove(instance, parse(Id, Packaged))),
+    ?assertEqual(Expected, maps:remove(instance, parse(Id, #{}))).
 
 -doc "Check that one retention run removes an expired prefix larger than one SQL batch.".
 t_retention_batches(Config) ->

@@ -30,7 +30,11 @@
     "$postgresql_writer_max_flush_timeout_label": {"en": "Maximum batch delay (ms)"},
     "$postgresql_writer_flush_max_messages_label": {"en": "Batch message limit"},
     "$postgresql_writer_flush_max_bytes_label": {"en": "Batch payload limit (bytes)"},
-    "$postgresql_writer_call_timeout_label": {"en": "Buffer admission timeout (ms)"},
+    "$postgresql_writer_call_timeout_label": {"en": "Writer timeout (ms)"},
+    "$writer_call_timeout_desc": {
+        "en": "How long a publisher waits for the writer to accept a message. Each writer also has this long to flush on shutdown.",
+        "zh": "发布者等待写入进程接收消息的最长时间。关闭时，每个写入进程也有相同的时间来写入缓冲的消息。"
+    },
     "$postgresql_read_label": {"en": "Delivery and recovery"},
     "$postgresql_read_page_max_messages_label": {"en": "Maximum messages per page"},
     "$postgresql_read_reorder_max_distance_label": {"en": "Minimum reorder window (messages)"},
@@ -63,8 +67,8 @@
         "zh": "要持久化的主题"
     },
     "$mysql_topics_desc": {
-        "en": "Topic filters for topics to persist, separated by commas",
-        "zh": "要持久化的主题过滤器，用逗号分隔"
+        "en": "Topic filters for the QoS 1/2 messages to store",
+        "zh": "要存储的 QoS 1/2 消息的主题过滤器"
     },
     "$mysql_init_default_schema_label": {
         "en": "Initialize Default Schema",
@@ -116,14 +120,6 @@
     "$mysql_password_desc": {
         "en": "MySQL Password",
         "zh": "MySQL 密码"
-    },
-    "$mysql_query_mode_label": {
-        "en": "MySQL Query Mode",
-        "zh": "MySQL 查询模式"
-    },
-    "$mysql_query_mode_desc": {
-        "en": "Query mode (Sync/Async)",
-        "zh": "查询模式 (同步/异步)"
     },
     "$mysql_ssl_enable_label": {
         "en": "MySQL SSL Enable",
@@ -252,7 +248,7 @@
         "zh": "要持久化的主题"
     },
     "$redis_topics_desc": {
-        "en": "Topic filters of the QoS 1/2 messages to store",
+        "en": "Topic filters for the QoS 1/2 messages to store",
         "zh": "要存储的 QoS 1/2 消息的主题过滤器"
     },
     "$redis_async_batched_desc": {

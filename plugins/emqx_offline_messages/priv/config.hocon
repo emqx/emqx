@@ -2,13 +2,13 @@ mysql {
     enable = false
     ssl {
         enable = false
-        server_name_indication = "mysql-server"
+        server_name_indication = "auto"
         verify = "verify_peer"
-        cacertfile = "/certs/ca.crt"
-        certfile = "/certs/mysql-client.crt"
-        keyfile = "/certs/mysql-client.key"
+        cacertfile = ""
+        certfile = ""
+        keyfile = ""
     }
-    host = "mysql"
+    host = "127.0.0.1"
     port = 3306
     username = "emqx"
     password = "public"
@@ -52,13 +52,13 @@ redis {
         certfile = ""
         keyfile = ""
     }
-    servers = "redis:6379"
+    servers = "127.0.0.1:6379"
     redis_type = "single"
     sentinel = ""
     sentinel_username = ""
     sentinel_password = ""
     username = ""
-    password = "public"
+    password = ""
     topics = []
     database = 0
     namespace = ""

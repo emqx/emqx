@@ -130,7 +130,8 @@
               {"name": "flush_max_bytes", "type": "int", "default": 1048576,
                "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_bytes_label"}},
               {"name": "call_timeout", "type": "int", "default": 5000,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_call_timeout_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_call_timeout_label",
+                       "description": "$writer_call_timeout_desc"}}
             ]
           }},
           {"name": "read", "default": {}, "$ui": {"label": "$postgresql_read_label"}, "type": {
@@ -407,7 +408,8 @@
               {"name": "flush_max_bytes", "type": "int", "default": 1048576,
                "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_bytes_label"}},
               {"name": "call_timeout", "type": "int", "default": 5000,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_call_timeout_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_call_timeout_label",
+                       "description": "$writer_call_timeout_desc"}}
             ]
           }},
           {"name": "read", "default": {}, "$ui": {"label": "$postgresql_read_label"}, "type": {
@@ -604,7 +606,8 @@
               {"name": "flush_max_bytes", "type": "int", "default": 1048576,
                "$ui": {"component": "input-number", "label": "$postgresql_writer_flush_max_bytes_label"}},
               {"name": "call_timeout", "type": "int", "default": 5000,
-               "$ui": {"component": "input-number", "label": "$postgresql_writer_call_timeout_label"}}
+               "$ui": {"component": "input-number", "label": "$postgresql_writer_call_timeout_label",
+                       "description": "$writer_call_timeout_desc"}}
             ]
           }},
           {"name": "read", "default": {}, "$ui": {"label": "$postgresql_read_label"}, "type": {

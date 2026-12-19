@@ -24,8 +24,8 @@ fields(config) ->
         {enable, mk(boolean(), false)},
         {host, mk(binary(), <<"127.0.0.1">>)},
         {port, mk(range(1, 65535), 3306)},
-        {database, mk(binary(), <<"mqtt">>)},
-        {username, mk(binary(), <<"root">>)},
+        {database, mk(binary(), <<"emqx">>)},
+        {username, mk(binary(), <<"emqx">>)},
         {password, hoconsc:mk(binary(), #{default => <<"public">>, sensitive => true})},
         {ssl, hoconsc:mk(hoconsc:ref(emqx_schema, "ssl_client_opts"), #{})}
     ] ++ emqx_omp_config:fields(config).
