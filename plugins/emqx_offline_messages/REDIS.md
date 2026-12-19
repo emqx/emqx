@@ -44,7 +44,7 @@ and `subscription_meta_pool_size`) and the cleanup job opens its own connection.
 Cluster, each of them opens one connection to every master.
 
 TLS verifies the server certificate by default: `verify = verify_peer`.
-With `server_name_indication = auto`, a single server is verified by its host name in `servers`.
+The default `server_name_indication = auto` verifies a single server by its host name in `servers`.
 Sentinel masters and cluster nodes are reached at the addresses that Redis reports, so `auto`
 verifies those addresses. Set `server_name_indication` to the name in their certificates, or
 include the addresses in the certificates.

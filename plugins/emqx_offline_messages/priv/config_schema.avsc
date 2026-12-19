@@ -462,7 +462,7 @@
                 {
                   "name": "server_name_indication",
                   "type": "string",
-                  "default": "disable",
+                  "default": "auto",
                   "$ui": {
                     "component": "input",
                     "required": false,

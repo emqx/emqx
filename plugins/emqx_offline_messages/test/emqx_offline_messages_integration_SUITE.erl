@@ -62,7 +62,9 @@ groups() ->
             {mariadb_cleanup, [], [t_mysql_table_cleanup]},
             {redis_cleanup, [], [t_redis_table_cleanup]},
             {redis_lifecycle, [], [t_redis_lifecycle, t_redis_replacement_guard]},
-            {redis_tls_verify, [], [t_redis_server_name_auto, t_redis_trusted_certs]}
+            {redis_tls_verify, [], [
+                t_redis_tls_defaults, t_redis_server_name_auto, t_redis_trusted_certs
+            ]}
         ].
 
 init_per_suite(Config) ->
@@ -173,6 +175,32 @@ t_different_subscribers(_Config) ->
     {ok, _, [1]} = emqtt:subscribe(ClientSub1, Topic, 1),
     ?assertReceive({publish, #{payload := Payload}}, 1000),
     ok = emqtt:stop(ClientSub1).
+
+-doc "The packaged and Avro TLS defaults verify the configured Redis host.".
+t_redis_tls_defaults(_Config) ->
+    Priv = code:priv_dir(emqx_offline_messages),
+    {ok, Defaults} = hocon:load(filename:join(Priv, "config.hocon")),
+    {ok, Schema} = file:read_file(filename:join(Priv, "config_schema.avsc")),
+    %% Let Avro fill in the omitted TLS settings.
+    Input = emqx_utils_maps:deep_put([<<"redis">>, <<"ssl">>], Defaults, #{}),
+    {ok, Value} = emqx_plugins_serde:decode(
+        <<"offline_messages">>, Schema, emqx_utils_json:encode(Input)
+    ),
+    #{<<"redis">> := #{<<"ssl">> := Packaged}} = Defaults,
+    Redis = proplists:get_value(<<"redis">>, avro:to_term(Value)),
+    Avro = maps:from_list(proplists:get_value(<<"ssl">>, Redis)),
+    lists:foreach(
+        fun(SSL) ->
+            #{connection := #{options := Options}} = emqx_omp_redis_config:parse(#{
+                <<"servers">> => <<"redis.example.net:6380">>,
+                <<"ssl">> => SSL#{<<"enable">> => true}
+            }),
+            TLS = proplists:get_value(ssl_options, Options),
+            ?assertEqual(verify_peer, proplists:get_value(verify, TLS)),
+            ?assertEqual("redis.example.net", proplists:get_value(server_name_indication, TLS))
+        end,
+        [Avro, Packaged]
+    ).
 
 -doc "Verify a single Redis server by the host name in `servers` with `server_name_indication = auto`.".
 t_redis_server_name_auto(Config) ->

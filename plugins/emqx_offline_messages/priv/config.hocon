@@ -46,11 +46,11 @@ redis {
     enable = false
     ssl {
         enable = false
-        server_name_indication = "redis-server"
+        server_name_indication = "auto"
         verify = "verify_peer"
-        cacertfile = "/certs/ca.crt"
-        certfile = "/certs/redis-client.crt"
-        keyfile = "/certs/redis-client.key"
+        cacertfile = ""
+        certfile = ""
+        keyfile = ""
     }
     servers = "redis:6379"
     redis_type = "single"
