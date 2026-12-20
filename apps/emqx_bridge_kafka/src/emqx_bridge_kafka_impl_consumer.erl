@@ -41,7 +41,6 @@
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 %% needed for the #kafka_message record definition
 -include_lib("brod/include/brod.hrl").
--include_lib("kafka_protocol/include/kpro.hrl").
 -include_lib("emqx_resource/include/emqx_resource.hrl").
 
 -type connector_config() :: #{
@@ -628,10 +627,7 @@ check_client_connectivity(ClientPid) ->
     %% will ensure a connection to the broker.
     FakeGroupId = <<"____emqx_consumer_probe">>,
     case brod_client:get_group_coordinator(ClientPid, FakeGroupId) of
-        {error, client_down} ->
-            {?status_disconnected, client_down};
         {error, {client_down, Reason}} ->
-            %% `brod' should have already logged the client being down.
             {?status_disconnected, maybe_clean_error(Reason)};
         {error, Reason} ->
             %% `brod' should have already logged the client being down.
@@ -651,118 +647,47 @@ is_group_acl_denied([{error_code, group_authorization_failed}, {error_msg, _} | 
 is_group_acl_denied({group_authorization_failed, _}) -> true;
 is_group_acl_denied(_) -> false.
 
-%% Attempt to make the returned error a bit more friendly.
+%% Show the failed API but omit the generic connection stage.
+maybe_clean_error({nxdomain, _}) ->
+    nxdomain;
+maybe_clean_error({Reason, connect}) ->
+    Reason;
 maybe_clean_error({client_down, Reason}) ->
     {client_down, maybe_clean_error(Reason)};
-maybe_clean_error({connection_down, Reason}) ->
-    {connection_down, clean_connection_down_reason(Reason)};
+maybe_clean_error(
+    {connection_down, {shutdown, [{api, _}, {vsn, _}, {caller, _}, {reason, Reason}]}}
+) ->
+    {connection_down, Reason};
+maybe_clean_error({connection_down, {shutdown, Reason}}) ->
+    {connection_down, Reason};
 maybe_clean_error([{error_code, Code}, {error_msg, Msg} | _]) ->
     {Code, Msg};
+maybe_clean_error([{{_, _}, _} | _] = Errors) ->
+    try lists:map(fun format_broker_error/1, Errors) of
+        [Single] -> Single;
+        Many -> lists:sort(Many)
+    catch
+        %% Keep an unfamiliar diagnostic rather than failing the health check.
+        error:_ -> Errors
+    end;
 maybe_clean_error(Reason) ->
-    case maybe_clean_broker_errors(Reason) of
-        {ok, Cleaned} ->
-            Cleaned;
-        error ->
-            clean_kpro_error(Reason)
-    end.
-
-maybe_clean_broker_errors([_ | _] = Errors) ->
-    clean_broker_errors(Errors, []);
-maybe_clean_broker_errors(_) ->
-    error.
-
-clean_broker_errors([], Acc) ->
-    {ok, unwrap_single(lists:usort(Acc))};
-clean_broker_errors([{{Host, Port}, Err} | Rest], Acc) when
-    is_integer(Port), Port >= 0, Port =< 65535
-->
-    case try_format_host(Host) of
-        {ok, HostBin} ->
-            Endpoint = format_host_port(HostBin, Port),
-            clean_broker_errors(Rest, [{Endpoint, clean_kpro_error(Err)} | Acc]);
-        error ->
-            error
-    end;
-clean_broker_errors(_, _Acc) ->
-    error.
-
-unwrap_single([Single]) -> Single;
-unwrap_single(Many) -> Many.
-
-clean_connection_down_reason({shutdown, [{api, _}, {vsn, _}, {caller, _}, {reason, Reason}]}) ->
-    clean_kpro_error(Reason);
-clean_connection_down_reason({shutdown, Reason}) ->
-    clean_kpro_error(Reason);
-clean_connection_down_reason(Reason) ->
-    clean_kpro_error(Reason).
-
-clean_kpro_error({Reason, Stacktrace}) ->
-    case is_stacktrace(Stacktrace) of
-        true -> clean_kpro_reason(Reason);
-        false -> {clean_kpro_reason(Reason), Stacktrace}
-    end;
-clean_kpro_error(Reason) ->
-    clean_kpro_reason(Reason).
-
-clean_kpro_reason({#kpro_req{}, Reason}) ->
-    clean_kpro_error(Reason);
-clean_kpro_reason({sasl_auth_error, Reason}) ->
-    {sasl_auth_error, clean_kpro_error(Reason)};
-clean_kpro_reason(Reason) ->
     Reason.
 
-is_stacktrace([_ | _] = Stack) ->
-    all_list(fun is_stack_item/1, Stack);
-is_stacktrace(_) ->
-    false.
+format_broker_error({{Host, Port}, Reason}) when is_integer(Port), Port >= 0, Port =< 65535 ->
+    HostBin = host_bin(Host),
+    Address =
+        case {HostBin, binary:match(HostBin, <<":">>)} of
+            {<<"[", _/binary>>, _} -> HostBin;
+            {_, nomatch} -> HostBin;
+            _ -> <<"[", HostBin/binary, "]">>
+        end,
+    Endpoint = <<Address/binary, ":", (integer_to_binary(Port))/binary>>,
+    {Endpoint, maybe_clean_error(Reason)}.
 
-is_stack_item({Mod, Fun, ArityOrArgs, Loc}) ->
-    is_atom(Mod) andalso
-        is_atom(Fun) andalso
-        (is_integer(ArityOrArgs) orelse is_list(ArityOrArgs)) andalso
-        is_list(Loc);
-is_stack_item({Fun, ArityOrArgs, Loc}) ->
-    is_function(Fun) andalso
-        (is_integer(ArityOrArgs) orelse is_list(ArityOrArgs)) andalso
-        is_list(Loc);
-is_stack_item(_) ->
-    false.
-
-try_format_host(Host) when is_binary(Host), Host =/= <<>> ->
-    {ok, Host};
-try_format_host(Host) when is_atom(Host) ->
-    {ok, atom_to_binary(Host, utf8)};
-try_format_host([_ | _] = Host) ->
-    case is_byte_list(Host) of
-        true -> {ok, list_to_binary(Host)};
-        false -> error
-    end;
-try_format_host(Host) when is_tuple(Host) ->
-    case inet:ntoa(Host) of
-        {error, _} -> error;
-        Addr -> {ok, list_to_binary(Addr)}
-    end;
-try_format_host(_) ->
-    error.
-
-is_byte_list(List) ->
-    all_list(fun(C) -> is_integer(C) andalso C >= 0 andalso C =< 255 end, List).
-
-%% Broken library error terms are still diagnostics, not health check crashes.
-all_list(Pred, [Value | Rest]) -> Pred(Value) andalso all_list(Pred, Rest);
-all_list(_Pred, []) -> true;
-all_list(_Pred, _Tail) -> false.
-
-format_host_port(HostBin, Port) ->
-    PortBin = integer_to_binary(Port),
-    case {HostBin, binary:match(HostBin, <<":">>)} of
-        {<<"[", _/binary>>, _} ->
-            <<HostBin/binary, ":", PortBin/binary>>;
-        {_, nomatch} ->
-            <<HostBin/binary, ":", PortBin/binary>>;
-        {_, _} ->
-            <<"[", HostBin/binary, "]:", PortBin/binary>>
-    end.
+host_bin(Host) when is_binary(Host), Host =/= <<>> -> Host;
+host_bin(Host) when is_atom(Host) -> atom_to_binary(Host, utf8);
+host_bin(Host) when is_tuple(Host) -> list_to_binary(inet:ntoa(Host));
+host_bin([_ | _] = Host) -> list_to_binary(Host).
 
 %% Client ID is better to be unique to make it easier for Kafka side trouble shooting.
 -spec make_client_id(connector_resource_id()) -> atom().

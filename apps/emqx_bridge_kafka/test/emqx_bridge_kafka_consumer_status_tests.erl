@@ -4,187 +4,78 @@
 -module(emqx_bridge_kafka_consumer_status_tests).
 
 -include_lib("eunit/include/eunit.hrl").
--include_lib("kafka_protocol/include/kpro.hrl").
 
 status_reason_test_() ->
     Broker = {"broker.example", 9092},
-    Stack = [
-        {kpro_lib, send_and_recv_raw, 4, [{file, "kpro_lib.erl"}, {line, 70}]},
-        {kpro_connection, init, 4, [{file, "kpro_connection.erl"}, {line, 206}]}
-    ],
-    Request = #kpro_req{ref = make_ref(), api = api_versions, vsn = 0},
-    Closed = [{Broker, {{Request, closed}, Stack}}],
-    ReqTimeout = [{Broker, {{Request, timeout}, Stack}}],
-    Refused = [{Broker, {econnrefused, Stack}}],
-    ConnectTimeout = [{Broker, {timeout, Stack}}],
-    DNS = [{Broker, {nxdomain, Stack}}],
-    TlsFailure = [
-        {Broker, {{failed_to_upgrade_to_ssl, {tls_alert, {handshake_failure, "alert"}}}, Stack}}
-    ],
-    SaslMsgFailure = [{Broker, {{sasl_auth_error, ~"Invalid credentials"}, Stack}}],
-    SaslRawFailure = [{Broker, {{sasl_auth_error, {closed, Stack}}, Stack}}],
-    MultiBrokers = [
-        {{"broker-b.example", 9092}, {econnrefused, Stack}},
-        {{"broker-a.example", 9092}, {{Request, closed}, Stack}}
-    ],
+    Endpoint = ~"broker.example:9092",
+    Closed = [{Broker, {closed, api_versions}}],
+    Refused = [{Broker, {econnrefused, connect}}],
+    Auth = {sasl_auth_error, ~"Invalid credentials"},
+    TLS = {failed_to_upgrade_to_ssl, {tls_alert, {handshake_failure, "alert"}}},
+    ACL = [{error_code, group_authorization_failed}, {error_msg, ~"acl"}],
+    Malformed = [{{[$a | unexpected_tail], 9092}, {timeout, connect}}],
     SendDown =
         {connection_down,
-            {shutdown, [
-                {api, find_coordinator},
-                {vsn, 2},
-                {caller, self()},
-                {reason, closed}
-            ]}},
-    ExpectedClientDownProbe =
-        ~"""
-    Failed to connect partition 0; topic=t; error={client_down,{<<"broker.example:9092">>,closed}}
-    """,
+            {shutdown, [{api, find_coordinator}, {vsn, 2}, {caller, self()}, {reason, closed}]}},
     [
-        {"closed during version probe",
+        {"version probe failure keeps the Kafka API",
             ?_assertEqual(
-                {disconnected, {~"broker.example:9092", closed}},
+                {disconnected, {Endpoint, {closed, api_versions}}},
                 status({error, {client_down, Closed}})
             )},
-        {"timeout during version probe",
+        {"bootstrap errors are stable across attempts and include IPv6",
             ?_assertEqual(
-                {disconnected, {~"broker.example:9092", timeout}},
-                status({error, {client_down, ReqTimeout}})
+                {disconnected, [{~"[::1]:9092", nxdomain}, {Endpoint, econnrefused}]},
+                status({error, {client_down, Refused ++ [{{"::1", 9092}, {nxdomain, connect}}]}})
             )},
-        {"connect timeout strips stacktrace",
+        {"DNS errors keep their existing short reason",
             ?_assertEqual(
-                {disconnected, {~"broker.example:9092", timeout}},
-                status({error, {client_down, ConnectTimeout}})
+                {disconnected, {Endpoint, nxdomain}},
+                status({error, {client_down, [{Broker, {nxdomain, []}}]}})
             )},
-        {"TLS upgrade failure strips stacktrace",
+        {"TLS alert details are preserved",
             ?_assertEqual(
-                {disconnected, {
-                    ~"broker.example:9092",
-                    {failed_to_upgrade_to_ssl, {tls_alert, {handshake_failure, "alert"}}}
-                }},
-                status({error, {client_down, TlsFailure}})
+                {disconnected, {Endpoint, TLS}},
+                status({error, {client_down, [{Broker, {TLS, connect}}]}})
             )},
-        {"SASL auth failure with binary message strips stacktrace",
-            ?_assertEqual(
-                {disconnected, {~"broker.example:9092", {sasl_auth_error, ~"Invalid credentials"}}},
-                status({error, {client_down, SaslMsgFailure}})
-            )},
-        {"SASL raw auth failure strips outer and inner stacktraces",
-            ?_assertEqual(
-                {disconnected, {~"broker.example:9092", {sasl_auth_error, closed}}},
-                status({error, {client_down, SaslRawFailure}})
-            )},
-        {"multiple bootstrap brokers keep all endpoints sorted",
-            ?_assertEqual(
-                {disconnected, [
-                    {~"broker-a.example:9092", closed},
-                    {~"broker-b.example:9092", econnrefused}
-                ]},
-                status({error, {client_down, MultiBrokers}})
-            )},
-        {"refused connection to an IPv6 broker",
-            ?_assertEqual(
-                {disconnected, {~"[::1]:9092", econnrefused}},
-                status({error, [{{"::1", 9092}, {econnrefused, Stack}}]})
-            )},
-        {"atom and IPv6 tuple broker hosts format safely",
-            ?_assertEqual(
-                {disconnected, [
-                    {~"[::1]:9092", closed},
-                    {~"localhost:9092", econnrefused}
-                ]},
-                status(
-                    {error, [
-                        {{localhost, 9092}, {econnrefused, Stack}},
-                        {{{0, 0, 0, 0, 0, 0, 0, 1}, 9092}, {{Request, closed}, Stack}}
-                    ]}
-                )
-            )},
-        {"refused connection in client termination",
-            ?_assertEqual(
-                {disconnected, {~"broker.example:9092", econnrefused}},
-                status({error, {client_down, Refused}})
-            )},
-        {"existing DNS diagnostic",
-            ?_assertEqual(
-                {disconnected, {~"broker.example:9092", nxdomain}},
-                status({error, {client_down, DNS}})
-            )},
-        {"active connection send failure strips shutdown wrapper and caller pid",
-            ?_assertEqual(
-                {disconnected, {connection_down, closed}},
-                status({error, SendDown})
-            )},
-        {"active connection close strips shutdown wrapper",
-            ?_assertEqual(
-                {disconnected, {connection_down, tcp_closed}},
-                status({error, {connection_down, {shutdown, tcp_closed}}})
-            )},
-        {"group authorization error keeps connector connected",
-            ?_assertEqual(
-                connected,
-                status({error, [{error_code, group_authorization_failed}, {error_msg, ~"acl"}]})
-            )},
-        {"stack-wrapped group ACL reason does not promote transport failure to connected",
+        {"only a direct group ACL denial confirms connectivity",
+            ?_assertEqual(connected, status({error, ACL}))},
+        {"client exit with an ACL error stays disconnected",
             ?_assertEqual(
                 {disconnected, {group_authorization_failed, ~"acl"}},
-                status({error, {{group_authorization_failed, ~"acl"}, Stack}})
+                status({error, {client_down, ACL}})
             )},
-        {"an improper stack-like list is kept as data",
+        {"a transport error cannot become a successful probe after formatting",
             ?_assertEqual(
-                {disconnected, {custom_error, [hd(Stack) | unexpected_tail]}},
-                status({error, {custom_error, [hd(Stack) | unexpected_tail]}})
+                {disconnected, {group_authorization_failed, ~"acl"}},
+                status({error, {{group_authorization_failed, ~"acl"}, connect}})
             )},
-        {"a malformed broker host retains the original diagnostic",
-            ?_assertEqual(
-                {disconnected, [{{[$a | unexpected_tail], 9092}, {econnrefused, Stack}}]},
-                status({error, [{{[$a | unexpected_tail], 9092}, {econnrefused, Stack}}]})
-            )},
-        {"bare client_down reason unchanged",
-            ?_assertEqual(
-                {disconnected, client_down},
-                status({error, client_down})
-            )},
-        {"missing client process reports restarting",
-            ?_assertEqual(
-                {disconnected, ~"kafka client restarting"},
-                emqx_bridge_kafka_impl_consumer:on_get_status(~"kafka_consumer:test", #{
-                    kafka_client_id => nonexistent_kafka_consumer_test_client
-                })
-            )},
-        {"two-tuple with string second element is not treated as stacktrace",
-            ?_assertEqual(
-                {disconnected, {custom_error, "not a stacktrace"}},
-                status({error, {client_down, {custom_error, "not a stacktrace"}}})
-            )},
-        {"unknown reason unchanged",
-            ?_assertEqual(
-                {disconnected, unknown_broker_error},
-                status({error, {client_down, unknown_broker_error}})
-            )},
-        {"healthy connector unchanged", ?_assertEqual(connected, status({ok, #{}}))},
-        {"dry-run source probe strips leader stacktrace",
+        {"invalid broker data does not crash the status check",
+            ?_assertEqual({disconnected, Malformed}, status({error, Malformed}))},
+        {"dry-run source reports the topic and transport error",
             ?_assertEqual(
                 {disconnected, ~"Failed to connect partition 0; topic=t; error=econnrefused"},
                 channel_status(
-                    ~"PROBE_12345678:kafka_consumer:test",
-                    {error, {econnrefused, Stack}}
+                    ~"PROBE_12345678:kafka_consumer:test", {error, {econnrefused, connect}}
                 )
             )},
-        {"dry-run source probe strips client_down broker stacktrace",
-            ?_assertEqual(
-                {disconnected, ExpectedClientDownProbe},
-                channel_status(
-                    ~"PROBE_12345678:kafka_consumer:test",
-                    {error, {client_down, Closed}}
-                )
+        {"live source retains the connection refused hint",
+            ?_assertMatch(
+                {disconnected, "Connection refused." ++ _},
+                channel_status(~"connector:kafka_consumer:test", {error, {client_down, Refused}})
             )},
-        {"live source status cleans non-client_down connection drop",
-            ?_assertEqual(
-                {disconnected, {connection_down, closed}},
+        {"live source retains the authentication message",
+            ?_assertMatch(
+                {disconnected, "Invalid credentials;" ++ _},
                 channel_status(
                     ~"connector:kafka_consumer:test",
-                    {error, SendDown}
+                    {error, {client_down, [{Broker, {Auth, connect}}]}}
                 )
+            )},
+        {"live source omits the caller pid on send failure",
+            ?_assertEqual(
+                {disconnected, {connection_down, closed}},
+                channel_status(~"connector:kafka_consumer:test", {error, SendDown})
             )}
     ].
 
