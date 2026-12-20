@@ -4,7 +4,6 @@
   "fields": [
     {"name": "max_connections", "type": "int", "default": 100},
     {"name": "call_timeout_ms", "type": "int", "default": 1000},
-    {"name": "rejection", "type": {"type": "enum", "name": "Rejection", "symbols": ["connack", "tarpit"]}, "default": "connack"},
     {"name": "allow_list", "default": [], "type": {
       "type": "array", "items": {"type": "record", "name": "Override", "fields": [
         {"name": "cidr", "type": "string"},

@@ -3,9 +3,8 @@
 Requires EMQX 6.3.4 or later.
 
 Limit concurrent MQTT connections from each source IP on each EMQX node.
-The default is 100. A full IP keeps its existing connections. A new MQTT 5
-client receives CONNACK 0x97 (Quota exceeded). MQTT 3 clients receive code 3
-(Server unavailable).
+The default is 100. Once an IP reaches its limit, the broker refuses new
+connections from that IP and keeps its existing connections.
 
 TCP, TLS, WebSocket and QUIC connections on the node share the same count.
 The plugin reads the listener's effective peer address, including an address
@@ -16,7 +15,6 @@ Gateway protocols are excluded.
 
 ```hocon
 max_connections = 100
-rejection = connack
 call_timeout_ms = 1000
 allow_list = [
   { cidr = "192.0.2.0/24", max_connections = 500 }
@@ -29,11 +27,12 @@ cleared, or a single host address. Use IPv4 CIDRs for mapped addresses.
 Zero in an allow-list entry means unlimited. The node still counts these
 connections. A change to a limit applies to subsequent CONNECT packets.
 
-The default `connack` rejection tells clients why they were refused and leaves
-the broker's banned-client tarpit slots available. With `rejection = tarpit`,
-a refused connection takes a free `banned.tarpit` slot, receives no CONNACK,
-and closes after the configured delay. Hooks and traces report it as banned.
-QUIC and connections for which no slot is available receive CONNACK.
+When a connection exceeds its quota, the plugin tries to take a slot from
+the broker's `banned.tarpit`. If it gets a slot, the connection closes after
+the configured delay without a CONNACK. Hooks and traces report it as banned.
+If the tarpit is disabled, full or unavailable, the broker immediately sends
+CONNACK 0x97 (Quota exceeded) for MQTT 5 or code 3 (Server unavailable) for
+MQTT 3. QUIC connections always receive the corresponding CONNACK.
 Each attempt consumes the listener's connection-rate budget.
 
 Build with `make plugin-emqx_srcip_quota`. To pin the plugin on EMQX 6.3.4

@@ -35,7 +35,7 @@ connect(_, _) ->
 admit(IP, Info) ->
     try gen_server:call(?OWNER, {admit, IP}, emqx_srcip_quota_config:timeout()) of
         allow -> inc(accepted);
-        Mode -> reject(Mode, Info)
+        reject -> reject(Info)
     catch
         exit:{timeout, _} -> fail_open(IP, fail_open_timeout);
         exit:_ -> fail_open(IP, fail_open_unavailable)
@@ -45,17 +45,23 @@ fail_open(IP, Cause) ->
     gen_server:cast(?OWNER, {connected, self(), IP}),
     inc(Cause).
 
-reject(Mode, Info) ->
+reject(Info) ->
     inc(rejected),
-    case
-        Mode =:= tarpit andalso maps:get(socktype, Info, undefined) =/= quic andalso
-            emqx_banned_tarpit:admit()
-    of
+    case try_tarpit(Info) of
         {ok, Delay} ->
             inc(tarpitted),
             {stop, {error, {tarpit, Delay}}};
         false ->
             {stop, {error, ?RC_QUOTA_EXCEEDED}}
+    end.
+
+try_tarpit(#{socktype := quic}) ->
+    false;
+try_tarpit(_) ->
+    try
+        emqx_banned_tarpit:admit()
+    catch
+        _:_ -> false
     end.
 
 connected(_, #{peername := {IP, _}, conn_mod := Mod}) ->

@@ -5,6 +5,7 @@
 -compile(nowarn_export_all).
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("emqx/include/emqx.hrl").
+-include_lib("emqx/include/emqx_mqtt.hrl").
 -define(IP, {127, 0, 0, 1}).
 -define(OWNER, emqx_srcip_quota_owner).
 
@@ -34,6 +35,67 @@ t_limit(_) ->
     ?assertMatch({error, {quota_exceeded, _}}, attempt(<<"two">>)),
     ?assertEqual(pong, emqtt:ping(C)),
     emqtt:disconnect(C).
+
+-doc "A refused client occupies the last tarpit slot and the next gets Quota exceeded.".
+t_last_tarpit_slot(_) ->
+    _ = process_flag(trap_exit, true),
+    C = connect(<<"at-limit">>),
+    Original = emqx_config:get([banned, tarpit]),
+    {ok, Socket} = gen_tcp:connect(?IP, 1883, [binary, {active, false}]),
+    try
+        Delay = 2000,
+        ok = emqx_config:put([banned, tarpit], #{delay => Delay, max => 1}),
+        Packet = ?CONNECT_PACKET(#mqtt_packet_connect{
+            proto_ver = ?MQTT_PROTO_V5, clientid = <<"last-slot">>
+        }),
+        Start = erlang:monotonic_time(millisecond),
+        ok = gen_tcp:send(Socket, emqx_frame:serialize(Packet, ?MQTT_PROTO_V5)),
+        emqx_common_test_helpers:wait_for(
+            ?FUNCTION_NAME, ?LINE, fun() -> emqx_banned_tarpit:count() =:= 1 end, 1000
+        ),
+        ?assertMatch({error, {quota_exceeded, _}}, attempt(<<"full-tarpit">>)),
+        ?assertEqual({error, closed}, gen_tcp:recv(Socket, 0, Delay + 5000)),
+        ?assert(erlang:monotonic_time(millisecond) - Start >= Delay),
+        ?assertMatch(#{rejected := 2, tarpitted := 1}, emqx_srcip_quota:metrics())
+    after
+        gen_tcp:close(Socket),
+        emqtt:disconnect(C),
+        emqx_config:put([banned, tarpit], Original)
+    end.
+
+-doc "A refused QUIC connection receives Quota exceeded even with a free tarpit slot.".
+t_quic_skips_tarpit(_) ->
+    C = connect(<<"at-limit">>),
+    Original = emqx_config:get([banned, tarpit]),
+    try
+        ok = emqx_config:put([banned, tarpit], #{delay => 2000, max => 1}),
+        Info = #{conn_mod => emqx_connection, socktype => quic, peername => {?IP, 1}},
+        ?assertEqual({stop, {error, ?RC_QUOTA_EXCEEDED}}, emqx_srcip_quota:connect(Info, #{})),
+        ?assertEqual(0, emqx_banned_tarpit:count())
+    after
+        emqx_config:put([banned, tarpit], Original),
+        emqtt:disconnect(C)
+    end.
+
+-doc "An exception taking a tarpit slot returns Quota exceeded to the client.".
+t_tarpit_exception(_) ->
+    _ = process_flag(trap_exit, true),
+    C = connect(<<"at-limit">>),
+    meck:new(emqx_banned_tarpit, [passthrough]),
+    try
+        lists:foreach(
+            fun(Class) ->
+                meck:expect(emqx_banned_tarpit, admit, fun() -> meck:exception(Class, undef) end),
+                ?assertMatch({error, {quota_exceeded, _}}, attempt(<<"no-slot">>))
+            end,
+            [error, exit, throw]
+        ),
+        ?assertEqual(3, meck:num_calls(emqx_banned_tarpit, admit, [])),
+        ?assertMatch(#{rejected := 3, tarpitted := 0}, emqx_srcip_quota:metrics())
+    after
+        meck:unload(emqx_banned_tarpit),
+        emqtt:disconnect(C)
+    end.
 
 -doc "A clean disconnect releases a slot while the offline session remains.".
 t_disconnect(_) ->

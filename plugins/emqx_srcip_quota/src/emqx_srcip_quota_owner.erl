@@ -31,7 +31,7 @@ handle_call({admit, IP}, {Pid, _}, State) ->
             track(Pid, IP),
             {reply, allow, State};
         false ->
-            {reply, emqx_srcip_quota_config:rejection(), State}
+            {reply, reject, State}
     end;
 handle_call(Request, _From, State) ->
     logger:warning(#{msg => unexpected_srcip_quota_call, request => Request}),
