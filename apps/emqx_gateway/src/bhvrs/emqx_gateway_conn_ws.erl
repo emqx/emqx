@@ -111,7 +111,7 @@
 -define(ENABLED(X), (X =/= undefined)).
 
 -dialyzer({no_match, [info/2]}).
--dialyzer({nowarn_function, [websocket_init/1, postpone/2, classify/4]}).
+-dialyzer({nowarn_function, [websocket_init/1, handle_ws_init/1, postpone/2, classify/4]}).
 
 -elvis([
     {elvis_style, invalid_dynamic_call, #{ignore => [emqx_gateway_conn_ws]}}
@@ -380,53 +380,83 @@ check_origin_header(Req, Opts) ->
         false -> ok
     end.
 
-websocket_init([_Req, _Opts, State]) ->
+%% An exception in a callback makes cowboy end the process with that exception.
+%% Its reason and its stacktrace arguments can hold client data.
+websocket_init(Args) ->
+    try
+        handle_ws_init(Args)
+    catch
+        Class:Reason:Stacktrace ->
+            emqx_utils_scrub:raise(Class, Reason, Stacktrace)
+    end.
+
+%% An exception in a callback makes cowboy end the process with that exception.
+%% Its reason and its stacktrace arguments can hold client data.
+websocket_handle(Frame, State) ->
+    try
+        handle_ws_frame(Frame, State)
+    catch
+        Class:Reason:Stacktrace ->
+            emqx_utils_scrub:raise(Class, Reason, Stacktrace)
+    end.
+
+%% An exception in a callback makes cowboy end the process with that exception.
+%% Its reason and its stacktrace arguments can hold client data.
+websocket_info(Info, State) ->
+    try
+        handle_ws_info(Info, State)
+    catch
+        Class:Reason:Stacktrace ->
+            emqx_utils_scrub:raise(Class, Reason, Stacktrace)
+    end.
+
+handle_ws_init([_Req, _Opts, State]) ->
     return(State#state{postponed = [after_init]}).
 
-websocket_handle({binary, Data}, State) when is_list(Data) ->
-    websocket_handle({text, iolist_to_binary(Data)}, State);
-websocket_handle({binary, Data}, State) when is_binary(Data) ->
-    websocket_handle({text, Data}, State);
-websocket_handle({text, Data}, State) when is_list(Data) ->
-    websocket_handle({text, iolist_to_binary(Data)}, State);
-websocket_handle({text, Data}, State) ->
+handle_ws_frame({binary, Data}, State) when is_list(Data) ->
+    handle_ws_frame({text, iolist_to_binary(Data)}, State);
+handle_ws_frame({binary, Data}, State) when is_binary(Data) ->
+    handle_ws_frame({text, Data}, State);
+handle_ws_frame({text, Data}, State) when is_list(Data) ->
+    handle_ws_frame({text, iolist_to_binary(Data)}, State);
+handle_ws_frame({text, Data}, State) ->
     ?SLOG(debug, #{tag => ?TAG, msg => "raw_bin_received", size => iolist_size(Data)}),
     ok = inc_recv_stats(1, iolist_size(Data)),
     NState = ensure_stats_timer(State),
     return(parse_incoming(Data, NState));
 %% Pings should be replied with pongs, cowboy does it automatically
 %% Pongs can be safely ignored. Clause here simply prevents crash.
-websocket_handle(Frame, State) when Frame =:= ping; Frame =:= pong ->
+handle_ws_frame(Frame, State) when Frame =:= ping; Frame =:= pong ->
     return(State);
-websocket_handle({Frame, _}, State) when Frame =:= ping; Frame =:= pong ->
+handle_ws_frame({Frame, _}, State) when Frame =:= ping; Frame =:= pong ->
     return(State);
-websocket_handle({Frame, _}, State) ->
+handle_ws_frame({Frame, _}, State) ->
     %% TODO: should not close the ws connection
     ?SLOG(debug, #{tag => ?TAG, msg => "unexpected_frame", frame => Frame}),
     shutdown(unexpected_ws_frame, State).
 
-websocket_info({call, From, Req}, State) ->
+handle_ws_info({call, From, Req}, State) ->
     handle_call(From, Req, State);
-websocket_info({cast, rate_limit}, State) ->
+handle_ws_info({cast, rate_limit}, State) ->
     Cnt = emqx_pd:reset_counter(incoming_pubs),
     Oct = emqx_pd:reset_counter(incoming_bytes),
     NState = postpone({check_gc, Cnt, Oct}, State),
     return(ensure_rate_limit(NState));
-websocket_info({cast, Msg}, State) ->
+handle_ws_info({cast, Msg}, State) ->
     handle_info(Msg, State);
-websocket_info({incoming, Packet}, State) ->
+handle_ws_info({incoming, Packet}, State) ->
     handle_incoming(Packet, State);
-websocket_info({outgoing, Packets}, State) ->
+handle_ws_info({outgoing, Packets}, State) ->
     return(enqueue(Packets, State));
-websocket_info({check_gc, Cnt, Oct}, State) ->
+handle_ws_info({check_gc, Cnt, Oct}, State) ->
     return(check_oom(run_gc(Cnt, Oct, State)));
-websocket_info(
+handle_ws_info(
     Deliver = {deliver, _Topic, _Msg},
     State = #state{active_n = ActiveN}
 ) ->
     Delivers = [Deliver | emqx_utils:drain_deliver(ActiveN)],
     with_channel(handle_deliver, [Delivers], State);
-websocket_info(
+handle_ws_info(
     {timeout, TRef, limit_timeout},
     State = #state{limit_timer = TRef}
 ) ->
@@ -435,13 +465,13 @@ websocket_info(
         limit_timer = undefined
     },
     return(enqueue({active, true}, NState));
-websocket_info({timeout, TRef, Msg}, State) when is_reference(TRef) ->
+handle_ws_info({timeout, TRef, Msg}, State) when is_reference(TRef) ->
     handle_timeout(TRef, Msg, State);
-websocket_info({shutdown, Reason}, State) ->
+handle_ws_info({shutdown, Reason}, State) ->
     shutdown(Reason, State);
-websocket_info({stop, Reason}, State) ->
+handle_ws_info({stop, Reason}, State) ->
     shutdown(Reason, State);
-websocket_info(Info, State) ->
+handle_ws_info(Info, State) ->
     handle_info(Info, State).
 
 websocket_close({_, ReasonCode, _Payload}, State) when is_integer(ReasonCode) ->
