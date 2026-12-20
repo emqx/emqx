@@ -43,6 +43,32 @@ t_disconnect(_) ->
     ok = emqtt:disconnect(C),
     wait_count(0).
 
+-doc "A zero-expiry disconnect keeps the quota slot until the channel exits.".
+t_zero_expiry_disconnect(_) ->
+    Hook = {?MODULE, report_disconnect_count, [self()]},
+    ok = emqx_hooks:put('client.disconnected', Hook, 0),
+    try
+        C = connect(<<"zero-expiry">>),
+        wait_count(1),
+        ok = emqtt:disconnect(C),
+        receive
+            {disconnect_count, Count} -> ?assertEqual(1, Count)
+        after 3000 ->
+            ct:fail(disconnect_hook_not_called)
+        end,
+        wait_count(0)
+    after
+        emqx_hooks:del('client.disconnected', Hook)
+    end.
+
+report_disconnect_count(#{clientid := <<"zero-expiry">>}, _, #{expiry_interval := 0}, Parent) ->
+    %% Let the owner process any cast from this channel before reading its count.
+    _ = sys:get_state(?OWNER),
+    Parent ! {disconnect_count, ?OWNER:count(?IP)},
+    ok;
+report_disconnect_count(_, _, _, _) ->
+    ok.
+
 -doc "A killed channel releases its slot even when no disconnect hook runs.".
 t_kill(_) ->
     _ = process_flag(trap_exit, true),

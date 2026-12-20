@@ -33,8 +33,8 @@ handle_call({admit, IP}, {Pid, _}, State) ->
         false ->
             {reply, emqx_srcip_quota_config:rejection(), State}
     end;
-handle_call(_Request, _From, State) ->
-    logger:warning(#{msg => unexpected_srcip_quota_call}),
+handle_call(Request, _From, State) ->
+    logger:warning(#{msg => unexpected_srcip_quota_call, request => Request}),
     {reply, {error, unsupported_request}, State}.
 
 handle_cast({connected, Pid, IP}, State) ->
@@ -48,8 +48,8 @@ handle_cast({disconnected, Pid}, State) ->
         ready -> {noreply, ready};
         Disconnected -> {noreply, Disconnected#{Pid => true}}
     end;
-handle_cast(_Message, State) ->
-    logger:warning(#{msg => unexpected_srcip_quota_cast}),
+handle_cast(Message, State) ->
+    logger:warning(#{msg => unexpected_srcip_quota_cast, message => Message}),
     {noreply, State}.
 
 handle_info(scan, State) ->
