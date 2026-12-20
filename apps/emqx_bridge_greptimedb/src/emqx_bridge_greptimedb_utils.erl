@@ -345,18 +345,8 @@ do_parse_write_syntax([Item0 | Rest], Acc, Precision) ->
     do_parse_write_syntax(Rest, [Item | Acc], Precision).
 
 parse_structured_point(Point, TargetPrecision) ->
-    {Timestamp, SourcePrecision, MissingTimestamp} = structured_timestamp(
-        maps:get(timestamp, Point, undefined), TargetPrecision
-    ),
-    #{
-        measurement =>
-            {structured, emqx_bridge_influxdb_write:template(maps:get(measurement, Point))},
-        timestamp => Timestamp,
-        missing_timestamp => MissingTimestamp,
-        precision => {SourcePrecision, TargetPrecision},
-        tags => emqx_bridge_influxdb_write:tags(maps:get(tags, Point, [])),
-        fields => emqx_bridge_influxdb_write:fields(maps:get(fields, Point))
-    }.
+    Timestamp = structured_timestamp(maps:get(timestamp, Point, undefined), TargetPrecision),
+    emqx_bridge_influxdb_write:point(Point, TargetPrecision, Timestamp).
 
 parse_structured_write(Points, Precision) ->
     [parse_structured_point(Point, Precision) || Point <- Points].
@@ -408,17 +398,12 @@ to_maps_config(K, V, field, Res) ->
 maps_config_to_data(_K, _V, {error, _} = Error, _DriverType) ->
     Error;
 maps_config_to_data(K, {typed, Type, Tmpl}, {ok, {Data, Res}}, DriverType) ->
-    KTransOptions = #{return => rawlist, var_trans => fun key_filter/1},
-    VTransOptions = #{return => rawlist, var_trans => fun data_filter/1},
-    NK = emqx_placeholder:proc_tmpl(K, Data, KTransOptions),
-    NV = emqx_placeholder:proc_tmpl(Tmpl, Data, VTransOptions),
-    case has_undefined(NK) orelse has_undefined(NV) of
-        true ->
+    case emqx_bridge_influxdb_write:render_field(K, Tmpl, Data) of
+        skip ->
             {ok, {Data, Res}};
-        false ->
+        {Key, NV} ->
             case typed_field_value(DriverType, Type, Tmpl, NV) of
                 {ok, Value} ->
-                    Key = render_template_text(NK),
                     {ok, {Data, emqx_bridge_influxdb_write:put_field(Key, Value, Res)}};
                 {error, _} = Error ->
                     Error
@@ -479,7 +464,7 @@ render_tags(Tags, Data, DriverType) ->
             {error, Reason} -> throw(Reason)
         end
     end,
-    Encoded = emqx_bridge_influxdb_write:render_tags(Tags, Data, fun data_filter/1, Encode),
+    Encoded = emqx_bridge_influxdb_write:render_tags(Tags, Data, Encode),
     {ok, {Data, Encoded}}.
 
 maps_config_to_tag_data(_K, _V, {error, _} = Error, _DriverType) ->
@@ -500,11 +485,11 @@ maps_config_to_tag_data(K, Config, {ok, {Data, Res}}, DriverType) ->
     end.
 
 tag_input_missing(NK, {quoted, Tokens}) ->
-    has_undefined(NK) orelse lists:member(undefined, Tokens);
+    lists:member(undefined, NK) orelse lists:member(undefined, Tokens);
 tag_input_missing(_NK, [undefined | _]) ->
     true;
 tag_input_missing(NK, _NV) ->
-    has_undefined(NK).
+    lists:member(undefined, NK).
 
 %% Earlier releases stored legacy tags without the `legacy_tag' wrapper.
 tag_template({legacy_tag, Tmpl}) ->
@@ -537,7 +522,7 @@ typed_value(erlang, auto, Values) ->
 typed_value(native, auto, Values) ->
     native_auto_value(Values);
 typed_value(DriverType, string, Values) ->
-    Value = render_template_text(Values),
+    Value = emqx_bridge_influxdb_write:render_text(Values),
     case DriverType of
         erlang -> {ok, greptimedb_values:string_value(Value)};
         native -> {ok, Value}
@@ -559,7 +544,7 @@ typed_value(DriverType, float, [Value]) ->
     end;
 typed_value(DriverType, boolean, [Value]) ->
     maybe
-        {ok, Bool} ?= typed_boolean(Value),
+        {ok, Bool} ?= emqx_bridge_influxdb_write:parse_boolean(Value),
         typed_boolean_result(DriverType, Bool)
     else
         _ -> {error, {invalid_boolean_value, Value}}
@@ -602,20 +587,14 @@ typed_float(_Value) ->
     error.
 
 typed_float_string(Value) ->
-    case
-        re:run(
-            Value,
-            <<"^[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$">>,
-            [{capture, none}]
-        )
-    of
-        match ->
+    case emqx_bridge_influxdb_write:is_float_literal(Value) of
+        true ->
             try
                 {ok, binary_to_float(normalize_float_binary(Value))}
             catch
                 error:badarg -> error
             end;
-        nomatch ->
+        false ->
             error
     end.
 
@@ -647,25 +626,6 @@ normalize_float_fraction(Value) ->
         _ -> Value
     end.
 
-typed_boolean(true) ->
-    {ok, true};
-typed_boolean(false) ->
-    {ok, false};
-typed_boolean(Value) when is_binary(Value) ->
-    try
-        case string:lowercase(Value) of
-            <<"true">> -> {ok, true};
-            <<"t">> -> {ok, true};
-            <<"false">> -> {ok, false};
-            <<"f">> -> {ok, false};
-            _ -> error
-        end
-    catch
-        error:_ -> error
-    end;
-typed_boolean(_Value) ->
-    error.
-
 typed_integer_result(erlang, Value) ->
     {ok, greptimedb_values:int64_value(Value)};
 typed_integer_result(native, Value) ->
@@ -682,24 +642,9 @@ typed_boolean_result(native, Value) ->
     {ok, Value}.
 
 render_measurement({structured, Tmpl}, Data) ->
-    TransOptions = #{return => rawlist, var_trans => fun data_filter/1},
-    Parts = emqx_placeholder:proc_tmpl(Tmpl, Data, TransOptions),
-    case {has_undefined(Parts), render_template_text(Parts)} of
-        {true, _} ->
-            throw(missing_measurement);
-        {false, <<>>} ->
-            throw(empty_measurement);
-        {false, Measurement} ->
-            Measurement
-    end;
+    emqx_bridge_influxdb_write:render_measurement(Tmpl, Data);
 render_measurement(Tmpl, Data) ->
     emqx_placeholder:proc_tmpl(Tmpl, Data).
-
-render_template_text(Values) ->
-    iolist_to_binary([bin(Value) || Value <- Values]).
-
-has_undefined(Values) ->
-    lists:member(undefined, Values).
 
 %% greptimedb stores timestamps as int64, so a value that overflows after the
 %% unit conversion is rejected rather than written wrapped.

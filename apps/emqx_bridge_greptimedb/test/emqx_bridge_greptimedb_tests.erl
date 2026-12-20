@@ -1721,6 +1721,28 @@ structured_tag_values_test_() ->
         ]
     ].
 
+structured_unicode_charlist_test_() ->
+    Point = #{
+        measurement => <<"${name}">>,
+        tags => [#{key => <<"city">>, value => <<"${name}">>}],
+        fields => [#{key => <<"${name}">>, type => string, value => <<"${name}">>}],
+        timestamp => false
+    },
+    Name = <<"杭州"/utf8>>,
+    [
+        ?_test(begin
+            [{#{table := Table}, [#{fields := Fields, tags := Tags}]}] =
+                render_points(Driver, [Point], #{name => "杭州"}),
+            ?assertEqual(Name, Table),
+            ?assertEqual(#{<<"city">> => Expected}, Tags),
+            ?assertEqual(#{Name => Expected}, Fields)
+        end)
+     || {Driver, Expected} <- [
+            {erlang, greptimedb_values:string_value(Name)},
+            {native, Name}
+        ]
+    ].
+
 multiple_structured_points_preserve_order_test_() ->
     Write = [
         simple_point(<<"first">>, <<"${payload.first}">>),

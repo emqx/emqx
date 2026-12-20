@@ -4,18 +4,40 @@
 -module(emqx_bridge_influxdb_write).
 
 -moduledoc """
-Structured write templates and tag handling shared by InfluxDB and GreptimeDB.
+Structured point templates, rendering and value parsing shared by InfluxDB and GreptimeDB.
 """.
 
 -include_lib("emqx/include/logger.hrl").
 
--export([template/1, tags/1, fields/1, render_tags/4, put_field/3]).
+-export([
+    point/3,
+    template/1,
+    render_measurement/2,
+    render_tags/3,
+    render_field/3,
+    put_field/3,
+    render_text/1,
+    bin/1,
+    data_filter/1,
+    parse_boolean/1,
+    is_float_literal/1
+]).
 
 -type tags() :: [{emqx_placeholder:tmpl_token(), emqx_placeholder:tmpl_token()}].
 -export_type([tags/0]).
 
+point(Point, TargetPrecision, {Timestamp, SourcePrecision, MissingTimestamp}) ->
+    #{
+        measurement => {structured, template(maps:get(measurement, Point))},
+        tags => tags(maps:get(tags, Point, [])),
+        fields => fields(maps:get(fields, Point)),
+        timestamp => Timestamp,
+        missing_timestamp => MissingTimestamp,
+        precision => {SourcePrecision, TargetPrecision}
+    }.
+
 template(Value) ->
-    Tokens = emqx_placeholder:preproc_tmpl(emqx_utils_conv:bin(Value)),
+    Tokens = emqx_placeholder:preproc_tmpl(bin(Value)),
     case Tokens of
         [] -> Tokens;
         [_] -> Tokens;
@@ -33,20 +55,34 @@ fields(Fields) ->
      || #{key := Key, type := Type, value := Value} <:- Fields
     ]).
 
-render_tags(Tags, Data, Filter, Encode) ->
-    Opts = #{return => rawlist, var_trans => Filter},
+render_measurement(Tmpl, Data) ->
+    Parts = render(Tmpl, Data),
+    case {lists:member(undefined, Parts), render_text(Parts)} of
+        {true, _} -> throw(missing_measurement);
+        {false, <<>>} -> throw(empty_measurement);
+        {false, Name} -> Name
+    end.
+
+render_field(Key, Value, Data) ->
+    K = render(Key, Data),
+    V = render(Value, Data),
+    case lists:member(undefined, K) orelse lists:member(undefined, V) of
+        true -> skip;
+        false -> {render_text(K), V}
+    end.
+
+render(Tmpl, Data) ->
+    emqx_placeholder:proc_tmpl(Tmpl, Data, #{return => rawlist, var_trans => fun data_filter/1}).
+
+render_tags(Tags, Data, Encode) ->
     lists:foldl(
         fun({Key, Value}, Acc) ->
-            K = emqx_placeholder:proc_tmpl(Key, Data, Opts),
-            V = emqx_placeholder:proc_tmpl(Value, Data, Opts),
-            case {K, V} of
-                {[undefined], _} -> Acc;
-                {_, [undefined]} -> Acc;
+            case render_field(Key, Value, Data) of
+                skip -> Acc;
                 {_, []} -> Acc;
                 {_, [<<>>]} -> Acc;
-                {[], _} -> throw({empty_rendered_key, tag_key});
-                {[<<>>], _} -> throw({empty_rendered_key, tag_key});
-                {[Name], _} -> put_tag(emqx_utils_conv:bin(Name), V, Encode, Acc)
+                {<<>>, _} -> throw({empty_rendered_key, tag_key});
+                {Name, V} -> put_tag(Name, V, Encode, Acc)
             end
         end,
         #{},
@@ -73,3 +109,47 @@ put_field(Key, _Value, Acc) when is_map_key(Key, Acc) ->
     throw({duplicate_rendered_key, #{type => field_key, key => Key}});
 put_field(Key, Value, Acc) ->
     Acc#{Key => Value}.
+
+render_text([Value]) ->
+    bin(Value);
+render_text(Values) when is_list(Values) ->
+    iolist_to_binary([bin(Value) || Value <- Values]).
+
+bin(Data) when is_list(Data) ->
+    case io_lib:printable_unicode_list(Data) of
+        true -> unicode:characters_to_binary(Data);
+        false -> emqx_utils_conv:bin(Data)
+    end;
+bin(Data) ->
+    emqx_utils_conv:bin(Data).
+
+data_filter(undefined) -> undefined;
+data_filter(Number) when is_number(Number) -> Number;
+data_filter(Bool) when is_boolean(Bool) -> Bool;
+data_filter(Data) -> bin(Data).
+
+parse_boolean(true) ->
+    {ok, true};
+parse_boolean(false) ->
+    {ok, false};
+parse_boolean(Value) when is_binary(Value) ->
+    try
+        case string:lowercase(Value) of
+            <<"true">> -> {ok, true};
+            <<"t">> -> {ok, true};
+            <<"false">> -> {ok, false};
+            <<"f">> -> {ok, false};
+            _ -> error
+        end
+    catch
+        error:_ -> error
+    end;
+parse_boolean(_Value) ->
+    error.
+
+is_float_literal(Value) ->
+    re:run(
+        Value,
+        <<"^[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$">>,
+        [{capture, none}]
+    ) =:= match.

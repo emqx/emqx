@@ -250,7 +250,7 @@ render_bucket_client(Data, Client, ChannelConfig) ->
 render_bucket(_Data, undefined) ->
     undefined;
 render_bucket(Data, Tmpl) ->
-    TransOptions = #{return => rawlist, var_trans => fun data_filter/1},
+    TransOptions = #{return => rawlist, var_trans => fun emqx_bridge_influxdb_write:data_filter/1},
     case emqx_placeholder:proc_tmpl(Tmpl, Data, TransOptions) of
         Parts when is_list(Parts) ->
             %% a template may render to several parts (static text mixed with
@@ -261,7 +261,7 @@ render_bucket(Data, Tmpl) ->
                 true ->
                     undefined;
                 false ->
-                    case iolist_to_binary([bin(Part) || Part <- Parts]) of
+                    case emqx_bridge_influxdb_write:render_text(Parts) of
                         <<>> ->
                             undefined;
                         Bucket ->
@@ -1029,18 +1029,8 @@ legacy_to_config([Item0 | Rest], Acc, Precision) ->
     legacy_to_config(Rest, [Item | Acc], Precision).
 
 structured_point_to_config(Point, TargetPrecision) ->
-    {Timestamp, SourcePrecision, MissingTimestamp} = structured_timestamp(
-        maps:get(timestamp, Point, undefined), TargetPrecision
-    ),
-    #{
-        measurement =>
-            {structured, emqx_bridge_influxdb_write:template(maps:get(measurement, Point))},
-        tags => emqx_bridge_influxdb_write:tags(maps:get(tags, Point, [])),
-        fields => emqx_bridge_influxdb_write:fields(maps:get(fields, Point)),
-        timestamp => Timestamp,
-        missing_timestamp => MissingTimestamp,
-        precision => {SourcePrecision, TargetPrecision}
-    }.
+    Timestamp = structured_timestamp(maps:get(timestamp, Point, undefined), TargetPrecision),
+    emqx_bridge_influxdb_write:point(Point, TargetPrecision, Timestamp).
 
 structured_timestamp(false, TargetPrecision) ->
     {undefined, TargetPrecision, ignore};
@@ -1143,7 +1133,7 @@ lines_to_points(
 ) when
     is_list(Ts)
 ->
-    TransOptions = #{return => rawlist, var_trans => fun data_filter/1},
+    TransOptions = #{return => rawlist, var_trans => fun emqx_bridge_influxdb_write:data_filter/1},
     MissingTimestamp = maps:get(missing_timestamp, Item, default),
     case
         parse_timestamp(
@@ -1254,16 +1244,7 @@ line_to_point_1(
     }).
 
 render_measurement({structured, Tmpl}, Data) ->
-    TransOptions = #{return => rawlist, var_trans => fun data_filter/1},
-    Parts = emqx_placeholder:proc_tmpl(Tmpl, Data, TransOptions),
-    case {lists:member(undefined, Parts), render_template_text(Parts)} of
-        {true, _} ->
-            throw(missing_measurement);
-        {false, <<>>} ->
-            throw(empty_measurement);
-        {false, Measurement} ->
-            unquoted_text(measurement, Measurement)
-    end;
+    unquoted_text(measurement, emqx_bridge_influxdb_write:render_measurement(Tmpl, Data));
 render_measurement(Tmpl, Data) ->
     emqx_placeholder:proc_tmpl(Tmpl, Data).
 
@@ -1271,23 +1252,17 @@ render_tags(Tags, Data) when is_map(Tags) ->
     {_, EncodedTags, _} = maps:fold(fun maps_config_to_data/3, {Data, #{}, ?set_tag}, Tags),
     EncodedTags;
 render_tags(Tags, Data) ->
-    emqx_bridge_influxdb_write:render_tags(Tags, Data, fun data_filter/1, fun encode_tag/2).
+    emqx_bridge_influxdb_write:render_tags(Tags, Data, fun encode_tag/2).
 
 encode_tag(Key, Values) ->
     unquoted_text(tag_key, Key),
-    unquoted_text(tag_value, render_template_text(Values)).
+    unquoted_text(tag_value, emqx_bridge_influxdb_write:render_text(Values)).
 
 maps_config_to_data(K, {typed, Type, Tmpl}, {Data, Res, _SetType}) ->
-    KTransOptions = #{return => rawlist, var_trans => fun key_filter/1},
-    VTransOptions = #{return => rawlist, var_trans => fun data_filter/1},
-    NK = emqx_placeholder:proc_tmpl(K, Data, KTransOptions),
-    NV = emqx_placeholder:proc_tmpl(Tmpl, Data, VTransOptions),
-    case {has_undefined(NK), has_undefined(NV)} of
-        {true, _} ->
+    case emqx_bridge_influxdb_write:render_field(K, Tmpl, Data) of
+        skip ->
             {Data, Res, ?set_field};
-        {_, true} ->
-            {Data, Res, ?set_field};
-        _ ->
+        {RenderedKey, NV} ->
             Value =
                 try
                     case Type of
@@ -1300,13 +1275,13 @@ maps_config_to_data(K, {typed, Type, Tmpl}, {Data, Res, _SetType}) ->
                     _:_ ->
                         throw({invalid_field_value, #{type => Type, value => NV}})
                 end,
-            Key = unquoted_text(field_key, render_template_text(NK)),
+            Key = unquoted_text(field_key, RenderedKey),
             NRes = emqx_bridge_influxdb_write:put_field(Key, encode_structured_field(Value), Res),
             {Data, NRes, ?set_field}
     end;
 maps_config_to_data(K, V, {Data, Res, SetType}) ->
     KTransOptions = #{return => rawlist, var_trans => fun key_filter/1},
-    VTransOptions = #{return => rawlist, var_trans => fun data_filter/1},
+    VTransOptions = #{return => rawlist, var_trans => fun emqx_bridge_influxdb_write:data_filter/1},
     NK = emqx_placeholder:proc_tmpl(K, Data, KTransOptions),
     NV = proc_quoted(V, Data, VTransOptions),
     case {NK, NV} of
@@ -1373,20 +1348,11 @@ typed_field_value(uint, [Value]) when
 typed_field_value(uint, [Value]) when is_binary(Value) ->
     UInt = binary_to_integer(Value),
     typed_field_value(uint, [UInt]);
-typed_field_value(boolean, [Value]) when is_boolean(Value) ->
-    Value;
-typed_field_value(boolean, [Value]) when is_binary(Value) ->
-    typed_boolean(Value);
+typed_field_value(boolean, [Value]) ->
+    {ok, Bool} = emqx_bridge_influxdb_write:parse_boolean(Value),
+    Bool;
 typed_field_value(string, Values) when is_list(Values) ->
-    {string, render_template_text(Values)}.
-
-typed_boolean(Value) ->
-    case string:lowercase(Value) of
-        <<"true">> -> true;
-        <<"t">> -> true;
-        <<"false">> -> false;
-        <<"f">> -> false
-    end.
+    {string, emqx_bridge_influxdb_write:render_text(Values)}.
 
 valid_float_binary(Value) ->
     try
@@ -1399,37 +1365,23 @@ valid_float_binary(Value) ->
                 ok
             catch
                 error:badarg ->
-                    case
-                        re:run(
-                            Value,
-                            <<"^[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$">>,
-                            [{capture, none}]
-                        )
-                    of
-                        match -> ok;
-                        nomatch -> error(badarg)
-                    end
+                    true = emqx_bridge_influxdb_write:is_float_literal(Value),
+                    ok
             end
     end.
-
-render_template_text(Values) when is_list(Values) ->
-    iolist_to_binary([bin(Value) || Value <- Values]).
-
-has_undefined(Values) ->
-    lists:member(undefined, Values).
 
 value_type({quoted, ValList}, _) ->
     {string_list, ValList};
 value_type(Values, #{set_type := ?set_tag}) when is_list(Values) ->
     %% Tags are strings in InfluxDB line protocol, including values that end
     %% with i or u.
-    render_template_text(Values);
+    emqx_bridge_influxdb_write:render_text(Values);
 value_type([Value, _], #{tmpl_type := int}) ->
     checked_auto_integer(int, Value);
 value_type([Value, _], #{tmpl_type := uint}) ->
     checked_auto_integer(uint, Value);
 value_type(Values, #{tmpl_type := mixed}) ->
-    render_template_text(Values);
+    emqx_bridge_influxdb_write:render_text(Values);
 %% write `1`, `1.0`, `-1.0` all as float
 %% see also: https://docs.influxdata.com/influxdb/v2.7/reference/syntax/line-protocol/#float
 value_type([Number], #{set_type := ?set_field}) when is_number(Number) ->
@@ -1544,12 +1496,6 @@ maybe_convert_to_float_str_i(NumStr) ->
 key_filter(undefined) -> undefined;
 key_filter(Value) -> bin(Value).
 
-data_filter(undefined) -> undefined;
-data_filter(Int) when is_integer(Int) -> Int;
-data_filter(Number) when is_number(Number) -> Number;
-data_filter(Bool) when is_boolean(Bool) -> Bool;
-data_filter(Data) -> bin(Data).
-
 %% a raw line protocol line must be actual text; a value that cannot be
 %% text (a number, boolean, ...) is a conversion error, so the write is not
 %% silently turned into a no-op.
@@ -1563,13 +1509,8 @@ raw_line_to_bin(Raw) when is_list(Raw) ->
 raw_line_to_bin(Raw) ->
     {error, Raw}.
 
-bin(Data) when is_list(Data) ->
-    case io_lib:printable_unicode_list(Data) of
-        true -> unicode:characters_to_binary(Data);
-        false -> emqx_utils_conv:bin(Data)
-    end;
 bin(Data) ->
-    emqx_utils_conv:bin(Data).
+    emqx_bridge_influxdb_write:bin(Data).
 
 %% helper funcs
 log_error_points(InstId, Errs) ->
