@@ -355,15 +355,14 @@ query_in_bucket(Bucket, RuleTopic, ClientId, TCConfig) ->
                 Opts = #{method => Method, body => Body, path => Path},
                 query_v3(Opts, TCConfig);
             _ ->
-                Query = <<
-                    "from(bucket: \"",
-                    Bucket/binary,
-                    "\")\n"
-                    "  |> range(start: -12h)\n"
-                    "  |> filter(fn: (r) => r.clientid == \"",
-                    ClientId/binary,
-                    "\")"
-                >>,
+                Query = fmt(
+                    ~b"""
+                    from(bucket: "${bucket}")
+                      |> range(start: -12h)
+                      |> filter(fn: (r) => r.clientid == "${clientid}")
+                    """,
+                    #{bucket => Bucket, clientid => ClientId}
+                ),
                 query_legacy(Query, TCConfig)
         end,
     decode_singleton_csv_response(APIType, RawBody0).
@@ -1409,6 +1408,7 @@ t_dynamic_bucket(TCConfig) when is_list(TCConfig) ->
     end),
     ok.
 
+-doc "Write the line protocol text produced by a rule without re-encoding it.".
 t_raw_line_write_syntax() ->
     [{matrix, true}].
 t_raw_line_write_syntax(matrix) ->
@@ -1421,12 +1421,13 @@ t_raw_line_write_syntax(TCConfig) when is_list(TCConfig) ->
     {201, #{<<"status">> := <<"connected">>}} = create_action_api(TCConfig, #{
         <<"parameters">> => #{<<"write_syntax">> => <<"${line_protocol}">>}
     }),
-    SQL = <<
-        "select clientid, topic, "
-        "concat(concat(concat(concat('mqtt,clientid=', clientid), ' foo='), payload.foo), 'i') "
-        "as line_protocol "
-        "from \"${t}\" "
-    >>,
+    SQL =
+        ~b"""
+        select clientid, topic,
+               concat(concat(concat(concat('mqtt,clientid=', clientid), ' foo='), payload.foo), 'i')
+                   as line_protocol
+        from "${t}"
+        """,
     #{topic := RuleTopic} = simple_create_rule_api(SQL, TCConfig),
     ClientId = emqx_guid:to_hexstr(emqx_guid:gen()),
     C = start_client(#{clientid => ClientId}),

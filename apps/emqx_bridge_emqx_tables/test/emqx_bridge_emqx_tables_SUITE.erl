@@ -960,6 +960,7 @@ t_auto_cast_int_to_float(TCConfig) ->
 
     ok.
 
+-doc "Create a table with a microsecond time index and preserve the exact timestamp.".
 t_native_auto_create_microseconds() ->
     [{matrix, true}, {skip_create_table, true}].
 t_native_auto_create_microseconds(matrix) ->
@@ -981,15 +982,16 @@ t_native_auto_create_microseconds(TCConfig) when is_list(TCConfig) ->
     ?assertMatch(
         #{<<"greptime_data_type">> := <<"TimestampMicrosecond">>},
         query_by_sql(
-            <<
-                "select greptime_data_type from information_schema.columns "
-                "where table_schema = current_schema() and table_name = 'mqtt' "
-                "and semantic_type = 'TIMESTAMP'"
-            >>,
+            ~b"""
+            select greptime_data_type from information_schema.columns
+            where table_schema = current_schema() and table_name = 'mqtt'
+              and semantic_type = 'TIMESTAMP'
+            """,
             TCConfig
         )
     ).
 
+-doc "Write to a matching time index and reject a mismatched table in the same action.".
 t_native_timestamp_precision() ->
     [{matrix, true}, {skip_create_table, true}].
 t_native_timestamp_precision(matrix) ->
