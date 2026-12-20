@@ -1410,8 +1410,8 @@ t_json2_auto_create_with_missing_declared_field_value(TCConfig) ->
             fun(Trace) ->
                 [#{results := Results} | _] =
                     ?of_kind("greptime_rs_sync_batch_reply", Trace),
-                ?assertMatch([{error, {unrecoverable_error, _}}], Results),
-                [{error, {unrecoverable_error, Reason}}] = Results,
+                [{error, {unrecoverable_error, {greptimedb_error, Details}}}] = Results,
+                #{code := invalid_argument, message := Reason} = Details,
                 ?assertNotEqual(
                     nomatch,
                     binary:match(Reason, <<"JSON2 column `payload` requires append_mode='true'">>)
