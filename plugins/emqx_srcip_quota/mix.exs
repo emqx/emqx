@@ -91,16 +91,20 @@ defmodule EMQXSrcipQuota.MixProject do
         repo: "https://github.com/emqx/emqx",
         functionality: ["Source IP connection quota"],
         compatibility: [
-          emqx: "~> #{emqx_major_minor()}"
+          emqx: compatibility()
         ],
         description: "Limit concurrent MQTT connections per source IP on each node."
       ]
     ]
   end
 
-  defp emqx_major_minor do
+  defp compatibility do
     root = Path.expand("../..", __DIR__)
     {vsn, 0} = System.cmd(Path.join(root, "pkg-vsn.sh"), [], cd: root)
-    vsn |> String.trim() |> String.split(".") |> Enum.take(2) |> Enum.join(".")
+
+    case vsn |> String.trim() |> String.split(".") |> Enum.take(2) do
+      ["6", "3"] -> "~> 6.3.4"
+      [major, minor] -> "~> #{major}.#{minor}.0"
+    end
   end
 end

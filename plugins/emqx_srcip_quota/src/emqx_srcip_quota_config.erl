@@ -1,6 +1,8 @@
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 
 -module(emqx_srcip_quota_config).
+-define(DEFAULTS, {100, [], connack, 1000}).
+
 -export([load/0, update/1, limit/1, rejection/0, timeout/0, normalize/1]).
 
 load() ->
@@ -13,7 +15,7 @@ update(Raw) when is_map(Raw) ->
         require(is_integer(Default) andalso Default > 0, invalid_max_connections),
         Timeout = maps:get(<<"call_timeout_ms">>, Raw, 1000),
         require(
-            is_integer(Timeout) andalso Timeout > 0 andalso Timeout =< 60000,
+            is_integer(Timeout) andalso Timeout > 0 andalso Timeout =< 5000,
             invalid_call_timeout_ms
         ),
         Rejection = rejection(maps:get(<<"rejection">>, Raw, <<"connack">>)),
@@ -38,6 +40,7 @@ rule(#{<<"cidr">> := Text, <<"max_connections">> := Max}) when
     try
         [Addr | Suffix] = binary:split(Text, <<"/">>, [global]),
         {ok, IP} = inet:parse_strict_address(binary_to_list(Addr)),
+        true = IP =:= normalize(IP),
         Bits = address_bits(IP),
         Width = bit_size(Bits),
         Prefix =
@@ -55,7 +58,7 @@ rule(_) ->
     throw(invalid_allow_list_entry).
 
 limit(IP) ->
-    {Default, Rules, _, _} = persistent_term:get(?MODULE),
+    {Default, Rules, _, _} = persistent_term:get(?MODULE, ?DEFAULTS),
     case Rules of
         [] -> Default;
         _ -> limit(address_bits(IP), Rules, Default)
@@ -72,12 +75,20 @@ limit(Bits, [{{Prefix, Width, Network}, Max} | Rest], Default) ->
 address_bits({A, B, C, D}) -> <<A, B, C, D>>;
 address_bits({A, B, C, D, E, F, G, H}) -> <<A:16, B:16, C:16, D:16, E:16, F:16, G:16, H:16>>.
 
-timeout() -> element(4, persistent_term:get(?MODULE)).
+timeout() -> element(4, persistent_term:get(?MODULE, ?DEFAULTS)).
 
-rejection() -> element(3, persistent_term:get(?MODULE)).
-rejection(<<"connack">>) -> connack;
-rejection(<<"tarpit">>) -> tarpit;
-rejection(_) -> throw(invalid_rejection).
+rejection() -> element(3, persistent_term:get(?MODULE, ?DEFAULTS)).
+rejection(<<"connack">>) ->
+    connack;
+rejection(<<"tarpit">>) ->
+    require(
+        code:ensure_loaded(emqx_banned_tarpit) =:= {module, emqx_banned_tarpit} andalso
+            erlang:function_exported(emqx_banned_tarpit, admit, 0),
+        unsupported_tarpit
+    ),
+    tarpit;
+rejection(_) ->
+    throw(invalid_rejection).
 
 normalize(IP = {0, 0, 0, 0, 0, 16#ffff, _, _}) -> inet:ipv4_mapped_ipv6_address(IP);
 normalize(IP) -> IP.

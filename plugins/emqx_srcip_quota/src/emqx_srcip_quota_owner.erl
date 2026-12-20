@@ -12,16 +12,17 @@ start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 scan_done() ->
-    ets:info(?COUNTS, owner) =:= whereis(?MODULE) andalso
-        ets:info(?COUNTS) =/= undefined andalso
-        ets:lookup_element(emqx_srcip_quota_metrics, scan_owner, 2, undefined) =:= whereis(?MODULE).
+    case whereis(?MODULE) of
+        undefined -> false;
+        Pid -> ets:lookup_element(emqx_srcip_quota_metrics, scan_owner, 2, undefined) =:= Pid
+    end.
 
 init([]) ->
     ets:new(?COUNTS, [named_table, protected, {read_concurrency, true}]),
     ets:new(?MODULE, [named_table, private]),
     ok = emqx_srcip_quota:hook(),
     self() ! scan,
-    {ok, undefined}.
+    {ok, #{}}.
 
 handle_call({admit, IP}, {Pid, _}, State) ->
     Max = emqx_srcip_quota_config:limit(IP),
@@ -31,25 +32,33 @@ handle_call({admit, IP}, {Pid, _}, State) ->
             {reply, allow, State};
         false ->
             {reply, emqx_srcip_quota_config:rejection(), State}
-    end.
+    end;
+handle_call(_Request, _From, State) ->
+    logger:warning(#{msg => unexpected_srcip_quota_call}),
+    {reply, {error, unsupported_request}, State}.
 
 handle_cast({connected, Pid, IP}, State) ->
     track(Pid, IP),
     {noreply, State};
 handle_cast({disconnected, Pid}, State) ->
     release(Pid),
+    %% The disconnect hook precedes the channel table update. Ignore its old row
+    %% if the startup scan reaches it before the socket process updates it.
+    case State of
+        ready -> {noreply, ready};
+        Disconnected -> {noreply, Disconnected#{Pid => true}}
+    end;
+handle_cast(_Message, State) ->
+    logger:warning(#{msg => unexpected_srcip_quota_cast}),
     {noreply, State}.
 
 handle_info(scan, State) ->
     Info = #{conn_state => '$3', conninfo => #{peername => {'$2', '_'}, conn_mod => '$4'}},
-    Mods = [{'==', '$4', Mod} || Mod <- ?CHAN_CONN_MODULES],
     Live = {'orelse', {'==', '$3', connected}, {'==', '$3', reauthenticating}},
-    MS = [{{{'_', '$1'}, Info, '_'}, [Live, list_to_tuple(['orelse' | Mods])], [{{'$1', '$2'}}]}],
-    scan(ets:select(?CHAN_INFO_TAB, MS, 256)),
-    {noreply, State};
+    MS = [{{{'_', '$1'}, Info, '_'}, [Live], [{{'$1', '$2', '$4'}}]}],
+    {noreply, scan(ets:select(?CHAN_INFO_TAB, MS, 256), State)};
 handle_info({scan, Continuation}, State) ->
-    scan(ets:select(Continuation)),
-    {noreply, State};
+    {noreply, scan(ets:select(Continuation), State)};
 handle_info({'DOWN', Ref, process, Pid, _}, State) ->
     case ets:lookup(?MODULE, Pid) of
         [{Pid, Ref, _}] -> release(Pid);
@@ -82,11 +91,21 @@ release(Pid) ->
             ok
     end.
 
-scan('$end_of_table') ->
-    ets:insert(emqx_srcip_quota_metrics, {scan_owner, self()});
-scan({Rows, Cont}) ->
-    lists:foreach(fun({Pid, IP}) -> track(Pid, emqx_srcip_quota_config:normalize(IP)) end, Rows),
-    self() ! {scan, Cont}.
+scan('$end_of_table', _) ->
+    ets:insert(emqx_srcip_quota_metrics, {scan_owner, self()}),
+    ready;
+scan({Rows, Cont}, Disconnected) ->
+    lists:foreach(
+        fun({Pid, IP, Mod}) ->
+            case not maps:is_key(Pid, Disconnected) andalso emqx_srcip_quota:counts_peer(Mod, IP) of
+                true -> track(Pid, emqx_srcip_quota_config:normalize(IP));
+                false -> ok
+            end
+        end,
+        Rows
+    ),
+    self() ! {scan, Cont},
+    Disconnected.
 
 count(IP) ->
     ets:lookup_element(?COUNTS, IP, 2, 0).

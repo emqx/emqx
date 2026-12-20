@@ -2,13 +2,10 @@
 
 -module(emqx_srcip_quota).
 -include_lib("emqx/include/emqx_hooks.hrl").
+-include_lib("emqx/include/emqx_cm.hrl").
 -include_lib("emqx/include/emqx_mqtt.hrl").
--export([hook/0, unhook/0, connect/2, connected/2, disconnected/3, metrics/0]).
+-export([hook/0, unhook/0, connect/2, connected/2, disconnected/3, metrics/0, counts_peer/2]).
 
--define(IS_MQTT(Mod),
-    (Mod =:= emqx_connection orelse Mod =:= emqx_socket_connection orelse
-        Mod =:= emqx_ws_connection)
-).
 -define(OWNER, emqx_srcip_quota_owner).
 -define(HOOKS, [
     {'client.connected', connected},
@@ -24,17 +21,25 @@ hook() ->
 unhook() ->
     lists:foreach(fun({H, F}) -> ok = emqx_hooks:del(H, {?MODULE, F, []}) end, ?HOOKS).
 
-connect(#{peername := {Addr, _}, conn_mod := Mod} = Info, _Props) when ?IS_MQTT(Mod) ->
-    IP = emqx_srcip_quota_config:normalize(Addr),
+counts_peer(Mod, IP) ->
+    lists:member(Mod, ?CHAN_CONN_MODULES) andalso inet:is_ip_address(IP).
+
+connect(#{peername := {IP, _}, conn_mod := Mod} = Info, _Props) ->
+    case counts_peer(Mod, IP) of
+        true -> admit(emqx_srcip_quota_config:normalize(IP), Info);
+        false -> ok
+    end;
+connect(_, _) ->
+    ok.
+
+admit(IP, Info) ->
     try gen_server:call(?OWNER, {admit, IP}, emqx_srcip_quota_config:timeout()) of
         allow -> inc(accepted);
         Mode -> reject(Mode, Info)
     catch
         exit:{timeout, _} -> fail_open(IP, fail_open_timeout);
         exit:_ -> fail_open(IP, fail_open_unavailable)
-    end;
-connect(_, _) ->
-    ok.
+    end.
 
 fail_open(IP, Cause) ->
     gen_server:cast(?OWNER, {connected, self(), IP}),
@@ -53,13 +58,19 @@ reject(Mode, Info) ->
             {stop, {error, ?RC_QUOTA_EXCEEDED}}
     end.
 
-connected(_, #{peername := {IP, _}, conn_mod := Mod}) when ?IS_MQTT(Mod) ->
-    gen_server:cast(?OWNER, {connected, self(), emqx_srcip_quota_config:normalize(IP)});
+connected(_, #{peername := {IP, _}, conn_mod := Mod}) ->
+    case counts_peer(Mod, IP) of
+        true -> gen_server:cast(?OWNER, {connected, self(), emqx_srcip_quota_config:normalize(IP)});
+        false -> ok
+    end;
 connected(_, _) ->
     ok.
 
-disconnected(_, _, #{conn_mod := Mod}) when ?IS_MQTT(Mod) ->
-    gen_server:cast(?OWNER, {disconnected, self()});
+disconnected(_, _, #{conn_mod := Mod}) ->
+    case lists:member(Mod, ?CHAN_CONN_MODULES) of
+        true -> gen_server:cast(?OWNER, {disconnected, self()});
+        false -> ok
+    end;
 disconnected(_, _, _) ->
     ok.
 

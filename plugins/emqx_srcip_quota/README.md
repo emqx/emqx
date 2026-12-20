@@ -1,5 +1,7 @@
 # Source IP connection quota
 
+Requires EMQX 6.3.4 or later.
+
 Limit concurrent MQTT connections from each source IP on each EMQX node.
 The default is 100. A full IP keeps its existing connections. A new MQTT 5
 client receives CONNACK 0x97 (Quota exceeded). MQTT 3 clients receive code 3
@@ -39,12 +41,14 @@ or later, extract its package into `plugins/emqx_srcip_quota-1.0.0/` under
 the EMQX installation (use the configured plugin install directory).
 Set `node.pinned_plugins = ["emqx_srcip_quota-1.0.0"]`. Override the packaged
 defaults in `etc/plugins/emqx_srcip_quota.hocon`. A configuration saved via
-the plugin config API takes precedence over both files.
+the plugin config API takes precedence over both files. When a ConfigMap manages
+the override, make changes there. A save through the Dashboard or API supersedes
+later ConfigMap edits.
 
 ## Operation
 
 ```sh
-emqx ctl srcip_quota top
+emqx ctl srcip_quota top 10
 emqx ctl srcip_quota ip 192.0.2.1
 emqx ctl srcip_quota counters
 ```
@@ -53,7 +57,7 @@ The counters cover CONNECT decisions since plugin start. Accepted includes
 reservations later refused by authentication or the ban check. Rejected
 includes tarpitted connections. A reservation ends on disconnect or process
 exit. If the owner is unavailable or takes longer than `call_timeout_ms`
-(1–60000 ms), the client proceeds. The counters distinguish those two cases.
+(1–5000 ms), the client proceeds. The counters distinguish those two cases.
 
 On startup and after an owner restart, the plugin monitors existing local MQTT
 connections in batches. The CLI reports `scan_done false` until the rebuild
