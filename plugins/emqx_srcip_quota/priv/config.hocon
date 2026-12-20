@@ -1,0 +1,4 @@
+max_connections = 100
+allow_list = []
+rejection = connack
+call_timeout_ms = 1000
