@@ -373,8 +373,11 @@ match(AuthzContext, Action, Topic, Rule) ->
 match(AuthzContext, Action, Topic, Words0, {Permission, Cond, ActionCond, TopicCond}) ->
     try
         case match_action(Action, ActionCond) andalso match_condition(AuthzContext, Cond) of
-            true -> match_topics(AuthzContext, Topic, Words0, TopicCond);
-            _ -> {false, Words0}
+            true ->
+                Mode = topic_match_mode(Permission, Action),
+                match_topics(Mode, AuthzContext, Topic, Words0, TopicCond);
+            _ ->
+                {false, Words0}
         end
     of
         {true, _Words} -> {matched, Permission};
@@ -388,6 +391,13 @@ match(AuthzContext, Action, Topic, Words0, {Permission, Cond, ActionCond, TopicC
                 deny -> {matched, deny}
             end
     end.
+
+%% An allow rule grants a subscription only to a filter that is a subset of the rule's filter.
+%% For example, `allow t/+` grants `t/a` and `t/+`, but not `t/#`.
+%% Other rules match the subscribe filter as a topic: `deny t/+` refuses `t/#`.
+%% A topic name has no wildcard, so for a publish the two modes give the same result.
+topic_match_mode(allow, #{action_type := subscribe}) -> subset;
+topic_match_mode(_Permission, _Action) -> match.
 
 %% A shared subscription is matched by its topic, without the group.
 topic_name(#share{topic = Topic}) ->
@@ -502,36 +512,47 @@ is_re_match(Value, Pattern) ->
     end.
 
 %% Return {Matched, Words}, where Words are the words of the topic when a filter has split it.
-match_topics(_AuthzContext, _Topic, Words, []) ->
+match_topics(_Mode, _AuthzContext, _Topic, Words, []) ->
     {false, Words};
-match_topics(_AuthzContext, _Topic, Words, [?ALL_TOPICS | _Filters]) ->
+match_topics(_Mode, _AuthzContext, _Topic, Words, [?ALL_TOPICS | _Filters]) ->
     {true, Words};
-match_topics(AuthzContext, Topic, Words, [{pattern, PatternFilter} | Filters]) ->
+match_topics(Mode, AuthzContext, Topic, Words, [{pattern, PatternFilter} | Filters]) ->
     TopicFilter = render_topic(PatternFilter, AuthzContext),
-    Matched = is_binary(TopicFilter) andalso emqx_topic:match(Topic, TopicFilter),
-    match_or_next(Matched, AuthzContext, Topic, Words, Filters);
-match_topics(AuthzContext, Topic, Words, [{eq, TopicFilter} | Filters]) ->
-    match_or_next(Topic =:= TopicFilter, AuthzContext, Topic, Words, Filters);
-match_topics(AuthzContext, Topic, undefined, [FilterWords | Filters]) ->
+    Matched = is_binary(TopicFilter) andalso match_topic(Mode, Topic, TopicFilter),
+    match_or_next(Matched, Mode, AuthzContext, Topic, Words, Filters);
+match_topics(Mode, AuthzContext, Topic, Words, [{eq, TopicFilter} | Filters]) ->
+    match_or_next(Topic =:= TopicFilter, Mode, AuthzContext, Topic, Words, Filters);
+match_topics(Mode, AuthzContext, Topic, undefined, [FilterWords | Filters]) ->
     case first_level_matches(Topic, FilterWords) of
         true ->
             Words = emqx_topic:words(Topic),
-            Matched = emqx_topic:match(Words, FilterWords),
-            match_or_next(Matched, AuthzContext, Topic, Words, Filters);
+            Matched = match_topic(Mode, Words, FilterWords),
+            match_or_next(Matched, Mode, AuthzContext, Topic, Words, Filters);
         false ->
-            match_topics(AuthzContext, Topic, undefined, Filters)
+            match_topics(Mode, AuthzContext, Topic, undefined, Filters)
     end;
-match_topics(AuthzContext, Topic, Words, [FilterWords | Filters]) ->
-    Matched = emqx_topic:match(Words, FilterWords),
-    match_or_next(Matched, AuthzContext, Topic, Words, Filters).
+match_topics(Mode, AuthzContext, Topic, Words, [FilterWords | Filters]) ->
+    Matched = match_topic(Mode, Words, FilterWords),
+    match_or_next(Matched, Mode, AuthzContext, Topic, Words, Filters).
 
-match_or_next(true, _AuthzContext, _Topic, Words, _Filters) ->
+match_or_next(true, _Mode, _AuthzContext, _Topic, Words, _Filters) ->
     {true, Words};
-match_or_next(false, AuthzContext, Topic, Words, Filters) ->
-    match_topics(AuthzContext, Topic, Words, Filters).
+match_or_next(false, Mode, AuthzContext, Topic, Words, Filters) ->
+    match_topics(Mode, AuthzContext, Topic, Words, Filters).
+
+match_topic(match, Topic, Filter) ->
+    emqx_topic:match(Topic, Filter);
+match_topic(subset, Topic, Filter) ->
+    %% A rule filter with `#` before its last level is not valid. It contains no filter.
+    try
+        emqx_topic:is_subset(Topic, Filter)
+    catch
+        error:'topic_invalid_#' -> false
+    end.
 
 %% A filter that starts with a text level matches only a topic that starts with the same
-%% level, so the topic is split only when the first level is the same.
+%% level, so the topic is split only when the first level is the same. The same holds in subset
+%% mode: a requested filter that starts with `+` or `#` is not a subset of such a filter.
 first_level_matches(Topic, [Word | _]) when is_binary(Word) ->
     Size = byte_size(Word),
     case Topic of

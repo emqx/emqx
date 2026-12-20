@@ -9,6 +9,7 @@
 -compile(nowarn_update_literal).
 
 -include_lib("emqx_auth/include/emqx_authz.hrl").
+-include_lib("emqx/include/emqx_mqtt.hrl").
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("common_test/include/ct.hrl").
 
@@ -433,6 +434,43 @@ t_superuser(_Config) ->
             AuthzContext, ?AUTHZ_SUBSCRIBE, <<"t">>
         )
     ).
+
+-doc """
+An allow rule grants a SUBSCRIBE only for a topic filter that is a subset of the rule filter.
+A deny rule still refuses a topic filter that is wider than its filter.
+""".
+t_subscribe_subset(_Config) ->
+    ok = setup_config(?RAW_SOURCE#{
+        <<"rules">> =>
+            <<
+                "{deny, all, subscribe, [\"d/+\"]}.\n"
+                "{allow, all, subscribe, [\"public/+\", \"d/#\"]}."
+            >>
+    }),
+    {ok, C} = emqtt:start_link([{proto_ver, v5}]),
+    {ok, _} = emqtt:connect(C),
+    try
+        lists:foreach(
+            fun({Expected, Topic}) ->
+                ?assertMatch(
+                    {ok, _, [Expected]}, emqtt:subscribe(C, Topic, 0), #{topic => Topic}
+                )
+            end,
+            [
+                {?RC_NOT_AUTHORIZED, <<"public/#">>},
+                {?RC_NOT_AUTHORIZED, <<"#">>},
+                {?RC_NOT_AUTHORIZED, <<"$share/g/public/#">>},
+                {?RC_GRANTED_QOS_0, <<"public/a">>},
+                {?RC_GRANTED_QOS_0, <<"public/+">>},
+                {?RC_GRANTED_QOS_0, <<"$share/g/public/+">>},
+                {?RC_NOT_AUTHORIZED, <<"d/#">>},
+                {?RC_NOT_AUTHORIZED, <<"d/a">>},
+                {?RC_GRANTED_QOS_0, <<"d/a/b">>}
+            ]
+        )
+    after
+        ok = emqtt:disconnect(C)
+    end.
 
 t_invalid_file(_Config) ->
     ?assertMatch(

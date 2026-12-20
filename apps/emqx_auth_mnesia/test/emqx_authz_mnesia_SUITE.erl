@@ -454,6 +454,25 @@ test_authz(Expected, Namespace, {Who, Rule}, {ClientInfo, Action, Topic}) ->
     end.
 
 -doc """
+An allow rule from the built-in database grants a SUBSCRIBE only for a topic filter that is a
+subset of the rule filter.
+""".
+t_subscribe_subset(_Config) ->
+    ClientInfo = emqx_authz_test_lib:base_client_info(),
+    Rule = fun(Permission, Topic) ->
+        {all, #{
+            <<"permission">> => Permission, <<"action">> => <<"subscribe">>, <<"topic">> => Topic
+        }}
+    end,
+    Check = fun(Topic) -> {ClientInfo, ?AUTHZ_SUBSCRIBE, Topic} end,
+    test_authz(deny, Rule(<<"allow">>, <<"t/+">>), Check(<<"t/#">>)),
+    test_authz(deny, Rule(<<"allow">>, <<"t/${username}/+">>), Check(<<"t/username/#">>)),
+    test_authz(allow, Rule(<<"allow">>, <<"t/+">>), Check(<<"t/+">>)),
+    test_authz(allow, Rule(<<"allow">>, <<"t/+">>), Check(<<"t/a">>)),
+    test_authz(allow, Rule(<<"allow">>, <<"t/${username}/+">>), Check(<<"t/username/a">>)),
+    test_authz(allow, Rule(<<"allow">>, <<"t/#">>), Check(<<"t/+">>)).
+
+-doc """
 Tests that `purge_rules/1` with a namespace deletes only that namespace's rules, leaving
 global and other-namespace rules intact.
 """.

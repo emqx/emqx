@@ -96,12 +96,14 @@ t_topic_rules(_Config) ->
             <<"sub">> => [
                 <<"eq testsub1/${username}">>,
                 <<"testsub2/${clientid}">>,
-                <<"testsub3/#">>
+                <<"testsub3/#">>,
+                <<"testsub5/+">>
             ],
             <<"all">> => [
                 <<"eq testall1/${username}">>,
                 <<"testall2/${clientid}">>,
-                <<"testall3/#">>
+                <<"testall3/#">>,
+                <<"testall5/+">>
             ]
         },
         <<"username">> => <<"username">>
@@ -128,7 +130,8 @@ t_topic_rules_v2(_Config) ->
                     [
                         <<"eq testsub1/${username}">>,
                         <<"testsub2/${clientid}">>,
-                        <<"testsub3/#">>
+                        <<"testsub3/#">>,
+                        <<"testsub5/+">>
                     ]
             },
             #{
@@ -137,7 +140,8 @@ t_topic_rules_v2(_Config) ->
                 <<"topics">> => [
                     <<"eq testall1/${username}">>,
                     <<"testall2/${clientid}">>,
-                    <<"testall3/#">>
+                    <<"testall3/#">>,
+                    <<"testall5/+">>
                 ]
             }
         ],
@@ -181,6 +185,15 @@ test_topic_rules(JWTInput) ->
         {allow, <<"testall3/foobar">>},
         {allow, <<"testall3/+/foobar">>},
         {allow, <<"testall3/#">>},
+
+        %% An allow rule grants only a topic filter that is a subset of the rule filter.
+        {allow, <<"testsub5/a">>},
+        {allow, <<"testsub5/+">>},
+        {deny, <<"testsub5/#">>},
+        {deny, <<"$share/g/testsub5/#">>},
+        {allow, <<"testall5/a">>},
+        {allow, <<"testall5/+">>},
+        {deny, <<"testall5/#">>},
 
         {deny, <<"testall2/username">>},
         {deny, <<"testall1/clientid">>},
