@@ -227,7 +227,7 @@ multiline_results_are_aggregated_per_original_message_test() ->
 
 native_insert_transport_error_is_recoverable_test() ->
     Details = native_transport_error(),
-    Insert = fun(_Client, <<"mqtt">>, _Points) ->
+    Insert = fun(_Client, <<"mqtt">>, _Points, ms) ->
         {error, {greptimedb_error, Details}}
     end,
     with_rs_insert_mock(Insert, fun() ->
@@ -249,8 +249,8 @@ sync_batch_keeps_success_and_marks_recoverable_result_unrecoverable_test() ->
         {channel, native_table_data(<<"second">>)}
     ],
     Insert = fun
-        (_Client, <<"first">>, _Points) -> {ok, 1};
-        (_Client, <<"second">>, _Points) -> {error, ecpool_empty}
+        (_Client, <<"first">>, _Points, ms) -> {ok, 1};
+        (_Client, <<"second">>, _Points, ms) -> {error, ecpool_empty}
     end,
     with_rs_insert_mock(Insert, fun() ->
         [First, Second] = emqx_bridge_greptimedb_rs_impl:on_batch_query(
@@ -270,7 +270,7 @@ sync_batch_stops_after_recoverable_failure_test() ->
         {channel, native_table_data(<<"second">>)}
     ],
     CallsRef = make_ref(),
-    Insert = fun(_Client, _Table, _Points) ->
+    Insert = fun(_Client, _Table, _Points, ms) ->
         Calls = next_call(CallsRef),
         case Calls of
             1 -> {error, disconnected};
@@ -297,7 +297,7 @@ async_submission_error_replies_and_returns_ok_test() ->
         fun(Result) -> Self ! {async_submission_result, Result} end,
         []
     },
-    InsertAsync = fun(_Client, <<"mqtt">>, _Points, _Callback) ->
+    InsertAsync = fun(_Client, <<"mqtt">>, _Points, ms, _Callback) ->
         {error, ecpool_empty}
     end,
     with_rs_insert_async_mock(InsertAsync, fun() ->
@@ -329,7 +329,7 @@ async_batch_stops_after_recoverable_callback_error_test() ->
         {channel, native_table_data(<<"second">>)}
     ],
     CallsRef = make_ref(),
-    InsertAsync = fun(_Client, _Table, _Points, Callback) ->
+    InsertAsync = fun(_Client, _Table, _Points, ms, Callback) ->
         case next_call(CallsRef) of
             1 ->
                 ok = invoke_rs_callback(Callback, {error, disconnected}),
@@ -372,12 +372,12 @@ async_batch_submission_error_replies_for_every_message_test() ->
         {channel, native_table_data(<<"third">>)}
     ],
     InsertAsync = fun
-        (_Client, <<"first">>, _Points, Callback) ->
+        (_Client, <<"first">>, _Points, ms, Callback) ->
             ok = invoke_rs_callback(Callback, {ok, 1}),
             {ok, self()};
-        (_Client, <<"second">>, _Points, _Callback) ->
+        (_Client, <<"second">>, _Points, ms, _Callback) ->
             {error, ecpool_empty};
-        (_Client, <<"third">>, _Points, _Callback) ->
+        (_Client, <<"third">>, _Points, ms, _Callback) ->
             error(unexpected_third_submission)
     end,
     with_rs_insert_async_mock(InsertAsync, fun() ->
@@ -407,7 +407,7 @@ async_transport_callback_result_is_recoverable_test() ->
         fun(Result) -> Self ! {async_callback_result, Result} end,
         []
     },
-    InsertAsync = fun(_Client, <<"mqtt">>, _Points, Callback) ->
+    InsertAsync = fun(_Client, <<"mqtt">>, _Points, ms, Callback) ->
         ok = invoke_rs_callback(Callback, {error, {greptimedb_error, Details}}),
         {ok, self()}
     end,
@@ -435,7 +435,7 @@ async_closed_callback_result_is_recoverable_test() ->
         fun(Result) -> Self ! {async_closed_callback_result, Result} end,
         []
     },
-    InsertAsync = fun(_Client, <<"mqtt">>, _Points, Callback) ->
+    InsertAsync = fun(_Client, <<"mqtt">>, _Points, ms, Callback) ->
         ok = invoke_rs_callback(Callback, {error, closed}),
         {ok, self()}
     end,
@@ -522,7 +522,6 @@ native_rs_state(WriteSyntax) ->
 with_rs_insert_mock(Insert, TestFun) ->
     ok = meck:new(greptimedb_rs, [passthrough, no_link]),
     try
-        ok = meck:expect(greptimedb_rs, query, fun(_, _) -> {ok, []} end),
         ok = meck:expect(greptimedb_rs, insert, Insert),
         TestFun()
     after
@@ -532,7 +531,6 @@ with_rs_insert_mock(Insert, TestFun) ->
 with_rs_insert_async_mock(InsertAsync, TestFun) ->
     ok = meck:new(greptimedb_rs, [passthrough, no_link]),
     try
-        ok = meck:expect(greptimedb_rs, query, fun(_, _) -> {ok, []} end),
         ok = meck:expect(greptimedb_rs, insert_async, InsertAsync),
         TestFun()
     after
@@ -926,7 +924,7 @@ structured_write_rendering_test_() ->
 native_single_query_aggregates_points_test() ->
     Write = native_test_write(<<"mqtt">>, 2),
     State = structured_rs_state(Write),
-    Insert = fun(_Client, <<"mqtt">>, Points) ->
+    Insert = fun(_Client, <<"mqtt">>, Points, ms) ->
         ?assertEqual(2, length(Points)),
         {ok, 2}
     end,
@@ -946,8 +944,8 @@ native_single_query_keeps_cross_table_error_test() ->
     ],
     State = structured_rs_state(Write),
     Insert = fun
-        (_Client, <<"ok_table">>, _Points) -> {ok, 1};
-        (_Client, <<"retry_table">>, _Points) -> {error, ecpool_empty}
+        (_Client, <<"ok_table">>, _Points, ms) -> {ok, 1};
+        (_Client, <<"retry_table">>, _Points, ms) -> {error, ecpool_empty}
     end,
     with_rs_insert_mock(Insert, fun() ->
         ?assertMatch(
@@ -968,7 +966,7 @@ native_single_query_sums_cross_table_point_counts_test() ->
         native_test_point(<<"second">>, 2)
     ],
     State = structured_rs_state(Write),
-    Insert = fun(_Client, _Table, _Points) -> {ok, 1} end,
+    Insert = fun(_Client, _Table, _Points, ms) -> {ok, 1} end,
     with_rs_insert_mock(Insert, fun() ->
         ?assertEqual(
             {ok, 2},
@@ -978,64 +976,57 @@ native_single_query_sums_cross_table_point_counts_test() ->
         )
     end).
 
-native_unknown_time_unit_test() ->
-    State = structured_rs_state(native_test_write(<<"mqtt">>, 1)),
-    with_rs_insert_mock(fun(_, _, _) -> {ok, 1} end, fun() ->
-        ok = meck:expect(greptimedb_rs, query, fun(_, _) ->
-            {ok, [[<<"mqtt">>, <<"Unknown">>]]}
-        end),
-        ?assertMatch(
-            {error, {unrecoverable_error, _}},
-            emqx_bridge_greptimedb_rs_impl:on_query(connector, {channel, #{}}, State)
-        ),
-        ?assertNot(meck:called(greptimedb_rs, insert, '_'))
-    end).
-
-native_timestamp_lookup_failure_test() ->
-    State = structured_rs_state(native_test_write(<<"mqtt">>, 1)),
-    with_rs_insert_mock(fun(_, _, _) -> {ok, 1} end, fun() ->
-        ok = meck:expect(greptimedb_rs, query, fun(_, _) -> {error, ecpool_empty} end),
-        ?assertMatch(
-            {error, {recoverable_error, _}},
-            emqx_bridge_greptimedb_rs_impl:on_query(connector, {channel, #{}}, State)
-        ),
-        ?assertNot(meck:called(greptimedb_rs, insert, '_'))
-    end).
-
-native_auto_create_rejects_non_ms_precision_test_() ->
+native_insert_passes_action_precision_test_() ->
     [
         ?_test(begin
             State = structured_rs_state(native_test_write(<<"mqtt">>, 1), Unit),
-            with_rs_insert_mock(fun(_, _, _) -> {ok, 1} end, fun() ->
+            Insert = fun(_, <<"mqtt">>, [_], Precision) ->
+                ?assertEqual(Unit, Precision),
+                {ok, 1}
+            end,
+            with_rs_insert_mock(Insert, fun() ->
                 ?assertEqual(
-                    {error,
-                        {unrecoverable_error, {timestamp_precision_mismatch, <<"mqtt">>, Unit, ms}}},
+                    {ok, 1},
                     emqx_bridge_greptimedb_rs_impl:on_query(connector, {channel, #{}}, State)
                 ),
-                ?assertNot(meck:called(greptimedb_rs, insert, '_'))
+                ?assertNot(meck:called(greptimedb_rs, query, '_'))
             end)
         end)
-     || Unit <- [s, us, ns]
+     || Unit <- [s, ms, us, ns]
     ].
 
-native_precision_mismatch_rejects_whole_message_test() ->
+native_precision_mismatch_reports_partial_write_test() ->
     Write = [native_test_point(<<"first">>, 1), native_test_point(<<"${table}">>, 2)],
     State = structured_rs_state(Write),
     Batch = [{channel, #{table => <<"fine">>}}, {channel, #{table => <<"second">>}}],
-    Insert = fun(_, _, Points) -> {ok, length(Points)} end,
+    Mismatch =
+        {greptimedb_error, #{
+            kind => invalid_argument,
+            code => none,
+            source => timestamp_precision_mismatch,
+            requested_precision => ms,
+            actual_precision => us,
+            stage => insert,
+            write_outcome => not_sent,
+            retry_hint => false
+        }},
+    Insert = fun
+        (_, <<"fine">>, [_], ms) -> {error, Mismatch};
+        (_, _, Points, ms) -> {ok, length(Points)}
+    end,
     with_rs_insert_mock(Insert, fun() ->
-        ok = meck:expect(greptimedb_rs, query, fun(_, _) ->
-            {ok, [[<<"fine">>, <<"TimestampMicrosecond">>]]}
-        end),
-        ?assertEqual(
+        ?assertMatch(
             [
-                {error, {unrecoverable_error, {timestamp_precision_mismatch, <<"fine">>, ms, us}}},
+                {error,
+                    {unrecoverable_error, #{
+                        reason := multiline_partial_write,
+                        successful_rows := 1,
+                        errors := Mismatch
+                    }}},
                 {ok, 2}
             ],
             emqx_bridge_greptimedb_rs_impl:on_batch_query(connector, Batch, State)
-        ),
-        ?assertNot(meck:called(greptimedb_rs, insert, ['_', <<"fine">>, '_'])),
-        ?assert(meck:called(greptimedb_rs, insert, ['_', <<"first">>, ['_']]))
+        )
     end).
 
 native_batch_query_returns_one_result_per_message_test() ->
@@ -1045,7 +1036,7 @@ native_batch_query_returns_one_result_per_message_test() ->
         {channel, #{payload => #{table => <<"first">>}}},
         {channel, #{payload => #{table => <<"second">>}}}
     ],
-    Insert = fun(_Client, Table, Points) ->
+    Insert = fun(_Client, Table, Points, ms) ->
         ?assertEqual(2, length(Points)),
         {ok, Table}
     end,
@@ -1063,7 +1054,7 @@ native_batch_query_counts_points_per_message_test() ->
         {channel, #{payload => #{table => <<"first">>}}},
         {channel, #{payload => #{table => <<"second">>}}}
     ],
-    Insert = fun(_Client, <<"mqtt">>, Points) ->
+    Insert = fun(_Client, <<"mqtt">>, Points, ms) ->
         ?assertEqual(2, length(Points)),
         {ok, 2}
     end,
@@ -1083,8 +1074,8 @@ native_batch_with_partial_success_is_unrecoverable_test() ->
         {channel, #{payload => #{table => <<"third">>}}}
     ],
     Insert = fun
-        (_Client, <<"first">>, _Points) -> {ok, 1};
-        (_Client, _Table, _Points) -> {error, ecpool_empty}
+        (_Client, <<"first">>, _Points, ms) -> {ok, 1};
+        (_Client, _Table, _Points, ms) -> {error, ecpool_empty}
     end,
     with_rs_insert_mock(Insert, fun() ->
         Results = emqx_bridge_greptimedb_rs_impl:on_batch_query(
@@ -1117,8 +1108,8 @@ native_batch_with_multiline_partial_success_is_unrecoverable_test() ->
         }}
     ],
     Insert = fun
-        (_Client, <<"ok">>, _Points) -> {ok, 1};
-        (_Client, _Table, _Points) -> {error, ecpool_empty}
+        (_Client, <<"ok">>, _Points, ms) -> {ok, 1};
+        (_Client, _Table, _Points, ms) -> {error, ecpool_empty}
     end,
     with_rs_insert_mock(Insert, fun() ->
         [First, Second] = emqx_bridge_greptimedb_rs_impl:on_batch_query(
@@ -1146,7 +1137,7 @@ native_mixed_batch_without_success_is_recoverable_test() ->
         {channel, #{payload => #{table => <<"valid">>, ts => 1}}},
         {channel, #{payload => #{table => <<"invalid">>, ts => <<"bad">>}}}
     ],
-    Insert = fun(_Client, <<"valid">>, _Points) -> {error, ecpool_empty} end,
+    Insert = fun(_Client, <<"valid">>, _Points, ms) -> {error, ecpool_empty} end,
     with_rs_insert_mock(Insert, fun() ->
         Results = emqx_bridge_greptimedb_rs_impl:on_batch_query(
             connector, Batch, State
@@ -1183,7 +1174,7 @@ native_batch_with_success_and_permanent_error_keeps_success_test() ->
         {channel, #{payload => #{table => <<"valid">>, ts => 1}}},
         {channel, #{payload => #{table => <<"invalid">>, ts => <<"bad">>}}}
     ],
-    Insert = fun(_Client, <<"valid">>, _Points) -> {ok, 1} end,
+    Insert = fun(_Client, <<"valid">>, _Points, ms) -> {ok, 1} end,
     with_rs_insert_mock(Insert, fun() ->
         Results = emqx_bridge_greptimedb_rs_impl:on_batch_query(
             connector, Batch, State
@@ -1200,7 +1191,7 @@ native_batch_with_only_transient_errors_is_recoverable_test() ->
         {channel, #{payload => #{table => <<"first">>}}},
         {channel, #{payload => #{table => <<"second">>}}}
     ],
-    Insert = fun(_Client, _Table, _Points) -> {error, ecpool_empty} end,
+    Insert = fun(_Client, _Table, _Points, ms) -> {error, ecpool_empty} end,
     with_rs_insert_mock(Insert, fun() ->
         Results = emqx_bridge_greptimedb_rs_impl:on_batch_query(
             connector, Batch, State
@@ -1211,7 +1202,7 @@ native_batch_with_only_transient_errors_is_recoverable_test() ->
 native_nif_error_is_unrecoverable_test() ->
     Write = native_test_write(<<"mqtt">>, 1),
     State = structured_rs_state(Write),
-    Insert = fun(_Client, <<"mqtt">>, _Points) ->
+    Insert = fun(_Client, <<"mqtt">>, _Points, ms) ->
         {error, {nif_error, bad_schema}}
     end,
     with_rs_insert_mock(Insert, fun() ->
@@ -1226,7 +1217,7 @@ native_nif_error_is_unrecoverable_test() ->
 native_timeout_is_recoverable_test() ->
     Write = native_test_write(<<"mqtt">>, 1),
     State = structured_rs_state(Write),
-    Insert = fun(_Client, <<"mqtt">>, _Points) ->
+    Insert = fun(_Client, <<"mqtt">>, _Points, ms) ->
         {error, timeout}
     end,
     with_rs_insert_mock(Insert, fun() ->
@@ -1246,7 +1237,7 @@ native_async_single_query_aggregates_points_test() ->
         fun(Result) -> Self ! {native_async_result, Result} end,
         []
     },
-    InsertAsync = fun(_Client, <<"mqtt">>, Points, Callback) ->
+    InsertAsync = fun(_Client, <<"mqtt">>, Points, ms, Callback) ->
         ?assertEqual(2, length(Points)),
         ok = invoke_rs_callback(Callback, {ok, 2}),
         {ok, self()}
@@ -1277,7 +1268,7 @@ native_async_single_query_sums_cross_table_points_test() ->
         fun(Result) -> Self ! {native_async_cross_table_result, Result} end,
         []
     },
-    InsertAsync = fun(_Client, _Table, Points, Callback) ->
+    InsertAsync = fun(_Client, _Table, Points, ms, Callback) ->
         ?assertEqual(1, length(Points)),
         _ = invoke_rs_callback(Callback, {ok, 1}),
         {ok, self()}
@@ -1305,7 +1296,7 @@ native_async_submission_error_replies_and_returns_ok_test() ->
         fun(Result) -> Self ! {native_async_submission_error, Result} end,
         []
     },
-    InsertAsync = fun(_Client, <<"mqtt">>, Points, _Callback) ->
+    InsertAsync = fun(_Client, <<"mqtt">>, Points, ms, _Callback) ->
         ?assertEqual(1, length(Points)),
         {error, ecpool_empty}
     end,
@@ -1336,7 +1327,7 @@ native_async_batch_query_returns_one_result_per_message_test() ->
         fun(Result) -> Self ! {native_async_batch_result, Result} end,
         []
     },
-    InsertAsync = fun(_Client, Table, Points, Callback) ->
+    InsertAsync = fun(_Client, Table, Points, ms, Callback) ->
         ?assertEqual(2, length(Points)),
         _ = invoke_rs_callback(Callback, {ok, Table}),
         {ok, self()}
@@ -1371,7 +1362,7 @@ native_async_batch_query_counts_points_per_message_test() ->
         fun(Result) -> Self ! {native_async_shared_table_result, Result} end,
         []
     },
-    InsertAsync = fun(_Client, <<"mqtt">>, Points, Callback) ->
+    InsertAsync = fun(_Client, <<"mqtt">>, Points, ms, Callback) ->
         ?assertEqual(2, length(Points)),
         ok = invoke_rs_callback(Callback, {ok, 2}),
         {ok, self()}
@@ -1405,12 +1396,12 @@ native_async_later_table_submission_error_completes_batch_test() ->
         []
     },
     InsertAsync = fun
-        (_Client, <<"first">>, _Points, Callback) ->
+        (_Client, <<"first">>, _Points, ms, Callback) ->
             _ = invoke_rs_callback(Callback, {ok, 1}),
             {ok, self()};
-        (_Client, <<"second">>, _Points, _Callback) ->
+        (_Client, <<"second">>, _Points, ms, _Callback) ->
             {error, ecpool_empty};
-        (_Client, <<"third">>, _Points, _Callback) ->
+        (_Client, <<"third">>, _Points, ms, _Callback) ->
             error(unexpected_third_submission)
     end,
     with_rs_insert_async_mock(InsertAsync, fun() ->
@@ -1439,7 +1430,7 @@ native_async_transient_error_is_recoverable_test() ->
         fun(Result) -> Self ! {native_async_recoverable_error, Result} end,
         []
     },
-    InsertAsync = fun(_Client, <<"mqtt">>, _Points, Callback) ->
+    InsertAsync = fun(_Client, <<"mqtt">>, _Points, ms, Callback) ->
         ok = invoke_rs_callback(Callback, {error, disconnected}),
         {ok, self()}
     end,

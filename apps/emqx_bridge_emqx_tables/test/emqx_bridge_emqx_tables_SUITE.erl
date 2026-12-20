@@ -960,17 +960,67 @@ t_auto_cast_int_to_float(TCConfig) ->
 
     ok.
 
+t_native_auto_create_microseconds() ->
+    [{matrix, true}, {skip_create_table, true}].
+t_native_auto_create_microseconds(matrix) ->
+    [[?tcp, ?sync, ?without_batch], [?tcp, ?async, ?with_batch]];
+t_native_auto_create_microseconds(TCConfig) when is_list(TCConfig) ->
+    write_microseconds([<<"mqtt">>], TCConfig),
+    ?retry(
+        200,
+        20,
+        ?assertMatch(
+            #{counters := #{success := 1, failed := 0}},
+            action_metrics(TCConfig)
+        )
+    ),
+    ?assertMatch(
+        #{<<"t">> := 1700000000123456},
+        query_by_sql(<<"select cast(ts as bigint) as t from mqtt">>, TCConfig)
+    ),
+    ?assertMatch(
+        #{<<"greptime_data_type">> := <<"TimestampMicrosecond">>},
+        query_by_sql(
+            <<
+                "select greptime_data_type from information_schema.columns "
+                "where table_schema = current_schema() and table_name = 'mqtt' "
+                "and semantic_type = 'TIMESTAMP'"
+            >>,
+            TCConfig
+        )
+    ).
+
 t_native_timestamp_precision() ->
     [{matrix, true}, {skip_create_table, true}].
 t_native_timestamp_precision(matrix) ->
     [[?tcp, ?sync, ?without_batch], [?tcp, ?async, ?with_batch]];
 t_native_timestamp_precision(TCConfig) when is_list(TCConfig) ->
     on_exit(fun() -> drop_table(<<"existing_ms">>, TCConfig) end),
-    on_exit(fun() -> drop_table(<<"auto_ms">>, TCConfig) end),
-    {ok, _} = create_simple_table2(<<"existing_ms">>, TCConfig),
+    {ok, _} = query_by_sql(
+        <<"create table existing_ms (ts timestamp(3) time index, val double)">>, TCConfig
+    ),
     {ok, _} = query_by_sql(
         <<"create table mqtt (event_time timestamp(6) time index, val double)">>, TCConfig
     ),
+    write_microseconds([<<"mqtt">>, <<"existing_ms">>], TCConfig),
+    ?retry(
+        200,
+        20,
+        ?assertMatch(
+            #{counters := #{success := 1, failed := 1}},
+            action_metrics(TCConfig)
+        )
+    ),
+    ?assertMatch(
+        #{<<"t">> := 1700000000123456},
+        query_by_sql(<<"select cast(event_time as bigint) as t from mqtt">>, TCConfig)
+    ),
+    ?assertEqual(
+        #{<<"c">> => 0},
+        query_by_sql(<<"select count(*) as c from existing_ms">>, TCConfig)
+    ).
+
+write_microseconds(TableNames, TCConfig) ->
     {201, _} = create_connector_api(TCConfig, #{}),
     {201, _} = create_action_api(TCConfig, #{
         <<"parameters">> => #{
@@ -987,30 +1037,7 @@ t_native_timestamp_precision(TCConfig) when is_list(TCConfig) ->
             Payload = json_encode(#{table => Table, ts => 1700000000123456, val => 1.0}),
             emqtt:publish(C, Topic, Payload, [{qos, 1}])
         end,
-        [<<"mqtt">>, <<"existing_ms">>, <<"auto_ms">>]
-    ),
-    ?retry(
-        200,
-        20,
-        ?assertMatch(
-            #{counters := #{success := 1, failed := 2}},
-            action_metrics(TCConfig)
-        )
-    ),
-    ?assertMatch(
-        #{<<"t">> := 1700000000123456},
-        query_by_sql(<<"select cast(event_time as bigint) as t from mqtt">>, TCConfig)
-    ),
-    ?assertEqual(
-        #{<<"c">> => 0},
-        query_by_sql(<<"select count(*) as c from existing_ms">>, TCConfig)
-    ),
-    ?assertEqual(
-        #{<<"c">> => 0},
-        query_by_sql(
-            <<"select count(*) as c from information_schema.tables where table_name = 'auto_ms'">>,
-            TCConfig
-        )
+        TableNames
     ).
 
 -doc "Write structured points through the native action API.".

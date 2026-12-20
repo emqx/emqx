@@ -214,10 +214,11 @@ on_query(
 ) when
     is_map_key(ChanResId, InstalledChannels)
 ->
+    #{?database := Database} = ConnState,
     #{ChanResId := ActionState} = InstalledChannels,
     #{?write_syntax := WriteSyntax} = ActionState,
     FieldTypes = action_field_types(ActionState),
-    case parse_batch_data(ConnResId, ConnState, [{ChanResId, Data}], WriteSyntax, FieldTypes) of
+    case parse_batch_data(ConnResId, Database, [{ChanResId, Data}], WriteSyntax, FieldTypes) of
         {ok, TablesToPoints, _Failed = []} ->
             [Result] = do_insert_sync(TablesToPoints, ConnState, [], 1),
             Result;
@@ -241,10 +242,11 @@ on_query_async(
 ) when
     is_map_key(ChanResId, InstalledChannels)
 ->
+    #{?database := Database} = ConnState,
     #{ChanResId := ActionState} = InstalledChannels,
     #{?write_syntax := WriteSyntax} = ActionState,
     FieldTypes = action_field_types(ActionState),
-    case parse_batch_data(ConnResId, ConnState, [{ChanResId, Data}], WriteSyntax, FieldTypes) of
+    case parse_batch_data(ConnResId, Database, [{ChanResId, Data}], WriteSyntax, FieldTypes) of
         {ok, TablesToPoints, _Failed = []} ->
             do_insert_async(ChanResId, TablesToPoints, ConnState, ReplyFnAndArgs, [], 1);
         {error, ErrorPoints} ->
@@ -262,10 +264,11 @@ on_batch_query(
 ) when
     is_map_key(ChanResId, InstalledChannels)
 ->
+    #{?database := Database} = ConnState,
     #{ChanResId := ActionState} = InstalledChannels,
     #{?write_syntax := WriteSyntax} = ActionState,
     FieldTypes = action_field_types(ActionState),
-    case parse_batch_data(ConnResId, ConnState, Batch, WriteSyntax, FieldTypes) of
+    case parse_batch_data(ConnResId, Database, Batch, WriteSyntax, FieldTypes) of
         {ok, TablesToPoints, Failed} ->
             do_insert_sync(TablesToPoints, ConnState, Failed, length(Batch));
         {error, ErrorPoints} ->
@@ -289,10 +292,11 @@ on_batch_query_async(
 ) when
     is_map_key(ChanResId, InstalledChannels)
 ->
+    #{?database := Database} = ConnState,
     #{ChanResId := ActionState} = InstalledChannels,
     #{?write_syntax := WriteSyntax} = ActionState,
     FieldTypes = action_field_types(ActionState),
-    case parse_batch_data(ConnResId, ConnState, Batch, WriteSyntax, FieldTypes) of
+    case parse_batch_data(ConnResId, Database, Batch, WriteSyntax, FieldTypes) of
         {ok, TablesToPoints, Failed} ->
             do_insert_async(
                 ChanResId,
@@ -392,8 +396,7 @@ legacy_remaining_indices({_Table, PointsWithIndices, Iter}, Acc) ->
 %% its position in the batch. The points keep their own positions too, so the
 %% results the caller assembles line up with the queries even when only some of
 %% them produced points.
-parse_batch_data(ConnResId, ConnState, Batch, WriteSyntax, FieldTypes) ->
-    #{?database := Database, ?client := Client} = ConnState,
+parse_batch_data(ConnResId, Database, Batch, WriteSyntax, FieldTypes) ->
     case
         emqx_bridge_greptimedb_utils:parse_batch_data(
             ConnResId, Database, Batch, WriteSyntax, FieldTypes, native
@@ -401,12 +404,12 @@ parse_batch_data(ConnResId, ConnState, Batch, WriteSyntax, FieldTypes) ->
     of
         {ok, Points} ->
             ValidIndices = lists:seq(1, length(Batch)),
-            prepare_table_rows(Client, index_points(ValidIndices, Points, WriteSyntax), []);
+            {ok, group_points_by_table(index_points(ValidIndices, Points, WriteSyntax)), []};
         {ok, Points, BatchResults} ->
             Indexed = lists:enumerate(BatchResults),
             ValidIndices = [I || {I, valid} <- Indexed],
             Failed = [{I, Error} || {I, {error, _} = Error} <- Indexed],
-            prepare_table_rows(Client, index_points(ValidIndices, Points, WriteSyntax), Failed);
+            {ok, group_points_by_table(index_points(ValidIndices, Points, WriteSyntax)), Failed};
         {error, _} = Error ->
             Error
     end.
@@ -419,73 +422,12 @@ index_points(ValidIndices, Points, WriteSyntax) ->
     Indices = lists:append([lists:duplicate(GroupsPerMessage, I) || I <- ValidIndices]),
     lists:zip(Indices, Points).
 
-%% The NIF expects timestamps in the existing time index's unit. It creates
-%% missing tables with a millisecond time index. Resolve all tables in one read.
-prepare_table_rows(Client, IndexedPoints, Failed) ->
-    Tables = lists:usort([Table || {_, {#{table := Table}, _}} <- IndexedPoints]),
-    maybe
-        {ok, Units} ?= table_time_units(Client, Tables),
-        Errors =
-            #{
-                I =>
-                    {error,
-                        {unrecoverable_error, {timestamp_precision_mismatch, Table, Unit, Target}}}
-             || {I, {#{table := Table, timeunit := Unit}, _}} <- IndexedPoints,
-                Target <- [maps:get(Table, Units, ms)],
-                Unit =/= Target
-            },
-        %% Reject all points of a message before writing any of them.
-        Valid = [
-            {I, Table, Point}
-         || {I, {#{table := Table}, [Point]}} <- IndexedPoints, not is_map_key(I, Errors)
-        ],
-        case {Valid, maps:to_list(Errors) ++ Failed} of
-            {[], [{_, Error}]} ->
-                Error;
-            {_, Failures} ->
-                Grouped = maps:groups_from_list(
-                    fun({_, Table, _}) -> Table end,
-                    fun({I, _, Row}) -> {I, Row} end,
-                    Valid
-                ),
-                {ok, Grouped, Failures}
-        end
-    end.
-
-table_time_units(_Client, []) ->
-    {ok, #{}};
-table_time_units(Client, Tables) ->
-    %% Table names can come from MQTT payloads. Only interpolate hex digits.
-    Names = [[<<"cast(decode('">>, binary:encode_hex(T), <<"','hex') as string)">>] || T <- Tables],
-    SQL = iolist_to_binary([
-        <<
-            "SELECT table_name, greptime_data_type FROM information_schema.columns "
-            "WHERE table_schema = current_schema() AND semantic_type = 'TIMESTAMP' "
-            "AND table_name IN ("
-        >>,
-        lists:join($,, Names),
-        $)
-    ]),
-    case greptimedb_rs:query(Client, SQL) of
-        {ok, Rows} ->
-            parse_time_units(Rows, #{});
-        {error, Reason} ->
-            {error, {recoverable_error, {table_time_units, Reason}}}
-    end.
-
-parse_time_units([], Units) ->
-    {ok, Units};
-parse_time_units([[Table, Type] | Rest], Units) ->
-    Types = #{
-        <<"TimestampSecond">> => s,
-        <<"TimestampMillisecond">> => ms,
-        <<"TimestampMicrosecond">> => us,
-        <<"TimestampNanosecond">> => ns
-    },
-    case maps:find(Type, Types) of
-        {ok, Unit} -> parse_time_units(Rest, Units#{Table => Unit});
-        error -> {error, {unrecoverable_error, {unknown_time_unit, Table, Type}}}
-    end.
+group_points_by_table(IndexedPoints) ->
+    maps:groups_from_list(
+        fun({_, {#{table := Table, timeunit := Unit}, _}}) -> {Table, Unit} end,
+        fun({I, {_, [Point]}}) -> {I, Point} end,
+        IndexedPoints
+    ).
 
 do_insert_sync(TablesToPoints, ConnState, Failed, BatchSize) ->
     #{?client := Client} = ConnState,
@@ -500,10 +442,10 @@ insert_sync_tables(Iter0, Client, Acc) ->
     case maps:next(Iter0) of
         none ->
             Acc;
-        {Table, PointsWithIndices, Iter} ->
+        {{Table, Unit}, PointsWithIndices, Iter} ->
             PointsByIndex = count_points_by_index(PointsWithIndices),
             Points = [Point || {_, Point} <- PointsWithIndices],
-            Result = normalize_insert_result(greptimedb_rs:insert(Client, Table, Points)),
+            Result = normalize_insert_result(greptimedb_rs:insert(Client, Table, Points, Unit)),
             TableResults = table_results(PointsByIndex, Result),
             case should_stop_sync_batch(Result, Acc) of
                 true ->
@@ -625,11 +567,9 @@ submit_async_insert(
     RemainingTables,
     ReplyFnAndArgs
 ) ->
-    %% greptimedb_rs 0.2.0 declares only `{ok, pid()}' here, but ecpool may
-    %% return transient submission errors before the callback is installed.
     AsyncResult =
-        try erlang:apply(greptimedb_rs, insert_async, [Client, Table, Points, ReplyFnAndArgs]) of
-            SubmitValue -> SubmitValue
+        try
+            insert_async(Client, Table, Points, ReplyFnAndArgs)
         catch
             Class:Reason -> {error, {async_submit_failed, Class, Reason}}
         end,
@@ -648,6 +588,12 @@ submit_async_insert(
             %% The final reply is synchronous here. Do not return a fake worker PID.
             ok
     end.
+
+insert_async(Client, {Table, Unit}, Points, ReplyFnAndArgs) ->
+    greptimedb_rs:insert_async(Client, Table, Points, Unit, ReplyFnAndArgs);
+insert_async(Client, Table, Points, ReplyFnAndArgs) when is_binary(Table) ->
+    %% In-flight callbacks from older versions carry only a table name.
+    greptimedb_rs:insert_async(Client, Table, Points, ReplyFnAndArgs).
 
 unsubmitted_table_results(Iter, Result) ->
     unsubmitted_table_results(maps:next(Iter), Result, []).

@@ -261,10 +261,7 @@ query_by_clientid_and_int_key(ClientId, IntKey, TCConfig) ->
     query_by_sql(SQL, TCConfig).
 
 with_insert_mock(Function, Insert, Test) ->
-    emqx_common_test_helpers:with_mock(greptimedb_rs, Function, Insert, fun() ->
-        ok = meck:expect(greptimedb_rs, query, fun(_, _) -> {ok, []} end),
-        Test()
-    end).
+    emqx_common_test_helpers:with_mock(greptimedb_rs, Function, Insert, Test).
 
 async_connector_state(WriteSyntax) ->
     WriteSyntaxLines = emqx_bridge_greptimedb_utils:parse_write_syntax(
@@ -1309,7 +1306,7 @@ t_async_insert_submission_pool_errors(_TCConfig) ->
     BatchReply = {fun(Result) -> Self ! {batch_reply, Result} end, []},
     with_insert_mock(
         insert_async,
-        fun(_Client, _Table, _Points, _ReplyFnAndArgs) -> {error, ecpool_empty} end,
+        fun(_Client, _Table, _Points, ms, _ReplyFnAndArgs) -> {error, ecpool_empty} end,
         fun() ->
             ?assertEqual(
                 ok,
@@ -1348,7 +1345,7 @@ t_async_insert_continuation_pool_error(_TCConfig) ->
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
     with_insert_mock(
         insert_async,
-        fun(_Client, _Table, _Points, ReplyFnAndArgs0) ->
+        fun(_Client, _Table, _Points, ms, ReplyFnAndArgs0) ->
             Self ! {async_insert_started, ReplyFnAndArgs0},
             {ok, self()}
         end,
@@ -1368,7 +1365,7 @@ t_async_insert_continuation_pool_error(_TCConfig) ->
             ok = meck:expect(
                 greptimedb_rs,
                 insert_async,
-                fun(_Client, _Table, _Points, _ReplyFnAndArgs0) ->
+                fun(_Client, _Table, _Points, ms, _ReplyFnAndArgs0) ->
                     {error, ecpool_empty}
                 end
             ),
@@ -1404,7 +1401,7 @@ t_async_insert_failure_accounts_for_remaining_tables(_TCConfig) ->
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
     with_insert_mock(
         insert_async,
-        fun(_Client, _Table, _Points, ReplyFnAndArgs0) ->
+        fun(_Client, _Table, _Points, ms, ReplyFnAndArgs0) ->
             Self ! {async_insert_started, ReplyFnAndArgs0},
             {ok, self()}
         end,
@@ -1424,7 +1421,7 @@ t_async_insert_failure_accounts_for_remaining_tables(_TCConfig) ->
             ok = meck:expect(
                 greptimedb_rs,
                 insert_async,
-                fun(_Client, _Table, _Points, _ReplyFnAndArgs0) ->
+                fun(_Client, _Table, _Points, ms, _ReplyFnAndArgs0) ->
                     {error, ecpool_empty}
                 end
             ),
@@ -1461,7 +1458,7 @@ t_sync_insert_coalesces_mixed_batch_results(_TCConfig) ->
     InsertCounter = counters:new(1, []),
     with_insert_mock(
         insert,
-        fun(_Client, _Table, _Points) ->
+        fun(_Client, _Table, _Points, ms) ->
             Count = counters:get(InsertCounter, 1),
             ok = counters:add(InsertCounter, 1, 1),
             case Count of
@@ -1509,7 +1506,7 @@ t_sync_insert_preserves_retryability_without_success(_TCConfig) ->
     ],
     with_insert_mock(
         insert,
-        fun(_Client, _Table, _Points) -> {error, ecpool_empty} end,
+        fun(_Client, _Table, _Points, ms) -> {error, ecpool_empty} end,
         fun() ->
             Results = emqx_bridge_greptimedb_rs_impl:on_batch_query(
                 <<"connector:test">>, Batch, State
@@ -1531,7 +1528,7 @@ t_async_insert_preserves_retryability_without_success(_TCConfig) ->
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
     with_insert_mock(
         insert_async,
-        fun(_Client, _Table, _Points, _ReplyFnAndArgs0) -> {error, ecpool_empty} end,
+        fun(_Client, _Table, _Points, ms, _ReplyFnAndArgs0) -> {error, ecpool_empty} end,
         fun() ->
             ?assertEqual(
                 ok,
@@ -1556,7 +1553,7 @@ t_sync_insert_treats_multiline_partial_as_success(_TCConfig) ->
     InsertCounter = counters:new(1, []),
     with_insert_mock(
         insert,
-        fun(_Client, _Table, _Points) ->
+        fun(_Client, _Table, _Points, ms) ->
             Count = counters:get(InsertCounter, 1),
             ok = counters:add(InsertCounter, 1, 1),
             case Count of
@@ -1586,7 +1583,7 @@ t_async_insert_treats_multiline_partial_as_success(_TCConfig) ->
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
     with_insert_mock(
         insert_async,
-        fun(_Client, _Table, _Points, ReplyFnAndArgs0) ->
+        fun(_Client, _Table, _Points, ms, ReplyFnAndArgs0) ->
             Self ! {async_insert_started, ReplyFnAndArgs0},
             {ok, self()}
         end,
@@ -1606,7 +1603,7 @@ t_async_insert_treats_multiline_partial_as_success(_TCConfig) ->
             ok = meck:expect(
                 greptimedb_rs,
                 insert_async,
-                fun(_Client, _Table, _Points, _ReplyFnAndArgs0) ->
+                fun(_Client, _Table, _Points, ms, _ReplyFnAndArgs0) ->
                     {error, ecpool_empty}
                 end
             ),
@@ -1628,7 +1625,7 @@ t_legacy_channel_state_without_field_types(_TCConfig) ->
     State = State0#{installed_channels => #{channel => ActionState}},
     with_insert_mock(
         insert,
-        fun(_Client, _Table, _Points) -> {ok, 1} end,
+        fun(_Client, _Table, _Points, ms) -> {ok, 1} end,
         fun() ->
             ?assertEqual(
                 {ok, 1},

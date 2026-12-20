@@ -7,7 +7,7 @@ emqx_bridge_emqx_tables_action_schema {
 
   parameters {
     label: "Action Parameters"
-    desc: """The action precision must match the time index of every target table. A mismatch rejects the entire message before writing any rows. Automatic table creation requires millisecond precision. For seconds, microseconds, or nanoseconds, create the table with the matching precision before sending data."""
+    desc: """New tables use the action precision for their time index. For an existing table, the precision must match its time index. A mismatch prevents writes to that table. Writes to other tables in the same message can still succeed."""
   }
 
   field_types.desc:
