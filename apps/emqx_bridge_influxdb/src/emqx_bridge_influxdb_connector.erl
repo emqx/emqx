@@ -394,6 +394,7 @@ start_grouped_writes(InstId, Groups, State0) ->
                 fun ?MODULE:coordinated_reply_callback/3,
                 [self(), GroupRef]
             },
+            %% A submission exception must not discard replies from other buckets.
             try influxdb:write_async(Client, Points, WrappedReplyFunAndArgs) of
                 {ok, WorkerPid} when is_pid(WorkerPid) ->
                     associate_group_worker(GroupRef, WorkerPid, State);
@@ -558,9 +559,6 @@ wait_grouped_writes(
                     end;
                 _Other ->
                     wait_grouped_writes(ReplyFunAndArgs, State)
-            after infinity ->
-                %% Elvis requires an after clause. Infinity keeps the wait event-driven.
-                wait_grouped_writes(ReplyFunAndArgs, State)
             end
     end.
 
@@ -1802,12 +1800,13 @@ structured_batch_writes_all_points_once_test() ->
 structured_batch_dynamic_bucket_groups_test() ->
     Write = [
         #{
-            measurement => <<"m">>,
+            measurement => Name,
             fields => [
                 #{key => <<"value">>, type => integer, value => <<"${payload.value}">>}
             ],
             timestamp => false
         }
+     || Name <- [<<"first">>, <<"second">>]
     ],
     ok = meck:new(influxdb, [passthrough, no_link]),
     try
@@ -1842,11 +1841,29 @@ structured_batch_dynamic_bucket_groups_test() ->
         {ok, State} = on_add_channel(test_instance, State0, test_channel, ChannelConfig),
         Batch = [
             {test_channel, #{payload => #{bucket => <<"b1">>, value => 1}}},
-            {test_channel, #{payload => #{bucket => <<"b2">>, value => 2}}}
+            {test_channel, #{payload => #{bucket => <<"b2">>, value => 2}}},
+            {test_channel, #{payload => #{bucket => <<"b1">>, value => 3}}}
         ],
-        [ok, ok] = on_batch_query(test_instance, Batch, State),
-        Writes = collect_structured_bucket_writes(2, []),
-        ?assertEqual([<<"b1">>, <<"b2">>], lists:sort(maps:keys(maps:from_list(Writes))))
+        [ok, ok, ok] = on_batch_query(test_instance, Batch, State),
+        Writes = maps:from_list(collect_structured_bucket_writes(2, [])),
+        Ordered = maps:map(
+            fun(_, Points) ->
+                [
+                    {Name, V}
+                 || #{measurement := Name, fields := #{<<"value">> := {int, V}}} <:- Points
+                ]
+            end,
+            Writes
+        ),
+        ?assertEqual(
+            #{
+                <<"b1">> => [
+                    {<<"first">>, 1}, {<<"second">>, 1}, {<<"first">>, 3}, {<<"second">>, 3}
+                ],
+                <<"b2">> => [{<<"first">>, 2}, {<<"second">>, 2}]
+            },
+            Ordered
+        )
     after
         meck:unload(influxdb)
     end.
@@ -2572,6 +2589,29 @@ grouped_batch_message_results_test_() ->
                     on_batch_query(inst, [Empty, B], State)
                 )
             end},
+            {"an exception submitting one bucket does not retry other buckets", fun() ->
+                {Batch, State} = mixed_bucket_batch(),
+                Self = self(),
+                Ref = make_ref(),
+                ok = meck:expect(influxdb, write_async, fun
+                    (_, [<<"b1">>, <<"b2">>], _) ->
+                        meck:exception(error, submit_failed);
+                    (_, _, Callback) ->
+                        emqx_resource:apply_reply_fun(Callback, {ok, 204, []}),
+                        {ok, Self}
+                end),
+                Reply = {fun(Result) -> Self ! {Ref, Result} end, []},
+                {ok, Pid} = on_batch_query_async(inst, Batch, Reply, State),
+                Monitor = monitor(process, Pid),
+                Retry = {error, {recoverable_error, {async_write_start_failed, submit_failed}}},
+                receive
+                    {Ref, Results} -> ?assertEqual([Retry, ok, ok, ok, Retry, ok], Results);
+                    {'DOWN', Monitor, process, Pid, Reason} -> error({missing_reply, Reason})
+                after 1000 ->
+                    error(coordinator_timeout)
+                end,
+                demonitor(Monitor, [flush])
+            end},
             {"async matches out-of-order replies and a submission failure to messages", fun() ->
                 {Batch, State} = mixed_bucket_batch(),
                 Self = self(),
@@ -2773,18 +2813,10 @@ grouped_async_owner_monitor_test_() ->
 wait_for_stop() ->
     receive
         stop -> ok
-    after infinity ->
-        ok
     end.
 
 test_worker() ->
-    spawn(fun() ->
-        receive
-            stop -> ok
-        after infinity ->
-            ok
-        end
-    end).
+    spawn(fun wait_for_stop/0).
 
 empty_points_skip_test_() ->
     with_influxdb_mock(fun(_) ->
