@@ -66,6 +66,9 @@ connected(_, #{peername := {IP, _}, conn_mod := Mod}) ->
 connected(_, _) ->
     ok.
 
+%% Zero expiry shuts the channel down with its socket. Its monitor releases the slot.
+disconnected(_, _, #{expiry_interval := 0}) ->
+    ok;
 disconnected(_, _, #{conn_mod := Mod}) ->
     case lists:member(Mod, ?CHAN_CONN_MODULES) of
         true -> gen_server:cast(?OWNER, {disconnected, self()});
