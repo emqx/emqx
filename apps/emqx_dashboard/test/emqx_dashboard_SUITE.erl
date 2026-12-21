@@ -840,6 +840,11 @@ bearer_header(Token) ->
 post_logout(Auth) ->
     request_api(post, api_path(["logout"]), [], Auth, #{}).
 
+post_logout(Token, Query, Username) ->
+    request_api(post, api_path(["logout"]), Query, bearer_header(Token), #{
+        <<"username">> => Username
+    }).
+
 has_substring(Bin, SubStr) when is_binary(Bin) ->
     binary:match(Bin, list_to_binary(SubStr)) =/= nomatch.
 
@@ -921,6 +926,97 @@ t_local_and_sso_user_sessions_isolated(_Config) ->
     ok = emqx_dashboard_admin:reinit_mfa(Name, totp, _ByAdmin = false),
     ?assertEqual({error, not_found}, emqx_dashboard_token:lookup(LocalToken1)),
     ?assertMatch({ok, _}, emqx_dashboard_token:lookup(SsoToken2)),
+    {ok, _} = emqx_dashboard_admin:remove_user(SsoKey),
+    {ok, _} = emqx_dashboard_admin:remove_user(Name),
+    ok.
+
+-doc """
+An SSO user logs out with the `backend` query parameter, as the Dashboard sends it.
+The token must stop working.
+""".
+t_sso_user_logout_with_backend(_Config) ->
+    Name = bin(["sso-user-", integer_to_list(random_num())]),
+    {ok, _} = emqx_dashboard_admin:add_sso_user(oidc, Name, ?ROLE_VIEWER, <<"d">>),
+    Key = ?SSO_USERNAME(oidc, Name),
+    Token = user_token(Key),
+    ?assertMatch({ok, 204, _}, post_logout(Token, "backend=oidc", Name)),
+    ?assertEqual({error, not_found}, emqx_dashboard_token:lookup(Token)),
+    {ok, _} = emqx_dashboard_admin:remove_user(Key),
+    ok.
+
+-doc """
+An SSO user logs out with a `backend` query parameter that does not name the backend of the
+token. Logout must fail and the token must stay valid.
+""".
+t_sso_user_logout_backend_mismatch(_Config) ->
+    Name = bin(["sso-user-", integer_to_list(random_num())]),
+    {ok, _} = emqx_dashboard_admin:add_sso_user(oidc, Name, ?ROLE_VIEWER, <<"d">>),
+    Key = ?SSO_USERNAME(oidc, Name),
+    Token = user_token(Key),
+    lists:foreach(
+        fun(Query) ->
+            ?assertMatch({ok, 401, _}, post_logout(Token, Query, Name), Query),
+            ?assertMatch({ok, _}, emqx_dashboard_token:lookup(Token), Query)
+        end,
+        ["backend=ldap", "backend=local"]
+    ),
+    {ok, _} = emqx_dashboard_admin:remove_user(Key),
+    ok.
+
+-doc """
+An SSO user logs out without the `backend` query parameter. Logout must succeed when the
+name matches the token, and fail when it does not.
+""".
+t_sso_user_logout_without_backend(_Config) ->
+    Name = bin(["sso-user-", integer_to_list(random_num())]),
+    {ok, _} = emqx_dashboard_admin:add_sso_user(oidc, Name, ?ROLE_VIEWER, <<"d">>),
+    Key = ?SSO_USERNAME(oidc, Name),
+    Token = user_token(Key),
+    ?assertMatch({ok, 401, _}, post_logout(Token, [], <<Name/binary, "-other">>)),
+    ?assertMatch({ok, _}, emqx_dashboard_token:lookup(Token)),
+    ?assertMatch({ok, 204, _}, post_logout(Token, [], Name)),
+    ?assertEqual({error, not_found}, emqx_dashboard_token:lookup(Token)),
+    {ok, _} = emqx_dashboard_admin:remove_user(Key),
+    ok.
+
+-doc """
+A local user logs out with or without `backend=local`. The token must stop working.
+""".
+t_local_user_logout(_Config) ->
+    Name = bin(["local_user_", integer_to_list(random_num())]),
+    {ok, _} = emqx_dashboard_admin:add_user(Name, <<"public_www1">>, ?ROLE_VIEWER, <<"d">>),
+    lists:foreach(
+        fun(Query) ->
+            Token = user_token(Name),
+            ?assertMatch({ok, 204, _}, post_logout(Token, Query, Name), Query),
+            ?assertEqual({error, not_found}, emqx_dashboard_token:lookup(Token), Query)
+        end,
+        ["backend=local", []]
+    ),
+    {ok, _} = emqx_dashboard_admin:remove_user(Name),
+    ok.
+
+-doc """
+A local user and an SSO user have the same name. Logout with the token of one user and the
+key of the other user must fail and leave both tokens valid. Logout of one user must leave
+the token of the other user valid.
+""".
+t_local_and_sso_user_logout_isolated(_Config) ->
+    Name = bin(["twin_user_", integer_to_list(random_num())]),
+    {ok, _} = emqx_dashboard_admin:add_user(Name, <<"public_www1">>, ?ROLE_VIEWER, <<"d">>),
+    {ok, _} = emqx_dashboard_admin:add_sso_user(oidc, Name, ?ROLE_VIEWER, <<"d">>),
+    SsoKey = ?SSO_USERNAME(oidc, Name),
+    LocalToken = user_token(Name),
+    SsoToken = user_token(SsoKey),
+    ?assertMatch({ok, 401, _}, post_logout(LocalToken, "backend=oidc", Name)),
+    ?assertMatch({ok, 401, _}, post_logout(SsoToken, "backend=local", Name)),
+    ?assertMatch({ok, _}, emqx_dashboard_token:lookup(LocalToken)),
+    ?assertMatch({ok, _}, emqx_dashboard_token:lookup(SsoToken)),
+    ?assertMatch({ok, 204, _}, post_logout(SsoToken, "backend=oidc", Name)),
+    ?assertEqual({error, not_found}, emqx_dashboard_token:lookup(SsoToken)),
+    ?assertMatch({ok, _}, emqx_dashboard_token:lookup(LocalToken)),
+    ?assertMatch({ok, 204, _}, post_logout(LocalToken, "backend=local", Name)),
+    ?assertEqual({error, not_found}, emqx_dashboard_token:lookup(LocalToken)),
     {ok, _} = emqx_dashboard_admin:remove_user(SsoKey),
     {ok, _} = emqx_dashboard_admin:remove_user(Name),
     ok.

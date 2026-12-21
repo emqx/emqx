@@ -368,11 +368,14 @@ format_login_failed_error(Reason) ->
             {401, ?LOGIN_LOCKED, <<"Login locked">>}
     end.
 
-logout(_, #{
-    body := #{<<"username">> := Username0} = Req,
-    headers := #{<<"authorization">> := <<"Bearer ", Token/binary>>}
-}) ->
-    Username = username(Req, Username0),
+logout(
+    _,
+    #{
+        body := #{<<"username">> := Username0},
+        headers := #{<<"authorization">> := <<"Bearer ", Token/binary>>}
+    } = Req
+) ->
+    Username = logout_username(Req, Username0, Token),
     case emqx_dashboard_admin:destroy_token_by_username(Username, Token) of
         ok ->
             ?SLOG(info, #{msg => "dashboard_logout_successful", username => Username0}),
@@ -1049,6 +1052,19 @@ sso_parameters() ->
 
 sso_parameters(Params) ->
     emqx_dashboard_sso_api:sso_parameters(Params).
+
+%% With a `backend' query parameter, logout names one admin: the local user or
+%% the SSO user of that backend. Without it, logout names the admin of the token
+%% when the name of that admin is equal to `Username'.
+logout_username(#{query_string := #{<<"backend">> := _}} = Req, Username, _Token) ->
+    username(Req, Username);
+logout_username(_Req, Username, Token) ->
+    case emqx_dashboard_token:resolve_admin_key(Token) of
+        ?SSO_USERNAME(_Backend, Username) = Key ->
+            Key;
+        _ ->
+            Username
+    end.
 
 username(#{query_string := #{<<"backend">> := ?BACKEND_LOCAL}}, Username) ->
     Username;

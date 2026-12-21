@@ -1106,9 +1106,11 @@ sign_token(Username, Password, MfaToken) ->
 verify_token(Req, HandlerInfo, Token) ->
     emqx_dashboard_token:verify(Req, HandlerInfo, Token).
 
+%% Destroy the token when it belongs to the admin `Username'. For an SSO admin,
+%% `Username' is `?SSO_USERNAME(Backend, Name)'.
 destroy_token_by_username(Username, Token) ->
-    case emqx_dashboard_token:lookup(Token) of
-        {ok, #?ADMIN_JWT{username = Username}} ->
+    case emqx_dashboard_token:resolve_admin_key(Token) of
+        Username ->
             emqx_dashboard_token:destroy(Token);
         _ ->
             {error, not_found}
