@@ -91,7 +91,7 @@ The six custom SQL settings, `pool_size`, `batch_size` and `batch_time` no longe
 Use the three connection pool settings and `writer` settings instead.
 Custom queries are no longer supported.
 
-Subscription behavior changes for in-memory sessions on MySQL-managed topics:
+Subscription behavior changes for MySQL-managed topics:
 
 - An acknowledgement advances the progress of one subscriber. It does not delete the message for others.
 - Authorization denies exact-topic subscriptions to managed topics with QoS other than 1, and
@@ -100,8 +100,7 @@ Subscription behavior changes for in-memory sessions on MySQL-managed topics:
 - Wildcard filters that overlap managed topics are accepted at any QoS. They are stored and
   restored on connect, and they receive live messages only. Stored messages are not replayed to them.
   See [Subscribing](README.md#subscribing).
-
-EMQX handles [durable sessions](README.md#durable-sessions) directly.
+- Authorization denies subscriptions from [durable sessions](README.md#durable-sessions).
 
 To retain data from the default legacy schema:
 

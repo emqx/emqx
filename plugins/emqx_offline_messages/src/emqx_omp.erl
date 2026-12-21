@@ -219,15 +219,14 @@ count(Name, N, #{backend_id := BackendId}) ->
 %% Hooks
 %%------------------------------------------------------------------------------
 
--doc "Deliver committed batches to wildcard subscribers and direct QoS 0 subscriptions.".
+-doc "Pass committed wildcard batches to normal session delivery with their matching filter.".
 -spec on_info(emqx_types:clientinfo(), term(), map()) -> {ok, map()}.
 on_info(
     _ClientInfo,
     #dispatch_info{topic = Filter, info = #omp_live{messages = Batch}},
     #{deliver := Delivers} = Acc
 ) when is_binary(Filter) ->
-    #{session_info_fn := SessionInfoFn} = emqx_hooks:context('client.handle_info'),
-    case emqx_offline_messages:need_direct_delivery(Filter, SessionInfoFn) of
+    case emqx_topic:wildcard(Filter) of
         true ->
             Live = [
                 #deliver{topic = Filter, message = Msg}
@@ -275,21 +274,25 @@ on_publish_ack(_PacketId, #message{headers = #{omp_publish_failed := true}}, _Pu
 on_publish_ack(_PacketId, _Msg, _PubRes, RC) ->
     {ok, RC}.
 
--doc "Record the session implementation before ExtSub restores subscriptions.".
+-doc "Record the session implementation, so that durable sessions can be denied.".
 -spec on_session(emqx_types:clientinfo(), #{impl := module(), _ => _}) -> ok.
 on_session(_ClientInfo, #{impl := Impl}) ->
     put(?SESSION_IMPL_PD_KEY, Impl),
     ok.
 
 -doc """
-Restore stored subscriptions for MQTT clients.
+Restore stored subscriptions for MQTT clients with in-memory sessions.
 A wildcard filter over the topics of both backends is stored in both and restored once.
 """.
 -spec on_connected(emqx_types:clientinfo(), emqx_types:conninfo()) -> ok.
 on_connected(#{clientid := ClientId, protocol := mqtt} = ClientInfo, _ConnInfo) ->
-    Configs = subscription_configs(ClientInfo),
-    Subs = lists:append([restore(ClientId, ClientInfo, Config) || Config <- Configs]),
-    emqx_offline_messages_utils:induce_subscriptions(lists:ukeysort(1, Subs));
+    case emqx_offline_messages:need_handle_persistence() of
+        true ->
+            Subs = lists:append([restore(ClientId, ClientInfo, Config) || Config <- configs()]),
+            emqx_offline_messages_utils:induce_subscriptions(lists:ukeysort(1, Subs));
+        false ->
+            ok
+    end;
 on_connected(_ClientInfo, _ConnInfo) ->
     ok.
 
@@ -343,7 +346,7 @@ on_authorize(ClientInfo, #{action_type := subscribe} = Action, Topic0, Result) -
         fun(Config) ->
             is_overlapping(Topic, Config) andalso is_unsupported(ClientInfo, Action, Topic, Config)
         end,
-        subscription_configs(ClientInfo)
+        configs()
     ),
     case Denied of
         true -> {stop, #{result => deny, from => ?MODULE, is_cacheable => false}};
@@ -358,8 +361,6 @@ on_authorize(_ClientInfo, _Action, _Topic, Result) ->
 
 -doc "Suppress regular dispatch after admission or commit, or reject a failed publish.".
 publish_result(ok, Msg, _Config) ->
-    %% Suppressing regular broker routing also skips the broker's DS write.
-    _ = emqx_persistent_message:persist(Msg, #{sync => noreply}),
     {stop, persisted(Msg)};
 publish_result({error, Reason}, Msg, #{backend_id := BackendId} = Config) ->
     count(write_failed, 1, Config),
@@ -371,21 +372,10 @@ publish_result({error, Reason}, Msg, #{backend_id := BackendId} = Config) ->
 persisted(Msg) ->
     emqx_message:set_headers(#{allow_publish => false, message_persisted => true}, Msg).
 
-subscription_configs(#{protocol := mqtt}) ->
-    case emqx_offline_messages:need_handle_persistence() of
-        true -> configs();
-        false -> []
-    end;
-subscription_configs(_) ->
-    %% Keep rejecting gateway subscriptions that overlap managed topics.
-    configs().
-
-subscription_backends(#{clientid := ClientId, protocol := mqtt} = ClientInfo, Topic) when
-    is_binary(Topic)
-->
+subscription_backends(#{clientid := ClientId, protocol := mqtt}, Topic) when is_binary(Topic) ->
     [
         Config
-     || Config <- subscription_configs(ClientInfo),
+     || Config <- configs(),
         is_client_id_supported(ClientId, Config),
         is_restorable(Topic, Config)
     ];
@@ -522,7 +512,8 @@ is_unsupported(
     Topic,
     #{max_topic_length := Max} = Config
 ) ->
-    (QoS =/= ?QOS_1 andalso not emqx_topic:wildcard(Topic)) orelse
+    not emqx_offline_messages:need_handle_persistence() orelse
+        (QoS =/= ?QOS_1 andalso not emqx_topic:wildcard(Topic)) orelse
         byte_size(Topic) > Max orelse
         not is_client_id_supported(ClientId, Config);
 is_unsupported(_ClientInfo, _Action, _Topic, _Config) ->

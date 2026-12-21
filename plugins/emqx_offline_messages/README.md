@@ -46,15 +46,15 @@ filters in a backend's `topics` setting.
 
 ### Clients already connected at startup
 
-Reconnect clients with in-memory sessions if they were online when the plugin started
-or when you enabled the first backend. The plugin does not migrate existing subscriptions.
-Until these clients reconnect, exact-topic subscriptions receive neither live nor replayed
-QoS 1/2 messages from managed topics. Wildcard subscriptions receive live copies, but the
-plugin does not store them for restore.
+The plugin does not store the subscriptions of clients that were online when the plugin
+started or when you enabled the first backend. Until these clients subscribe again,
+exact-topic subscriptions receive neither live nor replayed QoS 1/2 messages from managed
+topics. Wildcard subscriptions receive live copies, but the plugin does not restore them.
 
-Repeating SUBSCRIBE on the same connection can return a successful SUBACK without
-starting delivery. After reconnecting, subscribe again to all managed topics and filters,
-even if the session resumed.
+The plugin also cannot detect [durable sessions](#durable-sessions) opened before it started.
+Reconnect these clients so that the plugin denies their new subscriptions to managed topics.
+Subscriptions that the session already holds receive no managed QoS 1/2 messages.
+Unsubscribe from them.
 
 ### Message processing
 
@@ -68,29 +68,22 @@ even if the session resumed.
 
 ## Durable sessions
 
-EMQX manages subscriptions, acknowledgements and replay for durable sessions.
-The plugin does not store or restore their subscriptions. The subscription limits
-and replay settings below apply to in-memory sessions.
-
-For managed QoS 1/2 publishes, the plugin also submits the message to EMQX durable storage
-when a durable route matches. It does this after the database commit in synchronous mode
-or after the writer accepts the message in asynchronous mode. The two stores commit independently.
-If a buffered write fails later, durable subscribers can still receive the message.
-
-Durable sessions use direct delivery for QoS 0 subscriptions. These receive live copies
-after the plugin commits the message, without replay.
+The plugin does not support durable sessions. Authorization denies subscriptions from durable
+sessions that overlap managed topics. On connect, the plugin does not restore stored
+subscriptions into a durable session. Clients with durable sessions can still publish to
+managed topics.
 
 Before switching a client to a durable session, unsubscribe from managed topics and filters
 while the client still uses its in-memory session. Otherwise, the plugin keeps the old
-subscriptions indefinitely. An UNSUBSCRIBE in the durable session does not remove them.
-They prevent cleanup from deleting empty topics. With `new_subscription_start = latest`,
-they can also keep messages until the age or count limit removes them.
+subscriptions indefinitely. They prevent cleanup from deleting empty topics. With
+`new_subscription_start = latest`, they can also keep messages until the age or count
+limit removes them.
 
 ## Subscribing
 
 A subscription that overlaps the managed topics must meet these conditions:
 
-- The client uses MQTT and meets the backend's client ID length limit.
+- The client uses MQTT with an in-memory session and meets the backend's client ID length limit.
 - The topic or filter is no longer than `max_topic_length`.
 - A subscription to an exact topic, without `+` or `#`, uses QoS 1.
 

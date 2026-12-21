@@ -277,60 +277,28 @@ start_broker(Config) ->
     ok = emqx_persistent_message:wait_readiness(15_000),
     [{apps, Apps}, {port, Port}, {durable_port, DurablePort} | Config].
 
--doc "A durable subscriber receives managed messages through DS without a plugin checkpoint.".
-t_durable_exact(Config) ->
-    Topic = <<"offline/durable/exact">>,
-    Id = ?config(namespace, Config),
+-doc "Authorization denies durable-session subscriptions that overlap managed topics.".
+t_durable_denied(Config) ->
     Sub = durable_client(Config),
-    {ok, _, [1]} = emqtt:subscribe(Sub, Topic, 1),
-    Pub = client(Config, <<"publisher">>, []),
-    {ok, _} = emqtt:publish(Pub, Topic, <<"live">>, 1),
-    ?assertEqual([<<"live">>], payloads(receive_messages(1))),
-    ?assertEqual(undefined, cursor(Config, Id, Topic)),
-    ?assertEqual([{1, <<"live">>}], messages(Config, Topic)),
-    no_messages().
+    {ok, _, [?RC_NOT_AUTHORIZED]} = emqtt:subscribe(Sub, <<"offline/durable/exact">>, 1),
+    {ok, _, [?RC_NOT_AUTHORIZED]} = emqtt:subscribe(Sub, <<"offline/#">>, 0),
+    {ok, _, [1]} = emqtt:subscribe(Sub, <<"unmanaged/durable">>, 1),
+    ok = emqtt:disconnect(Sub).
 
--doc "DS replays managed messages published while a wildcard subscriber was offline.".
-t_durable_wildcard(Config) ->
-    Id = ?config(namespace, Config),
-    Sub0 = durable_client(Config),
-    {ok, _, [1]} = emqtt:subscribe(Sub0, <<"offline/durable/wildcard/#">>, 1),
-    ok = emqtt:disconnect(Sub0),
-    ?retry(50, 100, ?assertEqual([], emqx_cm:lookup_channels(Id))),
-    Pub = client(Config, <<"publisher">>, []),
-    {ok, _} = emqtt:publish(Pub, <<"offline/durable/wildcard/a">>, <<"offline">>, 1),
-    Sub1 = durable_client(Config),
-    ?assertEqual([<<"offline">>], payloads(receive_messages(1))),
-    {ok, _, [2]} = emqtt:subscribe(Sub1, <<"offline/durable/other">>, 2),
-    Backend = ?config(backend, Config),
-    ?assertEqual({ok, []}, Backend:restore(?config(db, Config), ?config(namespace, Config), Id)).
-
--doc "Direct QoS 0 subscriptions in durable sessions receive live managed messages.".
-t_durable_direct(Config) ->
-    Topic = <<"offline/durable/direct">>,
-    Sub = durable_client(Config),
-    {ok, _, [0]} = emqtt:subscribe(Sub, Topic, 0),
-    Pub = client(Config, <<"publisher">>, []),
-    {ok, _} = emqtt:publish(Pub, Topic, <<"direct">>, 1),
-    ?assertMatch([#{qos := 0, payload := <<"direct">>}], receive_messages(1)).
-
--doc "Sessions opened before the plugin hooks receive live copies on direct subscriptions.".
-t_live_before_hooks(Config) ->
-    %% Open the sessions while no backend runs, so the session hooks are not installed.
-    ok = emqx_omp:stop(backend_id(Config)),
-    Durable = durable_client(Config),
-    {ok, _, [0]} = emqtt:subscribe(Durable, <<"offline/early/durable">>, 0),
-    Wildcard = client(Config, <<"early-wildcard">>, []),
-    {ok, _, [1]} = emqtt:subscribe(Wildcard, <<"offline/early/+">>, 1),
-    ok = emqx_omp:start(?config(parsed, Config)),
-
-    %% Both subscriptions receive the committed live copy.
-    Pub = client(Config, <<"early-pub">>, []),
-    {ok, _} = emqtt:publish(Pub, <<"offline/early/durable">>, <<"live">>, 1),
-    ?assertEqual([<<"live">>, <<"live">>], payloads(receive_messages(2))),
-    ok = emqtt:disconnect(Durable),
-    ok = emqtt:disconnect(Wildcard),
-    ok = emqtt:disconnect(Pub).
+-doc "A durable session does not restore the subscriptions stored for its client ID.".
+t_durable_no_restore(Config) ->
+    ClientId = <<"durable-restore">>,
+    {ok, _} = emqx_omp_store:subscribe(
+        ?config(namespace, Config),
+        ClientId,
+        <<"offline/stored">>,
+        #{qos => 1},
+        earliest,
+        ?config(parsed, Config)
+    ),
+    ok = emqx_omp:on_session(#{}, #{impl => emqx_persistent_session_ds}),
+    ok = emqx_omp:on_connected(#{clientid => ClientId, protocol => mqtt}, #{}),
+    ?assertNotReceive({subscribe, _}).
 
 -doc "Check page boundaries, binary fields, rollback and monotonic subscriber progress on both backends.".
 t_storage_contract(Config) ->
@@ -573,7 +541,6 @@ t_batch_append(Config) ->
 
 -doc "Deny MySQL-managed subscriptions for client IDs longer than 2048 bytes.".
 t_long_client_id(Config) ->
-    ok = emqx_omp:on_session(#{}, #{impl => emqx_session_mem}),
     #{backend_id := BackendId} = ?config(parsed, Config),
     Topic = <<"contract/long-client-id">>,
     lists:foreach(
@@ -1426,7 +1393,6 @@ t_restore_message_filter(Config) ->
 
 -doc "Skip a malformed stored filter while restoring the client's other subscriptions.".
 t_restore_invalid_message_filter(Config) ->
-    ok = emqx_omp:on_session(#{}, #{impl => emqx_session_mem}),
     Parsed = ?config(parsed, Config),
     Namespace = ?config(namespace, Config),
     ClientId = <<"invalid-filter">>,
@@ -1773,7 +1739,6 @@ t_async_ack_before_commit(Config) ->
 
 -doc "Check that authorization mounts the topic once with and without `include_mountpoint`.".
 t_authorize_include_mountpoint(Config) ->
-    ok = emqx_omp:on_session(#{}, #{impl => emqx_session_mem}),
     %% Manage a mounted topic filter and prepare an unsupported QoS 0 subscribe action.
     Raw = ?config(raw, Config),
     ok = emqx_omp:apply_changes([
