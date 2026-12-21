@@ -1253,7 +1253,7 @@ render_tags(Tags, Data) ->
     emqx_bridge_influxdb_write:render_tags(Tags, Data, fun encode_tag/2).
 
 encode_tag(Key, Values) ->
-    unquoted_text(tag_key, Key),
+    _ = unquoted_text(tag_key, Key),
     unquoted_text(tag_value, emqx_bridge_influxdb_write:render_text(Values)).
 
 maps_config_to_data(K, {typed, Type, Tmpl}, {Data, Res, _SetType}) ->
