@@ -29,7 +29,8 @@ groups() ->
         t_redis_cluster_stop,
         t_redis_cluster_shrink,
         t_cluster_restore_stale_entry,
-        t_cluster_restore_lookup_error
+        t_cluster_restore_lookup_error,
+        t_cluster_restore_slab_options
     ],
     [{Id, [], Cases -- (RedisSingleOnly ++ RedisClusterOnly)} || Id <- [postgresql, mysql, mariadb]] ++
         [
@@ -456,12 +457,32 @@ t_cluster_restore_lookup_error(Config) ->
     Topic = <<"contract/lookup-error">>,
     subscribe_earliest(Config, ClientId, Topic),
     %% Make the slab lookup return WRONGTYPE instead of a missing field.
-    _ = redis(Config, [<<"SET">>, redis_key(Config, Topic, <<"subs">>), <<"invalid">>]),
+    _ = redis(Config, [<<"SET">>, redis_key(Config, Topic, <<"opts">>), <<"invalid">>]),
     ?assertError(
         {redis, <<"WRONGTYPE", _/binary>>},
         emqx_omp_redis_backend:restore(?config(db, Config), Namespace, ClientId)
     ),
     ?assertEqual([Topic], redis(Config, [<<"HKEYS">>, redis_client_key(Namespace, ClientId)])).
+
+-doc "Restore takes the options from the slab when the client hash holds older options.".
+t_cluster_restore_slab_options(Config) ->
+    Backend = ?config(backend, Config),
+    Conn = ?config(db, Config),
+    Namespace = ?config(namespace, Config),
+    ClientId = <<"cluster-opts">>,
+    Topic = <<"contract/opts">>,
+    Old = #{qos => 1, sub_filter_raw => <<"location=roomA">>},
+    New = #{qos => 1, sub_filter_raw => <<"location=roomB">>},
+    {ok, _} = Backend:subscribe(Conn, Namespace, ClientId, Topic, Old, earliest),
+    {ok, _} = Backend:subscribe(Conn, Namespace, ClientId, Topic, New, earliest),
+    %% Simulate a failed client hash write after the slab took the new options.
+    Key = redis_client_key(Namespace, ClientId),
+    _ = redis(Config, [<<"HSET">>, Key, Topic, emqx_utils_json:encode(Old)]),
+    {ok, [{Topic, Options}]} = emqx_omp_redis_backend:restore(Conn, Namespace, ClientId),
+    ?assertEqual(
+        #{<<"qos">> => 1, <<"sub_filter_raw">> => <<"location=roomB">>},
+        emqx_utils_json:decode(Options)
+    ).
 
 redis_client_key(Namespace, ClientId) ->
     Tag = [emqx_base62:encode(Namespace), $., emqx_base62:encode(ClientId)],

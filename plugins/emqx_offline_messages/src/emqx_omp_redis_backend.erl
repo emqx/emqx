@@ -23,8 +23,9 @@ one Redis Cluster slot:
 The client hash `{base62(Namespace).base62(ClientId)}:client` maps topics to subscription options
 for restore. Outside Redis Cluster, the subscribe and unsubscribe scripts update it together with
 the slab. In Redis Cluster it lives in another slot and is written after the slab. Restore
-checks each client hash entry against the slab and removes stale entries. Subscriptions missing
-from the client hash must be recovered manually.
+takes the topics from the client hash and the options from the slab, and removes client hash
+entries that the slab does not have. Subscriptions missing from the client hash must be
+recovered manually.
 The cluster driver retries `MOVED`, `no_connection` and `tcp_closed` errors.
 An `ASK` redirection fails the operation.
 
@@ -394,8 +395,8 @@ restore(Conn, Namespace, ClientId) ->
         true ->
             {ok, [
                 Row
-             || {Topic, _} = Row <- Rows,
-                check_and_prune_subscription(Conn, Namespace, ClientId, ClientKey, Topic)
+             || {Topic, _} <- Rows,
+                Row <- slab_subscription(Conn, Namespace, ClientId, ClientKey, Topic)
             ]};
         false ->
             {ok, Rows}
@@ -702,15 +703,18 @@ slabs(Conn) ->
         false -> 1
     end.
 
--doc "Remove a stale client hash entry when the slab confirms the subscription is gone.".
-check_and_prune_subscription(Conn, Namespace, ClientId, ClientKey, Topic) ->
-    Subs = topic_key(Conn, Namespace, Topic, subs),
-    case query(Conn, [<<"HEXISTS">>, Subs, ClientId]) of
-        {ok, <<"1">>} ->
-            true;
-        {ok, <<"0">>} ->
+-doc """
+Return the subscription with its options from the slab, which holds the latest options.
+Remove a stale client hash entry when the slab has no such subscription.
+""".
+slab_subscription(Conn, Namespace, ClientId, ClientKey, Topic) ->
+    Opts = topic_key(Conn, Namespace, Topic, opts),
+    case query(Conn, [<<"HGET">>, Opts, ClientId]) of
+        {ok, undefined} ->
             {ok, _} = query(Conn, [<<"HDEL">>, ClientKey, Topic]),
-            false
+            [];
+        {ok, Options} ->
+            [{Topic, Options}]
     end.
 
 -doc "Run a client hash command in Redis Cluster, where the scripts cannot update the hash.".

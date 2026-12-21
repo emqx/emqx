@@ -91,10 +91,13 @@ unsubscribe write the slab first and the client hash second. If the second write
 
 - After subscribe, a subscription can be missing from the client hash. Restore misses it and
   the slab entry can prevent topic cleanup. Rebuild the missing entry as described below.
-- After unsubscribe, the client hash can still list the topic. On reconnect, the plugin runs
-  one `HEXISTS` per topic to check the client's subscription in the slab. If it is absent,
-  the plugin removes the client hash entry and skips the topic. A lookup error fails restore
-  without deleting the entry.
+- After unsubscribe, the client hash can still list the topic.
+- After a subscribe that changes the options, the client hash can keep the old options.
+
+On reconnect in Redis Cluster, the plugin takes the topics from the client hash and runs one
+`HGET` per topic to read the client's options from the slab. It restores the subscription with
+the slab options. If the slab has no options for the client, the plugin removes the client hash
+entry and skips the topic. A lookup error fails restore without deleting the entry.
 
 ### Rebuilding the client hashes
 
@@ -108,7 +111,8 @@ after a data loss or, in Redis Cluster, a failed write, for each slab of the nam
 3. For each client ID and options, write
    `HSET omp:{<namespace>.<base62(client ID)>}:client <topic> <options>`.
 
-This procedure does not remove stale fields. To clean them up without waiting for reconnect,
+This procedure overwrites the options of existing fields with the slab options.
+It does not remove stale fields. To clean them up without waiting for reconnect,
 pause subscription changes and scan the affected client hashes with `HSCAN`. For each topic,
 run `HEXISTS omp:{<namespace>.<slab>}:subs:<topic> <client ID>`. Remove the topic from the
 client hash with `HDEL` only if `HEXISTS` returns `0`.
