@@ -1979,6 +1979,29 @@ check_restored_qos0_refill(Order) ->
         ok = force_delivery_ack_flush(Did)
     end.
 
+-doc "A local owner holding a fresh ACK skips only the first resend.".
+t_ack_retry_while_owner_is_flushing(_Config) ->
+    PK = <<"PACKPROBE">>,
+    [DN] = DNs = same_shard_dns(PK, 4, 1),
+    {_, MsgGuid} = create_test_msg(<<"slow ACK write">>),
+    Did = delivery_id_off_shards(PK, DNs, [0]),
+    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, DNs),
+    Owner = emqx_bcast_index_owner:shard_of_delivery(Did),
+    Sender = fun() ->
+        #{delivery_acks := #{Did := #{DN := Source}}} = owner_state(Owner),
+        Source
+    end,
+    ok = buffer_one_ack(PK, DN, Did),
+    try
+        ?assert(wait_until(fun() -> pending_ack_attempt(4, Did, DN) =:= 1 end, 40)),
+        timer:sleep(250),
+        ?assertEqual({fresh, 4}, Sender()),
+        ?assert(wait_until(fun() -> Sender() =:= 4 end, 40))
+    after
+        ok = force_delivery_ack_flush(Did)
+    end,
+    ok = wait_pending_acks_empty(4).
+
 -doc """
 A late ACK on the same source shard keeps its own 500 ms retry deadline.
 An earlier ACK retrying must not resend a name that has not waited yet.

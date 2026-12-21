@@ -130,7 +130,12 @@ Key contracts:
   `ets:select_count/2` calls verify the expected marker count and exactly
   one row starting with the anchor without copying ACK history. A failed
   check falls back to full verification in the same transaction.
-- **The source retries each unconfirmed name twice at 500 ms intervals.**
+- **Each name has two retry deadlines, 500 ms apart.** At the first
+  deadline the source sends only the delivery ID and a timer reference
+  to a local owner. The owner can cancel that resend while it holds
+  the delivery. Otherwise the source resends names still unconfirmed
+  after 200 ms. Remote owners and second attempts use direct retries.
+  The probe never confirms a name or postpones the second deadline.
   At the next deadline a monitored worker checks durable ACKs and delivery
   existence. Confirmed names and deleted deliveries leave the retry set.
   Missing ACKs or a failed check cause restoration in FIFO order, preserving

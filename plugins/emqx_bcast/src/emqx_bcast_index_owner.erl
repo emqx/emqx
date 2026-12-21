@@ -219,6 +219,7 @@
 %% arrived yet. Every name keeps its own due time, so a late ACK is not pulled
 %% into an earlier timer. This is independent of the owner flush window above.
 -define(PENDING_ACK_RETRY_MS, 500).
+-define(ACK_PROBE_MS, 200).
 -define(RESTORED_ACK_RETRY_MS, 5000).
 
 %% Bound on per-owner remaining-target and marker-row hints. A hint only
@@ -1462,6 +1463,9 @@ handle_cast({full_devices, Source, Shard, Update}, State = #{shard := 0}) ->
         false -> ok
     end,
     {noreply, State};
+handle_cast({probe_delivery_ack, Did, Ref}, State = #{active := true, delivery_acks := Pending}) ->
+    is_map_key(Did, Pending) andalso erlang:cancel_timer(Ref),
+    {noreply, State};
 handle_cast({delivery_acks, Source, Pairs}, State = #{active := true}) ->
     {noreply, add_delivery_acks(Source, Pairs, State)};
 %% Compatibility with a device shard running the previous build: the ACK
@@ -1733,6 +1737,15 @@ handle_info(
         _ ->
             {noreply, State1}
     end;
+handle_info({retry_unconfirmed, Did, Due, Pairs}, State = #{active := true, shard := Source}) ->
+    Pending = maps:get(pending_delivery_acks, State),
+    {_, Names} = maps:get(Did, Pending, {undefined, #{}}),
+    send_delivery_acks(Source, [
+        Pair
+     || Pair = {_, _, DN, Attempts} <- Pairs,
+        maps:get(DN, Names, undefined) =:= {1, Due, Attempts}
+    ]),
+    {noreply, State};
 handle_info({timeout, Ref, flush_delivery_acks}, State = #{delivery_ack_flush_ref := Ref}) ->
     {noreply, start_delivery_ack_flush(State#{delivery_ack_flush_ref => undefined}, normal)};
 handle_info({timeout, Ref, retry_delivery_acks}, State = #{delivery_ack_retry_ref := Ref}) ->
@@ -3598,18 +3611,33 @@ retry_pending_delivery_acks(State = #{pending_delivery_acks := Pending, shard :=
     State1 = State#{pending_delivery_acks => Pending1},
     reschedule_pending_ack_retry(start_pending_ack_check(Checks, State1)).
 
+probe_first_retry(_, [], Retry, _) ->
+    Retry;
+probe_first_retry(Did, First, Retry, Now) ->
+    Owner = shard_of_delivery(Did),
+    case shard_owner(Owner) =:= node() of
+        true ->
+            Msg = {retry_unconfirmed, Did, Now + ?PENDING_ACK_RETRY_MS, First},
+            Ref = erlang:send_after(?ACK_PROBE_MS, self(), Msg),
+            local_cast(Owner, {probe_delivery_ack, Did, Ref}),
+            Retry;
+        false ->
+            First ++ Retry
+    end.
+
 due_pending_delivery_acks(Pending, Now, Checking) ->
     maps:fold(
         fun(Did, {PK, DNs}, {PendingAcc, Retry, Checks}) ->
-            {Names, Retry1, Check} = maps:fold(
+            {Names, First, Direct, Check} = maps:fold(
                 fun
                     (_DN, {2, _, _}, Acc) when Checking -> Acc;
                     (DN, Stored, Acc) ->
                         due_pending_ack(Did, PK, DN, pending_ack_entry(Stored, Now), Now, Acc)
                 end,
-                {DNs, Retry, []},
+                {DNs, [], Retry, []},
                 DNs
             ),
+            Retry1 = probe_first_retry(Did, First, Direct, Now),
             Checks1 =
                 case Check of
                     [] -> Checks;
@@ -3623,15 +3651,18 @@ due_pending_delivery_acks(Pending, Now, Checking) ->
 
 due_pending_ack(_, _, _, {_, Due, _}, Now, Acc) when Due > Now ->
     Acc;
-due_pending_ack(Did, PK, DN, {restored, _, Attempts}, Now, {Names, Pairs, Check}) ->
+due_pending_ack(Did, PK, DN, {restored, _, Attempts}, Now, {Names, First, Pairs, Check}) ->
     Entry = {restored, Now + ?RESTORED_ACK_RETRY_MS, Attempts},
-    {Names#{DN => Entry}, [{Did, PK, DN, Attempts} | Pairs], Check};
-due_pending_ack(Did, PK, DN, {Retry, _, Attempts}, Now, {Names, Pairs, Check}) when Retry < 2 ->
-    Entry = {Retry + 1, Now + ?PENDING_ACK_RETRY_MS, Attempts},
-    {Names#{DN => Entry}, [{Did, PK, DN, Attempts} | Pairs], Check};
-due_pending_ack(_, _, DN, {_, _, Attempts}, Now, {Names, Pairs, Check}) ->
+    {Names#{DN => Entry}, First, [{Did, PK, DN, Attempts} | Pairs], Check};
+due_pending_ack(Did, PK, DN, {0, _, Attempts}, Now, {Names, First, Pairs, Check}) ->
+    Entry = {1, Now + ?PENDING_ACK_RETRY_MS, Attempts},
+    {Names#{DN => Entry}, [{Did, PK, DN, Attempts} | First], Pairs, Check};
+due_pending_ack(Did, PK, DN, {1, _, Attempts}, Now, {Names, First, Pairs, Check}) ->
     Entry = {2, Now + ?PENDING_ACK_RETRY_MS, Attempts},
-    {Names#{DN => Entry}, Pairs, [DN | Check]}.
+    {Names#{DN => Entry}, First, [{Did, PK, DN, Attempts} | Pairs], Check};
+due_pending_ack(_, _, DN, {_, _, Attempts}, Now, {Names, First, Pairs, Check}) ->
+    Entry = {2, Now + ?PENDING_ACK_RETRY_MS, Attempts},
+    {Names#{DN => Entry}, First, Pairs, [DN | Check]}.
 
 start_pending_ack_check([], State) ->
     State;
