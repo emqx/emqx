@@ -2904,15 +2904,16 @@ fold_restore(Entries, State) ->
 
 restore_device(State, Key = {PK, DN}, Dids) ->
     Entries = maps:get(entries, State),
-    Q = maps:get(Key, maps:get(queues, State), queue:new()),
-    Live = [Did || Did <- queue:to_list(Q), maps:is_key({PK, DN, Did}, Entries)],
     New = [Pair || {Did, _} = Pair <- Dids, not maps:is_key({PK, DN, Did}, Entries)],
     case New of
         [] ->
             {State, 0};
         _ ->
             Ts = erlang:system_time(millisecond),
-            Order = restore_order(Live ++ [Did || {Did, _} <- New]),
+            {Prefix, Tail} = restored_prefix(Key, State),
+            Added = lists:sort([restore_sort_key(Did) || {Did, _} <- New]),
+            Merged = lists:merge(Added, [restore_sort_key(Did) || Did <- Prefix]),
+            Order = [Did || {_, _, Did} <- Merged] ++ Tail,
             State1 = save_queue(State, Key, queue:from_list(Order)),
             State2 = lists:foldl(
                 fun({Did, Attempts}, St) ->
@@ -2930,8 +2931,20 @@ restore_device(State, Key = {PK, DN}, Dids) ->
             end
     end.
 
-restore_order(Dids) ->
-    [Did || {_Rank, _CreatedAt, Did} <- lists:sort([restore_sort_key(Did) || Did <- Dids])].
+%% Only the restored prefix uses publication order. Concurrent promoters can
+%% append the rest of the FIFO in a different order.
+restored_prefix(Key = {PK, DN}, #{
+    pending_delivery_acks := Pending, entries := Entries, queues := Queues
+}) ->
+    Q = maps:get(Key, Queues, queue:new()),
+    Live = [Did || Did <- queue:to_list(Q), maps:is_key({PK, DN, Did}, Entries)],
+    Restored = fun(Did) ->
+        case maps:get(Did, Pending, undefined) of
+            {PK, #{DN := {restored, _, _}}} -> true;
+            _ -> false
+        end
+    end,
+    lists:splitwith(Restored, Live).
 
 restore_sort_key(Did) ->
     try ets:lookup_element(?TAB_MSG_REC, Did, #bcast_msg.created_at) of
@@ -3448,14 +3461,13 @@ requeue_inflight(State, Key, Entries) ->
     Released = [Key3 || {Key3, _} <- Entries],
     Infl = maps:get(Key, maps:get(inflights, State), #{}),
     State1 = clear_inflight(State, Key, maps:without(Released, Infl)),
-    Queue = maps:get(Key, maps:get(queues, State), queue:new()),
+    Dids = [Did || {{_, _, Did}, _} <- lists:keysort(2, Entries)],
     case maps:is_key(Key, maps:get(reorder_on_release, State, #{})) of
         true ->
-            Dids = [Did || {_, _, Did} <- Released],
-            Order = restore_order(Dids ++ queue:to_list(Queue)),
-            save_queue(State1, Key, queue:from_list(Order));
+            {Prefix, Tail} = restored_prefix(Key, State),
+            save_queue(State1, Key, queue:from_list(Prefix ++ Dids ++ Tail));
         false ->
-            Dids = [Did || {{_, _, Did}, _} <- lists:keysort(2, Entries)],
+            Queue = maps:get(Key, maps:get(queues, State), queue:new()),
             save_queue(State1, Key, lists:foldr(fun queue:in_r/2, Queue, Dids))
     end.
 

@@ -140,8 +140,10 @@ Key contracts:
   The probe never confirms a name or postpones the second deadline.
   At the next deadline a monitored worker checks durable ACKs and delivery
   existence. Confirmed names and deleted deliveries leave the retry set.
-  Missing ACKs or a failed check cause restoration in FIFO order, preserving
-  claim attempts and charging only added entries.
+  Missing ACKs or a failed check restore deliveries at the head of the FIFO.
+  Only restored deliveries use publication order. A released claim follows
+  them and precedes the unchanged queue. Restoration preserves claim
+  attempts and charges only added entries.
   The source triggers online delivery and resends restored ACKs every 5 s.
 - **Confirmation follows commit.** The owner groups names by source shard
   and forwards the product key when available. A late confirmation removes

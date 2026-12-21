@@ -2115,6 +2115,58 @@ t_ack_retry_restore_keeps_reservation_and_fifo(_Config) ->
     ok = emqx_bcast_storage:delete_delivery(B3),
     ?assertEqual(Base, emqx_bcast_index_owner:pending_count()).
 
+-doc "Restoring an ACK keeps the arrival order of deliveries already queued.".
+t_ack_restore_preserves_queued_order(_Config) ->
+    check_restore_order(queued).
+
+-doc "A released claim stays ahead of the queued tail after an ACK is restored.".
+t_ack_restore_preserves_released_order(_Config) ->
+    check_restore_order(inflight).
+
+-doc "A restored ACK precedes a later claim even when its delivery ID sorts last.".
+t_ack_restore_precedes_later_claim(_Config) ->
+    check_restore_order(older_claim_id).
+
+check_restore_order(Mode) ->
+    PK = <<"PFIFORESTORE">>,
+    [DN] = same_shard_dns(PK, 7, 1),
+    {_, Msg} = create_test_msg(<<"restore order">>),
+    [Last, Middle, First] = reverse_order_dids(PK, DN, 2, 3),
+    %% Concurrent promoters can append same-second deliveries out of ID order.
+    [A, C, _] =
+        Order =
+        case Mode of
+            older_claim_id -> [Last, First, Middle];
+            _ -> [First, Last, Middle]
+        end,
+    [{ok, _} = create_tpl_delivery(Did, Msg, PK, [DN]) || Did <- Order],
+    Now = emqx_bcast_utils:now_sec(),
+    ok = set_created_at([{Did, Now} || Did <- Order]),
+    ?assertEqual(Order, device_order(PK, DN)),
+    {_, _, Owner} = delivery_owner(A),
+    Claim = #{residual => true, clientid => DN, product_key => PK, topics => [{<<"tpl">>, 1}]},
+    ok = sys:suspend(Owner),
+    try
+        ok = claim_and_ack(PK, DN, A),
+        case Mode of
+            queued ->
+                ok;
+            _ ->
+                [{DN, {ok, [#{delivery_id := C}]}}] =
+                    emqx_bcast_storage:claim_want_next_batch([Claim])
+        end,
+        ?assert(wait_until(fun() -> lists:member(A, device_order(PK, DN)) end, 100)),
+        case Mode of
+            queued -> ok;
+            _ -> ok = emqx_bcast_storage:release_claim(PK, DN, C)
+        end,
+        ?assertEqual(Order, device_order(PK, DN))
+    after
+        ok = sys:resume(Owner)
+    end,
+    ok = wait_delivery_rows_gone(A),
+    [{DN, {ok, [#{delivery_id := C}]}}] = emqx_bcast_storage:claim_want_next_batch([Claim]).
+
 claim_and_ack(PK, DN, Did) ->
     [{DN, {ok, [_]}}] = emqx_bcast_storage:claim_want_next_batch([
         #{residual => true, clientid => DN, product_key => PK, topics => [{<<"tpl">>, 1}]}
