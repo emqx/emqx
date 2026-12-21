@@ -1955,6 +1955,21 @@ t_checkpoint_after_reload(Config) ->
     {ok, _} = emqx_omp_store:restore(Namespace, ClientId, Parsed1),
     ?assertEqual(1, cursor(Config, ClientId, Topic)).
 
+-doc "An async publish with the previous configuration does not reach the replacement writer.".
+t_async_append_after_reload(Config) ->
+    Raw = maps:merge(?config(raw, Config), #{<<"async_batched">> => true}),
+    Parsed0 = parse(backend_id(Config), Raw),
+    ok = emqx_omp:start(Parsed0),
+    Namespace = ?config(namespace, Config),
+    Topic = <<"offline/async-reload">>,
+    Msg = emqx_message:make(<<"publisher">>, 1, Topic, <<"stale">>),
+    %% Replace the runtime with a new configuration instance on the same database.
+    Parsed1 = parse(backend_id(Config), Raw),
+    ok = emqx_omp:start(Parsed1),
+    ?assertMatch({error, {noproc, _}}, emqx_omp_store:append(Namespace, Msg, Parsed0)),
+    ok = emqx_omp_store:append(Namespace, Msg, Parsed1),
+    ?retry(50, 100, ?assertMatch([_], messages(Config, Topic))).
+
 -doc "Check that a configuration reload keeps durable progress and resumes live delivery.".
 t_reload(Config) ->
     %% Acknowledge one message before replacing the database pools.

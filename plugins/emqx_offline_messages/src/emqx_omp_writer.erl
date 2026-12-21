@@ -96,7 +96,9 @@ terminate(_Reason, _State) ->
 %% Private
 %%------------------------------------------------------------------------------
 
-name(Index, #{backend_id := BackendId}) -> {via, gproc, {n, l, {?MODULE, BackendId, Index}}}.
+-doc "Bind each writer to the configuration instance that started it.".
+name(Index, #{backend_id := BackendId, instance := Instance}) ->
+    {via, gproc, {n, l, {?MODULE, BackendId, Instance, Index}}}.
 
 -doc "Restart the idle flush timer and start the maximum delay timer for the first message.".
 ensure_flush_timer(#{idle := Idle, max := Max0} = State, #{
