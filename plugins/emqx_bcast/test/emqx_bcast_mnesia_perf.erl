@@ -78,11 +78,25 @@ enable_trace() ->
         fun(MFA) -> _ = erlang:trace_pattern(MFA, HotPathPattern, [local]) end,
         traced_hot_paths()
     ),
+    lists:foreach(
+        fun(MFA) -> erlang:trace_pattern(MFA, true, [call_count]) end,
+        counted_hot_paths()
+    ),
     _ = erlang:trace(all, true, [call, {tracer, self()}]),
     ok.
 
 disable_trace() ->
     _ = erlang:trace(all, false, [call]),
+    lists:foreach(
+        fun(MFA) ->
+            case erlang:trace_info(MFA, call_count) of
+                {call_count, Count} when is_integer(Count) -> bump(hot_path, MFA, calls, Count);
+                _ -> ok
+            end,
+            erlang:trace_pattern(MFA, false, [call_count])
+        end,
+        counted_hot_paths()
+    ),
     lists:foreach(
         fun(MFA) -> _ = erlang:trace_pattern(MFA, false, [local]) end,
         traced_functions() ++ traced_hot_paths()
@@ -116,11 +130,15 @@ traced_functions() ->
 %% trace_pattern/3 simply reports no module or function.
 traced_hot_paths() ->
     [
+        {emqx_bcast_storage, flush_delivery_acks, 3},
+        {emqx_bcast_index_owner, send_delivery_acks, 3}
+    ].
+
+counted_hot_paths() ->
+    [
         {emqx_bcast_index_owner, create_delivery, 6},
         {emqx_bcast_index_owner, ack_one_index, 2},
         {emqx_bcast_index_owner, add_delivery_acks, 3},
-        {emqx_bcast_storage, flush_delivery_acks, 3},
-        {emqx_bcast_index_owner, send_delivery_acks, 3},
         {emqx_bcast_storage, promote_entry_tx, 1},
         {emqx_bcast_storage, get_device_deliveries, 1}
     ].

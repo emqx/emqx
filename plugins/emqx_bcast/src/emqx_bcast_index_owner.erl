@@ -204,6 +204,7 @@
 %% source retry cadence until it is confirmed. A lost volatile map may
 %% redeliver but can never complete a delivery early.
 -define(DELIVERY_ACK_FLUSH_MS, 10).
+-define(DELIVERY_ACK_BURST_MS, 50).
 
 %% Owner-side retry after a durable ACK write failed. A persistent failure
 %% must not turn the flush into a 100 Hz retry and warning loop.
@@ -3871,7 +3872,7 @@ ack_window(#{delivery_acks := Pending, delivery_ack_progress := Progress}) when
 ->
     [Did] = maps:keys(Pending),
     case maps:get(Did, Progress, undefined) of
-        {_, Rows, _} when Rows >= 2 -> 2 * ?DELIVERY_ACK_FLUSH_MS;
+        {_, Rows, _} when Rows >= 2 -> ?DELIVERY_ACK_BURST_MS;
         _ -> ?DELIVERY_ACK_FLUSH_MS
     end;
 ack_window(_) ->

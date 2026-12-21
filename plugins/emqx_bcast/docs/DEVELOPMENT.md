@@ -101,7 +101,7 @@ Key contracts:
 - **ACK ownership is split.** The device shard removes the index entry and
   sends the device name to `shard_of_delivery(Did)`. The delivery owner
   normally batches ACKs for 10 ms. When the only pending delivery already
-  has two or more persisted ACK rows, the next window lasts 20 ms to reduce
+  has two or more persisted ACK rows, the next window lasts 50 ms to reduce
   writes during a burst. Failed deliveries retry after 500 ms. Normal
   flushes and periodic cleanup share one monitored worker per owner.
   Explicit flushes and activation wait for it. Reset stops it. A local
