@@ -59,6 +59,7 @@
     post_start/0,
     monitor/1,
     is_routable/1,
+    is_reachable/1,
     unreachable_nodes/0,
     schedule_purge/0,
     schedule_force_purge/0
@@ -184,12 +185,18 @@ is_routable(Node) ->
             %% can skip additional checks:
             true;
         v2 ->
-            is_routable_v2(Node)
+            is_reachable(Node)
     end.
 
-is_routable_v2(Node) when Node == node() ->
+-doc """
+Is the remote node reachable according to the local helper cache?
+Result is independent of the routing schema.
+Local node and nodes with no known status are considered reachable.
+""".
+-spec is_reachable(node()) -> boolean().
+is_reachable(Node) when Node == node() ->
     true;
-is_routable_v2(Node) ->
+is_reachable(Node) ->
     try
         lookup_node_reachable(Node)
     catch

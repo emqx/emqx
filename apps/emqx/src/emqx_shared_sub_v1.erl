@@ -109,7 +109,8 @@ member_pidof(Pid) -> Pid.
 -spec member_validate(emqx_types:group(), emqx_types:topic(), member()) ->
     boolean().
 member_validate(Group, Topic, Pid) ->
-    lists:member(Pid, subscribers(Group, Topic, [])).
+    ets:match(?SHARED_SUBSCRIPTION_V1, record(Group, Topic, Pid)) =/= [] andalso
+        emqx_router_helper:is_reachable(node(Pid)).
 
 -spec member_pick(emqx_shared_sub:selection(), emqx_types:group(), emqx_types:topic(), [pid()]) ->
     member() | false.
