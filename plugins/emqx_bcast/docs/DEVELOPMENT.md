@@ -102,9 +102,11 @@ Key contracts:
   schedules a recount in 501–1000 ms.
 - **ACK ownership is split.** The device shard removes the index entry and
   sends the device name to `shard_of_delivery(Did)`. The delivery owner
-  normally batches ACKs for 10 ms. When the only pending delivery already
-  has two or more persisted ACK rows, the next window lasts 50 ms to reduce
-  writes during a burst. Failed deliveries retry after 500 ms. Normal
+  normally batches ACKs for 10 ms. It waits for any active write to finish
+  before scheduling the next window. If a pending delivery has a partial
+  commit recorded in the progress cache, the owner batches for 100 ms.
+  New arrivals share that window. Deliveries in backoff do not extend it
+  and retry separately after 500 ms. Normal
   flushes and periodic cleanup share one monitored worker per owner.
   Explicit flushes and activation wait for it. Reset stops it. A local
   delivery miss gets 100 ms to replicate before a transactional check.

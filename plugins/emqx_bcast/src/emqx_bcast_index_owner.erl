@@ -204,7 +204,7 @@
 %% source retry cadence until it is confirmed. A lost volatile map may
 %% redeliver but can never complete a delivery early.
 -define(DELIVERY_ACK_FLUSH_MS, 10).
--define(DELIVERY_ACK_BURST_MS, 50).
+-define(DELIVERY_ACK_BURST_MS, 100).
 
 %% Owner-side retry after a durable ACK write failed. A persistent failure
 %% must not turn the flush into a 100 Hz retry and warning loop.
@@ -3830,26 +3830,23 @@ ack_source({fresh, Source}) when is_integer(Source) -> Source;
 ack_source(Source) when is_integer(Source) -> Source;
 ack_source(_) -> undefined.
 
-arm_delivery_ack_flush(#{delivery_acks := Pending, delivery_ack_backoff := Backoff} = State) when
-    map_size(Pending) =:= map_size(Backoff)
-->
-    State;
-arm_delivery_ack_flush(State = #{delivery_ack_flush_ref := undefined}) ->
-    Ref = erlang:start_timer(ack_window(State), self(), flush_delivery_acks),
+arm_delivery_ack_flush(State = #{
+    delivery_ack_flush_ref := undefined,
+    delivery_ack_worker := undefined,
+    delivery_acks := Pending,
+    delivery_ack_backoff := Backoff,
+    delivery_ack_progress := Progress
+}) when map_size(Pending) > map_size(Backoff) ->
+    Continuing = fun(Did) -> is_map_key(Did, Progress) andalso not is_map_key(Did, Backoff) end,
+    Window =
+        case lists:any(Continuing, maps:keys(Pending)) of
+            true -> ?DELIVERY_ACK_BURST_MS;
+            false -> ?DELIVERY_ACK_FLUSH_MS
+        end,
+    Ref = erlang:start_timer(Window, self(), flush_delivery_acks),
     State#{delivery_ack_flush_ref => Ref};
 arm_delivery_ack_flush(State) ->
     State.
-
-ack_window(#{delivery_acks := Pending, delivery_ack_progress := Progress}) when
-    map_size(Pending) =:= 1
-->
-    [Did] = maps:keys(Pending),
-    case maps:get(Did, Progress, undefined) of
-        {_, Rows, _} when Rows >= 2 -> ?DELIVERY_ACK_BURST_MS;
-        _ -> ?DELIVERY_ACK_FLUSH_MS
-    end;
-ack_window(_) ->
-    ?DELIVERY_ACK_FLUSH_MS.
 
 flush_delivery_acks(State) ->
     ok = emqx_bcast_utils:cancel_timer(maps:get(delivery_ack_flush_ref, State)),

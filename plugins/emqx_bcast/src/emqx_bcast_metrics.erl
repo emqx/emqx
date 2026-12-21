@@ -122,8 +122,8 @@ declare_counters() ->
             "QoS=1 PUBLISH sends of an already-attempted logical delivery "
             "(attempt >= 2; device scope)"},
         {"batch_pub_qos1_acked",
-            "QoS=1 PUBACKs matched to a pending delivery (device scope; counted when the ack "
-            "is matched, up to the 50ms marker flush before it is durable)"},
+            "QoS=1 PUBACKs matched to a pending delivery before asynchronous persistence "
+            "(device scope)"},
         {"batch_pub_qos1_auto_acked",
             "Automatic confirmations for QoS=0 subscription sends, including replays (device scope)"},
         {"batch_pub_qos1_ttl_expired",
