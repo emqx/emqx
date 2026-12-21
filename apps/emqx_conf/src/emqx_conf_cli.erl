@@ -766,24 +766,38 @@ check_config_for_mode(Conf0, Namespace, #{mode := merge}) ->
         {ok, Conf}
     end;
 check_config_for_mode(Conf0, Namespace, _Opts) ->
-    Conf = emqx_config:fill_defaults_for_namespace(Namespace, Conf0),
+    WithDefaults = fun(Root) -> emqx_config:fill_defaults_for_namespace(Namespace, Root) end,
     maybe
+        {ok, Conf} ?= map_config_roots(Conf0, WithDefaults),
         ok ?= check_config_schema(Conf),
         {ok, Conf}
     end.
 
 normalize_config(Conf) ->
+    map_config_roots(Conf, fun emqx_config:normalize_raw_conf/1).
+
+%% Normalization and default filling can both fail before the schema check.
+map_config_roots(Conf, Transform) ->
     Fold = fun(Key, Value, {Acc, Errors}) ->
-        try emqx_config:normalize_raw_conf(#{Key => Value}) of
-            Normalized -> {maps:merge(Acc, Normalized), Errors}
-        catch
-            throw:{_SchemaMod, Reason} -> {Acc, [{Key, Reason} | Errors]}
-        end
+        apply_root_transform(Transform, Key, Value, Acc, Errors)
     end,
     case maps:fold(Fold, {#{}, []}, Conf) of
-        {Normalized, []} -> {ok, Normalized};
-        {_, Errors} -> {error, Errors}
+        {Transformed, []} -> {ok, Transformed};
+        {_, Errors} -> {error, lists:keysort(1, Errors)}
     end.
+
+apply_root_transform(Transform, Key, Value, Acc, Errors) ->
+    try Transform(#{Key => Value}) of
+        Transformed -> {maps:merge(Acc, Transformed), Errors}
+    catch
+        throw:Thrown -> {Acc, [{Key, compact_root_error(Thrown)} | Errors]}
+    end.
+
+compact_root_error({_SchemaMod, [#{} | _] = Reasons}) ->
+    {error, Compact} = emqx_hocon:compact_errors({#{}, Reasons}, []),
+    Compact;
+compact_root_error(Reason) ->
+    Reason.
 
 config_to_check_for_merge(Namespace, Key, NewConf) ->
     case is_merged_by_handler(Key) of
