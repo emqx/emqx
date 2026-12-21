@@ -707,12 +707,11 @@ pubrec_error(ClientInfo, PacketId, Session0 = #{id := SessionId, s := S0, inflig
                 %% omitted earlier transient messages, leaving sequence gaps.
                 complete_seqno(?QOS_2, SeqNo, Session0#{inflight := Inflight}, ClientInfo);
             {error, _Earlier} ->
-                Rejected = emqx_persistent_session_ds_state:get_qos2_rejected(S0),
-                S = emqx_persistent_session_ds_state:set_qos2_rejected(
-                    Rejected#{SeqNo => true}, S0
-                ),
+                %% The earlier exchange still blocks completion. Reconcile
+                %% when it completes or replay finishes.
+                S = emqx_persistent_session_ds_state:put_qos2_rejected(SeqNo, S0),
                 Inflight = emqx_persistent_session_ds_inflight:reject(SeqNo, Inflight0),
-                reconcile_qos2_rejections(Session0#{s := S, inflight := Inflight}, ClientInfo)
+                Session0#{s := S, inflight := Inflight}
         end,
     Msg = emqx_message:make(SessionId, <<>>, <<>>),
     {ok, Msg, [], schedule_delivery(ensure_state_commit_timer(Session))}.
@@ -1078,7 +1077,7 @@ check_replay_consistency(StreamKey, SRS, _ItEnd, Batch, LastSeqNoQos1, LastSeqNo
     end.
 
 on_replay_complete(Session0, ClientInfo) ->
-    Session = reconcile_qos2_rejections(Session0, ClientInfo),
+    Session = reconcile_qos2_rejections([], Session0, ClientInfo),
     schedule_delivery(ensure_state_commit_timer(drain_buffer(Session, ClientInfo))).
 
 on_enqueue(
@@ -1363,7 +1362,7 @@ clear_buffer(SubId, Session = #{buffer := Buf}) ->
     dup1 :: emqx_persistent_session_ds:seqno(),
     dup2 :: emqx_persistent_session_ds:seqno(),
     rec :: emqx_persistent_session_ds:seqno(),
-    rejected :: #{emqx_persistent_session_ds:seqno() => true}
+    s :: emqx_persistent_session_ds_state:t()
 }).
 
 %% Enrich messages according to the subscription options and assign
@@ -1379,7 +1378,7 @@ process_batch(IsReplay, S, SubState, ClientInfo, FirstSeqNoQos1, FirstSeqNoQos2,
         dup1 = emqx_persistent_session_ds_state:get_seqno(?dup(?QOS_1), S),
         dup2 = emqx_persistent_session_ds_state:get_seqno(?dup(?QOS_2), S),
         rec = emqx_persistent_session_ds_state:get_seqno(?rec, S),
-        rejected = emqx_persistent_session_ds_state:get_qos2_rejected(S)
+        s = S
     },
     do_process_batch(Ctx, FirstSeqNoQos1, FirstSeqNoQos2, Batch, Inflight).
 
@@ -1421,13 +1420,18 @@ do_process_batch(Ctx, FirstSeqNoQos1, FirstSeqNoQos2, [Msg0 | Batch], Inflight0)
                     ?QOS_2 when SeqNoQos2 =< Ctx#ctx.comm2 ->
                         %% QoS2 message has been PUBCOMP'ed by the client, ignore:
                         Inflight0;
-                    ?QOS_2 when is_map_key(SeqNoQos2, Ctx#ctx.rejected) ->
-                        %% Rejected messages beyond the completion position must
-                        %% not be replayed while earlier exchanges remain open.
-                        Inflight0;
                     ?QOS_2 when SeqNoQos2 =< Ctx#ctx.rec ->
-                        %% QoS2 message has been PUBREC'ed by the client, resend PUBREL:
-                        emqx_persistent_session_ds_inflight:push({pubrel, SeqNoQos2}, Inflight0);
+                        %% Only successful PUBRECs require a PUBREL on replay.
+                        case
+                            emqx_persistent_session_ds_state:get_qos2_rejected(SeqNoQos2, Ctx#ctx.s)
+                        of
+                            true ->
+                                Inflight0;
+                            undefined ->
+                                emqx_persistent_session_ds_inflight:push(
+                                    {pubrel, SeqNoQos2}, Inflight0
+                                )
+                        end;
                     ?QOS_2 when SeqNoQos2 =< Ctx#ctx.dup2 ->
                         %% QoS2 message has been sent, but we haven't received PUBREC.
                         %%
@@ -1810,74 +1814,53 @@ update_seqno(
             {error, ?RC_PACKET_IDENTIFIER_NOT_FOUND}
     end.
 
-%% Advance only the contiguous completion position. A negative PUBREC can
-%% leave a hole behind an earlier PUBCOMP; close those holes as that exchange
-%% completes, notifying the stream scheduler for every released sequence number.
-complete_seqno(?QOS_2, SeqNo, Session = #{s := S0}, ClientInfo) ->
-    Rejected0 = emqx_persistent_session_ds_state:get_qos2_rejected(S0),
-    {SeqNos, Rejected} = completed_qos2(SeqNo, Rejected0),
-    S =
-        case Rejected =:= Rejected0 of
-            true -> S0;
-            false -> emqx_persistent_session_ds_state:set_qos2_rejected(Rejected, S0)
-        end,
-    Session1 = lists:foldl(
-        fun(SN, Acc) -> release_seqno(?QOS_2, SN, Acc, ClientInfo) end,
-        Session#{s := S},
-        SeqNos
-    ),
-    reconcile_qos2_rejections(Session1, ClientInfo);
+complete_seqno(?QOS_2, SeqNo, Session, ClientInfo) ->
+    reconcile_qos2_rejections([SeqNo], Session, ClientInfo);
 complete_seqno(?QOS_1, SeqNo, Session, ClientInfo) ->
     release_seqno(?QOS_1, SeqNo, Session, ClientInfo).
 
-%% Replay must reconstruct all pending exchanges before absent sequence numbers
-%% can be treated as complete. Reconciliation leaves send quota unchanged.
-reconcile_qos2_rejections(Session = #{replay := Replay}, _ClientInfo) when
-    ?IS_REPLAY_ONGOING(Replay)
-->
-    Session;
-reconcile_qos2_rejections(Session = #{s := S, inflight := Inflight}, ClientInfo) ->
-    Rejected = emqx_persistent_session_ds_state:get_qos2_rejected(S),
-    case map_size(Rejected) of
-        0 ->
-            Session;
-        _ ->
-            Oldest = emqx_persistent_session_ds_inflight:oldest_qos2(Inflight),
-            Committed = emqx_persistent_session_ds_state:get_seqno(?committed(?QOS_2), S),
-            Completed = lists:sort([
-                SN
-             || SN <- maps:keys(Rejected),
-                SN =< Committed orelse Oldest =:= undefined orelse SN < Oldest
-            ]),
-            release_qos2_rejections(Completed, Committed, Rejected, Session, ClientInfo)
-    end.
-
-release_qos2_rejections([], _Committed, _Rejected, Session, _ClientInfo) ->
-    Session;
-release_qos2_rejections(Completed, Committed, Rejected, Session = #{s := S0}, ClientInfo) ->
-    S = emqx_persistent_session_ds_state:set_qos2_rejected(maps:without(Completed, Rejected), S0),
+%% A PUBCOMP can release several rejected stream boundaries. Replay can
+%% also remove the last earlier exchange without receiving any PUBCOMP.
+reconcile_qos2_rejections(Acked, Session = #{s := S0}, ClientInfo) ->
+    {Completed, S} =
+        case emqx_persistent_session_ds_state:n_qos2_rejected(S0) of
+            0 ->
+                {Acked, S0};
+            _ ->
+                Limit = qos2_completion_limit(Acked, Session),
+                completed_qos2(Acked, Limit, S0)
+        end,
     lists:foldl(
         fun(SN, Acc) -> release_seqno(?QOS_2, SN, Acc, ClientInfo) end,
         Session#{s := S},
-        [SN || SN <- Completed, SN > Committed]
+        Completed
     ).
 
-completed_qos2(SeqNo, Rejected0) ->
-    %% Replay can omit transient or expired messages, so completion can jump.
-    %% Release rejected stream boundaries below that position as well.
-    Earlier = lists:sort([N || N <- maps:keys(Rejected0), N < SeqNo]),
-    {Rest, Rejected} = completed_qos2_contiguous(SeqNo, maps:without(Earlier, Rejected0)),
-    {Earlier ++ Rest, Rejected}.
+%% During partial replay a gap can still be filled by a later batch.
+%% Only advance through consecutive rejections following the ACK.
+qos2_completion_limit([SeqNo], #{replay := Replay, s := S}) when ?IS_REPLAY_ONGOING(Replay) ->
+    next_unrejected(SeqNo + 1, S);
+qos2_completion_limit(_, #{inflight := Inflight}) ->
+    emqx_persistent_session_ds_inflight:oldest_qos2(Inflight).
 
-completed_qos2_contiguous(SeqNo, Rejected0) ->
-    Rejected1 = maps:remove(SeqNo, Rejected0),
-    case is_map_key(SeqNo + 1, Rejected1) of
-        true ->
-            {Rest, Rejected} = completed_qos2_contiguous(SeqNo + 1, Rejected1),
-            {[SeqNo | Rest], Rejected};
-        false ->
-            {[SeqNo], Rejected1}
+next_unrejected(SeqNo, S) ->
+    case emqx_persistent_session_ds_state:get_qos2_rejected(SeqNo, S) of
+        true -> next_unrejected(SeqNo + 1, S);
+        undefined -> SeqNo
     end.
+
+completed_qos2(Acked, Limit, S0) ->
+    Committed = emqx_persistent_session_ds_state:get_seqno(?committed(?QOS_2), S0),
+    Rejected = emqx_persistent_session_ds_state:fold_qos2_rejected(
+        fun
+            (SN, true, Acc) when SN =< Committed; Limit =:= undefined; SN < Limit -> [SN | Acc];
+            (_, _, Acc) -> Acc
+        end,
+        [],
+        S0
+    ),
+    S = lists:foldl(fun emqx_persistent_session_ds_state:del_qos2_rejected/2, S0, Rejected),
+    {lists:usort(Acked ++ [SN || SN <- Rejected, SN > Committed]), S}.
 
 release_seqno(QoS, SeqNo, Session0, ClientInfo) ->
     #{s := S0, stream_scheduler_s := SchedS0, shared_sub_s := SharedSubS0} = Session0,
@@ -2175,10 +2158,11 @@ completed_qos2_gap_test() ->
     %% Sequence 1 may have been a transient message lost on reconnect. An ACK
     %% for 3 must release the rejected stream at 2 and the following rejections,
     %% while preserving the later gap at 6.
-    ?assertEqual(
-        {[2, 3, 4, 5], #{7 => true}},
-        completed_qos2(3, #{2 => true, 4 => true, 5 => true, 7 => true})
-    ).
+    Session = #{s := S0} = rejected_replay_session([2, 4, 5, 7], false),
+    Limit = qos2_completion_limit([3], Session#{replay := [pending]}),
+    {Completed, S} = completed_qos2([3], Limit, S0),
+    ?assertEqual([2, 3, 4, 5], Completed),
+    ?assertEqual(#{7 => true}, maps:get(qos2_rejected, emqx_persistent_session_ds_state:format(S))).
 
 rejected_replay_test_() ->
     {setup,
@@ -2296,9 +2280,7 @@ rejected_replay_session(Rejected, HasQoS1) ->
         emqx_persistent_session_ds_state:create_new(<<"rejected-replay">>),
         [?committed(?QOS_1), ?committed(?QOS_2), ?rec]
     ),
-    S1 = emqx_persistent_session_ds_state:set_qos2_rejected(
-        maps:from_keys(Rejected, true), S0
-    ),
+    S1 = lists:foldl(fun emqx_persistent_session_ds_state:put_qos2_rejected/2, S0, Rejected),
     {S, SchedS} = lists:foldl(
         fun(SeqNo, {State0, Sched0}) ->
             Key = {1, SeqNo},
@@ -2335,7 +2317,7 @@ rejected_replay_session(Rejected, HasQoS1) ->
 
 assert_rejected_completion(Committed, Rejected, #{s := S}) ->
     ?assertEqual(Committed, emqx_persistent_session_ds_state:get_seqno(?committed(?QOS_2), S)),
-    ?assertEqual(Rejected, emqx_persistent_session_ds_state:get_qos2_rejected(S)).
+    ?assertEqual(Rejected, maps:get(qos2_rejected, emqx_persistent_session_ds_state:format(S))).
 
 released_test_streams() ->
     receive

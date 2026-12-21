@@ -1001,8 +1001,7 @@ t_negative_pubrec_pending_reconnect(Config) ->
         %% Completing that exchange must also advance past both rejections.
         case ?config(persistence, Config) of
             ds ->
-                #{s := State} = emqx_cth_broker:connection_info({channel, session_state}, Client2),
-                ?assertEqual(#{}, emqx_persistent_session_ds_state:get_qos2_rejected(State));
+                ?assertEqual(#{}, saved_rejections(Client2));
             false ->
                 ok
         end,
@@ -1191,7 +1190,9 @@ accept_qos2(Client, Id) ->
 
 saved_rejections(Client) ->
     #{s := State} = emqx_cth_broker:connection_info({channel, session_state}, Client),
-    emqx_persistent_session_ds_state:get_qos2_rejected(State).
+    Formatted = emqx_persistent_session_ds_state:format(State),
+    ?assertNot(maps:is_key(qos2_rejected, maps:get(metadata, Formatted))),
+    maps:get(qos2_rejected, Formatted).
 
 complete_rejection_test_messages(Client, Count) ->
     Messages = receive_messages(Count),

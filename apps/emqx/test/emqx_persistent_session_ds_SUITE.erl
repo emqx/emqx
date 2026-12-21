@@ -964,6 +964,82 @@ t_state_fuzz(_Config) ->
         )
     ).
 
+t_qos2_rejected_upgrade(init, Config) ->
+    start_local(?FUNCTION_NAME, Config).
+t_qos2_rejected_upgrade(_Config) ->
+    Id = <<"rejected-upgrade">>,
+    State = emqx_persistent_session_ds_state,
+    {ok, S0} = State:commit(State:create_new(Id), #{lifetime => new, sync => true}),
+    %% A session running across a hot upgrade has no rejection set yet.
+    Old = maps:remove(qos2_rejected, S0),
+    ?assertEqual(0, State:n_qos2_rejected(Old)),
+    ?assertEqual(undefined, State:get_qos2_rejected(1, Old)),
+    ?assertEqual(#{}, maps:get(qos2_rejected, State:format(Old))),
+    S1 = State:put_qos2_rejected(1, Old),
+    ?assertEqual(true, State:get_qos2_rejected(1, S1)),
+    %% Simulate a checkpoint started before the upgrade.
+    S2 = State:set_last_alive_at(123, S0),
+    {ok, Pending} = State:commit(S2, #{lifetime => up, sync => false}),
+    OldPending = maps:remove(qos2_rejected, Pending),
+    {ok, S3} = finish_checkpoint(OldPending),
+    ?assertNot(State:is_dirty(S3)),
+    ?assertEqual(0, State:n_qos2_rejected(S3)).
+
+finish_checkpoint(Pending) ->
+    Ref = emqx_persistent_session_ds_state:checkpoint_ref(Pending),
+    ?assert(is_reference(Ref)),
+    receive
+        ?ds_tx_commit_reply(Ref, Reply) ->
+            emqx_persistent_session_ds_state:on_commit_reply(Reply, Pending)
+    after 5_000 ->
+        error(checkpoint_timeout)
+    end.
+
+t_qos2_rejected_checkpoint(init, Config) ->
+    start_local(?FUNCTION_NAME, Config).
+t_qos2_rejected_checkpoint(_Config) ->
+    Id = <<"rejected-checkpoint">>,
+    State = emqx_persistent_session_ds_state,
+    New = #{lifetime => new, sync => true},
+    Up = #{lifetime => up, sync => true},
+    %% Open a session with rejections stored in one metadata entry.
+    Rejected = maps:from_keys(lists:seq(1, 100), true),
+    S0 = emqx_ds_pmap:collection_put(metadata, qos2_rejected, Rejected, State:create_new(Id)),
+    {ok, _} = State:commit(S0, New),
+    {ok, S1} = State:open(Id),
+    ?assertMatch(#{qos2_rejected := Rejected}, State:format(S1)),
+    {ok, S2} = State:commit(S1, Up#{sync := false}),
+    %% Change membership before the first checkpoint reply is processed.
+    %% The new sequence number reuses a packet ID from a previous epoch.
+    Next = 16#8001,
+    Pending = State:put_qos2_rejected(Next, State:del_qos2_rejected(2, S2)),
+    {ok, S3} = finish_checkpoint(Pending),
+    ?assert(State:is_dirty(S3)),
+    ?check_trace(
+        begin
+            {ok, S4} = State:commit(S3, Up),
+            ?assertNot(State:is_dirty(S4))
+        end,
+        fun(Trace) ->
+            [Tx] = [
+                Batch
+             || #{shard := {sessions, _}, batch := Batch} <-
+                    ?of_kind(emqx_ds_storage_layer_prepare_kv_tx, Trace)
+            ],
+            %% Unchanged members must not be rewritten.
+            ?assertMatch([{[_, Id, _, <<Next:16>>], 0, <<>>}], maps:get(?ds_tx_write, Tx)),
+            ?assertMatch([{[_, Id, _, <<2>>], 0, infinity}], maps:get(?ds_tx_delete_topic, Tx))
+        end
+    ),
+    {ok, S5} = State:open(Id),
+    Expected = maps:remove(2, Rejected#{Next => true}),
+    Formatted = State:format(S5),
+    ?assertNot(maps:is_key(qos2_rejected, maps:get(metadata, Formatted))),
+    ?assertMatch(#{qos2_rejected := Expected}, Formatted),
+    {ok, _} = State:commit(State:create_new(Id), New),
+    {ok, S6} = State:open(Id),
+    ?assertEqual(#{}, maps:get(qos2_rejected, State:format(S6))).
+
 %% @doc This testcase verifies that in a situation where multiple
 %% actors compete for the state of the same client ID. Only one actor
 %% can sucessfully commit the session.

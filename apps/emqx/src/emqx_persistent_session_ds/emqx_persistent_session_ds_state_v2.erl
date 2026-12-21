@@ -42,6 +42,7 @@
     lts_threshold_cb/2,
 
     new_pmap/1,
+    migrate_qos2_rejected/1,
     pmap_dirty_read/3,
 
     on_commit_reply/3,
@@ -100,6 +101,7 @@
 -define(top_subscriptions, <<"sub">>).
 -define(top_subscription_states, <<"sst">>).
 -define(top_seqnos, <<"sn">>).
+-define(top_qos2_rejected, <<"rej">>).
 -define(top_streams, <<"st">>).
 -define(top_ranks, <<"rnk">>).
 -define(top_awaiting_rel, <<"arl">>).
@@ -389,6 +391,7 @@ tx_del_session_data(ClientId) ->
     emqx_ds_pmap:tx_destroy(ClientId, ?top_subscriptions),
     emqx_ds_pmap:tx_destroy(ClientId, ?top_subscription_states),
     emqx_ds_pmap:tx_destroy(ClientId, ?top_seqnos),
+    emqx_ds_pmap:tx_destroy(ClientId, ?top_qos2_rejected),
     emqx_ds_pmap:tx_destroy(ClientId, ?top_streams),
     emqx_ds_pmap:tx_destroy(ClientId, ?top_ranks),
     emqx_ds_pmap:tx_destroy(ClientId, ?top_awaiting_rel),
@@ -479,11 +482,28 @@ open_tx(ClientId) ->
                 ?subscriptions => RestorePmap(?subscriptions),
                 ?subscription_states => RestorePmap(?subscription_states),
                 ?seqnos => RestorePmap(?seqnos),
+                ?qos2_rejected => RestorePmap(?qos2_rejected),
                 ?streams => RestorePmap(?streams),
                 ?ranks => RestorePmap(?ranks),
                 ?awaiting_rel => RestorePmap(?awaiting_rel)
             },
-            {ok, Ret}
+            {ok, migrate_qos2_rejected(Ret)}
+    end.
+
+%% Move metadata rejections to individual keys in the next checkpoint.
+migrate_qos2_rejected(Rec) ->
+    case emqx_ds_pmap:collection_get(?metadata, ?qos2_rejected, Rec) of
+        undefined ->
+            Rec;
+        Rejected ->
+            Rec1 = emqx_ds_pmap:collection_del(?metadata, ?qos2_rejected, Rec),
+            maps:fold(
+                fun(SeqNo, true, Acc) ->
+                    emqx_ds_pmap:collection_put(?qos2_rejected, SeqNo, true, Acc)
+                end,
+                Rec1,
+                Rejected
+            )
     end.
 
 -spec new_pmap(atom()) -> emqx_ds_pmap:pmap(_, _).
@@ -499,6 +519,8 @@ pmap_encode_key(?top_subscriptions, Topic) ->
 pmap_encode_key(?top_seqnos, Track) ->
     ?assert(Track < 255),
     <<Track:8>>;
+pmap_encode_key(?top_qos2_rejected, SeqNo) ->
+    binary:encode_unsigned(SeqNo);
 pmap_encode_key(_, Key) ->
     term_to_binary(Key).
 
@@ -511,6 +533,8 @@ pmap_decode_key(?top_subscriptions, Key) ->
 pmap_decode_key(?top_seqnos, Bin) ->
     <<Track:8>> = Bin,
     Track;
+pmap_decode_key(?top_qos2_rejected, Bin) ->
+    binary:decode_unsigned(Bin);
 pmap_decode_key(_, Key) ->
     binary_to_term(Key).
 
@@ -522,6 +546,8 @@ pmap_encode_val(?top_subscriptions, _Key, Sub) ->
     ser_sub(Sub);
 pmap_encode_val(?top_subscription_states, _Key, SState) ->
     ser_sub_state(SState);
+pmap_encode_val(?top_qos2_rejected, _Key, true) ->
+    <<>>;
 pmap_encode_val(_Name, _Key, Val) ->
     term_to_binary(Val).
 
@@ -531,6 +557,8 @@ pmap_decode_val(?top_subscriptions, _Key, Bin) ->
     deser_sub(Bin);
 pmap_decode_val(?top_subscription_states, _Key, Bin) ->
     deser_sub_state(Bin);
+pmap_decode_val(?top_qos2_rejected, _Key, <<>>) ->
+    true;
 pmap_decode_val(_, _, Bin) ->
     binary_to_term(Bin).
 
@@ -736,10 +764,13 @@ pmap_name(Pmap) ->
         ?subscriptions -> ?top_subscriptions;
         ?subscription_states -> ?top_subscription_states;
         ?seqnos -> ?top_seqnos;
+        ?qos2_rejected -> ?top_qos2_rejected;
         ?streams -> ?top_streams;
         ?ranks -> ?top_ranks;
         ?awaiting_rel -> ?top_awaiting_rel
     end.
 
+pmap_kind(?qos2_rejected) ->
+    set;
 pmap_kind(_Pmap) ->
     dirty.
