@@ -3830,13 +3830,15 @@ ack_source({fresh, Source}) when is_integer(Source) -> Source;
 ack_source(Source) when is_integer(Source) -> Source;
 ack_source(_) -> undefined.
 
-arm_delivery_ack_flush(State = #{
-    delivery_ack_flush_ref := undefined,
-    delivery_ack_worker := undefined,
-    delivery_acks := Pending,
-    delivery_ack_backoff := Backoff,
-    delivery_ack_progress := Progress
-}) when map_size(Pending) > map_size(Backoff) ->
+arm_delivery_ack_flush(
+    State = #{
+        delivery_ack_flush_ref := undefined,
+        delivery_ack_worker := undefined,
+        delivery_acks := Pending,
+        delivery_ack_backoff := Backoff,
+        delivery_ack_progress := Progress
+    }
+) when map_size(Pending) > map_size(Backoff) ->
     Continuing = fun(Did) -> is_map_key(Did, Progress) andalso not is_map_key(Did, Backoff) end,
     Window =
         case lists:any(Continuing, maps:keys(Pending)) of
