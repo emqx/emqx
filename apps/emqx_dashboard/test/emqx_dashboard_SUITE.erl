@@ -864,6 +864,96 @@ t_lookup_by_username_jwt(_Config) ->
     ?assertMatch([], emqx_dashboard_token:lookup_by_username(User)),
     ok.
 
+-doc """
+Delete an SSO Dashboard user. Its issued tokens must stop working.
+""".
+t_sso_user_remove_ends_session(_Config) ->
+    Name = bin(["sso-user-", integer_to_list(random_num())]),
+    {ok, _} = emqx_dashboard_admin:add_sso_user(oidc, Name, ?ROLE_VIEWER, <<"d">>),
+    Key = ?SSO_USERNAME(oidc, Name),
+    Token = user_token(Key),
+    ?assertMatch({ok, _}, emqx_dashboard_token:lookup(Token)),
+    ?assertMatch({ok, _}, emqx_dashboard_admin:remove_user(Key)),
+    ?assertEqual({error, not_found}, emqx_dashboard_token:lookup(Token)),
+    ok.
+
+-doc """
+Change the role of an SSO Dashboard user. Its issued tokens must stop working.
+""".
+t_sso_user_role_change_ends_session(_Config) ->
+    Name = bin(["sso-user-", integer_to_list(random_num())]),
+    {ok, _} = emqx_dashboard_admin:add_sso_user(oidc, Name, ?ROLE_VIEWER, <<"d">>),
+    Key = ?SSO_USERNAME(oidc, Name),
+    Token = user_token(Key),
+    ?assertMatch({ok, _}, emqx_dashboard_admin:update_user(Key, ?ROLE_SUPERUSER, <<"d">>)),
+    ?assertEqual({error, not_found}, emqx_dashboard_token:lookup(Token)),
+    {ok, _} = emqx_dashboard_admin:remove_user(Key),
+    ok.
+
+-doc """
+Re-initialise the MFA state of an SSO Dashboard user. Its issued tokens must stop working.
+""".
+t_sso_user_mfa_reinit_ends_session(_Config) ->
+    Name = bin(["sso-user-", integer_to_list(random_num())]),
+    {ok, _} = emqx_dashboard_admin:add_sso_user(oidc, Name, ?ROLE_VIEWER, <<"d">>),
+    Key = ?SSO_USERNAME(oidc, Name),
+    Token = user_token(Key),
+    ok = emqx_dashboard_admin:reinit_mfa(Key, totp, _ByAdmin = false),
+    ?assertEqual({error, not_found}, emqx_dashboard_token:lookup(Token)),
+    {ok, _} = emqx_dashboard_admin:remove_user(Key),
+    ok.
+
+-doc """
+A local user and an SSO user can have the same name. Ending the sessions of one user must
+leave the tokens of the other user valid.
+""".
+t_local_and_sso_user_sessions_isolated(_Config) ->
+    Name = bin(["twin_user_", integer_to_list(random_num())]),
+    {ok, _} = emqx_dashboard_admin:add_user(Name, <<"public_www1">>, ?ROLE_VIEWER, <<"d">>),
+    {ok, _} = emqx_dashboard_admin:add_sso_user(oidc, Name, ?ROLE_VIEWER, <<"d">>),
+    SsoKey = ?SSO_USERNAME(oidc, Name),
+    LocalToken1 = user_token(Name),
+    SsoToken1 = user_token(SsoKey),
+    ok = emqx_dashboard_admin:reinit_mfa(SsoKey, totp, _ByAdmin = false),
+    ?assertEqual({error, not_found}, emqx_dashboard_token:lookup(SsoToken1)),
+    ?assertMatch({ok, _}, emqx_dashboard_token:lookup(LocalToken1)),
+    SsoToken2 = user_token(SsoKey),
+    ok = emqx_dashboard_admin:reinit_mfa(Name, totp, _ByAdmin = false),
+    ?assertEqual({error, not_found}, emqx_dashboard_token:lookup(LocalToken1)),
+    ?assertMatch({ok, _}, emqx_dashboard_token:lookup(SsoToken2)),
+    {ok, _} = emqx_dashboard_admin:remove_user(SsoKey),
+    {ok, _} = emqx_dashboard_admin:remove_user(Name),
+    ok.
+
+-doc """
+Sign a token for an SSO key. Look it up and destroy it by that key.
+""".
+t_lookup_by_username_jwt_sso(_Config) ->
+    Name = bin(["user-", integer_to_list(random_num())]),
+    Sso = ?SSO_USERNAME(ldap, Name),
+    emqx_dashboard_token:sign(#?ADMIN{username = Sso}),
+    ?assertMatch(
+        [#?ADMIN_JWT{username = Name}],
+        emqx_dashboard_token:lookup_by_username(Sso)
+    ),
+    ok = emqx_dashboard_token:destroy_by_username(Sso),
+    ?assertMatch([], emqx_dashboard_token:lookup_by_username(Sso)),
+    ok.
+
+-doc """
+Destroy the tokens of an SSO key. The tokens of the local user with the same name must stay.
+""".
+t_lookup_by_username_jwt_backend_isolation(_Config) ->
+    Name = bin(["user-", integer_to_list(random_num())]),
+    emqx_dashboard_token:sign(#?ADMIN{username = Name}),
+    emqx_dashboard_token:sign(#?ADMIN{username = ?SSO_USERNAME(ldap, Name)}),
+    ?assertMatch([_], emqx_dashboard_token:lookup_by_username(Name)),
+    ?assertMatch([_], emqx_dashboard_token:lookup_by_username(?SSO_USERNAME(ldap, Name))),
+    ok = emqx_dashboard_token:destroy_by_username(?SSO_USERNAME(ldap, Name)),
+    ?assertMatch([], emqx_dashboard_token:lookup_by_username(?SSO_USERNAME(ldap, Name))),
+    ?assertMatch([_], emqx_dashboard_token:lookup_by_username(Name)),
+    ok.
+
 t_clean_expired_jwt(_Config) ->
     User = bin(["user-", integer_to_list(random_num())]),
     emqx_dashboard_token:sign(#?ADMIN{username = User}),
@@ -922,6 +1012,11 @@ t_default_password_file(Config) ->
 %%------------------------------------------------------------------------------
 
 bin(X) -> iolist_to_binary(X).
+
+user_token(Key) ->
+    [Admin] = emqx_dashboard_admin:lookup_user(Key),
+    {ok, _Role, Token, _Namespace} = emqx_dashboard_token:sign(Admin),
+    Token.
 
 random_num() ->
     erlang:system_time(nanosecond).
