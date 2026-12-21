@@ -423,7 +423,7 @@ its own `delivered` and `acked` even when the cluster has drained.
 | `bcast_batch_pub_qos1_delivered` | device | Actual PUBLISH sends by this node (includes redeliveries and the QoS0-subscription auto path) |
 | `bcast_batch_pub_qos1_redelivered` | device | Sends whose core claim attempt number was >= 2 (same logical delivery attempted before: lease expiry, disconnect, unsubscribe, claim-race release) |
 | `bcast_batch_pub_qos1_acked` | device | Matched PUBACKs counted when the core confirms it applied the ACK to the device index. Persistence follows asynchronously. |
-| `bcast_batch_pub_qos1_auto_acked` | device | Logical deliveries completed because the subscription QoS is 0 |
+| `bcast_batch_pub_qos1_auto_acked` | device | One automatic confirmation per PUBLISH sent to a QoS 0 subscription, including replays |
 | `bcast_batch_pub_qos1_ttl_expired` | index | Logical deliveries abandoned because the delivery TTL expired before confirmation; counted on the core that reclaims them |
 | `bcast_batch_pub_qos1_canceled` | index | Logical deliveries removed by management delete or reset before confirmation; counted on the core that runs the removal |
 
@@ -438,7 +438,9 @@ and no node restarts or resets its counters during the observation period.
 Duplicate PUBACKs for the same pending send count once. If a shard loses
 an applied ACK before it commits, recovery can requeue that device.
 A new matched PUBACK then increments `acked` again while `wanted` stays
-unchanged. Recovery skips devices with durable ACKs.
+unchanged. Each replay to a QoS 0 subscription increments `auto_acked`
+instead. Add `acked` and `auto_acked` for the combined confirmation count.
+Recovery skips devices with durable ACKs.
 
 For example, a batch of two devices can finish with `wanted = 2`, `acked = 3`
 and no backlog after one such replay. The extra count persists until reset.

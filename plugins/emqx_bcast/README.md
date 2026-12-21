@@ -72,7 +72,7 @@ and sum for cluster totals.
 | `bcast_batch_pub_qos1_delivered` | C | Actual PUBLISH sends (includes redeliveries and QoS0-subscription auto sends) |
 | `bcast_batch_pub_qos1_redelivered` | C | Sends whose claim attempt number was >= 2 |
 | `bcast_batch_pub_qos1_acked` | C | PUBACKs matched to a pending delivery |
-| `bcast_batch_pub_qos1_auto_acked` | C | Deliveries completed because the subscription QoS is 0 |
+| `bcast_batch_pub_qos1_auto_acked` | C | Automatic confirmations for QoS 0 subscription sends, including replays |
 | `bcast_batch_pub_qos1_ttl_expired` | C | Deliveries abandoned at TTL expiry without confirmation |
 | `bcast_batch_pub_qos1_canceled` | C | Deliveries removed by management delete/reset without confirmation |
 | `bcast_batch_pub_qos1_queued` / `..._inflight` | G | Live backlog gauges (queued / claimed-not-terminal; sum over nodes) |

@@ -149,7 +149,7 @@ declare_counters() ->
             "QoS=1 PUBACKs matched to a pending delivery (device scope; counted when the ack "
             "is matched, up to the 50ms marker flush before it is durable)"},
         {"batch_pub_qos1_auto_acked",
-            "QoS=1 deliveries completed because subscription QoS is 0 (device scope)"},
+            "Automatic confirmations for QoS=0 subscription sends, including replays (device scope)"},
         {"batch_pub_qos1_ttl_expired",
             "QoS=1 logical deliveries abandoned at TTL expiry without confirmation "
             "(index scope; counted on the core that reclaims them)"},

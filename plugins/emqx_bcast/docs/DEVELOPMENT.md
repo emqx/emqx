@@ -78,6 +78,8 @@ Key contracts:
   tables are migration-only.
 - **Admission checks one core.** The quota owner checks global usage and
   the full-device ETS set. If the set is empty, it skips all device lookups.
+  The plugin supervisor owns the quota tables. A shard restart retains
+  both the counters and the last delta position reported to the owner.
   The atomic counter update checks usage before the batch. A batch can cross
   the global limit once. Other cores send their quota deltas every second.
 - **Intake tracks one charge per delivery ID.** A successful append transfers

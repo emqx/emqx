@@ -142,8 +142,9 @@ broker `messages.delivered`).
 - Request-level counters: `batch_pub_qos1_{in,enqueued,intake_rejected,promote_error}`,
   `broadcast_pub_*`, `register_message_*`.
 
-Ledger identity (eventually consistent, cluster-summed):
+When each logical delivery completes once, the cluster totals converge to:
 `wanted = acked + auto_acked + ttl_expired + canceled + queued + inflight`.
+Replays can produce additional confirmations. Use `queued + inflight` for live backlog.
 Delivery counters are updated by asynchronous workers and lag the API
 response. All counters are node-local - aggregate across all nodes. A
 guarded cluster-wide metric reset endpoint exists (see [API.md](API.md)).

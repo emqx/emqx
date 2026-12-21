@@ -42,7 +42,7 @@
 
 -behaviour(gen_server).
 
--export([start_link/1]).
+-export([start_link/1, init_quota_tables/0]).
 -export([
     shard_count/0,
     owner_node/0,
@@ -306,10 +306,6 @@ init([Shard]) ->
         peak => 0,
         %% bounded orphan-scan cursor
         orphan_cursor => 0,
-        %% shard 0 only: cumulative local quota delta already shipped to owner
-        quota_last_synced => 0,
-        %% shard 0 only: last epoch acknowledged by the quota owner
-        quota_epoch => 0,
         %% shard 0 only: at most one self-healing recount in flight, so a slow
         %% probe round cannot pile up behind the timer
         quota_recount_running => false,
@@ -358,10 +354,6 @@ init([Shard]) ->
         drive_waiters => []
     },
     State1 = start_gc_timer(State),
-    %% Every node keeps a local quota shadow and (on shard 0) a reconcile
-    %% timer that ships its accumulated delta to the quota owner. The local
-    %% table must exist before any hot-path quota_update lands on this node.
-    ensure_quota_local_table(),
     case Shard of
         0 ->
             %% Shard 0 is the activation leader (quota owner's shard 0).
@@ -369,9 +361,7 @@ init([Shard]) ->
             %% gen_server:calls the sibling shards, which may not be started
             %% yet); an immediate message runs inside the loop right after
             %% init, and the drive tolerates siblings that are still
-            %% starting (retry at ?OWNER_POLL_MS). The authoritative quota
-            %% row starts empty on each core.
-            ensure_quota_table(),
+            %% starting (retry at ?OWNER_POLL_MS).
             erlang:send_after(?QUOTA_SYNC_MS, self(), quota_sync),
             self() ! maybe_activate,
             {ok, schedule_quota_recount(?QUOTA_RECOUNT_MS, State1)};
@@ -391,10 +381,12 @@ start_gc_timer(State) ->
     erlang:send_after(?GC_POLL_MS, self(), maybe_gc),
     State.
 
-ensure_quota_table() ->
+init_quota_tables() ->
+    ets:new(?TAB_QUOTA_LOCAL, [named_table, set, public, {write_concurrency, true}]),
     ets:new(?FULL_DEVICES, [named_table, set, public, {read_concurrency, true}]),
     ets:new(?TAB_QUOTA_ETS, [named_table, set, public, {read_concurrency, true}]),
-    ets:insert(?TAB_QUOTA_ETS, new_quota_row()).
+    true = ets:insert(?TAB_QUOTA_ETS, new_quota_row()),
+    ok.
 
 %% The authoritative quota row has to exist before shard 0 serves: the reserve
 %% and release paths use ets:update_counter/3, which raises on a missing key.
@@ -402,23 +394,13 @@ ensure_quota_table() ->
 new_quota_row() ->
     erlang:make_tuple(4 + ?SHARD_COUNT, 0, [{1, global}]).
 
-ensure_quota_local_table() ->
-    try ets:new(?TAB_QUOTA_LOCAL, [named_table, set, public, {write_concurrency, true}]) of
-        _ -> ok
-    catch
-        error:badarg -> ok
-    end.
-
 quota_local_update(Op) ->
     Shard = get(quota_shard),
-    try ets:update_counter(?TAB_QUOTA_LOCAL, Shard, Op, {Shard, 0, 0}) of
-        _ -> ok
-    catch
-        error:badarg ->
-            ensure_quota_local_table(),
-            _ = ets:update_counter(?TAB_QUOTA_LOCAL, Shard, Op, {Shard, 0, 0}),
-            ok
-    end.
+    _ = ets:update_counter(?TAB_QUOTA_LOCAL, Shard, Op, {Shard, 0, 0}),
+    ok.
+
+quota_position() ->
+    ets:lookup_element(?TAB_QUOTA_LOCAL, sync, 2, {0, 0}).
 
 reconcile_shard_quota(Count) ->
     Shard = get(quota_shard),
@@ -476,13 +458,7 @@ quota_base(Shard) ->
 
 with_quota_change(Fun) ->
     Key = {inflight, self()},
-    try
-        ets:insert(?TAB_QUOTA_LOCAL, {Key, true})
-    catch
-        error:badarg ->
-            ensure_quota_local_table(),
-            ets:insert(?TAB_QUOTA_LOCAL, {Key, true})
-    end,
+    true = ets:insert(?TAB_QUOTA_LOCAL, {Key, true}),
     try
         Fun()
     after
@@ -664,6 +640,7 @@ ack_batch(Acks) ->
     [ack_batch_result(Result) || Result <- ack_batch_for_pull(Acks)].
 
 ack_batch_result({duplicate, _RemQueued}) -> duplicate;
+ack_batch_result({not_found, _RemQueued}) -> not_found;
 ack_batch_result(Result) -> Result.
 
 ack_batch_for_pull(Acks) ->
@@ -1275,9 +1252,8 @@ local_handle(Shard, Req, Timeout) ->
 %% gen_server callbacks
 %%--------------------------------------------------------------------
 
-handle_call(
-    {quota_sync_state, Nodes, Round}, _From, State = #{shard := 0, quota_last_synced := Last}
-) ->
+handle_call({quota_sync_state, Nodes, Round}, _From, State = #{shard := 0}) ->
+    {Last, _} = quota_position(),
     {reply, stable_quota_base(Nodes, Last, Round), State};
 handle_call(charged_ids, _From, State) ->
     {reply, emqx_bcast_intake:charged_ids(), State};
@@ -1445,8 +1421,7 @@ handle_call({drive_count}, _From, State) ->
 handle_call({reset_local}, _From, State = #{shard := 0}) ->
     ets:delete_all_objects(?FULL_DEVICES),
     emqx_bcast_intake:reset_charges(),
-    %% Only the quota owner's shard 0 resets the global counter (the table
-    %% lives there); a peer core's shard 0 must not clobber it.
+    %% Only the quota owner's shard 0 resets the global counter.
     case is_owner() of
         true ->
             _ = ets:update_counter(?TAB_QUOTA_ETS, epoch, 1, {epoch, 0}),
@@ -1458,7 +1433,8 @@ handle_call({reset_local}, _From, State = #{shard := 0}) ->
     %% so a reset (which drops all pending) does not leave stale cumulative
     %% deltas that later reconcile ticks would re-ship to the zeroed owner row.
     true = ets:match_delete(?TAB_QUOTA_LOCAL, {'_', '_', '_'}),
-    State1 = reset_state(State#{quota_last_synced => 0, quota_recount_pid => undefined}),
+    true = ets:delete(?TAB_QUOTA_LOCAL, sync),
+    State1 = reset_state(State#{quota_recount_pid => undefined}),
     {reply, {ok, total_pending(State)}, schedule_quota_recount(?QUOTA_RECOUNT_MS, State1)};
 handle_call({reset_local}, _From, State = #{shard := Shard}) ->
     true = ets:delete(?TAB_QUOTA_LOCAL, Shard),
@@ -1709,11 +1685,12 @@ handle_info(maybe_activate, State) ->
             State1 = flush_delivery_acks(State),
             {noreply, (drop_activation_mark(reset_state(State1)))#{active => false}}
     end;
-handle_info(quota_sync, State = #{shard := 0, quota_last_synced := Last, quota_epoch := Epoch}) ->
+handle_info(quota_sync, State = #{shard := 0}) ->
     %% Ship this node's local quota delta increment to the owner, then re-arm.
-    {NewLast, NewEpoch} = quota_sync(Last, Epoch),
+    {Last, Epoch} = quota_position(),
+    true = ets:insert(?TAB_QUOTA_LOCAL, {sync, quota_sync(Last, Epoch)}),
     erlang:send_after(?QUOTA_SYNC_MS, self(), quota_sync),
-    {noreply, State#{quota_last_synced => NewLast, quota_epoch => NewEpoch}};
+    {noreply, State};
 handle_info({timeout, Ref, quota_recount}, State = #{quota_recount_ref := Ref}) ->
     handle_info(quota_recount, State#{quota_recount_ref => undefined});
 handle_info(quota_recount, State = #{shard := 0, quota_recount_running := Running}) ->
@@ -3085,10 +3062,6 @@ quota_update_local(Delta, Accounting) ->
         end
     catch
         error:badarg ->
-            %% The table lives and dies with shard 0 (its creator): during
-            %% a leader restart it is briefly gone. Drop the delta - the
-            %% drive's closing recount recomputes the row from live shard
-            %% pendings.
             ok
     end.
 
@@ -3495,7 +3468,7 @@ topics_match(Topic, [{Filter, Qos} | Rest]) ->
 %% The result carries whether the device still has queued (non-inflight)
 %% entries so the pull side can refill its window immediately.
 %%
-%% Returns {{counted | duplicate, RemQueued} | not_found, State, GlobalDelta, Pair}.
+%% Returns {{counted | duplicate | not_found, RemQueued}, State, GlobalDelta, Pair}.
 ack_one_index({PK, DN, Did}, State) ->
     Key = {PK, DN},
     Key3 = {PK, DN, Did},
@@ -3503,7 +3476,7 @@ ack_one_index({PK, DN, Did}, State) ->
         error ->
             %% Already acked (or completed): duplicate PUBACKs must not
             %% count twice.
-            {not_found, State, 0, undefined};
+            {{not_found, queued_remaining(State, Key)}, State, 0, undefined};
         {ok, {_Ts, Attempts}} ->
             State1 = remove_did(State, Key, Key3),
             Result = {ack_index_result(Attempts, Did, Key, State1), queued_remaining(State1, Key)},

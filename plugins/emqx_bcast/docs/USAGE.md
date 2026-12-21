@@ -139,13 +139,13 @@ curl -su "$API_KEY" "$HOST/api/v5/plugin_api/emqx_bcast/metrics"
 
 Key metrics to watch (sum over all nodes; `wanted` is anchored at the
 durable commit point, `ttl_expired`/`canceled` close the ledger):
-- **Backlog (ledger)**: `sum(wanted) - (sum(acked) + sum(auto_acked) + sum(ttl_expired) + sum(canceled))`
 - **Backlog (live)**: `sum(bcast_batch_pub_qos1_queued) + sum(bcast_batch_pub_qos1_inflight)`
 - **Delivery rate**: `sum(rate(delivered[5m]))`; **confirmation rate**:
   `sum(rate(acked[5m])) + sum(rate(auto_acked[5m]))`
 - **Redelivery rate (health)**: `sum(rate(redelivered[5m])) / clamp_min(sum(rate(delivered[5m])), 1e-9)`
-- **Ledger balance**: ledger backlog minus live backlog should hover at 0;
-  a persistent gap means a counting bug or an event outside the ledger
+- **Replays**: Each send to a QoS 0 subscription produces an automatic
+  confirmation. After a replay, total confirmations can exceed `wanted`.
+  Do not subtract confirmations from `wanted` to measure backlog.
 
 ---
 
@@ -202,8 +202,7 @@ way to change behaviour through them.
 
 **Messages not delivered to offline devices**: Check that `msg_ttl` hasn't expired. Verify the device's `ProductKey` and `DeviceName` match between the API call and MQTT client connection.
 
-**High pending count**: If the ledger backlog
-(`sum(wanted) - (sum(acked) + sum(auto_acked) + sum(ttl_expired) + sum(canceled))`)
+**High pending count**: If the live backlog (`sum(queued) + sum(inflight)`)
 grows steadily, check that offline devices reconnect within the TTL
 window (`msg_ttl`); devices that never return are accounted for by
 `ttl_expired` once their TTL passes. If the live gauges

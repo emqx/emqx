@@ -1926,6 +1926,13 @@ t_restored_ack_rebuild_and_reack(_Config) ->
 
 -doc "A restored QoS0 auto-ACK pulls the next queued delivery without another trigger or PUBACK count.".
 t_restored_qos0_ack_refills_queue(_Config) ->
+    check_restored_qos0_refill(replay_first).
+
+-doc "The next QoS0 delivery still runs when the original ACK commits before the replay auto-ACK.".
+t_restored_qos0_commit_before_auto_ack(_Config) ->
+    check_restored_qos0_refill(commit_first).
+
+check_restored_qos0_refill(Order) ->
     PK = <<"PACKQOS0">>,
     [DN] = same_shard_dns(PK, 4, 1),
     {_, FirstMsg} = create_test_msg(<<"restored">>),
@@ -1937,9 +1944,12 @@ t_restored_qos0_ack_refills_queue(_Config) ->
     Next = emqx_bcast_utils:gen_guid(),
     {ok, _} = create_tpl_delivery(Next, NextMsg, PK, [DN]),
     Before = metric(<<"batch_pub_qos1_acked">>),
+    Auto = metric(<<"batch_pub_qos1_auto_acked">>),
+    AckShard = emqx_bcast_ack_shard:shard_name(emqx_bcast_ack_shard:shard_of(PK, DN)),
     ok = emqx_cm:register_channel(DN, self(), #{conn_mod => emqx_connection}),
     _ = emqx_bcast:register_device(PK, DN, self()),
     try
+        ok = sys:suspend(AckShard),
         Client = #{clientid => DN, client_attrs => #{<<"tns">> => PK}},
         ok = emqx_bcast:on_session_subscribed(Client, <<"tpl">>, #{qos => 0}),
         Receive = fun() ->
@@ -1949,10 +1959,20 @@ t_restored_qos0_ack_refills_queue(_Config) ->
             end
         end,
         ?assertEqual(<<"restored">>, Receive()),
+        case Order of
+            commit_first ->
+                ok = force_delivery_ack_flush(Did),
+                ok = wait_pending_acks_empty(4);
+            replay_first ->
+                ok
+        end,
+        ok = sys:resume(AckShard),
         ?assertEqual(<<"next">>, Receive()),
         ?assert(wait_until(fun() -> device_order(PK, DN) =:= [] end, 100)),
+        ?assertEqual(Auto + 2, metric(<<"batch_pub_qos1_auto_acked">>)),
         ?assertEqual(Before, metric(<<"batch_pub_qos1_acked">>))
     after
+        ok = sys:resume(AckShard),
         cleanup_row(PK, DN),
         _ = emqx_bcast:unregister_device(PK, DN, self()),
         ok = emqx_cm:unregister_channel(DN),
@@ -9101,6 +9121,49 @@ t_quota_recount_committed_before_append(_Config) ->
 -doc "Recount cannot charge the same batch in both intake and the device index.".
 t_quota_recount_during_append(_Config) ->
     check_quota_handoff(append).
+
+-doc "Requests during a quota leader restart cannot take ownership of the shared counters.".
+t_quota_request_during_restart(_Config) ->
+    Child = {emqx_bcast_index_owner, 0},
+    ok = supervisor:terminate_child(emqx_bcast_sup, Child),
+    try
+        {Request, Ref} = spawn_monitor(fun() ->
+            {Api, _} = create_test_msg(<<"leader gap">>),
+            {ok, 200, _, _} = reuse_batch_pub_api(Api, <<"gap">>, [<<"device">>]),
+            exit({owner, ets:info(bcast_quota_local, owner)})
+        end),
+        receive
+            {'DOWN', Ref, process, Request, Result} ->
+                ?assertEqual({owner, whereis(emqx_bcast_sup)}, Result)
+        after 5000 -> ct:fail(no_response)
+        end
+    after
+        {ok, _} = supervisor:restart_child(emqx_bcast_sup, Child),
+        ?assert(wait_until(fun() -> shard_active(0) end, 150))
+    end.
+
+-doc "A busy leader restart retains the charges for already indexed deliveries.".
+t_quota_busy_leader_restart(_Config) ->
+    PK = <<"leader-busy">>,
+    DNs = same_shard_dns(PK, 4, 2),
+    {_, MsgGuid} = create_test_msg(<<"leader restart">>),
+    {ok, _} = create_tpl_delivery(emqx_bcast_utils:gen_guid(), MsgGuid, PK, DNs),
+    Last = index_shard_name(emqx_bcast_index_owner:shard_count() - 1),
+    Child = {emqx_bcast_index_owner, 0},
+    ok = sys:suspend(Last),
+    try
+        ok = supervisor:terminate_child(emqx_bcast_sup, Child),
+        {ok, _} = supervisor:restart_child(emqx_bcast_sup, Child),
+        true = ets:insert(bcast_quota_local, {{inflight, self()}, true}),
+        ok = sys:resume(Last),
+        ?assert(
+            wait_until(fun() -> shard_active(0) andalso drive_in_flight() =:= undefined end, 150)
+        ),
+        ?assertEqual(2, emqx_bcast_index_owner:pending_count_local())
+    after
+        ok = sys:resume(Last),
+        true = ets:delete(bcast_quota_local, {inflight, self()})
+    end.
 
 -doc "A recount during intake rejection must not release the same batch twice.".
 t_quota_recount_during_release(_Config) ->

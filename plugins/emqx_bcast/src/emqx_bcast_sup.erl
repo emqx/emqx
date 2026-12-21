@@ -135,6 +135,7 @@ core_pool_specs(false, _PoolSize) ->
     [].
 
 core_children(true) ->
+    ok = emqx_bcast_index_owner:init_quota_tables(),
     [
         #{
             id => emqx_bcast_pull_server_pool,

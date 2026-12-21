@@ -264,7 +264,9 @@ applied_pairs(Results, Acks) ->
         fun
             ({{counted, RemQueued}, {ProductKey, ClientId, DeliveryId}}) ->
                 {true, {ClientId, ProductKey, DeliveryId, RemQueued}};
-            ({{duplicate, RemQueued}, {ProductKey, ClientId, DeliveryId}}) ->
+            ({{Result, RemQueued}, {ProductKey, ClientId, DeliveryId}}) when
+                Result =:= duplicate orelse Result =:= not_found
+            ->
                 {true, {ClientId, ProductKey, {duplicate, DeliveryId}, RemQueued}};
             ({Result, {ProductKey, ClientId, DeliveryId}}) when
                 Result =:= duplicate orelse Result =:= not_found
