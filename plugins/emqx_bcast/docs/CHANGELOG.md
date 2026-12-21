@@ -2,6 +2,26 @@
 
 All notable changes to the emqx_bcast plugin since version `0.1.0` are documented here.
 
+## 0.5.0
+
+### Changed
+
+- QoS 1 BatchPub no longer waits for each device shard to check capacity.
+  A batch can cross the global limit. Further requests receive `429 QuotaExceeded`
+  until usage falls below the limit. A full device blocks the entire batch,
+  but concurrent requests can exceed the device limit before the index catches up.
+- Batch acknowledgements by delivery. After a restart, replay only targets
+  without stored acknowledgement evidence. The management API's `PendingCount`
+  can lag until the batch commits.
+- Retry waiting online devices as claim slots open instead of waiting for
+  the next periodic sweep.
+
+### Upgrade notes
+
+Stop and uninstall the old plugin on all nodes before installing 0.5.0.
+Do not mix plugin versions in one cluster. See the
+[cluster upgrade procedure](USAGE.md#cluster-wide-upgrades-and-operations).
+
 ## 0.4.5
 
 Follow-up to `0.4.4`, the release shipped with EMQX 6.3.3.
