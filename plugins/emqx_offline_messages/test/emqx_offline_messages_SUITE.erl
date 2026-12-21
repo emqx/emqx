@@ -314,6 +314,24 @@ t_durable_direct(Config) ->
     {ok, _} = emqtt:publish(Pub, Topic, <<"direct">>, 1),
     ?assertMatch([#{qos := 0, payload := <<"direct">>}], receive_messages(1)).
 
+-doc "Sessions opened before the plugin hooks receive live copies on direct subscriptions.".
+t_live_before_hooks(Config) ->
+    %% Open the sessions while no backend runs, so the session hooks are not installed.
+    ok = emqx_omp:stop(backend_id(Config)),
+    Durable = durable_client(Config),
+    {ok, _, [0]} = emqtt:subscribe(Durable, <<"offline/early/durable">>, 0),
+    Wildcard = client(Config, <<"early-wildcard">>, []),
+    {ok, _, [1]} = emqtt:subscribe(Wildcard, <<"offline/early/+">>, 1),
+    ok = emqx_omp:start(?config(parsed, Config)),
+
+    %% Both subscriptions receive the committed live copy.
+    Pub = client(Config, <<"early-pub">>, []),
+    {ok, _} = emqtt:publish(Pub, <<"offline/early/durable">>, <<"live">>, 1),
+    ?assertEqual([<<"live">>, <<"live">>], payloads(receive_messages(2))),
+    ok = emqtt:disconnect(Durable),
+    ok = emqtt:disconnect(Wildcard),
+    ok = emqtt:disconnect(Pub).
+
 -doc "Check page boundaries, binary fields, rollback and monotonic subscriber progress on both backends.".
 t_storage_contract(Config) ->
     Backend = ?config(backend, Config),

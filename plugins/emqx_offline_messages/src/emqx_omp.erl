@@ -226,7 +226,8 @@ on_info(
     #dispatch_info{topic = Filter, info = #omp_live{messages = Batch}},
     #{deliver := Delivers} = Acc
 ) when is_binary(Filter) ->
-    case emqx_offline_messages:need_direct_delivery(Filter) of
+    #{session_info_fn := SessionInfoFn} = emqx_hooks:context('client.handle_info'),
+    case emqx_offline_messages:need_direct_delivery(Filter, SessionInfoFn) of
         true ->
             Live = [
                 #deliver{topic = Filter, message = Msg}

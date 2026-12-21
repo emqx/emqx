@@ -14,7 +14,7 @@
 -export([
     current_config/0,
     need_handle_persistence/0,
-    need_direct_delivery/1,
+    need_direct_delivery/2,
     start_link/0,
     child_spec/0,
     validate_backends/1,
@@ -83,14 +83,22 @@ need_handle_persistence() ->
     %% Deliberately ignore sessions opened before the plugin started until they reconnect.
     get(?SESSION_IMPL_PD_KEY) =:= emqx_session_mem.
 
--doc "Check whether a live batch should go directly to the session.".
--spec need_direct_delivery(emqx_types:topic()) -> boolean().
-need_direct_delivery(Filter) ->
+-doc """
+Check whether a live batch should go directly to the session.
+Ask the session for its implementation when it was opened before the plugin hooks.
+""".
+-spec need_direct_delivery(emqx_types:topic(), fun((impl) -> module())) -> boolean().
+need_direct_delivery(Filter, SessionInfoFn) ->
+    Impl =
+        case get(?SESSION_IMPL_PD_KEY) of
+            undefined -> SessionInfoFn(impl);
+            Recorded -> Recorded
+        end,
     %% Durable sessions register only QoS 0 subscriptions with the direct router.
-    case get(?SESSION_IMPL_PD_KEY) of
+    case Impl of
         emqx_session_mem -> emqx_topic:wildcard(Filter);
         emqx_persistent_session_ds -> true;
-        undefined -> false
+        _ -> false
     end.
 
 -doc "Reject intersecting topic filters before changing any storage runtime.".
@@ -252,11 +260,25 @@ name_vsn() ->
 need_handle_persistence_test() ->
     ClientInfo = #{clientid => <<"session">>, protocol => mqtt},
     ?assertNot(need_handle_persistence()),
-    ?assertNot(need_direct_delivery(<<"offline/#">>)),
     ok = emqx_omp:on_session(ClientInfo, #{impl => emqx_session_mem}),
     ?assert(need_handle_persistence()),
     ok = emqx_omp:on_session(ClientInfo, #{impl => emqx_persistent_session_ds}),
     ?assertNot(need_handle_persistence()),
+    erase(?SESSION_IMPL_PD_KEY),
+    ok.
+
+%% Live delivery asks the session for its implementation only when none was recorded.
+need_direct_delivery_test() ->
+    ClientInfo = #{clientid => <<"session">>, protocol => mqtt},
+    Mem = fun(impl) -> emqx_session_mem end,
+    DS = fun(impl) -> emqx_persistent_session_ds end,
+    %% Sessions opened before the plugin hooks.
+    ?assert(need_direct_delivery(<<"offline/#">>, Mem)),
+    ?assertNot(need_direct_delivery(<<"offline/1">>, Mem)),
+    ?assert(need_direct_delivery(<<"offline/1">>, DS)),
+    %% The recorded implementation takes precedence.
+    ok = emqx_omp:on_session(ClientInfo, #{impl => emqx_session_mem}),
+    ?assertNot(need_direct_delivery(<<"offline/1">>, DS)),
     erase(?SESSION_IMPL_PD_KEY),
     ok.
 

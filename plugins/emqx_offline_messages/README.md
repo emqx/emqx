@@ -49,7 +49,8 @@ filters in a backend's `topics` setting.
 Reconnect clients with in-memory sessions if they were online when the plugin started
 or when you enabled the first backend. The plugin does not migrate existing subscriptions.
 Until these clients reconnect, exact-topic subscriptions receive neither live nor replayed
-QoS 1/2 messages from managed topics. Wildcard subscriptions also miss live copies.
+QoS 1/2 messages from managed topics. Wildcard subscriptions receive live copies, but the
+plugin does not store them for restore.
 
 Repeating SUBSCRIBE on the same connection can return a successful SUBACK without
 starting delivery. After reconnecting, subscribe again to all managed topics and filters,
