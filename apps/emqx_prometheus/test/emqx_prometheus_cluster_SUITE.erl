@@ -427,6 +427,45 @@ t_v4_metrics_mixed_version(TCConfig) ->
     ok.
 
 -doc """
+A replicant clears its local copy of the `bpapi' table when it bootstraps the
+shard again, and the cluster version of `emqx_prometheus' is missing until the
+copy is filled again. In that window the node leaves the metrics added with
+version 4 out of the data it collects from other nodes, and the scrapes still
+succeed. The metrics return when the record is back.
+""".
+t_v4_metrics_cluster_version_missing(TCConfig) ->
+    [N1, _N2] = Nodes = mk_cluster(?FUNCTION_NAME, #{n => 2}, TCConfig),
+    wait_prometheus_version(Nodes, 4),
+    Fetch = fun(Mode) ->
+        {_, #{stats_data := Stats, emqx_client_data := ClientData}} = ?ON(
+            N1, emqx_prometheus:fetch_from_local_node(Mode)
+        ),
+        #{
+            disconnected_sessions => is_map_key(emqx_disconnected_sessions_count, Stats),
+            accept_result => is_map_key(emqx_client_accept_result, ClientData)
+        }
+    end,
+    None = #{disconnected_sessions => false, accept_result => false},
+    All = #{disconnected_sessions => true, accept_result => true},
+    Key = {multicall, emqx_prometheus},
+    [Record] = ?ON(N1, ets:lookup(bpapi, Key)),
+    true = ?ON(N1, ets:delete(bpapi, Key)),
+    try
+        ?assertError(
+            {exception, badarg, _}, ?ON(N1, emqx_bpapi:supported_version(emqx_prometheus))
+        ),
+        ?assertEqual(None, Fetch(?PROM_DATA_MODE__ALL_NODES_AGGREGATED)),
+        ?assertEqual(None, Fetch(?PROM_DATA_MODE__ALL_NODES_UNAGGREGATED)),
+        ?assertEqual(All, Fetch(?PROM_DATA_MODE__NODE)),
+        ?assertMatch({200, _}, get_prometheus_stats(?PROM_DATA_MODE__ALL_NODES_AGGREGATED)),
+        ?assertMatch({200, _}, get_prometheus_stats(?PROM_DATA_MODE__ALL_NODES_UNAGGREGATED))
+    after
+        true = ?ON(N1, ets:insert(bpapi, Record))
+    end,
+    ?assertEqual(All, Fetch(?PROM_DATA_MODE__ALL_NODES_AGGREGATED)),
+    ok.
+
+-doc """
 The aggregated and unaggregated modes skip metrics that a node of a newer
 release returns and this node does not know, instead of failing the scrape.
 """.

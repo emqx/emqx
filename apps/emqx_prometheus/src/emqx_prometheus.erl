@@ -947,7 +947,15 @@ include_v4_metrics(?PROM_DATA_MODE__NODE) ->
 include_v4_metrics(undefined) ->
     true;
 include_v4_metrics(_Mode) ->
-    emqx_bpapi:supported_version(emqx_prometheus) >= 4.
+    %% The version is read from the local copy of the replicated `bpapi' table.
+    %% A replicant clears this copy when it bootstraps the shard again, and the
+    %% record is missing until the copy is filled again. Leave the metrics out
+    %% until then.
+    try
+        emqx_bpapi:supported_version(emqx_prometheus) >= 4
+    catch
+        error:badarg -> false
+    end.
 
 %% RPC target (`emqx_prometheus_proto_v4')
 supports_listener_accept_result() -> true.
