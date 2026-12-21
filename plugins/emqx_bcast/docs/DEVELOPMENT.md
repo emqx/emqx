@@ -80,8 +80,9 @@ Key contracts:
   the full-device ETS set. If the set is empty, it skips all device lookups.
   The plugin supervisor owns the quota tables. A shard restart retains
   both the counters and the last delta position reported to the owner.
-  The atomic counter update checks usage before the batch. A batch can cross
-  the global limit once. Other cores send their quota deltas every second.
+  Admission atomically adds the batch size if usage before the batch is
+  below the global limit. One batch can cross the limit. A failed enqueue
+  releases the charge. Other cores send their quota deltas every second.
 - **Intake tracks one charge per delivery ID.** A successful append transfers
   the charge to the device index. After a partial append, intake retains
   only the targets on failed shards and retries those shards.
@@ -96,8 +97,9 @@ Key contracts:
   samples peer balances before and after reading its local counters. Remote
   calls stay outside the interval where local admissions invalidate a sample.
   On recovery, the coordinator transfers intake charges for the deliveries
-  in the snapshot to the shards that completed their rebuild.
-  It adds the correction to the live total to preserve concurrent updates.
+  in the snapshot to the shards that completed their rebuild. If a read or
+  write RPC fails, the recount worker retries the handoff for that snapshot.
+  The owner adds the correction to the live total to preserve concurrent updates.
   If quota accounting is busy or the membership snapshot changes, the owner
   schedules a recount in 501–1000 ms.
 - **ACK ownership is split.** The device shard removes the index entry and

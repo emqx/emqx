@@ -1707,8 +1707,9 @@ handle_info(quota_recount, State = #{shard := 0, quota_recount_running := Runnin
     case shard_owner(0, Nodes) =:= node() of
         true when not Running, DriveIdle ->
             Parent = self(),
+            Retry = maps:get(charge_retry, State, #{}),
             {Pid, Monitor} = spawn_monitor(fun() ->
-                Result = safe(fun() -> periodic_recount(Nodes) end),
+                Result = safe(fun() -> periodic_recount(Nodes, Retry) end),
                 Parent ! {quota_recount_done, self(), Result}
             end),
             {noreply, State#{
@@ -1731,7 +1732,12 @@ handle_info(
     }),
     case State of
         #{quota_recount_pid := Pid} ->
-            {noreply, apply_quota_correction(Result, State1)};
+            State2 =
+                case Result of
+                    {correction, _, _} -> maps:remove(charge_retry, State1);
+                    _ -> State1
+                end,
+            {noreply, apply_quota_correction(Result, State2)};
         #{quota_recount_ref := undefined} ->
             {noreply, retry_quota_recount(State1)};
         _ ->
@@ -1949,6 +1955,12 @@ start_drive_now(Mode, Extra, State) ->
 
 %% The drive's outcome, applied to shard 0's own state. Only this process
 %% touches the quota row, the backoff table and the retry bookkeeping.
+apply_drive_result(Mode, Flight, Result = #{charge_retry := Retry}, State) ->
+    %% A later drive can hand off more shards of the same delivery.
+    Merge = fun(_, Old, New) -> maps:intersect(Old, New) end,
+    Pending = maps:merge_with(Merge, maps:get(charge_retry, State, #{}), Retry),
+    State1 = retry_quota_recount(State#{charge_retry => Pending}),
+    apply_drive_result(Mode, Flight, maps:remove(charge_retry, Result), State1);
 apply_drive_result(Mode, Flight, Result, State) ->
     case Result of
         #{targeted := _Shard} ->
@@ -2129,23 +2141,30 @@ coordinator_drive(#{mode := targeted} = Snapshot) ->
 coordinator_drive(#{mode := Mode, shard := MyShard, bad_peers := BadPeers} = Snapshot) ->
     Nodes = quota_nodes(),
     Probes = probe_partitions(MyShard, BadPeers, Nodes),
-    Missing =
-        case {needs_drive(Snapshot, Mode, Probes), unreachable(Probes)} of
-            {false, []} ->
-                [MyShard || not is_integer(own_drive_count(MyShard))];
-            {false, Unreachable} ->
-                Unreachable;
-            {true, _} ->
-                Proj = scan_sorted_deliveries_projection(),
-                Groups = group_projection_by_shard(Proj),
-                Results = dispatch_partitions(Groups, Mode, Snapshot, Probes),
-                recover_charges(Nodes, Proj, [Shard || {Shard, loaded} <- Results]),
-                [Shard || {Shard, {error, _}} <- Results]
-        end,
-    case Missing of
-        [] -> #{probes => Probes, correction => quota_correction(Nodes, 3)};
-        _ -> #{probes => Probes, missing => Missing}
+    Base = #{probes => Probes},
+    case {needs_drive(Snapshot, Mode, Probes), unreachable(Probes)} of
+        {false, []} ->
+            Missing = [MyShard || not is_integer(own_drive_count(MyShard))],
+            finish_drive(Base, Nodes, Missing, #{});
+        {false, Unreachable} ->
+            Base#{missing => Unreachable};
+        {true, _} ->
+            Proj = scan_sorted_deliveries_projection(),
+            Groups = group_projection_by_shard(Proj),
+            Results = dispatch_partitions(Groups, Mode, Snapshot, Probes),
+            Loaded = [Shard || {Shard, loaded} <- Results],
+            Missing = [Shard || {Shard, {error, _}} <- Results],
+            finish_drive(Base, Nodes, Missing, recover_charges(Nodes, Proj, Loaded))
     end.
+
+finish_drive(Base, Nodes, [], Retry) when map_size(Retry) =:= 0 ->
+    Base#{correction => quota_correction(Nodes, 3)};
+finish_drive(Base, _, [], Retry) ->
+    Base#{correction => busy, charge_retry => Retry};
+finish_drive(Base, _, Missing, Retry) when map_size(Retry) =:= 0 ->
+    Base#{missing => Missing};
+finish_drive(Base, _, Missing, Retry) ->
+    Base#{missing => Missing, charge_retry => Retry}.
 
 targeted_drive(#{shard := MyShard, target := Target, bad_peers := BadPeers}) ->
     Nodes = quota_nodes(),
@@ -2160,8 +2179,8 @@ targeted_drive(#{shard := MyShard, target := Target, bad_peers := BadPeers}) ->
             Slice = maps:get(Target, Groups, []),
             case load_partition(Target, Slice) of
                 loaded ->
-                    recover_charges(Nodes, Slice, [Target]),
-                    Base#{loaded => true, correction => quota_correction(Nodes, 3)};
+                    Retry = recover_charges(Nodes, Slice, [Target]),
+                    finish_drive(Base#{loaded => true}, Nodes, [], Retry);
                 {error, _} ->
                     Base#{loaded => false}
             end;
@@ -2226,25 +2245,50 @@ load_partition(Shard, Slice) ->
         _:_ -> {error, sibling_unavailable}
     end.
 
-recover_charges(_, [], _) ->
-    ok;
-recover_charges(_, _, []) ->
-    ok;
+%% Keep the scope of this rebuild on RPC failure. A later recount must
+%% leave admissions made after the snapshot with intake.
+recover_charges(_, Proj, Shards) when Proj =:= []; Shards =:= [] ->
+    #{};
 recover_charges(Nodes, Proj, Shards) ->
+    Owners = charge_owners(Nodes),
+    Pending =
+        #{
+            Did => remaining_charges(PK, DNs, Shards)
+         || {Did, _, PK, _, _, _, DNs, _} <- Proj,
+            Owners =:= unavailable orelse is_map_key(Did, Owners)
+        },
+    case handoff_charges(Owners, Pending) of
+        true -> #{};
+        false -> Pending
+    end.
+
+remaining_charges(_, _, Shards) when length(Shards) =:= ?SHARD_COUNT ->
+    #{};
+remaining_charges(PK, DNs, Shards) ->
+    maps:without(Shards, shard_counts([shard_of({PK, DN}) || DN <- DNs])).
+
+charge_owners(Nodes) ->
     Read = fun(Node) -> call_shard_on(Node, 0, charged_ids, ?PROBE_TIMEOUT_MS) end,
-    Replies = lists:zip(Nodes, parallel_map(Read, Nodes)),
-    Owners = #{Did => Node || {Node, Ids} <- Replies, is_list(Ids), Did <- Ids},
-    Pending = [
-        {Did, maps:without(Shards, shard_counts([shard_of({PK, DN}) || DN <- DNs]))}
-     || {Did, _, PK, _, _, _, DNs, _} <- Proj, is_map_key(Did, Owners)
-    ],
-    ByNode = maps:groups_from_list(fun({Did, _}) -> maps:get(Did, Owners) end, Pending),
-    maps:foreach(
-        fun(Node, Charges) ->
+    Replies = parallel_map(Read, Nodes),
+    case lists:all(fun is_list/1, Replies) of
+        true -> #{Did => Node || {Node, Ids} <- lists:zip(Nodes, Replies), Did <- Ids};
+        false -> unavailable
+    end.
+
+handoff_charges(unavailable, _) ->
+    false;
+handoff_charges(Owners, Pending) ->
+    ByNode = maps:groups_from_list(
+        fun({Did, _}) -> maps:get(Did, Owners) end,
+        [{Did, Counts} || Did := Counts <- Pending, is_map_key(Did, Owners)]
+    ),
+    Results = parallel_map(
+        fun({Node, Charges}) ->
             call_shard_on(Node, 0, {recovered_charges, Charges}, ?SYNC_TIMEOUT_MS)
         end,
-        ByNode
-    ).
+        maps:to_list(ByNode)
+    ),
+    lists:all(fun(Result) -> Result =:= ok end, Results).
 
 %% What our own partition holds: pending deliveries, as the closing
 %% recount needs it. Read with the sync budget rather than the probe budget,
@@ -2437,15 +2481,18 @@ probe_shard(Shard, Nodes, Probe) ->
         _:_ -> {error, sibling_unavailable}
     end.
 
-periodic_recount(Nodes) ->
+periodic_recount(Nodes, Retry) ->
     Ready = fun(Shard) ->
         case probe_shard(Shard, Nodes, quota_probe) of
             {active, _, _} -> true;
             _ -> false
         end
     end,
-    case lists:all(Ready, lists:seq(0, ?SHARD_COUNT - 1)) of
-        true -> quota_correction(Nodes, 3);
+    maybe
+        true ?= lists:all(Ready, lists:seq(0, ?SHARD_COUNT - 1)),
+        true ?= map_size(Retry) =:= 0 orelse handoff_charges(charge_owners(Nodes), Retry),
+        quota_correction(Nodes, 3)
+    else
         false -> unavailable
     end.
 
@@ -2523,6 +2570,8 @@ activate_with_quota(Proj, State) ->
             Error
     end.
 
+apply_quota_correction(_, State = #{charge_retry := _}) ->
+    retry_quota_recount(State);
 apply_quota_correction({correction, Correction, Nodes}, State) ->
     case shard_owner(0, Nodes) =:= node() andalso Nodes =:= quota_nodes() of
         true ->
@@ -2717,7 +2766,7 @@ reset_state(State) ->
     ok = emqx_bcast_utils:cancel_timer(maps:get(delivery_ack_flush_ref, State, undefined)),
     ok = emqx_bcast_utils:cancel_timer(maps:get(delivery_ack_retry_ref, State, undefined)),
     ok = emqx_bcast_utils:cancel_timer(maps:get(pending_ack_retry_ref, State, undefined)),
-    (empty_partition(stop_delivery_ack_worker(State)))#{
+    (empty_partition(stop_delivery_ack_worker(maps:remove(charge_retry, State))))#{
         device_limit => emqx_bcast_config:get(max_pending_deliveries_per_device),
         pending_delivery_acks => #{},
         pending_ack_check => undefined,
