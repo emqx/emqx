@@ -999,6 +999,16 @@ t_handle_in_disconnect(_) ->
     {ok, {close, normal}, Channel1} = emqx_channel:handle_in(Packet, Channel),
     ?assertEqual(undefined, emqx_channel:info(will_msg, Channel1)).
 
+t_handle_in_disconnect_protocol_error_keeps_will(_) ->
+    %% [MQTT-3.1.2-8]: a DISCONNECT with reason code 0x00 that the server rejects
+    %% as a Protocol Error must not discard the Will Message.
+    WillMsg = emqx_message:make(test, <<"will_topic">>, <<"will_payload">>),
+    Channel = channel(#{conn_state => connected, will_msg => WillMsg}),
+    Packet = ?DISCONNECT_PACKET(?RC_SUCCESS, #{'Session-Expiry-Interval' => 60}),
+    {ok, [{outgoing, ?DISCONNECT_PACKET(?RC_PROTOCOL_ERROR)}, {close, protocol_error}], Channel1} =
+        emqx_channel:handle_in(Packet, Channel),
+    ?assertEqual(emqx_message:to_map(WillMsg), emqx_channel:info(will_msg, Channel1)).
+
 t_handle_in_auth(_) ->
     Channel = channel(#{conn_state => connected}),
     Packet = ?DISCONNECT_PACKET(?RC_PROTOCOL_ERROR),

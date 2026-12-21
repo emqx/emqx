@@ -1355,10 +1355,11 @@ process_disconnect(
     Channel = #channel{conninfo = ConnInfo}
 ) ->
     NConnInfo = ConnInfo#{disconn_props => Properties},
-    NChannel = maybe_clean_will_msg(ReasonCode, Channel#channel{conninfo = NConnInfo}),
-    post_process_disconnect(ReasonCode, Properties, NChannel).
+    post_process_disconnect(ReasonCode, Properties, Channel#channel{conninfo = NConnInfo}).
 
 %% MQTT-v5.0: 3.14.2.2.2 Session Expiry Interval
+%% The server closes with a Protocol Error here, so the Will Message is kept
+%% and published [MQTT-3.1.2-8].
 post_process_disconnect(
     _ReasonCode,
     #{'Session-Expiry-Interval' := Interval},
@@ -1367,7 +1368,8 @@ post_process_disconnect(
     Interval > 0
 ->
     handle_out(disconnect, ?RC_PROTOCOL_ERROR, Channel);
-post_process_disconnect(ReasonCode, Properties, Channel) ->
+post_process_disconnect(ReasonCode, Properties, Channel0) ->
+    Channel = maybe_clean_will_msg(ReasonCode, Channel0),
     NChannel = maybe_update_expiry_interval(Properties, Channel),
     {ok, {close, disconnect_reason(ReasonCode)}, NChannel}.
 
