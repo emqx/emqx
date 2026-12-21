@@ -389,8 +389,9 @@ endpoint.
 
 ### QoS=1 delivery ledger (counters)
 
-The unit of the delivery ledger is one **logical delivery**: one BatchPub
-request targeted at one device. All counters are node-local, updated by
+Each target of a BatchPub request represents one **logical delivery**.
+One delivery can produce several sends and confirmations during recovery.
+All counters are node-local, updated by
 asynchronous workers, and lag the API response; scrape **every node** and
 sum the values for cluster totals. Each node only ever serves its own
 registry — it never fetches another node's numbers — but the counters come

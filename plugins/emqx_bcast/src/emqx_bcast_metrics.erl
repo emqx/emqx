@@ -35,9 +35,8 @@
 %% messages.delivered); this registry carries only bcast-plugin business
 %% counters and gauges.
 %%
-%% QoS1 delivery ledger (counted in "logical delivery" units, i.e. one
-%% (BatchPub request x target device); counters are node-local, aggregate
-%% the cluster with sum()).
+%% Each BatchPub target is one logical delivery. A replay can add another
+%% send and confirmation for the same target.
 %%
 %% The counters come in three scopes. Each node only ever reports its own
 %% registry - nothing is fetched from another node - but the scopes are
@@ -73,17 +72,7 @@
 %%                            and the QoS0-subscription auto path)
 %%   batch_pub_qos1_redelivered sends whose claim attempt number >= 2
 %%   batch_pub_qos1_acked     PUBACKs matched to a pending delivery
-%%
-%% acked is counted where the PUBACK is matched, which is up to one marker
-%% flush interval (50ms) before that ack becomes durable. A duplicate PUBACK
-%% is never counted twice while the index shard survives, because matching an
-%% ack removes the device from the index. If the shard dies inside that
-%% window the ack is not durable, the rebuild re-indexes the device, and the
-%% redelivered duplicate is counted once more: the delivery itself is still
-%% at-least-once, and no acked device is resurrected as pending once the
-%% marker lands (the marker is written before the counter decrement).
-%%   batch_pub_qos1_auto_acked  QoS1 deliveries completed because the
-%%                            subscription QoS is 0 (no device PUBACK)
+%%   batch_pub_qos1_auto_acked one per send to a QoS0 subscription
 %%   batch_pub_qos1_ttl_expired logical deliveries abandoned because the
 %%                            delivery TTL expired before confirmation
 %%   batch_pub_qos1_canceled  logical deliveries removed by management
@@ -101,22 +90,9 @@
 %%                            lags while they wait (the same under-count the
 %%                            rebuild path has).
 %%
-%% Ledger identity (eventually consistent): wanted = acked + auto_acked +
-%% ttl_expired + canceled + queued + inflight, where queued/inflight are
-%% live gauges; equivalently backlog = wanted - (acked + auto_acked +
-%% ttl_expired + canceled). Admission layer (request units) is tracked by
-%% the batch_pub_qos1_{in,enqueued,intake_rejected,promote_error}
-%% counters; quota rejections are not counted (derivable as in - enqueued
-%% - intake_rejected within a node lifetime).
-%%
-%% Because wanted is intake scoped while the terminal counters are delivery
-%% scoped, that identity holds for sum() over all nodes - NOT for a single
-%% node unless the same node also delivered the devices it committed. Under
-%% a load-balanced deployment the two scopes cover comparable shares and
-%% the per-node numbers look consistent. If API traffic is pinned to one
-%% node, or the API load balancer distributes differently from the MQTT
-%% one, that node's wanted can exceed its own delivered/acked by the ratio
-%% of the two shares. That is expected and is not a leak.
+%% Sum queued and inflight over all cores for the live backlog.
+%% A PUBACK match removes the index entry before the asynchronous commit.
+%% Recovery can replay an uncommitted delivery and count a new match.
 
 -spec init() -> ok.
 init() ->
