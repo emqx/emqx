@@ -53,6 +53,7 @@
 ]).
 -export([
     append_batch/1,
+    append_batch/2,
     remove_batch/1,
     claim/1,
     claim/2,
@@ -66,6 +67,7 @@
     check_quota/2,
     admit/3,
     release_admit/3,
+    forget_committed_admit/1,
     quota_local/4,
     refresh_full_devices/0,
     reserve_global_local/2,
@@ -483,6 +485,9 @@ inflight_count() ->
 %%--------------------------------------------------------------------
 
 append_batch(Entries) ->
+    append_batch(Entries, false).
+
+append_batch(Entries, Retry) ->
     Dids = lists:uniq([Did || {_, _, Did} <- Entries]),
     Charges =
         #{
@@ -491,16 +496,16 @@ append_batch(Entries) ->
         },
     case map_size(Charges) of
         0 ->
-            append_groups(group_entries(Entries), new, #{});
+            append_groups(group_entries(Entries), new, #{}, Retry);
         Size ->
             Mode =
                 case Size =:= length(Dids) of
                     true -> charged;
                     false -> maps:from_keys(maps:keys(Charges), true)
                 end,
-            Groups = charged_groups(Entries, Charges),
+            {Groups, Partial} = charged_groups(Entries, Charges),
             with_quota_change(fun() ->
-                Result = append_groups(Groups, Mode, Charges),
+                Result = append_groups(Groups, Mode, Charges, Retry orelse Partial),
                 ets:update_counter(?TAB_QUOTA_LOCAL, handoffs, 1, {handoffs, 0}),
                 Result
             end)
@@ -509,20 +514,26 @@ append_batch(Entries) ->
 charged_groups(Entries, Charges) ->
     case lists:all(fun(Scope) -> Scope =:= all end, maps:values(Charges)) of
         true ->
-            group_entries(Entries);
+            {group_entries(Entries), false};
         false ->
-            group_entries([
+            Groups = group_entries([
                 Key
              || {PK, DN, Did} = Key <- Entries,
                 Scope <- [maps:get(Did, Charges, all)],
                 Scope =:= all orelse is_map_key(shard_of({PK, DN}), Scope)
-            ])
+            ]),
+            {Groups, true}
     end.
 
-append_groups(Groups, Mode, Charges) ->
+append_groups(Groups, Mode, Charges, IsRetry) ->
+    AppendMode =
+        case IsRetry of
+            true -> {retry, Mode};
+            false -> Mode
+        end,
     Results = parallel_map(
         fun({Shard, Sub}) ->
-            route(Shard, {append_batch, Sub, Mode}, ?SYNC_TIMEOUT_MS)
+            route(Shard, {append_batch, Sub, AppendMode}, ?SYNC_TIMEOUT_MS)
         end,
         Groups
     ),
@@ -797,6 +808,14 @@ release_admit(_PK, _DNs, Did) ->
                 ok
         end
     end).
+
+%% ACK or deletion may already have released the indexed targets. Recount
+%% the remaining live charges once the committed delivery has gone.
+forget_committed_admit(Did) ->
+    case emqx_bcast_intake:uncharge(Did) of
+        0 -> ok;
+        _ -> cast_shard(0, quota_recount)
+    end.
 
 release_global_local(Len) ->
     quota_update_local(-Len).
@@ -1455,6 +1474,8 @@ handle_call({device_delivery_entries, _Key}, _From, State) ->
 handle_call(_Req, _From, State) ->
     {reply, {error, not_active}, State}.
 
+handle_cast(quota_recount, State = #{shard := 0}) ->
+    handle_info(quota_recount, State);
 handle_cast(refresh_full_devices, State = #{active := true}) ->
     {noreply, sync_full_devices(State)};
 handle_cast({full_devices, Source, Shard, Update}, State = #{shard := 0}) ->
@@ -2863,6 +2884,26 @@ group_by_shard(Fold, ShardOf, Items) ->
 %% Heap primitives (shard process only, for its own partition)
 %%--------------------------------------------------------------------
 
+%% Check inside the device shard so an ACK cannot race the re-append.
+%% Read durable evidence once per delivery with missing index entries.
+fold_append(Entries, State = #{entries := Live, pending_delivery_acks := Pending}, {retry, Mode}) ->
+    Missing = [
+        Key
+     || {PK, DN, Did} = Key <- Entries,
+        not is_map_key(Key, Live),
+        {_, Names} <- [maps:get(Did, Pending, {PK, #{}})],
+        not is_map_key(DN, Names)
+    ],
+    Dids = lists:uniq([Did || {_, _, Did} <- Missing]),
+    Acked = #{Did => durable_acks(Did) || Did <- Dids},
+    ToAdd = [
+        Key
+     || {_, DN, Did} = Key <- Missing,
+        Names <- [maps:get(Did, Acked)],
+        Names =/= gone,
+        not sets:is_element(DN, Names)
+    ],
+    fold_append(ToAdd, State, Mode);
 fold_append(Entries, State, Mode) ->
     lists:foldl(
         fun({PK, DN, Did}, {St, Delta, Charged}) ->
@@ -3737,18 +3778,22 @@ start_pending_ack_check(Checks, State) ->
     end),
     State#{pending_ack_check => Worker}.
 
+durable_acks(Did) ->
+    Delivery =
+        case ets:member(?TAB_MSG_PART_ACCOUNTED, Did) of
+            true -> hd(mnesia:dirty_read(?TAB_MSG_REC, Did));
+            false -> #bcast_msg{delivery_id = Did}
+        end,
+    Acked = emqx_bcast_storage:recovered_acked_devices(Delivery),
+    case projected_delivery_exists(Did) of
+        true -> Acked;
+        false -> gone
+    end.
+
 check_pending_acks(Did, Names) ->
-    try
-        Delivery =
-            case ets:member(?TAB_MSG_PART_ACCOUNTED, Did) of
-                true -> hd(mnesia:dirty_read(?TAB_MSG_REC, Did));
-                false -> #bcast_msg{delivery_id = Did}
-            end,
-        Acked = emqx_bcast_storage:recovered_acked_devices(Delivery),
-        case projected_delivery_exists(Did) of
-            true -> lists:partition(fun(DN) -> sets:is_element(DN, Acked) end, Names);
-            false -> {Names, []}
-        end
+    try durable_acks(Did) of
+        gone -> {Names, []};
+        Acked -> lists:partition(fun(DN) -> sets:is_element(DN, Acked) end, Names)
     catch
         _:_ -> {[], Names}
     end.

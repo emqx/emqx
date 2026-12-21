@@ -3159,10 +3159,10 @@ t_promoter_retries_after_internal_crash(_Config) ->
     %% then let the real append through.
     Ctr = atomics:new(1, []),
     atomics:put(Ctr, 1, 6),
-    meck:expect(emqx_bcast_index_owner, append_batch, fun(Entries) ->
+    meck:expect(emqx_bcast_index_owner, append_batch, fun(Entries, Retry) ->
         case atomics:sub_get(Ctr, 1, 1) > 0 of
             true -> error(injected_append_crash);
-            false -> meck:passthrough([Entries])
+            false -> meck:passthrough([Entries, Retry])
         end
     end),
     try
@@ -3298,10 +3298,10 @@ t_append_failure_beyond_budget_defers_the_batch(_Config) ->
     Gate = atomics:new(1, []),
     atomics:put(Gate, 1, 1),
     meck:new(emqx_bcast_index_owner, [passthrough, no_link]),
-    meck:expect(emqx_bcast_index_owner, append_batch, fun(Entries) ->
+    meck:expect(emqx_bcast_index_owner, append_batch, fun(Entries, Retry) ->
         case lists:keymember(DNFail, 2, Entries) andalso atomics:get(Gate, 1) =:= 1 of
             true -> {error, append_failed};
-            false -> meck:passthrough([Entries])
+            false -> meck:passthrough([Entries, Retry])
         end
     end),
     try
@@ -9298,6 +9298,67 @@ check_quota_handoff(Operation) ->
         meck:unload(emqx_bcast_intake)
     end.
 
+-doc "A late append cannot restore an ACK still waiting for its owner to flush.".
+t_append_timeout_pending_ack(_Config) ->
+    check_late_append(pending).
+
+-doc "An append retry skips a durable ACK while another target is still pending.".
+t_append_timeout_durable_ack(_Config) ->
+    check_late_append(durable).
+
+-doc "A completed append cannot release another delivery's quota on retry.".
+t_append_timeout_completed(_Config) ->
+    check_late_append(completed).
+
+check_late_append(Stage) ->
+    PK = <<"PLATEAPPEND">>,
+    [A] = same_shard_dns(PK, 4, 1),
+    [B] = same_shard_dns(PK, 5, 1),
+    Did = reverse_order_did(PK, A, 2),
+    DNs =
+        case Stage of
+            completed ->
+                {_, Msg} = create_test_msg(<<"other delivery">>),
+                {ok, _} = create_tpl_delivery(emqx_bcast_utils:gen_guid(), Msg, PK, [B]),
+                [A];
+            _ ->
+                [A, B]
+        end,
+    Entry = (retry_entry(PK, A))#{delivery_id => Did, devices => DNs, topic_template => <<"tpl">>},
+    ok = emqx_bcast_index_owner:admit(PK, DNs, Did),
+    Shard = index_shard_name(4),
+    ok = sys:suspend(Shard),
+    %% Drive both attempts explicitly so a claim can run after the timed-out call.
+    {noreply, Retry = #{failures := 1}} =
+        try
+            emqx_bcast_promoter:handle_info(drain, #{pending => [{1, Entry}], failures => 0})
+        after
+            ok = sys:resume(Shard)
+        end,
+    ?assertEqual(#{4 => 1}, emqx_bcast_intake:charge_scope(Did)),
+    ok = hold_owner_ack_flush(Did),
+    ok = claim_and_ack(PK, A, Did),
+    ok = wait_delivery_cache(Did),
+    case Stage of
+        pending ->
+            ok;
+        durable ->
+            ok = flush_and_wait_acked(Did, [A]),
+            ok = wait_pending_acks_empty(4);
+        completed ->
+            ok = force_delivery_ack_flush(Did),
+            ok = wait_delivery_rows_gone(Did),
+            ok = wait_pending_acks_empty(4)
+    end,
+    ?assertEqual([], device_order(PK, A)),
+    {noreply, #{pending := undefined}} = emqx_bcast_promoter:handle_info(drain, Retry),
+    ?assertEqual([], device_order(PK, A)),
+    ?assertEqual(1, emqx_bcast_index_owner:pending_count_for({PK, B})),
+    ?assertEqual(undefined, emqx_bcast_intake:charge_scope(Did)),
+    ?assertEqual(1, emqx_bcast_index_owner:pending_count()),
+    ?assert(wait_quota_recount_idle()),
+    assert_quota_recount(1).
+
 -doc "Only the devices missing from the index count as intake after a partial append or recovery.".
 t_quota_partial_handoff(_Config) ->
     {PK, First, Second, Did, Entries} = partial_handoff(),
@@ -9768,9 +9829,9 @@ t_promoter_retry_does_not_resurrect_reaped_delivery(_Config) ->
     Gate = atomics:new(1, []),
     atomics:put(Gate, 1, 1),
     meck:new(emqx_bcast_index_owner, [passthrough, no_link]),
-    meck:expect(emqx_bcast_index_owner, append_batch, fun(Args) ->
+    meck:expect(emqx_bcast_index_owner, append_batch, fun(Args, Retry) ->
         case atomics:get(Gate, 1) of
-            0 -> meck:passthrough([Args]);
+            0 -> meck:passthrough([Args, Retry]);
             _ -> {error, injected_append_failure}
         end
     end),

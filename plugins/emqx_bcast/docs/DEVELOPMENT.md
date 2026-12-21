@@ -85,7 +85,10 @@ Key contracts:
   releases the charge. Other cores send their quota deltas every second.
 - **Intake tracks one charge per delivery ID.** A successful append transfers
   the charge to the device index. After a partial append, intake retains
-  only the targets on failed shards and retries those shards.
+  only the targets on failed shards and retries those shards. Each shard
+  skips live entries and devices with pending or durable ACKs. If the
+  committed delivery has gone, the promoter clears the intake charge and
+  requests a recount because the index may have released the quota already.
 - **Device limits are approximate.** Each shard reports threshold crossings.
   Recounts, activation and limit changes refresh the full-device set. A burst
   can exceed the limit while a batch waits for indexing or a remote update.

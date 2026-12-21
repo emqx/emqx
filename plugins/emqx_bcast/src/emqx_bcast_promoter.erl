@@ -189,8 +189,11 @@ release_deleted_admits(Entries) ->
         entries => length(Entries)
     }),
     lists:foreach(
-        fun(#{product_key := PK, devices := DNs, delivery_id := Did}) ->
-            emqx_bcast_index_owner:release_admit(PK, DNs, Did)
+        fun
+            (#{promoted := true, delivery_id := Did}) ->
+                emqx_bcast_index_owner:forget_committed_admit(Did);
+            (#{product_key := PK, devices := DNs, delivery_id := Did}) ->
+                emqx_bcast_index_owner:release_admit(PK, DNs, Did)
         end,
         Entries
     ).
@@ -213,8 +216,8 @@ process_batch(Batch, Failures) ->
                 false -> error({unexpected_promote_results, Results})
             end,
             Pairs = lists:zip(Results, Entries),
-            Promoted =
-                [Entry || {ok, Entry} <- Pairs] ++ [Entry || {already_promoted, Entry} <- Pairs],
+            Retried = [Entry || {already_promoted, Entry} <- Pairs],
+            Promoted = [Entry || {ok, Entry} <- Pairs] ++ Retried,
             CommittedGone = [Entry || {committed_gone, Entry} <- Pairs],
             Deleted = [Entry || {deleted, Entry} <- Pairs],
             %% Everything that committed must never be created again. The mark
@@ -233,7 +236,7 @@ process_batch(Batch, Failures) ->
                 {maps:get(product_key, E), DN, maps:get(delivery_id, E)}
              || E <- Promoted, DN <- maps:get(devices, E)
             ],
-            case emqx_bcast_index_owner:append_batch(Appends) of
+            case emqx_bcast_index_owner:append_batch(Appends, Retried =/= []) of
                 ok ->
                     %% Trigger BEFORE counting, and count last: this branch is
                     %% the only place a batch is counted, and a raise from the
