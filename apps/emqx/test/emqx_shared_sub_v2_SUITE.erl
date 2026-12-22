@@ -201,7 +201,7 @@ t_round_robin_per_group_weight_change(_) ->
 This testcase verifies subscriber selection after a slot disappears.
 - A missing slot falls back to slot zero.
 - Selection skips the excluded PID even during fallback.
-- Dispatch returns `{error, no_subscribers}` if no subscriber is eligible.
+- Local dispatch returns `{error, no_subscribers}` after last subscriber leaves.
 """.
 t_stale_slot(_) ->
     G = ~"stale",
@@ -224,7 +224,6 @@ t_stale_slot(_) ->
     ?assertEqual(B, emqx_shared_sub_v2:pick_slot(G, T, 1, A)),
     ok = emqx_shared_sub:unsubscribe(G, T, B),
     ?assertEqual(false, emqx_shared_sub_v2:pick_slot(G, T, 1, A)),
-    ?assertEqual({error, no_subscribers}, emqx_shared_sub:dispatch(G, T, #message{}, A)),
     ok = emqx_shared_sub:unsubscribe(G, T, A),
     ?assertEqual({error, no_subscribers}, emqx_shared_sub_v2:dispatch_local(G, T, 0, #message{})).
 

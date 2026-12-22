@@ -401,10 +401,6 @@ t_sticky_resubscribe(Config) when is_list(Config) ->
         ok = emqx_shared_sub:unsubscribe(Group, Topic, self())
     end.
 
-t_hash(Config) when is_list(Config) ->
-    ok = ensure_config(hash_clientid),
-    test_two_messages(hash_clientid).
-
 t_hash_clientid(Config) when is_list(Config) ->
     ok = ensure_config(hash_clientid),
     test_two_messages(hash_clientid).
@@ -520,15 +516,13 @@ t_dispatch(Config) when is_list(Config) ->
     ok = ensure_config(random),
     Topic = <<"foo">>,
     Group = <<"group1">>,
-    ?assertEqual(
-        {error, no_subscribers},
-        emqx_shared_sub:dispatch(Group, Topic, #delivery{message = #message{}})
-    ),
+    Msg = emqx_message:make(<<"publisher">>, Topic, <<"hello">>),
+    Delivery = #delivery{message = Msg},
+    ?assertEqual({error, no_subscribers}, emqx_shared_sub:dispatch(Group, Topic, Delivery)),
     emqx_broker:subscribe(emqx_topic:make_shared_record(Group, Topic), #{qos => 2}),
-    ?assertEqual(
-        {ok, 1},
-        emqx_shared_sub:dispatch(Group, Topic, #delivery{message = #message{}})
-    ).
+    ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, Delivery)),
+    ?assertReceive({deliver, Topic, #message{payload = <<"hello">>}}),
+    ?assertEqual({error, no_subscribers}, emqx_shared_sub:dispatch(Group, Topic, Msg, self())).
 
 t_uncovered_func(Config) when is_list(Config) ->
     ignored = gen_server:call(emqx_shared_sub, ignored),
