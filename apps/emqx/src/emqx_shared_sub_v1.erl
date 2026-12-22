@@ -162,9 +162,9 @@ pick(sticky, Msg, Group, Topic, Excludes) ->
         undefined ->
             Pick = pick(emqx_shared_sub:initial_sticky_pick(Group), Msg, Group, Topic, Excludes),
             case Pick of
-                M when M =/= false ->
-                    erlang:put(Key, Pick),
-                    Pick;
+                Pid when is_pid(Pid) ->
+                    erlang:put(Key, Pid),
+                    Pid;
                 false ->
                     false
             end
