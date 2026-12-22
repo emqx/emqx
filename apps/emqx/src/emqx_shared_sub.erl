@@ -377,8 +377,10 @@ redispatch_shared_message(#message{} = Msg) ->
     %% As long as it's still a #message{} record in inflight,
     %% we should try to re-dispatch
     ?REDISPATCH_TO(Group, Topic) = get_redispatch_to(Msg),
+    %% delivery/3 restores the header after subscriber selection.
+    Raw = emqx_message:remove_header(redispatch_to, Msg),
     %% Exclude the terminating session from its own redispatch.
-    dispatch(Group, Topic, Msg, self()).
+    dispatch(Group, Topic, Raw, self()).
 
 %% Return the shared subscription group and topic filter
 %% from the `redispatch_to` header, or `false` if absent.
