@@ -29,7 +29,8 @@
     subscribe/3,
     unsubscribe/3,
     unsubscribe_down/3,
-    list_subscribers/2
+    list_subscribers/2,
+    list_local_subscribers/2
 ]).
 
 -export([
@@ -115,6 +116,8 @@
 
 -callback list_subscribers(emqx_types:group(), emqx_types:topic()) ->
     {ok, [pid()]} | {partial, [pid()], term()}.
+-callback list_local_subscribers(emqx_types:group(), emqx_types:topic()) ->
+    [pid()].
 -callback subscription_count() ->
     non_neg_integer().
 
@@ -215,7 +218,15 @@ unsubscribe_down(Group, Topic, SubPid) when is_pid(SubPid) ->
     gen_server:cast(?SERVER, {unsubscribe, Group, Topic, SubPid}).
 
 -doc """
-Return subscriber PIDs for this group and filter.
+Return subscriber PIDs for this group-topic on the local node.
+""".
+-spec list_local_subscribers(emqx_types:group(), emqx_types:topic()) -> [pid()].
+list_local_subscribers(Group, Topic) ->
+    Mod = get_impl_mod(get_schema_vsn()),
+    Mod:list_local_subscribers(Group, Topic).
+
+-doc """
+Return subscriber PIDs for this group-topic across the cluster.
 If listing is incomplete, return `{partial, Pids, Details}` with the available PIDs
 and implementation-specific details.
 Successful enumeration does not imply a consistent snapshot. Can be expensive even

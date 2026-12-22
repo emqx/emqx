@@ -119,7 +119,7 @@ t_replicant_down(Config) ->
     Replicant = ?config(replicant, Config),
     Topic = <<"t/down/#">>,
     _SubPid = start_shared_sub(Replicant, ?GROUP, Topic),
-    ?assertMatch([_], emqx_shared_sub:list_subscribers(?GROUP, Topic)),
+    ?assertMatch({ok, [_]}, emqx_shared_sub:list_subscribers(?GROUP, Topic)),
     {ok, SRef} = snabbkaffe:subscribe(
         ?match_event(#{?snk_kind := broker_node_purged, node := Replicant}),
         1,
@@ -129,11 +129,11 @@ t_replicant_down(Config) ->
         ok = emqx_cth_peer:kill(Replicant),
         ?retry(100, 50, ?assertEqual(down, node_status(Replicant))),
         %% Advance the purge deadline only after checking the grace period.
-        ?assertMatch([_], emqx_shared_sub:list_subscribers(?GROUP, Topic)),
+        ?assertMatch({ok, [_]}, emqx_shared_sub:list_subscribers(?GROUP, Topic)),
         scheduled = ?HELPER:schedule_force_purge(),
         {ok, [Event]} = snabbkaffe:receive_events(SRef),
         ?assertMatch(#{reason := {replicant_down_for, _}}, Event),
-        ?assertEqual([], emqx_shared_sub:list_subscribers(?GROUP, Topic))
+        ?assertEqual({ok, []}, emqx_shared_sub:list_subscribers(?GROUP, Topic))
     end).
 
 t_orphan_members('init', Config) ->
@@ -156,12 +156,12 @@ t_orphan_members(Config) ->
     ok = supervisor:terminate_child(emqx_router_sup, helper),
     {ok, _} = supervisor:restart_child(emqx_router_sup, helper),
     ?assertEqual(notfound, node_status(Replicant)),
-    ?assertMatch([_], emqx_shared_sub:list_subscribers(?GROUP, Topic)),
+    ?assertMatch({ok, [_]}, emqx_shared_sub:list_subscribers(?GROUP, Topic)),
     ?assertMatch(
         {ok, #{reason := {replicant_down_for, _}}},
         ?block_until(#{?snk_kind := broker_node_purged, node := Replicant}, ?PURGE_WAIT_TIMEOUT)
     ),
-    ?assertEqual([], emqx_shared_sub:list_subscribers(?GROUP, Topic)).
+    ?assertEqual({ok, []}, emqx_shared_sub:list_subscribers(?GROUP, Topic)).
 
 t_replicant_restart('init', Config) ->
     start_replicant(?FUNCTION_NAME, Config);
@@ -183,14 +183,14 @@ t_replicant_restart(Config) ->
         ?retry(100, 50, ?assertEqual(down, node_status(Replicant))),
         [Replicant] = emqx_cth_cluster:restart(Spec),
         ?retry(100, 50, ?assertEqual(notfound, node_status(Replicant))),
-        ?retry(100, 50, ?assertEqual([], emqx_shared_sub:list_subscribers(?GROUP, Topic)))
+        ?retry(100, 50, ?assertEqual({ok, []}, emqx_shared_sub:list_subscribers(?GROUP, Topic)))
     end),
     NewSubPid = start_shared_sub(Replicant, ?GROUP, Topic),
     ?assertNotEqual(OldSubPid, NewSubPid),
     %% Purge every node that is known to be down, regardless of the timeout.
     scheduled = emqx_router_helper:schedule_force_purge(),
     _ = sys:get_state(?HELPER),
-    ?assertEqual([NewSubPid], emqx_shared_sub:list_subscribers(?GROUP, Topic)),
+    ?assertEqual({ok, [NewSubPid]}, emqx_shared_sub:list_subscribers(?GROUP, Topic)),
     ?assertEqual(
         [],
         [
@@ -219,7 +219,7 @@ t_dispatch_skips_down_member(Config) ->
         100,
         50,
         ?assertMatch(
-            [_, _],
+            {ok, [_, _]},
             erpc:call(Replicant1, emqx_shared_sub, list_subscribers, [?GROUP, Topic])
         )
     ),
@@ -234,7 +234,10 @@ t_dispatch_skips_down_member(Config) ->
     %% Other nodes can be listed too: replicants of earlier cases that left members.
     ?assert(lists:member(Replicant2, erpc:call(Replicant1, ?HELPER, unreachable_nodes, []))),
     %% The member is not purged yet.
-    ?assertMatch([_, _], erpc:call(Replicant1, emqx_shared_sub, list_subscribers, [?GROUP, Topic])),
+    ?assertMatch(
+        {ok, [_, _]},
+        erpc:call(Replicant1, emqx_shared_sub, list_subscribers, [?GROUP, Topic])
+    ),
     %% Every message goes to the member on the running node.
     ok = publish_n(Replicant1, <<"t/dispatch/1">>, 10),
     ?assertEqual(lists:duplicate(10, Sub1), collect_deliveries(10)).
@@ -259,7 +262,7 @@ t_dispatch_skips_orphan_member(Config) ->
         100,
         50,
         ?assertMatch(
-            [_, _],
+            {ok, [_, _]},
             erpc:call(Replicant1, emqx_shared_sub, list_subscribers, [?GROUP, Topic])
         )
     ),
@@ -298,7 +301,7 @@ t_replicant_to_replicant_dispatch(Config) ->
         100,
         50,
         ?assertEqual(
-            [Sub],
+            {ok, [Sub]},
             erpc:call(Replicant1, emqx_shared_sub, list_subscribers, [?GROUP, Topic])
         )
     ),

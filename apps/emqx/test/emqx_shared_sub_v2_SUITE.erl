@@ -53,7 +53,7 @@ t_subscribe_unsubscribe(_) ->
     ?assertEqual(2, emqx_shared_sub_v2:population(G, T)),
     ?assertEqual(2, emqx_shared_sub_v2:subscription_count()),
     ?assertEqual([{node(), 2}], emqx_shared_sub_v2:owners(G, T)),
-    Pids = emqx_shared_sub_v2:list_subscribers_local(G, T),
+    Pids = emqx_shared_sub_v2:list_local_subscribers(G, T),
     ?assertSameSet([A, B], Pids),
     ok = emqx_shared_sub:unsubscribe(G, T, A),
     ok = emqx_shared_sub:unsubscribe(G, T, A),

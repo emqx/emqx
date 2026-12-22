@@ -16,6 +16,7 @@
     subscribe/4,
     unsubscribe/4,
     list_subscribers/2,
+    list_local_subscribers/2,
     subscription_count/0
 ]).
 
@@ -94,6 +95,10 @@ unsubscribe(Group, Topic, SubPid, Local) ->
 -spec list_subscribers(emqx_types:group(), emqx_types:topic()) -> {ok, [pid()]}.
 list_subscribers(Group, Topic) ->
     {ok, subscribers(Group, Topic)}.
+
+-spec list_local_subscribers(emqx_types:group(), emqx_types:topic()) -> [pid()].
+list_local_subscribers(Group, Topic) ->
+    ets:lookup_element(?SHARED_SUBSCRIBER, {Group, Topic}, 2, []).
 
 -spec subscription_count() -> non_neg_integer().
 subscription_count() ->

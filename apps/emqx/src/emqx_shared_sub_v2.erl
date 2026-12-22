@@ -34,6 +34,7 @@ remembers the subscriber PID.
     subscribe/4,
     unsubscribe/4,
     list_subscribers/2,
+    list_local_subscribers/2,
     subscription_count/0,
     dispatch/5
 ]).
@@ -48,7 +49,6 @@ remembers the subscriber PID.
 
 %% RPC targets
 -export([
-    list_subscribers_local/2,
     dispatch_local/4
 ]).
 
@@ -219,8 +219,8 @@ list_subscribers(G, T) ->
 -doc """
 BPAPI v2 target: owner node queries @ `emqx_shared_sub_proto_v2:list_subscribers/3`.
 """.
--spec list_subscribers_local(emqx_types:group(), emqx_types:topic()) -> [pid()].
-list_subscribers_local(G, T) ->
+-spec list_local_subscribers(emqx_types:group(), emqx_types:topic()) -> [pid()].
+list_local_subscribers(G, T) ->
     ets:select(?SHARED_SUBSCRIBER, [{{{G, T, '$1'}, '_'}, [{is_pid, '$1'}], ['$1']}]).
 
 %% Publisher-side dispatch

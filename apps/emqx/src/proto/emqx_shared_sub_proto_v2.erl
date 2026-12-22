@@ -39,7 +39,7 @@ get_membership_schema_vsn(Nodes) ->
 -spec list_subscribers([node()], emqx_types:group(), emqx_types:topic()) ->
     [emqx_rpc:erpc([pid()])].
 list_subscribers(Nodes, Group, Topic) ->
-    erpc:multicall(Nodes, emqx_shared_sub_v2, list_subscribers_local, [Group, Topic], 5_000).
+    erpc:multicall(Nodes, emqx_shared_sub_v2, list_local_subscribers, [Group, Topic], 5_000).
 
 -spec dispatch(
     node(),
