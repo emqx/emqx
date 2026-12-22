@@ -4392,7 +4392,7 @@ mqtt_general() ->
             sc(
                 hoconsc:union([infinity, timeout_duration_ms()]),
                 #{
-                    default => <<"10ms">>,
+                    default => <<"50ms">>,
                     importance => ?IMPORTANCE_LOW,
                     desc => ?DESC(mqtt_minor_gc_after)
                 }

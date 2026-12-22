@@ -879,6 +879,54 @@ t_cancel_congestion_alarm(_) ->
     ),
     ok.
 
+-doc """
+A connection that receives no message for `mqtt.minor_gc_after` runs one minor
+garbage collection, and then waits for the next message without another one.
+""".
+t_minor_gc_after_inactivity(_) ->
+    with_traced_conn(fun(CPid) ->
+        CPid ! {tcp_passive, sock},
+        ?assertEqual(ok, await_minor_gc(CPid, 2000)),
+        ?assertEqual(timeout, await_minor_gc(CPid, 200))
+    end).
+
+t_minor_gc_after_burst(init, Config) ->
+    {ok, _} = emqx:update_config([mqtt, minor_gc_after], <<"500ms">>),
+    Config;
+t_minor_gc_after_burst('end', _Config) ->
+    {ok, _} = emqx:update_config([mqtt, minor_gc_after], <<"50ms">>),
+    ok.
+
+-doc """
+A burst of messages gets one minor garbage collection, and not before
+`mqtt.minor_gc_after` has passed since the last message of the burst.
+""".
+t_minor_gc_after_burst(_) ->
+    with_traced_conn(fun(CPid) ->
+        lists:foreach(fun(_) -> CPid ! {tcp_passive, sock} end, lists:seq(1, 4)),
+        T0 = erlang:monotonic_time(millisecond),
+        CPid ! {tcp_passive, sock},
+        ?assertEqual(ok, await_minor_gc(CPid, 5000)),
+        ?assert(erlang:monotonic_time(millisecond) - T0 >= 500),
+        ?assertEqual(timeout, await_minor_gc(CPid, 200))
+    end).
+
+t_minor_gc_disabled(init, Config) ->
+    {ok, _} = emqx:update_config([mqtt, minor_gc_after], <<"infinity">>),
+    Config;
+t_minor_gc_disabled('end', _Config) ->
+    {ok, _} = emqx:update_config([mqtt, minor_gc_after], <<"50ms">>),
+    ok.
+
+-doc "With `mqtt.minor_gc_after = infinity` a connection runs no minor garbage collection.".
+t_minor_gc_disabled(_) ->
+    with_traced_conn(fun(CPid) ->
+        CPid ! {tcp_passive, sock},
+        %% The reply shows that the connection has handled the message.
+        _ = sys:get_state(CPid),
+        ?assertEqual(timeout, await_minor_gc(CPid, 500))
+    end).
+
 %%--------------------------------------------------------------------
 %% Helper functions
 %%--------------------------------------------------------------------
@@ -936,6 +984,24 @@ with_conn(TestFun, Opts) when is_map(Opts) ->
     TestFun(CPid),
     TrapExit orelse emqx_connection:stop(CPid),
     ok.
+
+%% Start a connection and trace the garbage collections that it requests.
+with_traced_conn(TestFun) ->
+    with_conn(fun(CPid) ->
+        _ = erlang:trace_pattern({erlang, garbage_collect, 2}, true, []),
+        1 = erlang:trace(CPid, true, [call]),
+        try
+            TestFun(CPid)
+        after
+            erlang:trace_pattern({erlang, garbage_collect, 2}, false, [])
+        end
+    end).
+
+await_minor_gc(CPid, Timeout) ->
+    receive
+        {trace, CPid, call, {erlang, garbage_collect, [CPid, [{type, minor}]]}} -> ok
+    after Timeout -> timeout
+    end.
 
 trap_exit(Pid, Reason) ->
     receive
