@@ -10,6 +10,7 @@
 -include_lib("stdlib/include/ms_transform.hrl").
 
 -export([
+    child_specs/0,
     create_tables/0,
     init_local/0,
     subscribe/4,
@@ -19,9 +20,7 @@
 ]).
 
 -export([
-    member_pick/4,
-    member_validate/3,
-    member_pidof/1
+    dispatch/5
 ]).
 
 -export([
@@ -33,14 +32,22 @@
 -record(?SHARED_SUBSCRIPTION_V1, {group, topic, subpid}).
 
 -export_type([
-    member/0,
     local_state/0
 ]).
 
 -opaque local_state() :: ets:tid().
--opaque member() :: pid().
+-type selection() ::
+    random
+    | local
+    | {hash, term()}
+    | round_robin
+    | round_robin_per_group.
 
 %% Global / local state initialization:
+
+-spec child_specs() -> [supervisor:child_spec()].
+child_specs() ->
+    [].
 
 -spec create_tables() -> [mria:table()].
 create_tables() ->
@@ -84,10 +91,9 @@ unsubscribe(Group, Topic, SubPid, Local) ->
     Last andalso maybe_delete_round_robin_count(GroupTopic),
     {Last, Local}.
 
--spec list_subscribers(emqx_types:group(), emqx_types:topic()) -> [pid()].
+-spec list_subscribers(emqx_types:group(), emqx_types:topic()) -> {ok, [pid()]}.
 list_subscribers(Group, Topic) ->
-    Pattern = #?SHARED_SUBSCRIPTION_V1{group = Group, topic = Topic, subpid = '$1'},
-    ets:select(?SHARED_SUBSCRIPTION_V1, [{Pattern, [], ['$1']}]).
+    {ok, subscribers(Group, Topic)}.
 
 -spec subscription_count() -> non_neg_integer().
 subscription_count() ->
@@ -103,17 +109,79 @@ maybe_delete_round_robin_count({Group, _Topic} = GroupTopic) ->
 
 %% Subscriber pick:
 
--spec member_pidof(member()) -> pid().
-member_pidof(Pid) -> Pid.
+dispatch(Strategy, Group, Topic, Msg, Exclude) ->
+    Excludes = [Exclude || is_pid(Exclude)],
+    case pick(Strategy, Msg, Group, Topic, Excludes) of
+        false ->
+            {error, no_subscribers};
+        Pid ->
+            _ = send(Pid, Topic, emqx_shared_sub:delivery(Group, Topic, Msg)),
+            {ok, 1}
+    end.
 
--spec member_validate(emqx_types:group(), emqx_types:topic(), member()) ->
+send(Pid, Topic, Msg) ->
+    Node = node(Pid),
+    case Node =:= node() of
+        true ->
+            Pid ! Msg;
+        false ->
+            emqx_shared_sub_proto_v2:send(Node, Pid, Topic, Msg)
+    end.
+
+-spec pick(
+    emqx_shared_sub:strategy(),
+    emqx_types:message(),
+    emqx_types:group(),
+    emqx_types:topic(),
+    _Excludes :: [pid()]
+) ->
+    pid() | false.
+pick(sticky, Msg, Group, Topic, Excludes) ->
+    Key = {shared_sub_sticky, Group, Topic},
+    case erlang:get(Key) of
+        Pid when is_pid(Pid) ->
+            Alive = is_alive_sub(Pid),
+            case
+                Alive andalso
+                    not lists:member(Pid, Excludes) andalso
+                    member_validate(Group, Topic, Pid)
+            of
+                true ->
+                    Pid;
+                false ->
+                    %% NOTE
+                    %% Dead subscriber can still be present until `unsubscribe_down`.
+                    erlang:erase(Key),
+                    pick(sticky, Msg, Group, Topic, [Pid || not Alive] ++ Excludes)
+            end;
+        undefined ->
+            Pick = pick(emqx_shared_sub:initial_sticky_pick(Group), Msg, Group, Topic, Excludes),
+            case Pick of
+                M when M =/= false ->
+                    erlang:put(Key, Pick),
+                    Pick;
+                false ->
+                    false
+            end
+    end;
+pick(hash_clientid, Msg, Group, Topic, Excludes) ->
+    member_pick({hash, Msg#message.from}, Group, Topic, Excludes);
+pick(hash_topic, Msg, Group, Topic, Excludes) ->
+    member_pick({hash, Msg#message.topic}, Group, Topic, Excludes);
+pick(Strategy, _Msg, Group, Topic, Excludes) ->
+    member_pick(Strategy, Group, Topic, Excludes).
+
+is_alive_sub(Pid) ->
+    node(Pid) =/= node() orelse erlang:is_process_alive(Pid).
+
+-spec member_validate(emqx_types:group(), emqx_types:topic(), pid()) ->
     boolean().
 member_validate(Group, Topic, Pid) ->
     ets:match(?SHARED_SUBSCRIPTION_V1, record(Group, Topic, Pid)) =/= [] andalso
         emqx_router_helper:is_reachable(node(Pid)).
 
--spec member_pick(emqx_shared_sub:selection(), emqx_types:group(), emqx_types:topic(), [pid()]) ->
-    member() | false.
+-spec member_pick(selection(), emqx_types:group(), emqx_types:topic(), [pid()]) ->
+    pid() | false.
 member_pick(Strategy, Group, Topic, Excludes) ->
     pick_subscriber(Group, Topic, Strategy, subscribers(Group, Topic, Excludes)).
 
@@ -160,8 +228,12 @@ subscribers(Group, Topic, Excludes) ->
             not lists:member(P, Excludes) andalso
                 not lists:member(node(P), Unreachable)
         end,
-        list_subscribers(Group, Topic)
+        subscribers(Group, Topic)
     ).
+
+subscribers(Group, Topic) ->
+    Pattern = #?SHARED_SUBSCRIPTION_V1{group = Group, topic = Topic, subpid = '$1'},
+    ets:select(?SHARED_SUBSCRIPTION_V1, [{Pattern, [], ['$1']}]).
 
 record(Group, Topic, SubPid) ->
     #?SHARED_SUBSCRIPTION_V1{group = Group, topic = Topic, subpid = SubPid}.

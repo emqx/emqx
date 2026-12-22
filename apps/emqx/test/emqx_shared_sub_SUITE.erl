@@ -90,7 +90,8 @@ t_membership_cluster_autoclean(Config) when is_list(Config) ->
         erpc:call(Core, fun() -> mria_schema:is_merge_table(emqx_shared_sub:membership_table()) end)
     ),
     Members = fun(Node) ->
-        lists:sort(erpc:call(Node, emqx_shared_sub, list_subscribers, [Group, Filter]))
+        {ok, Pids} = erpc:call(Node, emqx_shared_sub, list_subscribers, [Group, Filter]),
+        lists:sort(Pids)
     end,
     CoreSub = start_remote_member(Core, Share),
     ReplSub1 = start_remote_member(Replicant, Share),
@@ -327,7 +328,7 @@ round_robin_order(Pid1, Pid2, Received) ->
             %% V1 starts with the first subscriber.
             {Pid1, Pid2};
         v2 ->
-            %% V2 starts at a random member of each group.
+            %% A node-wide counter can outlive a previous population.
             case lists:member({Pid2, <<"0">>}, Received) of
                 true -> {Pid2, Pid1};
                 false -> {Pid1, Pid2}
@@ -393,7 +394,9 @@ t_sticky_resubscribe(Config) when is_list(Config) ->
         ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, Delivery)),
         ?assertReceive({deliver, Topic, #message{payload = <<"sticky">>}}),
         ok = emqx_shared_sub:unsubscribe(Group, Topic, self()),
+        ?assertNot(emqx_router:has_route(Topic, {Group, node()})),
         ok = emqx_shared_sub:subscribe(Group, Topic, self()),
+        ?assert(emqx_router:has_route(Topic, {Group, node()})),
         ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, Delivery)),
         ?assertReceive({deliver, Topic, #message{payload = <<"sticky">>}})
     after
@@ -506,7 +509,7 @@ wait_for_sub(Group, Topic, N) ->
 wait_for_sub(_Group, _Topic, _N, 0) ->
     error(timeout);
 wait_for_sub(Group, Topic, N, T) ->
-    Subs = emqx_shared_sub:list_subscribers(Group, Topic),
+    {ok, Subs} = emqx_shared_sub:list_subscribers(Group, Topic),
     case length(Subs) of
         N ->
             ok;
@@ -524,9 +527,9 @@ wait_for_unsub(Group, Topic, 0) ->
     error({timeout, {Group, Topic}});
 wait_for_unsub(Group, Topic, N) ->
     case emqx_shared_sub:list_subscribers(Group, Topic) of
-        [] ->
+        {ok, []} ->
             ok;
-        [_ | _] ->
+        {ok, [_ | _]} ->
             timer:sleep(100),
             wait_for_unsub(Group, Topic, N - 1)
     end.
@@ -625,7 +628,7 @@ t_local(Config) when is_list(Config) ->
     emqtt:subscribe(ConnPid2, {<<"$share/local_group/", Topic/binary>>, 0}),
 
     Group = <<"local_group">>,
-    ?retry(100, 50, ?assertEqual(2, length(emqx_shared_sub:list_subscribers(Group, Topic)))),
+    ?retry(100, 50, ?assertMatch({ok, [_, _]}, emqx_shared_sub:list_subscribers(Group, Topic))),
 
     Message1 = emqx_message:make(ClientId1, 0, Topic, <<"hello1">>),
     Message2 = emqx_message:make(ClientId2, 0, Topic, <<"hello2">>),
@@ -635,9 +638,10 @@ t_local(Config) when is_list(Config) ->
 
     rpc:call(Node, emqx, publish, [Message2]),
     {true, UsedSubPid2} = last_message(<<"hello2">>, [ConnPid1, ConnPid2]),
-    [Local] = [Pid || Pid <- emqx_shared_sub:list_subscribers(Group, Topic), node(Pid) =:= node()],
+    {ok, Subs} = emqx_shared_sub:list_subscribers(Group, Topic),
+    [Local] = [Pid || Pid <- Subs, node(Pid) =:= node()],
     Fallback = emqx_message:make(ClientId1, Topic, <<"fallback">>),
-    ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, Fallback, [Local])),
+    ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, Fallback, Local)),
     {true, ConnPid2} = last_message(<<"fallback">>, [ConnPid2]),
     RemoteLocalGroupStrategy = rpc:call(Node, emqx_shared_sub, strategy, [<<"local_group">>]),
 
@@ -1027,7 +1031,7 @@ t_session_takeover(Config) when is_list(Config) ->
         50,
         begin
             [ChanPid] = emqx_cm:lookup_channels(ClientId),
-            [ChanPid] = emqx_shared_sub:list_subscribers(<<"t1">>, Topic)
+            {ok, [ChanPid]} = emqx_shared_sub:list_subscribers(<<"t1">>, Topic)
         end
     ),
     ?assertMatch([_], emqx:publish(Message3)),
@@ -1358,7 +1362,8 @@ ensure_group_config(Node, Group2Strategy) ->
     ).
 
 subscribed(Group, Topic, Pid) ->
-    lists:member(Pid, emqx_shared_sub:list_subscribers(Group, Topic)).
+    {ok, Subs} = emqx_shared_sub:list_subscribers(Group, Topic),
+    lists:member(Pid, Subs).
 
 recv_msgs(Count) ->
     recv_msgs(Count, []).
