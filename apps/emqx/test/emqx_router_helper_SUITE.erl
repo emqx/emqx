@@ -376,7 +376,10 @@ start_shared_sub(Node, Group, Topic) ->
     SubPid = erpc:call(Node, erlang, spawn, [fun() -> shared_subscriber(Owner, ShareTopic) end]),
     ?assertReceive({SubPid, ok}, 5_000),
     %% NOTE: Anticipate replication delay.
-    ?retry(100, 50, ?assert(lists:member(SubPid, emqx_shared_sub:list_subscribers(Group, Topic)))),
+    ?retry(100, 50, begin
+        {ok, Subs} = emqx_shared_sub:list_subscribers(Group, Topic),
+        ?assert(lists:member(SubPid, Subs))
+    end),
     SubPid.
 
 shared_subscriber(Owner, ShareTopic) ->

@@ -427,11 +427,8 @@ wait_shared_members(N, Nodes) ->
         500,
         30,
         begin
-            [Members | _] =
-                All = [
-                    lists:sort(erpc:call(Node, emqx_shared_sub, list_subscribers, [?GROUP, ?TOPIC]))
-                 || Node <- Nodes
-                ],
+            Replies = erpc:multicall(Nodes, emqx_shared_sub, list_subscribers, [?GROUP, ?TOPIC]),
+            [Members | _] = All = [lists:sort(Pids) || {ok, {ok, Pids}} <:- Replies],
             ?assertEqual(N, length(Members)),
             ?assertEqual([Members || _ <- Nodes], All),
             Members
