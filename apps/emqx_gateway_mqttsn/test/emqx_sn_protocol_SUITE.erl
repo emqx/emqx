@@ -1521,6 +1521,94 @@ t_subscribe_case08(_) ->
     ?assertEqual(<<2, ?SN_DISCONNECT>>, receive_response(Socket)),
     gen_udp:close(Socket).
 
+t_subscribe_share_checks_real_topic_filter(_) ->
+    with_authz_rules(
+        <<"{deny, all, subscribe, [\"secret/#\"]}.\n{allow, all}.">>,
+        fun() -> assert_subscribe_refused(<<"$share/g/secret/#">>, <<"secret/a">>) end
+    ).
+
+t_subscribe_queue_checks_real_topic_filter(_) ->
+    with_authz_rules(
+        <<"{deny, all, subscribe, [\"secret/#\"]}.\n{allow, all}.">>,
+        fun() -> assert_subscribe_refused(<<"$queue/secret/#">>, <<"secret/a">>) end
+    ).
+
+t_subscribe_exclusive_checks_real_topic_filter(_) ->
+    with_authz_rules(
+        <<"{deny, all, subscribe, [\"secret/#\"]}.\n{allow, all}.">>,
+        fun() -> assert_subscribe_refused(<<"$exclusive/secret/a">>, <<"secret/a">>) end
+    ).
+
+t_subscribe_share_allowed_by_real_topic_filter(_) ->
+    with_authz_rules(
+        <<"{allow, all, subscribe, [\"t/#\"]}.\n{deny, all}.">>,
+        fun() ->
+            MsgId = 1,
+            Topic = <<"t/1">>,
+            Socket = open_connected_socket(),
+            try
+                send_subscribe_msg_normal_topic(Socket, ?QOS_0, <<"$share/g/t/#">>, MsgId),
+                ?assertEqual(
+                    <<8, ?SN_SUBACK, 0, ?SN_INVALID_TOPIC_ID:16, MsgId:16, ?SN_RC_ACCEPTED>>,
+                    receive_response(Socket)
+                ),
+                _ = emqx:publish(emqx_message:make(Topic, <<"payload">>)),
+                ?assertMatch(
+                    <<_, ?SN_REGISTER, _TopicId:16, _MsgId:16, Topic/binary>>,
+                    receive_response(Socket)
+                )
+            after
+                gen_udp:close(Socket)
+            end
+        end
+    ).
+
+t_subscribe_invalid_share_filter(_) ->
+    MsgId = 1,
+    Socket = open_connected_socket(),
+    try
+        send_subscribe_msg_normal_topic(Socket, ?QOS_0, <<"$share/g">>, MsgId),
+        ?assertEqual(
+            <<8, ?SN_SUBACK, 0, ?SN_INVALID_TOPIC_ID:16, MsgId:16, ?SN_RC_NOT_SUPPORTED>>,
+            receive_response(Socket)
+        ),
+        %% The connection still serves requests.
+        send_pingreq_msg(Socket, undefined),
+        ?assertEqual(<<2, ?SN_PINGRESP>>, receive_response(Socket))
+    after
+        gen_udp:close(Socket)
+    end.
+
+with_authz_rules(Rules, Fun) ->
+    OldAuthz = emqx:get_raw_config([authorization]),
+    ok = emqx_gateway_test_utils:update_authz_file_rule(Rules),
+    try
+        Fun()
+    after
+        {ok, _} = emqx:update_config([authorization], OldAuthz)
+    end.
+
+open_connected_socket() ->
+    {ok, Socket} = gen_udp:open(0, [binary]),
+    send_connect_msg(Socket, ?CLIENTID),
+    ?assertEqual(<<3, ?SN_CONNACK, 0>>, receive_response(Socket)),
+    Socket.
+
+assert_subscribe_refused(TopicFilter, Topic) ->
+    MsgId = 1,
+    Socket = open_connected_socket(),
+    try
+        send_subscribe_msg_normal_topic(Socket, ?QOS_0, TopicFilter, MsgId),
+        ?assertEqual(
+            <<8, ?SN_SUBACK, 0, ?SN_INVALID_TOPIC_ID:16, MsgId:16, ?SN_RC2_NOT_AUTHORIZE>>,
+            receive_response(Socket)
+        ),
+        _ = emqx:publish(emqx_message:make(Topic, <<"payload">>)),
+        ?assertEqual(udp_receive_timeout, receive_response(Socket, 500))
+    after
+        gen_udp:close(Socket)
+    end.
+
 t_subscribe_predefined_topic(_) ->
     Dup = 0,
     QoS = 0,
