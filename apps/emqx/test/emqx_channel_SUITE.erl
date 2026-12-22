@@ -625,6 +625,16 @@ t_handle_in_disconnect(_) ->
     {ok, {close, normal}, Channel1} = emqx_channel:handle_in(Packet, Channel),
     ?assertEqual(undefined, emqx_channel:info(will_msg, Channel1)).
 
+%% [MQTT-3.1.2-8]: a DISCONNECT that the server rejects as a Protocol Error
+%% (non-zero Session Expiry Interval when the CONNECT had 0) must not discard the Will.
+t_handle_in_disconnect_protocol_error_keeps_will(_) ->
+    WillMsg = emqx_message:make(<<"clientid">>, <<"will">>, <<"payload">>),
+    Channel = channel(#{conn_state => connected, will_msg => WillMsg}),
+    Packet = ?DISCONNECT_PACKET(?RC_SUCCESS, #{'Session-Expiry-Interval' => 60}),
+    {ok, [{outgoing, ?DISCONNECT_PACKET(?RC_PROTOCOL_ERROR)}, {close, protocol_error}], Channel1} =
+        emqx_channel:handle_in(Packet, Channel),
+    ?assertEqual(emqx_message:to_map(WillMsg), emqx_channel:info(will_msg, Channel1)).
+
 t_handle_in_auth(_) ->
     Channel = channel(#{conn_state => connected}),
     Packet = ?DISCONNECT_PACKET(?RC_PROTOCOL_ERROR),
