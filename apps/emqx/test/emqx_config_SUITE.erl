@@ -629,7 +629,7 @@ zone_global_defaults() ->
                 max_topic_alias => 65535,
                 max_topic_levels => 128,
                 min_heap_size => 233,
-                minor_gc_after => 10,
+                minor_gc_after => 50,
                 mqueue_default_priority => lowest,
                 mqueue_priorities => disabled,
                 mqueue_store_qos0 => true,

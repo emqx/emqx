@@ -894,7 +894,7 @@ t_minor_gc_after_burst(init, Config) ->
     {ok, _} = emqx:update_config([mqtt, minor_gc_after], <<"500ms">>),
     Config;
 t_minor_gc_after_burst('end', _Config) ->
-    {ok, _} = emqx:update_config([mqtt, minor_gc_after], <<"10ms">>),
+    {ok, _} = emqx:update_config([mqtt, minor_gc_after], <<"50ms">>),
     ok.
 
 -doc """
@@ -915,7 +915,7 @@ t_minor_gc_disabled(init, Config) ->
     {ok, _} = emqx:update_config([mqtt, minor_gc_after], <<"infinity">>),
     Config;
 t_minor_gc_disabled('end', _Config) ->
-    {ok, _} = emqx:update_config([mqtt, minor_gc_after], <<"10ms">>),
+    {ok, _} = emqx:update_config([mqtt, minor_gc_after], <<"50ms">>),
     ok.
 
 -doc "With `mqtt.minor_gc_after = infinity` a connection runs no minor garbage collection.".
