@@ -1121,14 +1121,68 @@ An allow rule with a filter that is not valid, with `#` before the last level, m
 subscription and does not stop the next rules.
 """.
 t_allow_subscribe_invalid_rule_filter(_) ->
-    Rules = [
-        emqx_authz_rule:compile({allow, all, subscribe, ["x/#/y"]}),
-        emqx_authz_rule:compile({allow, all, subscribe, ["x/+"]})
-    ],
-    ?assertEqual(nomatch, emqx_authz_rule:matches(client_info(), ?SUB, <<"x/#">>, Rules)),
-    ?assertEqual(
-        {matched, allow}, emqx_authz_rule:matches(client_info(), ?SUB, <<"x/+">>, Rules)
+    ClientInfo = client_info(#{clientid => <<"y">>}),
+    lists:foreach(
+        fun({Filter, Topic}) ->
+            Invalid = emqx_authz_rule:compile({allow, all, subscribe, [Filter]}),
+            Next = emqx_authz_rule:compile({allow, all, subscribe, ["#"]}),
+            Info = #{filter => Filter, topic => Topic},
+            ?assertEqual(nomatch, emqx_authz_rule:match(ClientInfo, ?SUB, Topic, Invalid), Info),
+            ?assertEqual(
+                {matched, allow},
+                emqx_authz_rule:matches(ClientInfo, ?SUB, Topic, [Invalid, Next]),
+                Info
+            )
+        end,
+        [
+            {Filter, Topic}
+         || {Filters, Topics} <- [
+                {["x/#/y", "x/#/${clientid}"], [<<"x/#">>, <<"x/a/y">>, <<"x/+/y">>, <<"x/y">>]},
+                {["#/y", "#/${clientid}"], [<<"#">>, <<"a/y">>, <<"+/y">>, <<"y">>]}
+            ],
+            Filter <- Filters,
+            Topic <- Topics
+        ]
     ).
+
+-doc """
+The cost to check a subscription to a very long topic filter does not grow with the length of
+the topic filter for each rule. The topic filter is split once, and the check of a rule stops at
+the first level that differs.
+""".
+t_subscribe_long_topic_filter_cost(_) ->
+    Topic = <<"devices/", (binary:copy(<<"/">>, 60_000))/binary>>,
+    Rules = fun(Prefix, N) ->
+        [
+            emqx_authz_rule:compile(
+                {allow, all, subscribe, [Prefix ++ integer_to_list(I) ++ "/#"]}
+            )
+         || I <- lists:seq(1, N)
+        ]
+    end,
+    lists:foreach(
+        fun(Prefix) ->
+            One = subscribe_reductions(Topic, Rules(Prefix, 1)),
+            Many = subscribe_reductions(Topic, Rules(Prefix, 100)),
+            ct:pal("prefix: ~s, reductions with 1 rule: ~p, 100 rules: ~p", [Prefix, One, Many]),
+            ?assert(Many < 5 * One, #{prefix => Prefix, one => One, many => Many})
+        end,
+        ["devices/", "devices/${clientid}/"]
+    ).
+
+%% Runs in a new process, so that the heap of the test process does not change the result.
+subscribe_reductions(Topic, Rules) ->
+    ClientInfo = client_info(#{clientid => <<"c1">>}),
+    {Pid, MRef} = spawn_monitor(fun() ->
+        {reductions, R0} = process_info(self(), reductions),
+        nomatch = emqx_authz_rule:matches(ClientInfo, ?SUB, Topic, Rules),
+        {reductions, R1} = process_info(self(), reductions),
+        exit({reductions, R1 - R0})
+    end),
+    receive
+        {'DOWN', MRef, process, Pid, {reductions, Reductions}} -> Reductions;
+        {'DOWN', MRef, process, Pid, Reason} -> error(Reason)
+    end.
 
 %% Matching before topic filters were kept as binaries: split every filter and the topic.
 %% An allow rule for a subscribe checks that the topic filter is a subset of the rule filter.
@@ -1147,11 +1201,9 @@ word_match(Permission, Action, Topic, Filter, Username) ->
     end.
 
 word_match_mode(allow, #{action_type := subscribe}, TopicWords, FilterWords) ->
-    try
-        emqx_topic:is_subset(TopicWords, FilterWords)
-    catch
-        error:'topic_invalid_#' -> false
-    end;
+    %% A rule filter with `#` before its last level is not valid and matches nothing.
+    not lists:member('#', lists:droplast(FilterWords)) andalso
+        emqx_topic:intersection(TopicWords, FilterWords) =:= emqx_topic:join(TopicWords);
 word_match_mode(_Permission, _Action, TopicWords, FilterWords) ->
     emqx_topic:match(TopicWords, FilterWords).
 

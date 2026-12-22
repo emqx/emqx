@@ -327,6 +327,75 @@ t_sys_intersect(_) ->
     false = intersection(<<"$SYS/broker">>, <<"+/+">>),
     false = intersection(<<"$SYS/broker">>, <<"#">>).
 
+t_is_subset(_) ->
+    Cases = [
+        %% {T1, T2, Is T1 a subset of T2}
+        {<<"t/a">>, <<"t/a">>, true},
+        {<<"t/a">>, <<"t/+">>, true},
+        {<<"t/+">>, <<"t/+">>, true},
+        {<<"t/+">>, <<"t/#">>, true},
+        {<<"t">>, <<"t/#">>, true},
+        {<<"t/a/b">>, <<"#">>, true},
+        {<<"$SYS/+">>, <<"$SYS/#">>, true},
+        {<<"/">>, <<"+/+">>, true},
+        {<<"t/#">>, <<"t/+">>, false},
+        {<<"t/#">>, <<"t/+/#">>, false},
+        {<<"t/+">>, <<"t/a">>, false},
+        {<<"t/a/b">>, <<"t/a">>, false},
+        {<<"t/a">>, <<"t/a/b">>, false},
+        {<<"#">>, <<"+">>, false},
+        {<<"#">>, <<"+/#">>, false},
+        {<<"$SYS/a">>, <<"#">>, false},
+        {<<"$SYS/a">>, <<"+/a">>, false},
+        {<<"+/a">>, <<"$SYS/a">>, false}
+    ],
+    lists:foreach(
+        fun({T1, T2, Expected}) ->
+            [
+                ?assertEqual(Expected, emqx_topic:is_subset(A, B), #{t1 => A, t2 => B})
+             || A <- [T1, words(T1)], B <- [T2, words(T2)]
+            ]
+        end,
+        Cases
+    ).
+
+-doc """
+For valid filters, T1 is a subset of T2 when their intersection is T1. Checks all pairs of
+filters of up to 3 levels.
+""".
+t_is_subset_same_as_intersection(_) ->
+    Filters = [F || F <- all_filters(3), is_valid_filter(F)],
+    ?assertEqual(
+        [],
+        [
+            {T1, T2}
+         || T1 <- Filters,
+            T2 <- Filters,
+            emqx_topic:is_subset(T1, T2) =/= (intersection(T1, T2) =:= T1)
+        ]
+    ).
+
+-doc "A filter with `#` before its last level is not valid and has no subset.".
+t_is_subset_invalid_filter(_) ->
+    {Valid, Invalid} = lists:partition(fun is_valid_filter/1, all_filters(3)),
+    ?assert(lists:member(<<"a/#/b">>, Invalid)),
+    ?assertEqual([], [{T1, T2} || T1 <- Valid, T2 <- Invalid, emqx_topic:is_subset(T1, T2)]).
+
+all_filters(MaxLevels) ->
+    Levels = [<<"a">>, <<"b">>, <<"$x">>, <<>>, <<"+">>, <<"#">>],
+    [
+        iolist_to_binary(lists:join($/, Filter))
+     || N <- lists:seq(1, MaxLevels), Filter <- all_filters(N, Levels), Filter =/= [<<>>]
+    ].
+
+all_filters(0, _Levels) ->
+    [[]];
+all_filters(N, Levels) ->
+    [[Level | Rest] || Level <- Levels, Rest <- all_filters(N - 1, Levels)].
+
+is_valid_filter(Filter) ->
+    not lists:member('#', lists:droplast(words(Filter))).
+
 t_union(_) ->
     Union = fun(Topics) -> lists:sort(emqx_topic:union(Topics)) end,
     ?assertEqual([], Union([])),
