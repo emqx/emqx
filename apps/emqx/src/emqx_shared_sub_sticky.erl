@@ -23,20 +23,20 @@
 -define(BINDINGS, emqx_shared_sub_bindings).
 
 -type key() :: {pid(), emqx_types:group(), emqx_types:topic()}.
+-type binding() :: {emqx_shared_sub_v2:group_alias(), pid()}.
 
 %% API
 
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
--spec lookup(key()) -> pid() | undefined.
+-spec lookup(key()) -> binding() | undefined.
 lookup(Key) ->
     ets:lookup_element(?BINDINGS, Key, 2, undefined).
 
-%% Clear an invalid binding if selection found no replacement.
--spec bind(key(), pid() | false) -> pid() | false.
-bind(Key, Pid) ->
-    gen_server:call(?MODULE, {bind, Key, Pid}).
+-spec bind(key(), binding()) -> ok.
+bind(Key, Binding) ->
+    gen_server:call(?MODULE, {bind, Key, Binding}).
 
 -spec num_bindings() -> non_neg_integer() | undefined.
 num_bindings() ->
@@ -48,13 +48,10 @@ init([]) ->
     ok = emqx_utils_ets:new(?BINDINGS, [protected, ordered_set, {read_concurrency, true}]),
     {ok, #{}}.
 
-handle_call({bind, Key, false}, _From, Monitors) ->
-    ets:delete(?BINDINGS, Key),
-    {reply, false, Monitors};
-handle_call({bind, {Publisher, _, _} = Key, Pid}, _From, Monitors) when is_pid(Pid) ->
+handle_call({bind, {Publisher, _, _} = Key, Binding}, _From, Monitors) ->
     NMonitors = ensure_monitor(Publisher, Monitors),
-    ets:insert(?BINDINGS, {Key, Pid}),
-    {reply, Pid, NMonitors}.
+    ets:insert(?BINDINGS, {Key, Binding}),
+    {reply, ok, NMonitors}.
 
 handle_cast(_Msg, State) ->
     {noreply, State}.

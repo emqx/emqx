@@ -42,7 +42,7 @@ remembers the subscriber PID.
 %% Membership introspection
 -export([
     owners/2,
-    population/2,
+    lookup_population/2,
     lookup_subscriber/3,
     lookup_slot/3
 ]).
@@ -54,12 +54,13 @@ remembers the subscriber PID.
 
 -ifdef(TEST).
 -export([
-    pick_slot/4,
+    destination_local/5,
+    pick_slot/3,
     choose/4
 ]).
 -endif.
 
--export_type([local_state/0, dispatch_selection/0]).
+-export_type([local_state/0, dispatch_selection/0, group_alias/0]).
 
 -opaque local_state() :: ets:tid().
 
@@ -73,6 +74,9 @@ remembers the subscriber PID.
 
 -doc "Number of subscribers on an owner node for a group and topic filter.".
 -type population() :: pos_integer().
+
+-doc "Node-local alias for a group and topic filter, valid until the last local subscriber leaves.".
+-type group_alias() :: pos_integer().
 
 -doc "Zero-based index of a local subscriber for a group and topic filter.".
 -type slot() :: non_neg_integer().
@@ -109,9 +113,9 @@ create_tables() ->
 init_local() ->
     ok = mria:wait_for_tables([?SHARED_SUBSCRIPTION_V2]),
     %% Local membership for each group and topic filter:
-    %%   {{Group, Topic}, Count}      number of local subscribers
-    %%   {{Group, Topic, Slot}, Pid}  subscriber at slot 0..Count-1
-    %%   {{Group, Topic, Pid}, Slot}  reverse index for validation and removal
+    %%   {{Group, Topic}, {Alias, Count}}  local population and its alias
+    %%   {{Alias, Slot}, Pid}              subscriber at slot 0..Count-1
+    %%   {{Alias, Pid}, Slot}              reverse index for validation and removal
     ok = emqx_utils_ets:new(?SHARED_SUBSCRIBER, [
         protected, set, {read_concurrency, true}
     ]),
@@ -128,20 +132,28 @@ subscribe(G, T, Pid, Tab) when node(Pid) =:= node() ->
     %% NOTE
     %% Shared subscription manager serializes `subscribe/4` and `unsubscribe/4`.
     %% Concurrent ETS readers may observe intermediate states.
-    case ets:member(Tab, {G, T, Pid}) of
-        true ->
-            {false, Tab};
+    case lookup_population(G, T) of
         false ->
-            Slot = population(G, T),
-            Count = Slot + 1,
-            true = ets:insert(Tab, [
-                {{G, T, Slot}, Pid},
-                {{G, T, Pid}, Slot},
-                {{G, T}, Count}
-            ]),
-            ok = update_global(G, T, Count),
-            {Slot =:= 0, Tab}
+            Alias = erlang:unique_integer([positive]),
+            insert_subscriber(Tab, G, T, Alias, 0, Pid);
+        {Alias, Count} ->
+            case ets:member(Tab, {Alias, Pid}) of
+                true ->
+                    {false, Tab};
+                false ->
+                    insert_subscriber(Tab, G, T, Alias, Count, Pid)
+            end
     end.
+
+insert_subscriber(Tab, G, T, Alias, Slot, Pid) ->
+    Count = Slot + 1,
+    true = ets:insert(Tab, [
+        {{Alias, Slot}, Pid},
+        {{Alias, Pid}, Slot},
+        {{G, T}, {Alias, Count}}
+    ]),
+    ok = update_global(G, T, Count),
+    {Slot =:= 0, Tab}.
 
 -spec unsubscribe(emqx_types:group(), emqx_types:topic(), pid(), local_state()) ->
     {_LastLocal :: boolean(), local_state()}.
@@ -150,8 +162,9 @@ unsubscribe(G, T, Pid, Tab) ->
     %% Shared subscription manager serializes `subscribe/4` and `unsubscribe/4`.
     %% Concurrent ETS readers may observe intermediate states.
     maybe
-        [{_, Slot}] ?= ets:take(Tab, {G, T, Pid}),
-        LastSlot = population(G, T) - 1,
+        {Alias, Count} ?= lookup_population(G, T),
+        [{_, Slot}] ?= ets:take(Tab, {Alias, Pid}),
+        LastSlot = Count - 1,
         %% Keep slots consecutive:
         %% If another subscriber occupies the last slot, move it into the vacated
         %% slot before deleting the last slot.
@@ -159,27 +172,28 @@ unsubscribe(G, T, Pid, Tab) ->
             LastSlot when LastSlot =:= 0 ->
                 ets:delete(Tab, {G, T});
             LastSlot ->
-                ets:insert(Tab, {{G, T}, LastSlot});
+                ets:insert(Tab, {{G, T}, {Alias, LastSlot}});
             _ ->
-                Swap = ets:lookup_element(Tab, {G, T, LastSlot}, 2),
+                Swap = ets:lookup_element(Tab, {Alias, LastSlot}, 2),
                 ets:insert(Tab, [
-                    {{G, T, Slot}, Swap},
-                    {{G, T, Swap}, Slot},
-                    {{G, T}, LastSlot}
+                    {{Alias, Slot}, Swap},
+                    {{Alias, Swap}, Slot},
+                    {{G, T}, {Alias, LastSlot}}
                 ])
         end,
-        ets:delete(Tab, {G, T, LastSlot}),
+        ets:delete(Tab, {Alias, LastSlot}),
         ok = update_global(G, T, LastSlot),
         {LastSlot =:= 0, Tab}
     else
-        [] ->
+        _ ->
             {false, Tab}
     end.
 
--doc "Return the local subscriber count for the group and topic filter.".
--spec population(emqx_types:group(), emqx_types:topic()) -> 0 | population().
-population(G, T) ->
-    ets:lookup_element(?SHARED_SUBSCRIBER, {G, T}, 2, 0).
+-doc "Return the local alias and count together, or `false` if there are no local members.".
+-spec lookup_population(emqx_types:group(), emqx_types:topic()) ->
+    {group_alias(), population()} | false.
+lookup_population(G, T) ->
+    ets:lookup_element(?SHARED_SUBSCRIBER, {G, T}, 2, false).
 
 update_global(G, T, 0) ->
     mria:dirty_delete(?SHARED_SUBSCRIPTION_V2, {G, T, node()});
@@ -221,7 +235,12 @@ BPAPI v2 target: owner node queries @ `emqx_shared_sub_proto_v2:list_subscribers
 """.
 -spec list_local_subscribers(emqx_types:group(), emqx_types:topic()) -> [pid()].
 list_local_subscribers(G, T) ->
-    ets:select(?SHARED_SUBSCRIBER, [{{{G, T, '$1'}, '_'}, [{is_pid, '$1'}], ['$1']}]).
+    case lookup_population(G, T) of
+        false ->
+            [];
+        {Alias, _} ->
+            ets:select(?SHARED_SUBSCRIBER, [{{{Alias, '$1'}, '_'}, [{is_pid, '$1'}], ['$1']}])
+    end.
 
 %% Publisher-side dispatch
 
@@ -282,11 +301,11 @@ owners(G, T) ->
     ets:select(?SHARED_SUBSCRIPTION_V2, [{Pattern, [], [{{'$1', '$2'}}]}]).
 
 has_local(G, T, Exclude) ->
-    case population(G, T) of
-        0 ->
+    case lookup_population(G, T) of
+        false ->
             false;
-        1 when is_pid(Exclude) ->
-            not ets:member(?SHARED_SUBSCRIBER, {G, T, Exclude});
+        {Alias, 1} when is_pid(Exclude) ->
+            not ets:member(?SHARED_SUBSCRIBER, {Alias, Exclude});
         _ ->
             true
     end.
@@ -384,7 +403,7 @@ dispatch_local(G, T, Selection, Msg, Exclude) ->
     case destination_local(G, T, Selection, Exclude) of
         false ->
             redispatch(G, T, Selection, Msg, Exclude);
-        Pid ->
+        {_Alias, Pid} ->
             Pid ! emqx_shared_sub:delivery(G, T, Msg),
             {ok, 1}
     end.
@@ -397,43 +416,75 @@ redispatch(_G, _T, _Selection, _Msg, _Exclude) ->
 destination_local(G, T, {sticky, Publisher, Selection}, Exclude) ->
     Key = {Publisher, G, T},
     maybe
-        Pid = emqx_shared_sub_sticky:lookup(Key),
-        true ?= is_pid(Pid),
+        {Alias, Pid} = Binding ?= emqx_shared_sub_sticky:lookup(Key),
         true ?= Pid =/= Exclude,
         true ?= is_process_alive(Pid),
-        true ?= ets:member(?SHARED_SUBSCRIBER, {G, T, Pid}),
-        Pid
+        true ?= ets:member(?SHARED_SUBSCRIBER, {Alias, Pid}),
+        Binding
     else
-        false ->
-            emqx_shared_sub_sticky:bind(Key, pick_subscriber(G, T, Selection, Exclude))
+        _ ->
+            case destination_local(G, T, Selection, Exclude) of
+                false ->
+                    false;
+                NBinding ->
+                    ok = emqx_shared_sub_sticky:bind(Key, NBinding),
+                    NBinding
+            end
     end;
 destination_local(G, T, Selection, Exclude) ->
-    pick_subscriber(G, T, Selection, Exclude).
-
-pick_subscriber(G, T, Selection, Exclude) ->
-    case population(G, T) of
-        0 ->
+    case lookup_population(G, T) of
+        false ->
             false;
-        Count ->
-            pick_slot(G, T, Selection rem Count, Exclude)
+        Population ->
+            destination_local(G, T, Population, Selection, Exclude)
     end.
 
--spec pick_slot(
+-spec destination_local(
     emqx_types:group(),
     emqx_types:topic(),
-    slot(),
+    {group_alias(), population()},
+    non_neg_integer(),
     pid() | undefined
-) -> pid() | false.
-pick_slot(G, T, Slot, Exclude) ->
-    case lookup_subscriber(G, T, Slot) of
+) -> {group_alias(), pid()} | false.
+destination_local(G, T, Population, Selection, Exclude) ->
+    case pick_local(Population, Selection, Exclude) of
+        excluded ->
+            false;
+        empty ->
+            %% Last subscriber may have left and a new one joined during selection:
+            case lookup_population(G, T) of
+                false ->
+                    false;
+                NPopulation ->
+                    case pick_local(NPopulation, Selection, Exclude) of
+                        empty -> false;
+                        excluded -> false;
+                        Binding -> Binding
+                    end
+            end;
+        Binding ->
+            Binding
+    end.
+
+pick_local({Alias, Count}, Selection, Exclude) ->
+    case pick_slot(Alias, Selection rem Count, Exclude) of
+        Pid when is_pid(Pid) ->
+            {Alias, Pid};
+        Reason ->
+            Reason
+    end.
+
+-spec pick_slot(group_alias(), slot(), pid() | undefined) -> pid() | empty | excluded.
+pick_slot(Alias, Slot, Exclude) ->
+    case lookup_subscriber(Alias, Slot) of
         false when Slot =/= 0 ->
             %% Concurrent `unsubscribe/4` may have deleted this slot since we read
             %% the count. Use slot 0, as it stays occupied as long as any local
             %% subscriber remains.
-            pick_slot(G, T, 0, Exclude);
+            pick_slot(Alias, 0, Exclude);
         false ->
-            %% Slot 0 is unavailable, no more local subscribers.
-            false;
+            %% No subscribers remain under this alias.
+            empty;
         Exclude ->
             %% Try the lowest other slot once, bounding the search to three reads.
             AltSlot =
@@ -442,8 +493,12 @@ pick_slot(G, T, Slot, Exclude) ->
                     _ -> 0
                 end,
             %% Concurrent `unsubscribe/4` may have moved the excluded PID here.
-            AltPid = lookup_subscriber(G, T, AltSlot),
-            AltPid =/= Exclude andalso AltPid;
+            case lookup_subscriber(Alias, AltSlot) of
+                false when AltSlot =:= 0 -> empty;
+                false -> excluded;
+                Exclude -> excluded;
+                AltPid -> AltPid
+            end;
         Pid ->
             Pid
     end.
@@ -452,10 +507,19 @@ pick_slot(G, T, Slot, Exclude) ->
 -spec lookup_subscriber(emqx_types:group(), emqx_types:topic(), slot()) ->
     pid() | false.
 lookup_subscriber(G, T, Slot) ->
-    ets:lookup_element(?SHARED_SUBSCRIBER, {G, T, Slot}, 2, false).
+    maybe
+        {Alias, _} ?= lookup_population(G, T),
+        lookup_subscriber(Alias, Slot)
+    end.
+
+lookup_subscriber(Alias, Slot) ->
+    ets:lookup_element(?SHARED_SUBSCRIBER, {Alias, Slot}, 2, false).
 
 -doc "Return the subscriber's local slot, or `false` if the PID is absent.".
 -spec lookup_slot(emqx_types:group(), emqx_types:topic(), pid()) ->
     slot() | false.
 lookup_slot(G, T, Pid) ->
-    ets:lookup_element(?SHARED_SUBSCRIBER, {G, T, Pid}, 2, false).
+    maybe
+        {Alias, _} ?= lookup_population(G, T),
+        ets:lookup_element(?SHARED_SUBSCRIBER, {Alias, Pid}, 2, false)
+    end.

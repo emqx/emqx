@@ -26,6 +26,10 @@ init_per_suite(Config) ->
 end_per_suite(Config) ->
     emqx_cth_suite:stop(proplists:get_value(apps, Config)).
 
+init_per_testcase(_, Config) ->
+    ?retry(10, 100, ?assertEqual(0, emqx_shared_sub_sticky:num_bindings())),
+    Config.
+
 end_per_testcase(_, _) ->
     emqx_common_test_helpers:call_janitor().
 
@@ -50,7 +54,7 @@ t_subscribe_unsubscribe(_) ->
     ok = emqx_shared_sub:subscribe(G, T, B),
     ?onExit(emqx_shared_sub:unsubscribe(G, T, B)),
     ok = emqx_shared_sub:subscribe(G, T, A),
-    ?assertEqual(2, emqx_shared_sub_v2:population(G, T)),
+    ?assertMatch({_, 2}, emqx_shared_sub_v2:lookup_population(G, T)),
     ?assertEqual(2, emqx_shared_sub_v2:subscription_count()),
     ?assertEqual([{node(), 2}], emqx_shared_sub_v2:owners(G, T)),
     Pids = emqx_shared_sub_v2:list_local_subscribers(G, T),
@@ -63,7 +67,7 @@ t_subscribe_unsubscribe(_) ->
     ?assertEqual(false, emqx_shared_sub_v2:lookup_slot(G, T, A)),
     ?assertEqual(1, emqx_shared_sub_v2:subscription_count()),
     ok = emqx_shared_sub:unsubscribe(G, T, B),
-    ?assertNot(ets:member(?SHARED_SUBSCRIBER, {G, T})),
+    ?assertEqual(false, emqx_shared_sub_v2:lookup_population(G, T)),
     ?assertEqual(0, emqx_shared_sub_v2:subscription_count()).
 
 -doc """
@@ -215,17 +219,37 @@ t_stale_slot(_) ->
     ?onExit(B ! stop),
     ok = subscribe(G, T, A),
     ok = subscribe(G, T, B),
+    {Alias, 2} = emqx_shared_sub_v2:lookup_population(G, T),
     %% A stale selection refers to the tail that just moved to slot zero.
     ok = emqx_shared_sub:unsubscribe(G, T, A),
-    ?assertEqual(B, emqx_shared_sub_v2:pick_slot(G, T, 1, undefined)),
-    ?assertEqual(false, emqx_shared_sub_v2:pick_slot(G, T, 1, B)),
+    ?assertEqual(B, emqx_shared_sub_v2:pick_slot(Alias, 1, undefined)),
+    ?assertEqual(excluded, emqx_shared_sub_v2:pick_slot(Alias, 1, B)),
     ok = emqx_shared_sub:subscribe(G, T, A),
-    ?assertEqual(A, emqx_shared_sub_v2:pick_slot(G, T, 2, B)),
-    ?assertEqual(B, emqx_shared_sub_v2:pick_slot(G, T, 1, A)),
+    ?assertEqual(A, emqx_shared_sub_v2:pick_slot(Alias, 2, B)),
+    ?assertEqual(B, emqx_shared_sub_v2:pick_slot(Alias, 1, A)),
     ok = emqx_shared_sub:unsubscribe(G, T, B),
-    ?assertEqual(false, emqx_shared_sub_v2:pick_slot(G, T, 1, A)),
+    ?assertEqual(excluded, emqx_shared_sub_v2:pick_slot(Alias, 1, A)),
+    ?assertEqual(false, emqx_shared_sub_v2:destination_local(G, T, {Alias, 1}, 0, A)),
     ok = emqx_shared_sub:unsubscribe(G, T, A),
+    ?assertEqual(empty, emqx_shared_sub_v2:pick_slot(Alias, 1, undefined)),
     ?assertEqual({error, no_subscribers}, emqx_shared_sub_v2:dispatch_local(G, T, 0, #message{})).
+
+-doc """
+This testcase verifies that selection finds the replacement subscriber
+when the local population is recreated after the initial lookup.
+""".
+t_select_across_recreation(_) ->
+    G = ~"recreate",
+    T = ~"t",
+    A = self(),
+    B = forwarder(A),
+    ?onExit(B ! stop),
+    ok = subscribe(G, T, A),
+    Population = emqx_shared_sub_v2:lookup_population(G, T),
+    ok = emqx_shared_sub:unsubscribe(G, T, A),
+    ok = subscribe(G, T, B),
+    {Alias, 1} = emqx_shared_sub_v2:lookup_population(G, T),
+    ?assertEqual({Alias, B}, emqx_shared_sub_v2:destination_local(G, T, Population, 0, undefined)).
 
 -doc """
 This testcase verifies sticky delivery across membership changes.
@@ -282,6 +306,28 @@ t_sticky_publisher_lifetime(_) ->
     ?assertEqual(2, emqx_shared_sub_sticky:num_bindings()),
     Publisher ! stop,
     ?retry(10, 100, ?assertEqual(0, emqx_shared_sub_sticky:num_bindings())).
+
+-doc """
+This testcase verifies that a replacement subscriber receives sticky
+delivery after population recreation without adding another binding.
+""".
+t_sticky_replace_binding(_) ->
+    G = ~"sticky-replace",
+    T = ~"t",
+    A = self(),
+    B = forwarder(A),
+    ?onExit(B ! stop),
+    Msg = #message{},
+    D = emqx_shared_sub:delivery(G, T, Msg),
+    Selection = {sticky, A, 0},
+    ok = subscribe(G, T, A),
+    {ok, 1} = emqx_shared_sub_v2:dispatch_local(G, T, Selection, Msg),
+    ?assertReceive(D),
+    ok = emqx_shared_sub:unsubscribe(G, T, A),
+    ok = subscribe(G, T, B),
+    {ok, 1} = emqx_shared_sub_v2:dispatch_local(G, T, Selection, Msg),
+    ?assertReceive({B, D}),
+    ?assertEqual(1, emqx_shared_sub_sticky:num_bindings()).
 
 -doc """
 This testcase verifies that sticky delivery resumes after the worker restarts.
