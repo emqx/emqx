@@ -168,20 +168,8 @@ t_managed_certs(_Config) ->
         #{?FILE_KIND_CA => CAFile, ?FILE_KIND_CHAIN => CertFile, ?FILE_KIND_KEY => KeyFile}
     ),
     ok = emqx_managed_certs:add_managed_files(?global_ns, BundleName, Files),
-    ActorMF = mk_actor_mf(TargetCluster),
     Link = mk_self_tls_link(TargetCluster, BundleName),
-    ?check_trace(
-        #{timetrap => 10_000},
-        begin
-            {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
-            ?block_until(#{?snk_kind := "cluster_link_routerepl_connected", actor := Actor}),
-            true = erlang:unlink(RouteRepl),
-            ok = gen:stop(RouteRepl, shutdown, infinity)
-        end,
-        fun(Trace) ->
-            ?assertEqual([], ?of_kind("cluster_link_routerepl_connection_failed", Trace))
-        end
-    ).
+    check_tls_connection(Actor, Link).
 
 t_default_ciphers_chacha20(init, Config) ->
     Config;
@@ -196,27 +184,33 @@ converter. The general TLS client converter excludes this cipher by default.
 t_default_ciphers_chacha20(_Config) ->
     Actor = ?FUNCTION_NAME,
     TargetCluster = <<"chacha20">>,
-    ActorMF = mk_actor_mf(TargetCluster),
     emqx_cth_listener:with_tls12_chacha20_listener(Actor, fun(Port) ->
         Link = mk_self_tls_link(TargetCluster, Port, #{<<"enable">> => true}),
-        ?check_trace(
-            #{timetrap => 10_000},
-            begin
-                {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
-                try
-                    {ok, _} = ?block_until(
-                        #{?snk_kind := "cluster_link_routerepl_connected", actor := Actor}, 5_000
-                    )
-                after
-                    unlink(RouteRepl),
-                    gen:stop(RouteRepl, shutdown, infinity)
-                end
-            end,
-            fun(Trace) ->
-                ?assertEqual([], ?of_kind("cluster_link_routerepl_connection_failed", Trace))
-            end
-        )
+        check_tls_connection(Actor, Link)
     end).
+
+check_tls_connection(Actor, #{name := TargetCluster} = Link) ->
+    ActorMF = mk_actor_mf(TargetCluster),
+    ?check_trace(
+        #{timetrap => 10_000},
+        begin
+            {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
+            try
+                {ok, #{?snk_meta := #{pid := Manager}}} = ?block_until(
+                    #{?snk_kind := "cluster_link_routerepl_connected", actor := Actor}, 5_000
+                ),
+                %% The manager emits connected before calling emqtt:subscribe/3.
+                %% It can only answer a system request once the callback returns.
+                _ = sys:get_state(Manager, 5_000)
+            after
+                unlink(RouteRepl),
+                ok = gen:stop(RouteRepl, shutdown, infinity)
+            end
+        end,
+        fun(Trace) ->
+            ?assertEqual([], ?of_kind("cluster_link_routerepl_connection_failed", Trace))
+        end
+    ).
 
 -doc """
 Checks that route replication reports a connection failure and keeps running when the
