@@ -1792,9 +1792,8 @@ handle_info(_Info, State) ->
     {noreply, State}.
 
 terminate(_Reason, State) ->
-    %% A normal stop must preserve ACKs still inside the flush window. An
-    %% abrupt death cannot run this callback; those ACKs are then redelivered,
-    %% which at-least-once permits.
+    %% Flush ACKs held by this delivery owner. Other owners may have
+    %% already stopped before storing ACKs sent by this device shard.
     _ = flush_delivery_acks(State),
     ok.
 code_change(_OldVsn, State, _Extra) ->

@@ -19,8 +19,9 @@ All notable changes to the emqx_bcast plugin since version `0.1.0` are documente
 ### Upgrade notes
 
 Stop and uninstall the old plugin on all nodes before installing 0.5.0.
-Do not mix plugin versions in one cluster. See the
-[cluster upgrade procedure](USAGE.md#cluster-wide-upgrades-and-operations).
+Do not mix plugin versions in one cluster. After restart, devices may receive
+QoS 1 messages again if their acknowledgements were still pending at shutdown.
+See the [cluster upgrade procedure](USAGE.md#cluster-wide-upgrades-and-operations).
 
 ## 0.4.5
 

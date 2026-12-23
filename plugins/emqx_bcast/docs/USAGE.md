@@ -222,5 +222,7 @@ Different versions of the `emqx_bcast` plugin must never run in one cluster.
   upgraded. This is operational guidance, not a plugin compatibility
   requirement.
 
-If the plugin is stopped, the plugin API is unavailable. Persisted delivery, ACK
-and message rows are recovered when the plugin starts again.
+While the plugin is stopped, its API is unavailable. On restart, the plugin
+recovers persisted deliveries, acknowledgements and messages. A device can
+receive a QoS 1 message again if the plugin stopped before it stored the
+device's PUBACK, even during a planned upgrade.
