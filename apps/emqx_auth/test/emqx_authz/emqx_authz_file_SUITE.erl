@@ -437,7 +437,8 @@ t_superuser(_Config) ->
 
 -doc """
 An allow rule grants a SUBSCRIBE only for a topic filter that is a subset of the rule filter.
-A deny rule still refuses a topic filter that is wider than its filter.
+A deny rule refuses a topic filter that has a topic in common with its filter, also when a
+later allow rule covers the topic filter.
 """.
 t_subscribe_subset(_Config) ->
     ok = setup_config(?RAW_SOURCE#{
@@ -465,7 +466,10 @@ t_subscribe_subset(_Config) ->
                 {?RC_GRANTED_QOS_0, <<"$share/g/public/+">>},
                 {?RC_NOT_AUTHORIZED, <<"d/#">>},
                 {?RC_NOT_AUTHORIZED, <<"d/a">>},
-                {?RC_GRANTED_QOS_0, <<"d/a/b">>}
+                {?RC_NOT_AUTHORIZED, <<"d/+/#">>},
+                {?RC_NOT_AUTHORIZED, <<"$share/g/d/+/#">>},
+                {?RC_GRANTED_QOS_0, <<"d/a/b">>},
+                {?RC_GRANTED_QOS_0, <<"d/+/b">>}
             ]
         )
     after

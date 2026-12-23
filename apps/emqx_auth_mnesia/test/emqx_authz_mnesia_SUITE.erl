@@ -473,6 +473,41 @@ t_subscribe_subset(_Config) ->
     test_authz(allow, Rule(<<"allow">>, <<"t/#">>), Check(<<"t/+">>)).
 
 -doc """
+A deny rule from the built-in database refuses a SUBSCRIBE to a topic filter that has a topic in
+common with the rule filter, also when a later allow rule covers the topic filter.
+""".
+t_subscribe_deny_intersection(_Config) ->
+    ClientInfo = emqx_authz_test_lib:base_client_info(),
+    Rule = fun(Permission, Topic) ->
+        #{<<"permission">> => Permission, <<"action">> => <<"subscribe">>, <<"topic">> => Topic}
+    end,
+    ok = store_rules(?global_ns, all, [
+        Rule(<<"deny">>, <<"devices/secret/#">>), Rule(<<"allow">>, <<"devices/#">>)
+    ]),
+    try
+        lists:foreach(
+            fun({Expected, Topic}) ->
+                ?assertEqual(
+                    Expected,
+                    emqx_access_control:authorize(
+                        emqx_authz_context:make(ClientInfo), ?AUTHZ_SUBSCRIBE, Topic
+                    ),
+                    #{topic => Topic}
+                )
+            end,
+            [
+                {deny, <<"devices/secret/a">>},
+                {deny, <<"devices/+/#">>},
+                {deny, <<"devices/#">>},
+                {allow, <<"devices/public/#">>},
+                {allow, <<"devices/public/+">>}
+            ]
+        )
+    after
+        ok = emqx_authz_mnesia:purge_rules(?global_ns)
+    end.
+
+-doc """
 Tests that `purge_rules/1` with a namespace deletes only that namespace's rules, leaving
 global and other-namespace rules intact.
 """.

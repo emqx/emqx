@@ -27,6 +27,7 @@
     parse/1,
     parse/2,
     intersection/2,
+    intersects/2,
     is_subset/2,
     union/1
 ]).
@@ -226,6 +227,21 @@ intersection(Topic1, Topic2) ->
     case intersect_start(Topic1, Topic2) of
         false -> false;
         Intersection -> join(Intersection)
+    end.
+
+%% @doc Tells if two topics or filters have a topic in common. For valid filters it is the same as
+%% `intersection(T1, T2) =/= false', but it does not build the intersection, so it does not fail
+%% when a filter has `#` before its last level.
+-spec intersects(TopicOrFilter, TopicOrFilter) -> boolean() when
+    TopicOrFilter :: topic() | words().
+intersects(T1, T2) when is_binary(T1) ->
+    intersects(words(T1), T2);
+intersects(T1, T2) when is_binary(T2) ->
+    intersects(T1, words(T2));
+intersects(T1, T2) ->
+    case intersect_start(T1, T2) of
+        false -> false;
+        _ -> true
     end.
 
 intersect_start([<<"$", _/bytes>> | _], [W | _]) when ?IS_WILDCARD(W) ->

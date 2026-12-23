@@ -149,20 +149,37 @@ t_topic_rules_v2(_Config) ->
     },
     test_topic_rules(JWT).
 
+-doc """
+A deny rule from the JWT refuses a SUBSCRIBE to a topic filter that has a topic in common with
+the rule filter, also when a later allow rule covers the topic filter.
+""".
+t_topic_rules_v2_deny_intersection(_Config) ->
+    JWT = #{
+        <<"exp">> => erlang:system_time(second) + 60,
+        <<"acl">> => [
+            #{
+                <<"permission">> => <<"deny">>,
+                <<"action">> => <<"sub">>,
+                <<"topics">> => [<<"devices/secret/#">>]
+            },
+            #{
+                <<"permission">> => <<"allow">>,
+                <<"action">> => <<"sub">>,
+                <<"topics">> => [<<"devices/#">>]
+            }
+        ],
+        <<"username">> => <<"username">>
+    },
+    subscribe_cases(JWT, [
+        {deny, <<"devices/secret/a">>},
+        {deny, <<"devices/+/#">>},
+        {deny, <<"devices/#">>},
+        {deny, <<"$share/g/devices/+/#">>},
+        {allow, <<"devices/public/#">>},
+        {allow, <<"devices/public/+">>}
+    ]).
+
 test_topic_rules(JWTInput) ->
-    JWT = generate_jws(JWTInput),
-
-    {ok, C} = emqtt:start_link(
-        [
-            {clean_start, true},
-            {proto_ver, v5},
-            {clientid, <<"clientid">>},
-            {username, <<"username">>},
-            {password, JWT}
-        ]
-    ),
-    {ok, _} = emqtt:connect(C),
-
     Cases = [
         {deny, <<"testpub1/username">>},
         {deny, <<"testpub2/clientid">>},
@@ -199,7 +216,20 @@ test_topic_rules(JWTInput) ->
         {deny, <<"testall1/clientid">>},
         {deny, <<"testall4/foobar">>}
     ],
+    subscribe_cases(JWTInput, Cases).
 
+subscribe_cases(JWTInput, Cases) ->
+    JWT = generate_jws(JWTInput),
+    {ok, C} = emqtt:start_link(
+        [
+            {clean_start, true},
+            {proto_ver, v5},
+            {clientid, <<"clientid">>},
+            {username, <<"username">>},
+            {password, JWT}
+        ]
+    ),
+    {ok, _} = emqtt:connect(C),
     lists:foreach(
         fun
             ({allow, Topic}) ->

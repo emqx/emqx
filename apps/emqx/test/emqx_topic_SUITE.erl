@@ -385,6 +385,33 @@ t_is_subset_invalid_filter(_) ->
         )
     ).
 
+-doc """
+For valid filters, two filters intersect when their intersection is not false. A filter with `#`
+before its last level does not make the check fail.
+""".
+t_intersects(_) ->
+    ?assert(
+        proper:quickcheck(
+            ?FORALL(
+                {T1, T2},
+                subset_pair_gen(),
+                emqx_topic:intersects(T1, T2) =:= (intersection(T1, T2) =/= false) andalso
+                    emqx_topic:intersects(T2, T1) =:= emqx_topic:intersects(T1, T2)
+            ),
+            [{numtests, 20000}, {to_file, user}]
+        )
+    ),
+    ?assert(
+        proper:quickcheck(
+            ?FORALL(
+                {T1, T2},
+                invalid_pair_gen(),
+                is_boolean(emqx_topic:intersects(T1, T2))
+            ),
+            [{numtests, 20000}, {to_file, user}]
+        )
+    ).
+
 subset_level_gen() ->
     oneof([<<"a">>, <<"b">>, <<"$x">>, <<>>, <<"+">>]).
 
