@@ -1909,11 +1909,13 @@ t_restored_ack_rebuild_and_reack(_Config) ->
         ?assert(wait_until(fun() -> device_order(PK, DN) =:= [Did] end, 100)),
         ?assertEqual(1, gen_server:call(index_shard_name(4), {activate})),
         ?assertEqual([Did], device_order(PK, DN)),
+        ReackedAt = mono_ms(),
         Ack(),
         ?assertEqual(Before + 1, metric(<<"batch_pub_qos1_acked">>)),
         ?assertEqual(0, gen_server:call(index_shard_name(4), {activate})),
         ?assertEqual([], device_order(PK, DN)),
-        ?assert(wait_until(fun() -> device_order(PK, DN) =:= [Did] end, 100)),
+        ?assert(wait_until(fun() -> device_order(PK, DN) =:= [Did] end, 180)),
+        ?assert(mono_ms() - ReackedAt >= 5000),
         ?assertEqual(6, pending_ack_casts(Owner, Did, DN)),
         ?assertEqual(duplicate, emqx_bcast_storage:process_ack(PK, DN, Did))
     after

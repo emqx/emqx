@@ -3655,13 +3655,20 @@ send_delivery_acks(Source, Pairs, Kind) ->
     ).
 
 add_pending_delivery_acks(Pairs, State = #{pending_delivery_acks := Pending0}) ->
-    Due = ack_now_ms() + ?PENDING_ACK_RETRY_MS,
+    Now = ack_now_ms(),
+    Due = Now + ?PENDING_ACK_RETRY_MS,
     Pending = lists:foldl(
         fun({Did, PK, DN, Attempts}, Acc) ->
             {PK, DNs} = maps:get(Did, Acc, {PK, #{}}),
-            case ack_entry_available(DN, DNs) of
-                true -> Acc#{Did => {PK, DNs#{DN => {0, Due, Attempts}}}};
-                false -> Acc
+            case maps:get(DN, DNs, undefined) of
+                undefined ->
+                    Acc#{Did => {PK, DNs#{DN => {0, Due, Attempts}}}};
+                {restored, _, _} ->
+                    %% Forward the ACK immediately, then back off retries for this target.
+                    Later = Now + ?RESTORED_ACK_RETRY_MS,
+                    Acc#{Did => {PK, DNs#{DN => {0, Later, Attempts}}}};
+                _ ->
+                    Acc
             end
         end,
         Pending0,
