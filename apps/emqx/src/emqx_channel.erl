@@ -1130,10 +1130,14 @@ process_disconnect(
     Channel = #channel{conninfo = ConnInfo}
 ) ->
     NConnInfo = ConnInfo#{disconn_props => Properties},
-    NChannel = maybe_clean_will_msg(ReasonCode, Channel#channel{conninfo = NConnInfo}),
-    post_process_disconnect(ReasonCode, Properties, NChannel).
+    post_process_disconnect(ReasonCode, Properties, Channel#channel{conninfo = NConnInfo}).
 
 %% MQTT-v5.0: 3.14.2.2.2 Session Expiry Interval
+%% The server does not treat this DISCONNECT as valid: "If such a non-zero Session
+%% Expiry Interval is received by the Server, it does not treat it as a valid
+%% DISCONNECT packet." It closes the connection with a Protocol Error. The Will
+%% Message is kept, because only a valid DISCONNECT with Reason Code 0x00 discards
+%% it [MQTT-3.1.2-8], [MQTT-3.14.4-3].
 post_process_disconnect(
     _ReasonCode,
     #{'Session-Expiry-Interval' := Interval},
@@ -1142,8 +1146,9 @@ post_process_disconnect(
     Interval > 0
 ->
     handle_out(disconnect, ?RC_PROTOCOL_ERROR, Channel);
-post_process_disconnect(ReasonCode, Properties, Channel) ->
-    NChannel = maybe_update_expiry_interval(Properties, Channel),
+post_process_disconnect(ReasonCode, Properties, Channel0) ->
+    Channel1 = maybe_clean_will_msg(ReasonCode, Channel0),
+    NChannel = maybe_update_expiry_interval(Properties, Channel1),
     {ok, {close, disconnect_reason(ReasonCode)}, NChannel}.
 
 maybe_update_expiry_interval(
