@@ -134,12 +134,15 @@ identify_connection(From) ->
 
 %% `From' is the client ID in the CONNECT packet. It is empty when the broker assigned
 %% the client ID, and different when the broker or the authentication replaced it.
-%% The metadata has the final client ID, but only the first characters of a long one.
-will_clientid(From, ClientId) ->
+%% The metadata has the final client ID, but `emqx_logger' cuts an ID of 64 bytes or more
+%% to 64 characters. Use `From' only when it is the full form of such an ID.
+will_clientid(From, ClientId) when byte_size(ClientId) >= 64 ->
     case string:prefix(From, ClientId) of
         nomatch -> ClientId;
         _ -> From
-    end.
+    end;
+will_clientid(_From, ClientId) ->
+    ClientId.
 
 parse_peername(Peername) ->
     maybe

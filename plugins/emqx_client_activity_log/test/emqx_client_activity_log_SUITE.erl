@@ -256,6 +256,8 @@ t_will_clientid(Config) ->
     Cases = [
         {<<>>, disabled},
         {<<"orig">>, Expression},
+        %% The new ID is a prefix of the original ID.
+        {<<"new-id-orig">>, Expression},
         {LongId, disabled}
     ],
     on_exit(fun() -> Override(disabled) end),
