@@ -221,6 +221,8 @@
 %% arrived yet. Every name keeps its own due time, so a late ACK is not pulled
 %% into an earlier timer. This is independent of the owner flush window above.
 -define(PENDING_ACK_RETRY_MS, 500).
+%% Batch nearby deadlines to bound full scans of unconfirmed names during a write stall.
+-define(PENDING_ACK_MIN_TICK_MS, 20).
 -define(ACK_PROBE_MS, 200).
 -define(RESTORED_ACK_RETRY_MS, 5000).
 
@@ -3689,7 +3691,7 @@ reschedule_pending_ack_retry(
     Checking = maps:get(pending_ack_check, State, undefined) =/= undefined,
     case earliest_pending_ack_due(Pending, Checking) of
         undefined -> State#{pending_ack_retry_ref => undefined};
-        Due -> start_pending_ack_timer(max(0, Due - ack_now_ms()), State)
+        Due -> start_pending_ack_timer(max(?PENDING_ACK_MIN_TICK_MS, Due - ack_now_ms()), State)
     end.
 
 %% Removing names never postpones a retry. Keeping an early timer is safe:
