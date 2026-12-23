@@ -79,7 +79,7 @@
 ]).
 
 %% Internal callback
--export([wakeup_from_hib/2, recvloop/2, drain_loop/3, get_state/1]).
+-export([wakeup_from_hib/2, recvloop/2, recvloop/3, get_state/1]).
 
 %% Export for CT
 -export([set_field/3]).
@@ -158,6 +158,10 @@
         tag => "MQTT"
     })
 ).
+
+%% A connection runs a minor GC after it has handled this many messages, so that
+%% garbage does not grow the heap while the connection waits for more messages.
+-define(MINOR_GC_EVERY, 4).
 
 -define(IS_NORMAL_SOCKET_ERROR(R),
     % Normal close
@@ -427,7 +431,7 @@ run_loop(
                     %% Handle the error it left in the mailbox, so that an
                     %% oversized first packet is reported and counted as such
                     %% rather than as a plain close.
-                    handle_recv(ErrorMsg, Parent, State);
+                    handle_recv(ErrorMsg, Parent, State, ?MINOR_GC_EVERY);
                 none ->
                     ok = Transport:fast_close(Socket),
                     exit_on_sock_error(Reason)
@@ -453,62 +457,49 @@ exit_on_sock_error(Reason) ->
 %%--------------------------------------------------------------------
 %% Recv Loop
 
+recvloop(Parent, State) ->
+    recvloop(Parent, State, ?MINOR_GC_EVERY).
+
+%% `GcIn' is the number of messages to handle before the next minor GC.
+recvloop(Parent, State, 0) ->
+    %% Each GC scans the whole mailbox, so wait until the mailbox is empty.
+    receive
+        Msg ->
+            handle_recv(Msg, Parent, State, 0)
+    after 0 ->
+        run_minor_gc(),
+        ?MODULE:recvloop(Parent, State, ?MINOR_GC_EVERY)
+    end;
 recvloop(
     Parent,
     State = #state{
         conf = #conf{
             zone = Zone, hibernate_after = HibernateTimeout
         }
-    }
+    },
+    GcIn
 ) ->
     receive
         Msg ->
-            handle_recv(Msg, Parent, State)
+            handle_recv(Msg, Parent, State, GcIn - 1)
     after HibernateTimeout ->
         case emqx_olp:backoff_hibernation(Zone) of
             true ->
-                recvloop(Parent, State);
+                recvloop(Parent, State, GcIn);
             false ->
                 _ = try_set_chan_stats(State),
                 hibernate(Parent, cancel_stats_timer(State))
         end
     end.
 
-handle_recv({system, From, Request}, Parent, State) ->
+handle_recv({system, From, Request}, Parent, State, _GcIn) ->
     sys:handle_system_msg(Request, From, Parent, ?MODULE, [], State);
-handle_recv(Msg, Parent, State) ->
+handle_recv(Msg, Parent, State, GcIn) ->
     case process_msg(Msg, ensure_stats_timer(State)) of
         {ok, NewState = #state{sockstate = tarpit}} ->
             hibernate(Parent, NewState);
         {ok, NewState} ->
-            #state{conf = #conf{minor_gc_after = Timeout}} = NewState,
-            drain_loop(Parent, NewState, Timeout);
-        {stop, Reason, NewState} ->
-            terminate(Reason, NewState)
-    end.
-
-drain_loop(Parent, State, infinity) ->
-    ?MODULE:recvloop(Parent, State);
-drain_loop(Parent, State, Timeout) ->
-    receive
-        Msg ->
-            handle_recv_drain(Msg, Parent, State, Timeout)
-    after Timeout ->
-        %% Run a minor GC after a short period of inactivity, so that the
-        %% process does not hold the garbage of the last messages while it
-        %% waits for the next one.
-        run_minor_gc(),
-        ?MODULE:recvloop(Parent, State)
-    end.
-
-handle_recv_drain({system, From, Request}, Parent, State, _Timeout) ->
-    sys:handle_system_msg(Request, From, Parent, ?MODULE, [], State);
-handle_recv_drain(Msg, Parent, State, Timeout) ->
-    case process_msg(Msg, ensure_stats_timer(State)) of
-        {ok, NewState = #state{sockstate = tarpit}} ->
-            hibernate(Parent, NewState);
-        {ok, NewState} ->
-            ?MODULE:drain_loop(Parent, NewState, Timeout);
+            ?MODULE:recvloop(Parent, NewState, GcIn);
         {stop, Reason, NewState} ->
             terminate(Reason, NewState)
     end.
@@ -1115,7 +1106,7 @@ with_channel(Fun, Args, State = #state{channel = Channel}) ->
     end.
 
 %% Stop reading, keep only the tarpit timer, and send nothing. The process
-%% hibernates in `handle_recv/3' or `handle_recv_drain/4'.
+%% hibernates in `handle_recv/4'.
 enter_tarpit(Reason, Delay, State = #state{transport = Transport, socket = Socket}) ->
     case Transport:setopts(Socket, [{active, false}]) of
         ok ->

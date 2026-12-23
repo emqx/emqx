@@ -1439,10 +1439,10 @@ mqtt_min_heap_size.label:
 """Minimum connection heap size"""
 
 mqtt_minor_gc_after.desc:
-"""Run a minor garbage collection after this period of mailbox inactivity on TCP, TLS and QUIC connections, or set to `infinity` to disable it.
+"""Run a minor garbage collection after this period of mailbox inactivity on TCP connections using the `socket` backend, or set to `infinity` to disable it.
 For finite values, the connection then starts waiting for the `hibernate_after` timeout.
 This option exposes a CPU-vs-memory tradeoff: setting this delay to lower values generally leads to smaller VM memory footprints under a range of synthetic workloads at the cost of minor increase in CPU usage.
-It does not affect WebSocket connections."""
+It does not affect the `gen_tcp` backend."""
 
 mqtt_minor_gc_after.label:
 """Minor GC After"""
