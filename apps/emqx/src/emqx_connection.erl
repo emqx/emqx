@@ -159,10 +159,6 @@
     })
 ).
 
-%% A connection runs a minor GC after it has handled this many messages, so that
-%% garbage does not grow the heap while the connection waits for more messages.
--define(MINOR_GC_EVERY, 4).
-
 -define(IS_NORMAL_SOCKET_ERROR(R),
     % Normal close
     (R =:= closed orelse
@@ -431,7 +427,7 @@ run_loop(
                     %% Handle the error it left in the mailbox, so that an
                     %% oversized first packet is reported and counted as such
                     %% rather than as a plain close.
-                    handle_recv(ErrorMsg, Parent, State, ?MINOR_GC_EVERY);
+                    handle_recv(ErrorMsg, Parent, State, 1);
                 none ->
                     ok = Transport:fast_close(Socket),
                     exit_on_sock_error(Reason)
@@ -458,17 +454,20 @@ exit_on_sock_error(Reason) ->
 %% Recv Loop
 
 recvloop(Parent, State) ->
-    recvloop(Parent, State, ?MINOR_GC_EVERY).
+    recvloop(Parent, State, 0).
 
-%% `GcIn' is the number of messages to handle before the next minor GC.
-recvloop(Parent, State, 0) ->
+%% `Handled' is the number of messages handled since the last GC. A minor GC runs
+%% every `N' messages, so that garbage does not grow the heap while the connection
+%% waits for more messages. When `N' is `infinity' the guard is always false,
+%% because a number compares less than an atom.
+recvloop(Parent, State = #state{conf = #conf{minor_gc_every = N}}, Handled) when Handled >= N ->
     %% Each GC scans the whole mailbox, so wait until the mailbox is empty.
     receive
         Msg ->
-            handle_recv(Msg, Parent, State, 0)
+            handle_recv(Msg, Parent, State, Handled)
     after 0 ->
         run_minor_gc(),
-        ?MODULE:recvloop(Parent, State, ?MINOR_GC_EVERY)
+        ?MODULE:recvloop(Parent, State)
     end;
 recvloop(
     Parent,
@@ -477,29 +476,29 @@ recvloop(
             zone = Zone, hibernate_after = HibernateTimeout
         }
     },
-    GcIn
+    Handled
 ) ->
     receive
         Msg ->
-            handle_recv(Msg, Parent, State, GcIn - 1)
+            handle_recv(Msg, Parent, State, Handled + 1)
     after HibernateTimeout ->
         case emqx_olp:backoff_hibernation(Zone) of
             true ->
-                recvloop(Parent, State, GcIn);
+                recvloop(Parent, State, Handled);
             false ->
                 _ = try_set_chan_stats(State),
                 hibernate(Parent, cancel_stats_timer(State))
         end
     end.
 
-handle_recv({system, From, Request}, Parent, State, _GcIn) ->
+handle_recv({system, From, Request}, Parent, State, _Handled) ->
     sys:handle_system_msg(Request, From, Parent, ?MODULE, [], State);
-handle_recv(Msg, Parent, State, GcIn) ->
+handle_recv(Msg, Parent, State, Handled) ->
     case process_msg(Msg, ensure_stats_timer(State)) of
         {ok, NewState = #state{sockstate = tarpit}} ->
             hibernate(Parent, NewState);
         {ok, NewState} ->
-            ?MODULE:recvloop(Parent, NewState, GcIn);
+            ?MODULE:recvloop(Parent, NewState, Handled);
         {stop, Reason, NewState} ->
             terminate(Reason, NewState)
     end.

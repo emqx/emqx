@@ -879,7 +879,7 @@ t_cancel_congestion_alarm(_) ->
     ),
     ok.
 
--doc "A connection runs one minor garbage collection after every 4 messages that it handles.".
+-doc "By default a connection runs one minor garbage collection after every 4 messages.".
 t_minor_gc_by_message_count(_) ->
     with_traced_conn(fun(CPid) ->
         Send = fun(N) -> [CPid ! {tcp_passive, sock} || _ <- lists:seq(1, N)] end,
@@ -890,6 +890,48 @@ t_minor_gc_by_message_count(_) ->
         Send(3),
         ?assertEqual(timeout, await_minor_gc(CPid, 300)),
         Send(1),
+        ?assertEqual(ok, await_minor_gc(CPid, 2000)),
+        ?assertEqual(timeout, await_minor_gc(CPid, 300))
+    end).
+
+t_minor_gc_every(init, Config) ->
+    ok = set_mqtt_conf(minor_gc_every, 2),
+    Config;
+t_minor_gc_every('end', _Config) ->
+    ok = set_mqtt_conf(minor_gc_every, 4).
+
+-doc "`mqtt.minor_gc_every` sets the number of messages between two collections.".
+t_minor_gc_every(_) ->
+    with_traced_conn(fun(CPid) ->
+        CPid ! {tcp_passive, sock},
+        ?assertEqual(timeout, await_minor_gc(CPid, 300)),
+        CPid ! {tcp_passive, sock},
+        ?assertEqual(ok, await_minor_gc(CPid, 2000)),
+        ?assertEqual(timeout, await_minor_gc(CPid, 300))
+    end).
+
+t_minor_gc_every_zone_change(init, Config) ->
+    ok = set_mqtt_conf(minor_gc_every, infinity),
+    {ok, _} = emqx:update_config(
+        [zones], #{<<"gc_zone">> => #{<<"mqtt">> => #{<<"minor_gc_every">> => 6}}}
+    ),
+    ok = emqx_connection_conf:sync(),
+    Config;
+t_minor_gc_every_zone_change('end', _Config) ->
+    {ok, _} = emqx:update_config([zones], #{}),
+    ok = set_mqtt_conf(minor_gc_every, 4).
+
+-doc """
+With `mqtt.minor_gc_every = infinity` a connection runs no minor garbage
+collection. After it moves to another zone, it uses the setting of that zone.
+""".
+t_minor_gc_every_zone_change(_) ->
+    with_traced_conn(fun(CPid) ->
+        lists:foreach(fun(_) -> CPid ! {tcp_passive, sock} end, lists:seq(1, 4)),
+        ?assertEqual(timeout, await_minor_gc(CPid, 300)),
+        CPid ! {event, {zone_changed, gc_zone}},
+        ?assertEqual(timeout, await_minor_gc(CPid, 300)),
+        CPid ! {tcp_passive, sock},
         ?assertEqual(ok, await_minor_gc(CPid, 2000)),
         ?assertEqual(timeout, await_minor_gc(CPid, 300))
     end).
@@ -976,6 +1018,10 @@ with_traced_conn(TestFun) ->
             erlang:trace_pattern({erlang, garbage_collect, 2}, false, [])
         end
     end).
+
+set_mqtt_conf(Name, Value) ->
+    {ok, _} = emqx:update_config([mqtt, Name], Value),
+    emqx_connection_conf:sync().
 
 await_minor_gc(CPid, Timeout) ->
     receive

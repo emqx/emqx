@@ -249,6 +249,37 @@ mqtt_min_heap_size_test() ->
         [0, -1, 199, 200.5]
     ).
 
+-doc """
+The minor garbage collection runs every 4 messages by default, and its idle
+timer is off. The count accepts a positive integer or `infinity`.
+""".
+mqtt_minor_gc_test() ->
+    Schema = #{
+        roots => [mqtt],
+        fields => #{mqtt => emqx_schema:fields("mqtt")}
+    },
+    Check = fun(Conf) ->
+        #{<<"mqtt">> := Mqtt} =
+            hocon_tconf:check_plain(Schema, #{<<"mqtt">> => Conf}, #{required => false}),
+        maps:with([<<"minor_gc_every">>, <<"minor_gc_after">>], Mqtt)
+    end,
+    ?assertEqual(
+        #{<<"minor_gc_every">> => 4, <<"minor_gc_after">> => infinity},
+        Check(#{})
+    ),
+    ?assertMatch(#{<<"minor_gc_every">> := 1}, Check(#{<<"minor_gc_every">> => 1})),
+    ?assertMatch(
+        #{<<"minor_gc_every">> := infinity},
+        Check(#{<<"minor_gc_every">> => <<"infinity">>})
+    ),
+    ?assertMatch(#{<<"minor_gc_after">> := 50}, Check(#{<<"minor_gc_after">> => <<"50ms">>})),
+    lists:foreach(
+        fun(Value) ->
+            ?assertThrow(_, Check(#{<<"minor_gc_every">> => Value}))
+        end,
+        [0, -1, 1.5, <<"50ms">>]
+    ).
+
 mqtt_tcp_listener_backend_default_test() ->
     Opts = #{atom_key => true, required => false},
     Sc = #{
