@@ -382,8 +382,8 @@ handle_call(
         clientinfo = ClientInfo
     }
 ) ->
-    try emqx_topic:parse(TopicFilter, #{qos => Qos}) of
-        {ParsedTopicFilter, SubOpts} ->
+    case emqx_gateway_utils:parse_topic_filter(TopicFilter, #{qos => Qos}) of
+        {ok, {ParsedTopicFilter, SubOpts}} ->
             Action = ?AUTHZ_SUBSCRIBE(Qos),
             RealTopicFilter = emqx_topic:get_shared_real_topic(ParsedTopicFilter),
             case emqx_gateway_ctx:authorize(Ctx, ClientInfo, Action, RealTopicFilter) of
@@ -392,9 +392,8 @@ handle_call(
                 _ ->
                     {_Sub, NChannel} = do_subscribe(ParsedTopicFilter, SubOpts, Channel),
                     {reply, ok, [{event, updated}], NChannel}
-            end
-    catch
-        error:{invalid_topic_filter, _} ->
+            end;
+        {error, invalid_topic_filter} ->
             {reply, {error, ?RESP_PARAMS_TYPE_ERROR, <<"Invalid topic filter">>}, Channel}
     end;
 handle_call({subscribe, Topic, SubOpts}, _From, Channel) ->

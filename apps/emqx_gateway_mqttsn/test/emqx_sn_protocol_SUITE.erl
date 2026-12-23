@@ -1564,20 +1564,16 @@ t_subscribe_share_allowed_by_real_topic_filter(_) ->
     ).
 
 t_subscribe_invalid_share_filter(_) ->
-    MsgId = 1,
-    Socket = open_connected_socket(),
-    try
-        send_subscribe_msg_normal_topic(Socket, ?QOS_0, <<"$share/g">>, MsgId),
-        ?assertEqual(
-            <<8, ?SN_SUBACK, 0, ?SN_INVALID_TOPIC_ID:16, MsgId:16, ?SN_RC_NOT_SUPPORTED>>,
-            receive_response(Socket)
-        ),
-        %% The connection still serves requests.
-        send_pingreq_msg(Socket, undefined),
-        ?assertEqual(<<2, ?SN_PINGRESP>>, receive_response(Socket))
-    after
-        gen_udp:close(Socket)
-    end.
+    assert_invalid_filter_rejected(<<"$share/g">>).
+
+t_subscribe_share_empty_group(_) ->
+    assert_invalid_filter_rejected(<<"$share//t/#">>).
+
+t_subscribe_share_empty_filter(_) ->
+    assert_invalid_filter_rejected(<<"$share/g/">>).
+
+t_subscribe_queue_empty_filter(_) ->
+    assert_invalid_filter_rejected(<<"$queue/">>).
 
 with_authz_rules(Rules, Fun) ->
     OldAuthz = emqx:get_raw_config([authorization]),
@@ -1593,6 +1589,26 @@ open_connected_socket() ->
     send_connect_msg(Socket, ?CLIENTID),
     ?assertEqual(<<3, ?SN_CONNACK, 0>>, receive_response(Socket)),
     Socket.
+
+%% The gateway rejects the filter, then accepts a valid one on the same connection.
+assert_invalid_filter_rejected(TopicFilter) ->
+    MsgId1 = 1,
+    MsgId2 = 2,
+    Socket = open_connected_socket(),
+    try
+        send_subscribe_msg_normal_topic(Socket, ?QOS_0, TopicFilter, MsgId1),
+        ?assertEqual(
+            <<8, ?SN_SUBACK, 0, ?SN_INVALID_TOPIC_ID:16, MsgId1:16, ?SN_RC_NOT_SUPPORTED>>,
+            receive_response(Socket)
+        ),
+        send_subscribe_msg_normal_topic(Socket, ?QOS_0, <<"$share/valid/valid/#">>, MsgId2),
+        ?assertEqual(
+            <<8, ?SN_SUBACK, 0, ?SN_INVALID_TOPIC_ID:16, MsgId2:16, ?SN_RC_ACCEPTED>>,
+            receive_response(Socket)
+        )
+    after
+        gen_udp:close(Socket)
+    end.
 
 assert_subscribe_refused(TopicFilter, Topic) ->
     MsgId = 1,

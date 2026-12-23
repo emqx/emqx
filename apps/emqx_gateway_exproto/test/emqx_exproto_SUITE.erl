@@ -86,6 +86,9 @@ groups() ->
         t_acl_exclusive_checks_real_topic_filter,
         t_acl_share_allowed_by_real_topic_filter,
         t_subscribe_invalid_share_filter,
+        t_subscribe_share_empty_group,
+        t_subscribe_share_empty_filter,
+        t_subscribe_queue_empty_filter,
         t_auth_expire,
         t_hook_connected_disconnected,
         t_hook_session_subscribed_unsubscribed,
@@ -542,15 +545,16 @@ t_acl_share_allowed_by_real_topic_filter(Cfg) ->
     ).
 
 t_subscribe_invalid_share_filter(Cfg) ->
-    Sock = open_connected(Cfg),
-    SubFailedAckBin = frame_suback(1),
-    send(Sock, frame_subscribe(<<"$share/g">>, 1)),
-    ?assertEqual({ok, SubFailedAckBin}, recv(Sock, 5000)),
-    %% The connection still serves requests.
-    SubAckBin = frame_suback(0),
-    send(Sock, frame_subscribe(<<"t/dn">>, 1)),
-    ?assertEqual({ok, SubAckBin}, recv(Sock, 5000)),
-    close(Sock).
+    assert_invalid_filter_rejected(Cfg, <<"$share/g">>).
+
+t_subscribe_share_empty_group(Cfg) ->
+    assert_invalid_filter_rejected(Cfg, <<"$share//t/#">>).
+
+t_subscribe_share_empty_filter(Cfg) ->
+    assert_invalid_filter_rejected(Cfg, <<"$share/g/">>).
+
+t_subscribe_queue_empty_filter(Cfg) ->
+    assert_invalid_filter_rejected(Cfg, <<"$queue/">>).
 
 with_authz_rules(Rules, Fun) ->
     OldAuthz = emqx:get_raw_config([authorization]),
@@ -573,6 +577,17 @@ open_connected(Cfg) ->
     send(Sock, frame_connect(Client, <<"123456">>)),
     ?assertEqual({ok, ConnAckBin}, recv(Sock, 5000)),
     Sock.
+
+%% The gateway rejects the filter, then accepts a valid one on the same connection.
+assert_invalid_filter_rejected(Cfg, TopicFilter) ->
+    Sock = open_connected(Cfg),
+    SubFailedAckBin = frame_suback(1),
+    send(Sock, frame_subscribe(TopicFilter, 1)),
+    ?assertEqual({ok, SubFailedAckBin}, recv(Sock, 5000)),
+    SubAckBin = frame_suback(0),
+    send(Sock, frame_subscribe(<<"$share/valid/valid/#">>, 1)),
+    ?assertEqual({ok, SubAckBin}, recv(Sock, 5000)),
+    close(Sock).
 
 assert_subscribe_refused(Cfg, TopicFilter, Topic) ->
     Sock = open_connected(Cfg),

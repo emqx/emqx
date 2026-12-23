@@ -9,6 +9,7 @@ Utility functions for EMQX gateway.
 """.
 
 -include("emqx_gateway.hrl").
+-include_lib("emqx/include/emqx_mqtt.hrl").
 -include_lib("emqx/include/logger.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 
@@ -73,7 +74,8 @@ Utility functions for EMQX gateway.
 ]).
 
 -export([
-    default_subopts/0
+    default_subopts/0,
+    parse_topic_filter/2
 ]).
 
 -type gw_name() :: emqx_gateway_utils_conf:gw_name().
@@ -580,6 +582,27 @@ default_subopts() ->
         qos => 0,
         is_new => true
     }.
+
+%% @doc Parse the topic filter of a subscribe request.
+%% A shared subscription must have a non-empty group name and a valid topic filter.
+-spec parse_topic_filter(emqx_types:topic(), map()) ->
+    {ok, {emqx_types:topic() | emqx_types:share(), map()}} | {error, invalid_topic_filter}.
+parse_topic_filter(TopicFilter, SubOpts) ->
+    try
+        {ParsedTopicFilter, _} = Parsed = emqx_topic:parse(TopicFilter, SubOpts),
+        true = is_valid_share(ParsedTopicFilter),
+        {ok, Parsed}
+    catch
+        error:_ ->
+            {error, invalid_topic_filter}
+    end.
+
+is_valid_share(#share{group = <<>>}) ->
+    false;
+is_valid_share(#share{topic = RealTopicFilter}) ->
+    emqx_topic:validate(filter, RealTopicFilter);
+is_valid_share(_TopicFilter) ->
+    true.
 
 -spec find_gateway_definitions() -> list(gateway_def()).
 find_gateway_definitions() ->

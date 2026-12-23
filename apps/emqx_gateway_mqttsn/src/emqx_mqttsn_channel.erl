@@ -1403,11 +1403,10 @@ preproc_subs_type(
     {error, ?SN_RC_NOT_SUPPORTED}.
 
 parse_topic_filter({TopicId, TopicName, QoS}, Channel) ->
-    try emqx_topic:parse(TopicName, #{qos => QoS}) of
-        {TopicFilter, SubOpts} ->
-            {ok, {TopicId, TopicFilter, SubOpts}, Channel}
-    catch
-        error:{invalid_topic_filter, _} ->
+    case emqx_gateway_utils:parse_topic_filter(TopicName, #{qos => QoS}) of
+        {ok, {TopicFilter, SubOpts}} ->
+            {ok, {TopicId, TopicFilter, SubOpts}, Channel};
+        {error, invalid_topic_filter} ->
             ?SLOG(warning, #{
                 msg => "invalid_topic_filter",
                 topic_name => TopicName
