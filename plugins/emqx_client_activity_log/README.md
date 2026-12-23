@@ -98,5 +98,17 @@ encode, and must stay 0.
 
 ## Cost
 
+Most publishes go to a topic that the connection already used. For them, the plugin only looks up
+the topic in the set of the connection.
+
+| Build and plugin state | QoS 1 publish to a topic already seen (reductions/msg, lower is better) | QoS 1 publish to a new topic (reductions/msg, lower is better) |
+|---|---|---|
+| EMQX 6.3.4-rc.3, hooks removed (baseline) | 889 | 882 |
+| EMQX 6.3.4-rc.3, plugin 1.0.0, only `published` enabled | 905 | 1213 |
+| EMQX 6.3.4-rc.3, plugin 1.0.0, all events enabled | 905 | 1207 |
+
+The table shows the work of the connection process: the median of 5 runs, with a spread of at most
+2 reductions/msg. It does not include the writer process.
+
 Each distinct topic of a connection uses about 30 bytes, and no copy of the topic. The worst case is
 connections × `max_topics_per_connection` × 30 bytes: about 30 KB for a connection at the default cap.
