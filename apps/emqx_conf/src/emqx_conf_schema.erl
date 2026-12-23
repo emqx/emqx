@@ -109,6 +109,7 @@
     retain_failed_for_rate_exceeded_limit,
     retained_dispatch_failed_for_rate_exceeded_limit,
     retained_delete_failed_for_rate_exceeded_limit,
+    retainer_write_on_core_failed,
     socket_receive_paused_by_rate_limit,
     topic_index_table_missing,
     %% ==== message transformation/validation ====

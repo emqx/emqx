@@ -35,6 +35,8 @@
 -export([
     do_populate_index_meta/1,
     do_reindex_batch/2,
+    do_store_retained_on_core/3,
+    do_delete_message_on_core/2,
     active_indices/0
 ]).
 
@@ -63,6 +65,9 @@
 -define(REINDEX_INDEX_UPDATE_WAIT, 30000).
 
 -define(MESSAGE_SCAN_BATCH_SIZE, 100).
+
+%% The first version of `emqx_retainer' BPAPI that stores and deletes a message on a core.
+-define(BPAPI_VSN_WRITE_ON_CORE, 3).
 
 %%--------------------------------------------------------------------
 %% Management API
@@ -207,7 +212,13 @@ store_retained(State, Msg = #message{topic = Topic}) ->
             ),
             ok;
         false ->
-            do_store_retained(Msg, Tokens, ExpiryTime),
+            ok = write_on_core(
+                Topic,
+                fun(Core, Upstream) ->
+                    emqx_retainer_proto_v3:store_retained(Core, Msg, ExpiryTime, Upstream)
+                end,
+                fun() -> do_store_retained(Msg, Tokens, ExpiryTime) end
+            ),
             ?tp(message_retained, #{topic => Topic}),
             ok
     end.
@@ -258,11 +269,17 @@ clear_expired(_State, Deadline, Limit) ->
     end.
 
 delete_message(_State, Topic) ->
-    Tokens = topic_to_tokens(Topic),
     case emqx_topic:wildcard(Topic) of
         false ->
-            ok = delete_message_by_topic(Tokens, dirty_indices(write));
+            ok = write_on_core(
+                Topic,
+                fun(Core, Upstream) ->
+                    emqx_retainer_proto_v3:delete_message(Core, Topic, Upstream)
+                end,
+                fun() -> do_delete_message(Topic) end
+            );
         true ->
+            Tokens = topic_to_tokens(Topic),
             S = search_stream(Tokens, 0),
             DirtyWriteIndices = dirty_indices(write),
             emqx_utils_stream:foreach(
@@ -341,8 +358,107 @@ reindex_status() ->
     end.
 
 %%--------------------------------------------------------------------
+%% Internal exports (RPC)
+%%--------------------------------------------------------------------
+
+-doc "RPC target of `emqx_retainer_proto_v3:store_retained/4`.".
+-spec do_store_retained_on_core(emqx_types:message(), non_neg_integer(), node()) ->
+    ok | {error, term()}.
+do_store_retained_on_core(#message{topic = Topic} = Msg, ExpiryTime, Upstream) ->
+    maybe
+        ok ?= check_core_ready(Upstream),
+        do_store_retained(Msg, topic_to_tokens(Topic), ExpiryTime)
+    end.
+
+-doc "RPC target of `emqx_retainer_proto_v3:delete_message/3`.".
+-spec do_delete_message_on_core(emqx_types:topic(), node()) -> ok | {error, term()}.
+do_delete_message_on_core(Topic, Upstream) ->
+    maybe
+        ok ?= check_core_ready(Upstream),
+        do_delete_message(Topic)
+    end.
+
+%% * A core that starts is a running member before it loads its tables. Until then it can
+%%   read an empty list of write indices.
+%% * During a partition of the core cluster, the writes of this core do not reach the
+%%   cores on the other side.
+check_core_ready(Upstream) ->
+    IsLoaded = lists:all(
+        fun(Tab) -> mnesia:table_info(Tab, where_to_read) =:= node() end,
+        [?TAB_INDEX_META, ?TAB_MESSAGE, ?TAB_INDEX]
+    ),
+    case IsLoaded of
+        true ->
+            case lists:member(Upstream, mnesia:table_info(?TAB_MESSAGE, where_to_write)) of
+                true -> ok;
+                false -> {error, {not_replicated_to, Upstream}}
+            end;
+        false ->
+            {error, tables_not_loaded}
+    end.
+
+%%--------------------------------------------------------------------
 %% Internal functions
 %%--------------------------------------------------------------------
+
+%% On a replicant, each mria write is a blocking call to a core node. Make one call that
+%% does all the writes for the topic on a core. When that is not possible, or when it
+%% fails, run `LocalFun', which does the same writes through mria. It is safe to repeat
+%% the writes.
+write_on_core(Topic, CallFun, LocalFun) ->
+    case pick_core(Topic) of
+        {ok, Core, Upstream} ->
+            case CallFun(Core, Upstream) of
+                ok ->
+                    ok;
+                Error ->
+                    ?SLOG_THROTTLE(
+                        warning,
+                        #{
+                            msg => retainer_write_on_core_failed,
+                            core => Core,
+                            reason => call_error_reason(Error)
+                        },
+                        #{topic => Topic}
+                    ),
+                    LocalFun()
+            end;
+        undefined ->
+            LocalFun()
+    end.
+
+%% All replicants select the same core for a topic, so that two cores do not apply the
+%% writes to one topic in a different order.
+pick_core(Topic) ->
+    maybe
+        replicant ?= mria_rlog:role(),
+        {ok, Upstream} ?= mria_status:upstream_node(?RETAINER_SHARD),
+        [_ | _] =
+            Cores ?=
+                lists:filter(
+                    fun is_write_on_core_supported/1,
+                    lists:sort(mria_membership:running_core_nodelist())
+                ),
+        {ok, lists:nth(1 + erlang:phash2(Topic, length(Cores)), Cores), Upstream}
+    else
+        _ -> undefined
+    end.
+
+is_write_on_core_supported(Core) ->
+    case emqx_bpapi:supported_version(Core, emqx_retainer) of
+        undefined -> false;
+        Vsn -> Vsn >= ?BPAPI_VSN_WRITE_ON_CORE
+    end.
+
+%% The stacktrace can contain the arguments of the call, that is the message.
+call_error_reason({badrpc, {'EXIT', {Reason, Stacktrace}}}) when is_list(Stacktrace) ->
+    Reason;
+call_error_reason({badrpc, Reason}) ->
+    Reason;
+call_error_reason({error, Reason}) ->
+    Reason;
+call_error_reason(_) ->
+    unexpected_result.
 
 do_store_retained(Msg, TopicTokens, ExpiryTime) ->
     %% Retained message is stored syncronously on all core nodes
@@ -462,6 +578,9 @@ match(_IsExactMs = true, [TopicToken | _], [FilterToken | _]) ->
     emqx_topic:match([TopicToken], [FilterToken]);
 match(_IsExactMs = false, TopicTokens, FilterTokens) ->
     emqx_topic:match(TopicTokens, FilterTokens).
+
+do_delete_message(Topic) ->
+    delete_message_by_topic(topic_to_tokens(Topic), dirty_indices(write)).
 
 delete_message_by_topic(TopicTokens, Indices) ->
     case mnesia:dirty_read(?TAB_MESSAGE, TopicTokens) of
