@@ -1,0 +1,172 @@
+{
+  "type": "record",
+  "name": "ClientActivityLogConfig",
+  "fields": [
+    {
+      "name": "events",
+      "type": {
+        "type": "record",
+        "name": "Events",
+        "fields": [
+          {
+            "name": "connected",
+            "type": "boolean",
+            "default": true,
+            "$ui": {
+              "component": "switch",
+              "flex": 12,
+              "required": true,
+              "label": "$connected_label",
+              "description": "$connected_desc"
+            }
+          },
+          {
+            "name": "disconnected",
+            "type": "boolean",
+            "default": true,
+            "$ui": {
+              "component": "switch",
+              "flex": 12,
+              "required": true,
+              "label": "$disconnected_label",
+              "description": "$disconnected_desc"
+            }
+          },
+          {
+            "name": "subscribed",
+            "type": "boolean",
+            "default": true,
+            "$ui": {
+              "component": "switch",
+              "flex": 12,
+              "required": true,
+              "label": "$subscribed_label",
+              "description": "$subscribed_desc"
+            }
+          },
+          {
+            "name": "published",
+            "type": "boolean",
+            "default": true,
+            "$ui": {
+              "component": "switch",
+              "flex": 12,
+              "required": true,
+              "label": "$published_label",
+              "description": "$published_desc"
+            }
+          }
+        ]
+      },
+      "default": {
+        "connected": true,
+        "disconnected": true,
+        "subscribed": true,
+        "published": true
+      }
+    },
+    {
+      "name": "max_topics_per_connection",
+      "type": "int",
+      "default": 1024,
+      "$ui": {
+        "component": "input-number",
+        "flex": 12,
+        "required": true,
+        "label": "$max_topics_per_connection_label",
+        "description": "$max_topics_per_connection_desc"
+      }
+    },
+    {
+      "name": "output",
+      "type": {
+        "type": "enum",
+        "name": "Output",
+        "symbols": [
+          "stdout",
+          "file"
+        ]
+      },
+      "default": "stdout",
+      "$ui": {
+        "component": "select",
+        "flex": 12,
+        "required": true,
+        "label": "$output_label",
+        "description": "$output_desc",
+        "options": [
+          {
+            "label": "stdout",
+            "value": "stdout"
+          },
+          {
+            "label": "file",
+            "value": "file"
+          }
+        ]
+      }
+    },
+    {
+      "name": "file",
+      "type": {
+        "type": "record",
+        "name": "File",
+        "fields": [
+          {
+            "name": "path",
+            "type": "string",
+            "default": "${EMQX_LOG_DIR}/client_activity.log",
+            "$ui": {
+              "component": "input",
+              "flex": 12,
+              "required": true,
+              "label": "$path_label",
+              "description": "$path_desc"
+            }
+          },
+          {
+            "name": "max_size_mb",
+            "type": "int",
+            "default": 100,
+            "$ui": {
+              "component": "input-number",
+              "flex": 12,
+              "required": true,
+              "label": "$max_size_mb_label",
+              "description": "$max_size_mb_desc"
+            }
+          },
+          {
+            "name": "max_files",
+            "type": "int",
+            "default": 10,
+            "$ui": {
+              "component": "input-number",
+              "flex": 12,
+              "required": true,
+              "label": "$max_files_label",
+              "description": "$max_files_desc"
+            }
+          }
+        ]
+      },
+      "default": {
+        "path": "${EMQX_LOG_DIR}/client_activity.log",
+        "max_size_mb": 100,
+        "max_files": 10
+      }
+    },
+    {
+      "name": "max_queue_bytes",
+      "type": "int",
+      "default": 16777216,
+      "$ui": {
+        "component": "input-number",
+        "flex": 12,
+        "required": true,
+        "label": "$max_queue_bytes_label",
+        "description": "$max_queue_bytes_desc"
+      }
+    }
+  ]
+}

@@ -1,0 +1,82 @@
+{
+  "$connected_label": {
+    "en": "Log connected",
+    "zh": "记录连接事件"
+  },
+  "$connected_desc": {
+    "en": "Log one line when a client connects.",
+    "zh": "客户端连接时记录一行。"
+  },
+  "$disconnected_label": {
+    "en": "Log disconnected",
+    "zh": "记录断开事件"
+  },
+  "$disconnected_desc": {
+    "en": "Log one line when a client disconnects.",
+    "zh": "客户端断开时记录一行。"
+  },
+  "$subscribed_label": {
+    "en": "Log subscribed",
+    "zh": "记录订阅事件"
+  },
+  "$subscribed_desc": {
+    "en": "Log one line for each topic filter that a client subscribes to.",
+    "zh": "客户端每订阅一个主题过滤器记录一行。"
+  },
+  "$published_label": {
+    "en": "Log first publish",
+    "zh": "记录首次发布"
+  },
+  "$published_desc": {
+    "en": "Log the first publish to each topic of a connection.",
+    "zh": "记录每个连接对每个主题的首次发布。"
+  },
+  "$path_label": {
+    "en": "File path",
+    "zh": "文件路径"
+  },
+  "$path_desc": {
+    "en": "Path of the log file. Used when the output is file.",
+    "zh": "日志文件路径，仅在输出为 file 时使用。"
+  },
+  "$max_size_mb_label": {
+    "en": "File size (MB)",
+    "zh": "文件大小（MB）"
+  },
+  "$max_size_mb_desc": {
+    "en": "Rotate the file before it grows over this size.",
+    "zh": "文件超过该大小前进行轮转。"
+  },
+  "$max_files_label": {
+    "en": "File count",
+    "zh": "文件数量"
+  },
+  "$max_files_desc": {
+    "en": "Number of files to keep, the current file included.",
+    "zh": "保留的文件数量，包含当前文件。"
+  },
+  "$max_topics_per_connection_label": {
+    "en": "Topics per connection",
+    "zh": "每个连接的主题数"
+  },
+  "$max_topics_per_connection_desc": {
+    "en": "Maximum number of distinct topics logged for one connection.",
+    "zh": "每个连接最多记录的不同主题数量。"
+  },
+  "$output_label": {
+    "en": "Output",
+    "zh": "输出"
+  },
+  "$output_desc": {
+    "en": "Where to write the lines.",
+    "zh": "日志行的输出位置。"
+  },
+  "$max_queue_bytes_label": {
+    "en": "Queue size (bytes)",
+    "zh": "队列大小（字节）"
+  },
+  "$max_queue_bytes_desc": {
+    "en": "Drop events when the lines that wait for output use more bytes than this.",
+    "zh": "等待输出的日志行超过该字节数时丢弃事件。"
+  }
+}

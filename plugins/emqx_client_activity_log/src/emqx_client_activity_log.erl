@@ -1,0 +1,269 @@
+%% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
+
+-module(emqx_client_activity_log).
+
+-moduledoc """
+Hook callbacks that turn MQTT client activity into JSON lines.
+
+The callbacks run in the process of the client connection. That process
+dictionary holds the set of topics that the connection published to.
+""".
+
+-include_lib("emqx/include/emqx.hrl").
+-include_lib("emqx/include/emqx_hooks.hrl").
+
+-export([hook/0, unhook/0]).
+-export([on_connected/2, on_disconnected/3, on_subscribed/3, on_publish/1]).
+
+%% `emqx_delayed' stops the hook chain, so the publish hook must run before it.
+-define(HP_PUBLISH, (?HP_DELAY_PUB + 1)).
+
+-define(HOOKS, [
+    {'client.connected', on_connected, ?HP_LOWEST},
+    {'client.disconnected', on_disconnected, ?HP_LOWEST},
+    {'session.subscribed', on_subscribed, ?HP_LOWEST},
+    {'message.publish', on_publish, ?HP_PUBLISH}
+]).
+
+%% The topic set in the process dictionary
+-define(PD_KEY, ?MODULE).
+-record(topics, {
+    %% The plugin start that created the set
+    epoch :: non_neg_integer(),
+    clientid :: binary(),
+    seen = #{} :: #{non_neg_integer() => []},
+    %% Number of publishes to topics that are not in the full set
+    over_cap = 0 :: non_neg_integer()
+}).
+
+-define(HASH_RANGE, (1 bsl 32)).
+
+-spec hook() -> ok.
+hook() ->
+    lists:foreach(
+        fun({Hook, Function, Priority}) ->
+            ok = emqx_hooks:put(Hook, {?MODULE, Function, []}, Priority)
+        end,
+        ?HOOKS
+    ).
+
+-spec unhook() -> ok.
+unhook() ->
+    lists:foreach(
+        fun({Hook, Function, _Priority}) ->
+            ok = emqx_hooks:del(Hook, {?MODULE, Function, []})
+        end,
+        ?HOOKS
+    ).
+
+%%--------------------------------------------------------------------
+%% Hook callbacks
+%%--------------------------------------------------------------------
+
+on_connected(#{protocol := mqtt} = ClientInfo, ConnInfo) ->
+    log_client_event(connected, ClientInfo, fun() ->
+        [
+            {<<"listener">>, maps:get(listener, ClientInfo, undefined)},
+            {<<"protocol">>, maps:get(proto_name, ConnInfo, undefined)},
+            {<<"proto_ver">>, maps:get(proto_ver, ConnInfo, undefined)}
+        ]
+    end);
+on_connected(_ClientInfo, _ConnInfo) ->
+    ok.
+
+on_disconnected(#{protocol := mqtt} = ClientInfo, Reason, _ConnInfo) ->
+    OverCap = take_over_cap(),
+    log_client_event(disconnected, ClientInfo, fun() ->
+        [
+            {<<"reason">>, reason(Reason)},
+            {<<"publishes_over_topic_cap">>, OverCap}
+        ]
+    end);
+on_disconnected(_ClientInfo, _Reason, _ConnInfo) ->
+    ok.
+
+on_subscribed(#{protocol := mqtt} = ClientInfo, TopicFilter, SubOpts) ->
+    log_client_event(subscribed, ClientInfo, fun() ->
+        [
+            {<<"topic_filter">>, emqx_topic:maybe_format_share(TopicFilter)},
+            {<<"qos">>, maps:get(qos, SubOpts, undefined)}
+        ]
+    end);
+on_subscribed(_ClientInfo, _TopicFilter, _SubOpts) ->
+    ok.
+
+%% A PUBLISH packet from an MQTT client gives a message with these headers. A will
+%% message does not have them. A message from the rule engine, a bridge, the REST API or
+%% the broker itself does not have them either, and is not logged.
+on_publish(#message{headers = #{protocol := mqtt, peername := Peer}} = Msg) ->
+    on_client_publish(Msg, Peer);
+on_publish(#message{headers = #{protocol := _}}) ->
+    ok;
+on_publish(#message{} = Msg) ->
+    case will_peer(Msg) of
+        {ok, Peer} -> on_client_publish(Msg, Peer);
+        not_will -> ok
+    end.
+
+on_client_publish(Msg, Peer) ->
+    case emqx_client_activity_log_config:settings() of
+        #{published := true} = Settings -> check_topic(Msg, Peer, Settings);
+        #{published := false} -> ok
+    end.
+
+%% The connection process publishes the will message, except for a durable session.
+%% Then a durable timer worker publishes it, and the peer is not known there.
+will_peer(#message{headers = Headers}) ->
+    case get('$initial_call') of
+        {emqx_durable_timer_worker, init, 1} -> {ok, {undefined, undefined}};
+        _ when is_map_key(username, Headers) -> connection_peer();
+        _ -> not_will
+    end.
+
+%% Each MQTT connection process puts its peer in the logger metadata when it starts, see
+%% `emqx_connection_util:label_process/2'. A gateway connection has no `listener' there.
+%% `emqx_cm' cannot give the peer: a takeover removes the channel before the will message.
+connection_peer() ->
+    case logger:get_process_metadata() of
+        #{listener := _, peername := Peername} -> {ok, parse_peername(Peername)};
+        _ -> not_will
+    end.
+
+parse_peername(Peername) ->
+    [Host, Port] = string:split(Peername, ":", trailing),
+    {ok, IP} = inet:parse_address(binary_to_list(Host)),
+    {IP, binary_to_integer(Port)}.
+
+%%--------------------------------------------------------------------
+%% First publish to each topic
+%%--------------------------------------------------------------------
+
+check_topic(#message{topic = Topic, from = ClientId} = Msg, Peer, Settings) ->
+    #{epoch := Epoch, max_topics := Max} = Settings,
+    #topics{seen = Seen} = Topics = get_topics(Epoch, ClientId),
+    %% The random epoch is a salt: a client cannot select two topics with the same hash.
+    Hash = erlang:phash2({Epoch, Topic}, ?HASH_RANGE),
+    case Seen of
+        #{Hash := _} ->
+            ok;
+        #{} ->
+            case is_delayed_republish() of
+                true -> ok;
+                false when map_size(Seen) < Max -> log_new_topic(Msg, Peer, Hash, Topics);
+                false -> over_cap(Msg, Peer, Max, Topics)
+            end
+    end.
+
+%% One process can publish for more than one client: `emqx_durable_timer' publishes
+%% the will messages of durable sessions. Start a new set for each client.
+get_topics(Epoch, ClientId) ->
+    case get(?PD_KEY) of
+        #topics{epoch = Epoch, clientid = ClientId} = Topics -> Topics;
+        _ -> #topics{epoch = Epoch, clientid = ClientId}
+    end.
+
+%% `emqx_delayed' publishes a delayed message a second time, from an `emqx_pool' worker,
+%% and removes the delayed header first. The process is then the only difference.
+%% The first publish, from the client connection, is already logged.
+is_delayed_republish() ->
+    get('$initial_call') =:= {emqx_pool, init, 1}.
+
+%% When the line is dropped, do not add the topic to the set. The next publish to the
+%% topic is then logged.
+log_new_topic(Msg, Peer, Hash, #topics{seen = Seen} = Topics) ->
+    case log_publish(published, Msg, Peer, []) of
+        dropped -> ok;
+        _ -> put_topics(Topics#topics{seen = Seen#{Hash => []}})
+    end.
+
+over_cap(Msg, Peer, Max, #topics{over_cap = Count} = Topics) ->
+    _ =
+        Count =:= 0 andalso
+            log_publish(topic_cap_reached, Msg, Peer, [{<<"max_topics">>, Max}]),
+    ok = emqx_client_activity_log_queue:count_over_cap(),
+    put_topics(Topics#topics{over_cap = Count + 1}).
+
+put_topics(Topics) ->
+    _ = put(?PD_KEY, Topics),
+    ok.
+
+take_over_cap() ->
+    #{epoch := Epoch} = emqx_client_activity_log_config:settings(),
+    case erase(?PD_KEY) of
+        #topics{epoch = Epoch, over_cap = Count} -> Count;
+        _ -> 0
+    end.
+
+%%--------------------------------------------------------------------
+%% Lines
+%%--------------------------------------------------------------------
+
+log_client_event(Event, ClientInfo, ExtraFields) ->
+    case emqx_client_activity_log_config:settings() of
+        #{Event := true} ->
+            _ = emqx_client_activity_log_queue:push(Event, fun() ->
+                #{clientid := ClientId, username := Username, peerhost := Host, peerport := Port} =
+                    ClientInfo,
+                line(Event, ClientId, Username, {Host, Port}, ExtraFields())
+            end),
+            ok;
+        #{Event := false} ->
+            ok
+    end.
+
+log_publish(Event, Msg, Peer, ExtraFields) ->
+    #message{topic = Topic, from = ClientId, headers = Headers} = Msg,
+    emqx_client_activity_log_queue:push(Event, fun() ->
+        Username = maps:get(username, Headers, undefined),
+        line(Event, ClientId, Username, Peer, [{<<"topic">>, Topic} | ExtraFields])
+    end).
+
+line(Event, ClientId, Username, {Host, Port}, ExtraFields) ->
+    Fields = [
+        {<<"log">>, client_activity},
+        {<<"event">>, Event},
+        {<<"time">>, timestamp()},
+        {<<"node">>, node()},
+        {<<"clientid">>, ClientId},
+        {<<"username">>, Username},
+        {<<"peerhost">>, format_ip(Host)},
+        {<<"peerport">>, Port}
+        | ExtraFields
+    ],
+    [${, lists:join($,, [field(Name, Value) || {Name, Value} <- Fields]), "}\n"].
+
+field(Name, undefined) ->
+    [$", Name, "\":null"];
+field(Name, Value) when is_integer(Value) ->
+    [$", Name, "\":", integer_to_binary(Value)];
+field(Name, Value) when is_atom(Value) ->
+    field(Name, atom_to_binary(Value));
+field(Name, Value) when is_binary(Value) ->
+    try
+        [$", Name, "\":", json:encode_binary_escape_all(Value)]
+    catch
+        %% Not valid UTF-8. The broker accepts it when MQTT strict mode is off.
+        error:_ -> [$", Name, "_base64\":\"", base64:encode(Value), $"]
+    end.
+
+timestamp() ->
+    Now = erlang:system_time(millisecond),
+    calendar:system_time_to_rfc3339(Now, [{unit, millisecond}, {offset, "Z"}, {return, binary}]).
+
+%% Write an IPv4-mapped IPv6 address as IPv4.
+format_ip(undefined) ->
+    undefined;
+format_ip({0, 0, 0, 0, 0, 16#FFFF, AB, CD}) ->
+    format_ip({AB bsr 8, AB band 16#FF, CD bsr 8, CD band 16#FF});
+format_ip(Host) ->
+    list_to_binary(inet:ntoa(Host)).
+
+%% Log only names from a fixed set. Any other term can hold data from the client, for
+%% example a part of a malformed packet or the payload of a WebSocket close frame.
+reason(Reason) when is_atom(Reason) -> Reason;
+reason({shutdown, Reason}) -> reason(Reason);
+reason(#{shutdown_count := Kind}) when is_atom(Kind) -> Kind;
+reason({Reason, _}) when is_atom(Reason) -> Reason;
+reason(<<"normal">>) -> normal;
+reason(Code) when is_integer(Code) -> <<"websocket_close_", (integer_to_binary(Code))/binary>>;
+reason(_) -> other.
