@@ -9308,6 +9308,10 @@ t_append_timeout_pending_ack(_Config) ->
 t_append_timeout_durable_ack(_Config) ->
     check_late_append(durable).
 
+-doc "A successful append retry corrects a recount that included the late append and its intake charge.".
+t_append_timeout_quota_recount(_Config) ->
+    check_late_append(recount).
+
 -doc "A completed append cannot release another delivery's quota on retry.".
 t_append_timeout_completed(_Config) ->
     check_late_append(completed).
@@ -9347,6 +9351,11 @@ check_late_append(Stage) ->
         durable ->
             ok = flush_and_wait_acked(Did, [A]),
             ok = wait_pending_acks_empty(4);
+        recount ->
+            ok = flush_and_wait_acked(Did, [A]),
+            ok = wait_pending_acks_empty(4),
+            index_shard_name(0) ! quota_recount,
+            ?assert(wait_quota_recount_idle());
         completed ->
             ok = force_delivery_ack_flush(Did),
             ok = wait_delivery_rows_gone(Did),
@@ -9357,7 +9366,12 @@ check_late_append(Stage) ->
     ?assertEqual([], device_order(PK, A)),
     ?assertEqual(1, emqx_bcast_index_owner:pending_count_for({PK, B})),
     ?assertEqual(undefined, emqx_bcast_intake:charge_scope(Did)),
-    ?assertEqual(1, emqx_bcast_index_owner:pending_count()),
+    case Stage of
+        recount ->
+            ?assert(wait_until(fun() -> emqx_bcast_index_owner:pending_count() =:= 1 end, 60));
+        _ ->
+            ?assertEqual(1, emqx_bcast_index_owner:pending_count())
+    end,
     ?assert(wait_quota_recount_idle()),
     assert_quota_recount(1).
 

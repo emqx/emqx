@@ -506,11 +506,15 @@ append_batch(Entries, Retry) ->
                     false -> maps:from_keys(maps:keys(Charges), true)
                 end,
             {Groups, Partial} = charged_groups(Entries, Charges),
-            with_quota_change(fun() ->
-                Result = append_groups(Groups, Mode, Charges, Retry orelse Partial),
+            IsRetry = Retry orelse Partial,
+            Result = with_quota_change(fun() ->
+                Reply = append_groups(Groups, Mode, Charges, IsRetry),
                 ets:update_counter(?TAB_QUOTA_LOCAL, handoffs, 1, {handoffs, 0}),
-                Result
-            end)
+                Reply
+            end),
+            %% A recount between attempts can see both a late append and its intake charge.
+            IsRetry andalso Result =:= ok andalso cast_shard(0, retry_quota_recount),
+            Result
     end.
 
 charged_groups(Entries, Charges) ->
@@ -1478,6 +1482,8 @@ handle_call(_Req, _From, State) ->
 
 handle_cast(quota_recount, State = #{shard := 0}) ->
     handle_info(quota_recount, State);
+handle_cast(retry_quota_recount, State = #{shard := 0}) ->
+    {noreply, retry_quota_recount(State)};
 handle_cast(refresh_full_devices, State = #{active := true}) ->
     {noreply, sync_full_devices(State)};
 handle_cast({full_devices, Source, Shard, Update}, State = #{shard := 0}) ->
@@ -2599,7 +2605,11 @@ apply_quota_correction({correction, Correction, Nodes}, State) ->
         true ->
             ?SLOG(debug, #{msg => "bcast_quota_recount_applied", correction => Correction}),
             Correction =/= 0 andalso quota_update_local(Correction),
-            schedule_quota_recount(?QUOTA_RECOUNT_MS, State);
+            %% Keep any retry requested while this snapshot was in flight.
+            case maps:get(quota_recount_ref, State) of
+                undefined -> schedule_quota_recount(?QUOTA_RECOUNT_MS, State);
+                _ -> State
+            end;
         false ->
             retry_quota_recount(State)
     end;
