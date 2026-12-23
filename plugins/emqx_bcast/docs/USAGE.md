@@ -139,13 +139,13 @@ curl -su "$API_KEY" "$HOST/api/v5/plugin_api/emqx_bcast/metrics"
 
 Key metrics to watch (sum over all nodes; `wanted` is anchored at the
 durable commit point, `ttl_expired`/`canceled` close the ledger):
-- **Backlog (ledger)**: `sum(wanted) - (sum(acked) + sum(auto_acked) + sum(ttl_expired) + sum(canceled))`
 - **Backlog (live)**: `sum(bcast_batch_pub_qos1_queued) + sum(bcast_batch_pub_qos1_inflight)`
 - **Delivery rate**: `sum(rate(delivered[5m]))`; **confirmation rate**:
   `sum(rate(acked[5m])) + sum(rate(auto_acked[5m]))`
 - **Redelivery rate (health)**: `sum(rate(redelivered[5m])) / clamp_min(sum(rate(delivered[5m])), 1e-9)`
-- **Ledger balance**: ledger backlog minus live backlog should hover at 0;
-  a persistent gap means a counting bug or an event outside the ledger
+- **Replays**: Each send to a QoS 0 subscription produces an automatic
+  confirmation. After a replay, total confirmations can exceed `wanted`.
+  Do not subtract confirmations from `wanted` to measure backlog.
 
 ---
 
@@ -160,8 +160,8 @@ durable commit point, `ttl_expired`/`canceled` close the ledger):
 | `max_device_count` | `10000` | Max DeviceName list size per BatchPub call |
 | `max_message_size_broadcast` | `65536` | Max PubBroadcast payload (bytes, 64 KiB) |
 | `max_message_size_batch` | `10240` | Max BatchPub payload binary (bytes, 10 KiB) |
-| `max_pending_deliveries` | `10000000` | Global cap on pending QoS=1 deliveries; requests exceeding it are rejected with 429 QuotaExceeded |
-| `max_pending_deliveries_per_device` | `100` | Per-device cap on pending QoS=1 deliveries (clamped 10-200); a request targeting a device over the cap is rejected with 429 QuotaExceeded and the over-limit device list. The cap is **best-effort**: check and reservation are atomic on an active shard, but while a shard is unavailable (startup/takeover) the request is accepted without per-device accounting |
+| `max_pending_deliveries` | `10000000` | Global QoS=1 limit including accepted batches awaiting indexing. The batch that crosses the limit can succeed. Further requests return 429 until the count falls below the limit. |
+| `max_pending_deliveries_per_device` | `100` | Per-device soft limit (10–200) on queued and in-flight deliveries. A full target causes a 429 for the entire batch. Concurrent requests can exceed the limit before the index and full-device markers catch up. |
 | `delivery_pool_size` | `0` | Worker count for each delivery pool (the per-node claim pool and the core-side server pool). 0 means one worker per scheduler. Changing it restarts the pools |
 
 Configuration updates through the plugin config API reject negative values for
@@ -202,8 +202,7 @@ way to change behaviour through them.
 
 **Messages not delivered to offline devices**: Check that `msg_ttl` hasn't expired. Verify the device's `ProductKey` and `DeviceName` match between the API call and MQTT client connection.
 
-**High pending count**: If the ledger backlog
-(`sum(wanted) - (sum(acked) + sum(auto_acked) + sum(ttl_expired) + sum(canceled))`)
+**High pending count**: If the live backlog (`sum(queued) + sum(inflight)`)
 grows steadily, check that offline devices reconnect within the TTL
 window (`msg_ttl`); devices that never return are accounted for by
 `ttl_expired` once their TTL passes. If the live gauges
@@ -223,5 +222,7 @@ Different versions of the `emqx_bcast` plugin must never run in one cluster.
   upgraded. This is operational guidance, not a plugin compatibility
   requirement.
 
-If the plugin is stopped, the plugin API is unavailable. Persisted delivery, ACK
-and message rows are recovered when the plugin starts again.
+While the plugin is stopped, its API is unavailable. On restart, the plugin
+recovers persisted deliveries, acknowledgements and messages. A device can
+receive a QoS 1 message again if the plugin stopped before it stored the
+device's PUBACK, even during a planned upgrade.

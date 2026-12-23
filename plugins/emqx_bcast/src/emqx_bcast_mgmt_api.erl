@@ -159,7 +159,7 @@ delivery_json(
         <<"ProductKey">> => ProductKey,
         <<"DeviceNames">> => DeviceNames,
         <<"TargetCount">> => Target,
-        %% Counter is the remaining-acks count from bcast_msg_meta.
+        %% Counter is the projected pending-ACK count from get_delivery/1.
         <<"PendingCount">> => Counter,
         <<"CreatedAt">> => CreatedAt,
         <<"ExpiresAt">> => ExpiresAt

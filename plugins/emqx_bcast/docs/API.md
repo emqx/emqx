@@ -86,7 +86,7 @@ Publishes messages to a specified list of devices, up to 10,000 per call (config
 | QoS | Online Devices | Offline Devices | Storage | ACK Tracking |
 |-----|---------------|-----------------|---------|-------------|
 | 0 | Deliver | Skip | None | None |
-| 1 | Deliver + wait PUBACK | Store, replay on reconnect | TTL = `msg_ttl` (default 15 days) | Deleted when the remaining-ack counter reaches 0 |
+| 1 | Deliver + wait PUBACK | Store, replay on reconnect | TTL = `msg_ttl` (default 15 days) | Deleted atomically with its ACK rows when a flush confirms every target device ACKed |
 
 For QoS=1 `MessageId` reuse, the admission lookup reads the stored payload from
 the message table and does not change its TTL. A successful promotion extends
@@ -114,7 +114,18 @@ from the replicated Mnesia tables.
 { "Success": true, "RequestId": "550e8400-e29b-41d4-a716-446655440000", "MessageId": "550e8400-e29b-41d4-a716-446655440000" }
 ```
 
-Plugin-generated 429 responses use the same error shape:
+QoS=1 BatchPub checks the global pending count before charging the batch.
+If the count is below `max_pending_deliveries`, one batch can cross the limit.
+At or above the limit, the API returns `429 QuotaExceeded`.
+
+The API also rejects the entire batch if any target is marked full. The
+`Devices` array lists those targets. A device becomes full when its queued
+and in-flight deliveries reach `max_pending_deliveries_per_device`. An ACK,
+expiry or deletion can bring the count below the limit and reopen the device.
+Concurrent requests can exceed this limit while the index or a remote update
+is pending.
+
+Plugin-generated 429 responses use the same error shape.
 
 ```json
 // Global pending-delivery quota
@@ -290,20 +301,24 @@ GET /api/v5/plugin_api/emqx_bcast/deliveries/:deliveryId
 }
 ```
 
-`PendingCount` is the number of target devices that have not yet
-acknowledged. It is projected from durable partial-ACK markers and the
-completion counter. A completed index-shard part is represented by its durable
-watermark and counter decrement, so it does not retain a full device-list
-marker. Partial markers are coalesced and flushed at 500 ms intervals; the
-count can therefore lag a new partial ACK by one flush interval, or longer when
-the scheduler delays the shard. Completed-part accounting and unfinished-part
-partial ACKs are projected separately, so devices from a completed part are not
-reported pending when another part has a partial ACK. Deliveries committed by
-older plugin versions without part-accounting rows retain the conservative
-projection. `MessageId` is `null` when the message record the delivery belongs
-to has already been removed (deleted through the management API, or reclaimed
-when it expired): the delivery row outlives it until its own cleanup. 404
-`DeliveryNotFound` if unknown.
+GET returns 404 `DeliveryNotFound` immediately if `mnesia:dirty_read`
+finds no delivery row. During index recovery, a local miss triggers a
+transactional read to verify that the delivery is gone.
+
+`PendingCount` counts target devices without durable ACK evidence. It can
+lag until the ACK batch commits. If ACK evidence is unreadable, the count
+falls back to a positive legacy counter or the full target count.
+
+Once all targets are confirmed, ACK processing deletes the delivery and
+its ACK rows in one transaction. Management deletion and TTL cleanup can
+also remove deliveries with unconfirmed targets.
+
+For deliveries from older plugin versions, recovery unions the legacy ACK
+subsets. A numeric `bcast_msg_part_accounted` row contributes its canonical
+partition only when its count equals that partition's unique device count. A
+counter, a missing queue entry, or an inconsistent part account never proves an
+ACK for an unnamed device. `MessageId` is `null` if the associated message
+has already been deleted or reclaimed after expiry.
 
 ### Query Deliveries by Device
 
@@ -374,8 +389,9 @@ endpoint.
 
 ### QoS=1 delivery ledger (counters)
 
-The unit of the delivery ledger is one **logical delivery**: one BatchPub
-request targeted at one device. All counters are node-local, updated by
+Each target of a BatchPub request represents one **logical delivery**.
+One delivery can produce several sends and confirmations during recovery.
+All counters are node-local, updated by
 asynchronous workers, and lag the API response; scrape **every node** and
 sum the values for cluster totals. Each node only ever serves its own
 registry — it never fetches another node's numbers — but the counters come
@@ -398,37 +414,39 @@ in **three scopes** that are counted on *different* nodes:
   **core** nodes (`shard_owner/1` round-robins `core_nodes()`), so a
   replicant reports 0 for the shard gauges even while it serves devices.
 
-Because of that split, the ledger identity below holds for **`sum()` over
-all nodes**, not for a single node unless the same node also delivered every
-device it committed. Under a load-balanced deployment the scopes cover
-comparable shares and the per-node numbers look consistent. If API traffic is
-pinned to one node, or the API load balancer distributes differently from the
-MQTT one, that node's `wanted` can exceed its own `delivered`/`acked` by the
-ratio of the shares. That is expected and is not a leak.
+Compare **`sum()` over all nodes** for each metric. If API traffic is pinned
+to one node and clients connect elsewhere, that node's `wanted` can exceed
+its own `delivered` and `acked` even when the cluster has drained.
 
 | Metric | Scope | Description |
 |--------|-------|-------------|
 | `bcast_batch_pub_qos1_wanted` | intake | Logical deliveries durably committed to mria (promotion). Ledger base; incremented once per committed device of every batch this node accepted, NOT at API acceptance |
 | `bcast_batch_pub_qos1_delivered` | device | Actual PUBLISH sends by this node (includes redeliveries and the QoS0-subscription auto path) |
 | `bcast_batch_pub_qos1_redelivered` | device | Sends whose core claim attempt number was >= 2 (same logical delivery attempted before: lease expiry, disconnect, unsubscribe, claim-race release) |
-| `bcast_batch_pub_qos1_acked` | device | PUBACKs matched to a pending delivery. Matching an ack removes the device from the index, so a duplicate PUBACK is not matched twice while the index shard survives. Partial ACK markers are replaced once per delivery part and flushed every 500 ms. A completed part keeps only its accounting watermark. If the shard dies before a partial marker is durable, the rebuild re-indexes that device and the redelivered duplicate's PUBACK is counted once more — delivery itself stays at-least-once |
-| `bcast_batch_pub_qos1_auto_acked` | device | Logical deliveries completed because the subscription QoS is 0 |
+| `bcast_batch_pub_qos1_acked` | device | Matched PUBACKs counted when the core confirms it applied the ACK to the device index. Persistence follows asynchronously. |
+| `bcast_batch_pub_qos1_auto_acked` | device | One automatic confirmation per PUBLISH sent to a QoS 0 subscription, including replays |
 | `bcast_batch_pub_qos1_ttl_expired` | index | Logical deliveries abandoned because the delivery TTL expired before confirmation; counted on the core that reclaims them |
 | `bcast_batch_pub_qos1_canceled` | index | Logical deliveries removed by management delete or reset before confirmation; counted on the core that runs the removal |
 
-**Ledger identity (eventually consistent):**
+**When the counters balance**
+
+For deliveries observed from promotion onward, the cluster totals converge
+to this identity if each logical delivery reaches a terminal state once
+and no node restarts or resets its counters during the observation period.
 
 `wanted = acked + auto_acked + ttl_expired + canceled + queued + inflight`
 
-where `queued`/`inflight` are the gauges below. Equivalently the current
-backlog (unconfirmed logical deliveries) is
+Duplicate PUBACKs for the same pending send count once. If a shard loses
+an applied ACK before it commits, recovery can requeue that device.
+A new matched PUBACK then increments `acked` again while `wanted` stays
+unchanged. Each replay to a QoS 0 subscription increments `auto_acked`
+instead. Add `acked` and `auto_acked` for the combined confirmation count.
+Recovery skips devices with durable ACKs.
 
-`wanted - (acked + auto_acked + ttl_expired + canceled)`
-
-and `delivered = first_sends + redelivered` (first_sends is derived as
-`delivered - redelivered`). Counters reset to zero when a node restarts;
-the ledger identity is guaranteed for events observed after the last
-restart/reset.
+For example, a batch of two devices can finish with `wanted = 2`, `acked = 3`
+and no backlog after one such replay. The extra count persists until reset.
+Use **`queued + inflight`** for the live backlog. Each node resets its own
+counters on restart. Derive first sends as `delivered - redelivered`.
 
 ### Admission counters (request level)
 
@@ -487,9 +505,8 @@ deliveries. A node that becomes busy in the small check-to-reset window still
 refuses; because the reset phase is inspected per node, that case is reported
 as `500 PartialReset` listing the nodes that were already zeroed
 (`ResetNodes`) and the ones that refused (`FailedNodes`) — it is never
-reported as a success. Counters and delivery state are separate, and the
-ledger identity only holds for events observed after a reset. Intended for
-maintenance windows and test tooling.
+reported as a success. Resetting counters leaves delivery state unchanged.
+Use this endpoint during maintenance windows or tests.
 
 ### Prometheus Configuration
 

@@ -18,21 +18,25 @@
 -define(MNESIA_CLIENTS, 12000).
 -define(MNESIA_CONNECT_BATCH, 1000).
 -define(MNESIA_REQUEST_SIZES, [500, 800, 1000, 1200, 1500, 1800, 2200, 3000]).
-%% 0.4.3 baselines from repeated runs. Partial-marker flushes depend on how
-%% long the drain takes, so their calls and bytes are checked per flush rather
-%% than against absolute totals.
 -define(MNESIA_BURST_DELIVERIES, 25).
 %% calls=38096, in_bytes=2542914, out_bytes=19569727..19569778.
-%% 0.4.5 adds a fixed 400 calls for the per-part accounting watermark.
-%% Partial marker replacement may add a write and delete, but must not add a
-%% full bcast_msg read proportional to the number of flushes.
 -define(MNESIA_FIXED_CALLS_MAX, 38496).
 -define(MNESIA_FIXED_IN_BYTES_MAX, 2050000).
 -define(MNESIA_FIXED_DIRTY_WRITE_CALLS_MAX, 1024).
--define(MNESIA_PARTIAL_MARKER_IN_BYTES_PER_FLUSH_MAX, 1200).
 -define(MNESIA_OUT_BYTES_MAX, 20250000).
 -define(MNESIA_BATCH_MSG_READ_CALLS_MAX, 384).
 -define(MNESIA_BATCH_MSG_READ_BYTES_MAX, 13920288).
+%% Online keeps the original 64-flush and 100-transaction caps. Offline
+%% serial reconnect can span many 10 ms windows, so its flush cap is
+%% 64 + ceil(ElapsedMs / 10).
+-define(MNESIA_DELIVERY_ACK_FLUSHES_MAX, 64).
+-define(MNESIA_ONLINE_TRANSACTION_CALLS_MAX, 100).
+-define(MNESIA_DELIVERY_ACK_WINDOW_MS, 10).
+-define(MNESIA_ACK_READS_PER_DELIVERY_MAX, 4).
+%% Durable confirmation must stay well inside the source-side 500 ms first
+%% retry. A 250 ms ceiling still allows scheduler and Mnesia jitter, but
+%% rejects extending the normal 10 ms coalescing window to 450-500 ms.
+-define(MNESIA_ACK_CONFIRM_LATENCY_US_MAX, 250000).
 -define(MNESIA_BURST_CALLS_MAX, 6225).
 -define(MNESIA_BURST_IN_BYTES_MAX, 379300).
 -define(MNESIA_BURST_OUT_BYTES_MAX, 1350000).
@@ -41,13 +45,13 @@
 -define(MNESIA_BURST_REDUCTIONS_PER_PART_MAX, 800).
 -define(MNESIA_BURST_ELAPSED_US_MAX, 10000000).
 -define(MNESIA_BURST_RESTARTS_MAX, 25).
+%% Transaction and lock totals follow the per-phase flush and incremental
+%% batch budgets; the remaining operations keep absolute workload ceilings.
 -define(MNESIA_OP_CALLS_MAX, #{
     dirty_read => 40000,
     dirty_match_object => 384,
     dirty_update_counter => 384,
     dirty_select => 512,
-    transaction => 100,
-    lock => 100,
     delete => 40,
     read => 1200,
     write => 900,
@@ -64,6 +68,8 @@ all() ->
         t_mnesia_batchpub_qos1_smoke,
         t_mnesia_batchpub_qos1_online_12k,
         t_mnesia_batchpub_qos1_offline_replay_12k,
+        t_mnesia_ack_flush_same_did_12_rounds,
+        t_mnesia_ack_flush_append_scaled,
         t_mnesia_qos1_part_completion_burst_scaled
     ].
 
@@ -110,6 +116,8 @@ nodespecs(t_perf_3c) ->
 nodespecs(TC) when
     TC =:= t_mnesia_batchpub_qos1_online_12k;
     TC =:= t_mnesia_batchpub_qos1_offline_replay_12k;
+    TC =:= t_mnesia_ack_flush_same_did_12_rounds;
+    TC =:= t_mnesia_ack_flush_append_scaled;
     TC =:= t_mnesia_qos1_part_completion_burst_scaled
 ->
     [
@@ -328,20 +336,22 @@ settle_cluster(Nodes, CoreNodes) ->
 -doc "One-client probe for the bcast-attributed Mnesia instrumentation.".
 t_mnesia_batchpub_qos1_smoke(Config) ->
     OldTrapExit = process_flag(trap_exit, true),
-    [Node] = emqx_cth_cluster:start(?config(cluster, Config)),
-    settle_cluster([Node], [Node]),
+    Node = start_perf_node(Config),
     [DN] = device_names(1),
     [Client] = connect_in_batches(Node, [DN], 1),
     try
         ?assert(wait_registry_size(Node, 1)),
         disable_cleanup(Node),
-        ok = erpc:call(Node, emqx_bcast_mnesia_perf, start, []),
+        ok = maybe_start_mnesia_perf(Node),
         publish_request(Node, 1, [DN]),
-        ?assertEqual(1, length(mnesia_recv(1, 30_000))),
+        ?assertEqual(1, length(recv(1, 30_000))),
         ?assert(wait_pipeline_drained(Node, 600)),
-        Stats = erpc:call(Node, emqx_bcast_mnesia_perf, stop, []),
+        Stats = stop_mnesia_perf(Node),
         emqx_bcast_mnesia_perf:report(<<"smoke">>, Stats),
-        ?assert(maps:get(calls, Stats) > 0)
+        assert_instrumented(fun() ->
+            ?assert(maps:get(calls, Stats) > 0),
+            ?assertEqual(1, assert_ack_stats(1, 1, Stats))
+        end)
     after
         stop_clients([Client]),
         process_flag(trap_exit, OldTrapExit)
@@ -351,8 +361,7 @@ t_mnesia_batchpub_qos1_smoke(Config) ->
 "BatchPub QoS1 requests cover every client exactly once and drain every ACK.".
 t_mnesia_batchpub_qos1_online_12k(Config) ->
     OldTrapExit = process_flag(trap_exit, true),
-    [Node] = emqx_cth_cluster:start(?config(cluster, Config)),
-    settle_cluster([Node], [Node]),
+    Node = start_perf_node(Config),
     DNs = device_names(?MNESIA_CLIENTS),
     Clients = connect_in_batches(Node, DNs, ?MNESIA_CONNECT_BATCH),
     try
@@ -361,9 +370,14 @@ t_mnesia_batchpub_qos1_online_12k(Config) ->
         ?assertEqual(0, pending_delivery_count(Node)),
         disable_cleanup(Node),
         ok = maybe_start_mnesia_perf(Node),
+        WorkloadStarted = mono_us(),
         try
+            PublishStarted = mono_us(),
             publish_varied_requests(Node, DNs),
-            Messages = mnesia_recv(length(DNs), 120_000),
+            PublishElapsedUs = mono_us() - PublishStarted,
+            ReceiveStarted = mono_us(),
+            Messages = recv(length(DNs), 120_000),
+            ReceiveElapsedUs = mono_us() - ReceiveStarted,
             case length(Messages) of
                 Expected when Expected =:= length(DNs) ->
                     ok;
@@ -377,12 +391,18 @@ t_mnesia_batchpub_qos1_online_12k(Config) ->
                     ct:fail({delivery_incomplete, Got, length(DNs)})
             end,
             ?assertEqual(length(DNs), length(Messages)),
+            DrainStarted = mono_us(),
             ?assert(wait_pipeline_drained(Node, 1200)),
+            WorkloadElapsedMs = (mono_us() - WorkloadStarted) div 1000,
+            ct:pal("BCAST_BENCH online publish_us=~p receive_us=~p drain_us=~p", [
+                PublishElapsedUs, ReceiveElapsedUs, mono_us() - DrainStarted
+            ]),
+            memory_report(Node, <<"online-drained">>),
             Stats = stop_mnesia_perf(Node),
             Version = plugin_version(Node),
             Label = <<Version/binary, "-batchpub-qos1-online-12k">>,
             emqx_bcast_mnesia_perf:report(Label, Stats),
-            assert_mnesia_baseline(online, Stats)
+            assert_mnesia_baseline(online, WorkloadElapsedMs, Stats)
         catch
             Class:Reason:Stacktrace ->
                 _ = stop_mnesia_perf(Node),
@@ -397,8 +417,7 @@ t_mnesia_batchpub_qos1_online_12k(Config) ->
 "are absent, then the absent clients reconnect in batches and replay their ACKs.".
 t_mnesia_batchpub_qos1_offline_replay_12k(Config) ->
     OldTrapExit = process_flag(trap_exit, true),
-    [Node] = emqx_cth_cluster:start(?config(cluster, Config)),
-    settle_cluster([Node], [Node]),
+    Node = start_perf_node(Config),
     DNs = device_names(?MNESIA_CLIENTS),
     {OnlineDNs, OfflineDNs} = lists:split(?MNESIA_CLIENTS div 2, DNs),
     OnlineClients = connect_in_batches(Node, OnlineDNs, ?MNESIA_CONNECT_BATCH),
@@ -407,9 +426,10 @@ t_mnesia_batchpub_qos1_offline_replay_12k(Config) ->
         timer:sleep(1000),
         disable_cleanup(Node),
         ok = maybe_start_mnesia_perf(Node),
+        WorkloadStarted = mono_us(),
         try
             publish_varied_requests(Node, DNs),
-            ?assertEqual(length(OnlineDNs), length(mnesia_recv(length(OnlineDNs), 120_000))),
+            ?assertEqual(length(OnlineDNs), length(recv(length(OnlineDNs), 120_000))),
             ?assert(wait_pending_count(Node, length(OfflineDNs), 1200)),
             OfflineClients = connect_in_batches(
                 Node, OfflineDNs, ?MNESIA_CONNECT_BATCH, length(OnlineDNs)
@@ -417,14 +437,15 @@ t_mnesia_batchpub_qos1_offline_replay_12k(Config) ->
             try
                 ?assertEqual(
                     length(OfflineDNs),
-                    length(mnesia_recv(length(OfflineDNs), 120_000))
+                    length(recv(length(OfflineDNs), 120_000))
                 ),
                 ?assert(wait_pipeline_drained(Node, 1200)),
+                WorkloadElapsedMs = (mono_us() - WorkloadStarted) div 1000,
                 Stats = stop_mnesia_perf(Node),
                 Version = plugin_version(Node),
                 Label = <<Version/binary, "-batchpub-qos1-offline-replay-12k">>,
                 emqx_bcast_mnesia_perf:report(Label, Stats),
-                assert_mnesia_baseline(offline_replay, Stats)
+                assert_mnesia_baseline(offline_replay, WorkloadElapsedMs, Stats)
             after
                 stop_clients(OfflineClients)
             end
@@ -438,83 +459,279 @@ t_mnesia_batchpub_qos1_offline_replay_12k(Config) ->
         process_flag(trap_exit, OldTrapExit)
     end.
 
--doc "Scaled QoS1 part-completion contention probe. One production second at\n"
-"100 requests/s with 1000 devices creates about 100 * 48 = 4800 part reports.\n"
-"Run 25 deliveries with one device in every index shard, then submit all ACKs\n"
-"in one batch so the 48 parts of each delivery start concurrently. This is\n"
-"25% of one production second by part-report count while keeping the workload\n"
-"small enough for CI.".
-t_mnesia_qos1_part_completion_burst_scaled(Config) ->
+-doc "Twelve normal flush windows on one source shard, with durable confirmation each round.".
+t_mnesia_ack_flush_same_did_12_rounds(Config) ->
+    with_ack_node(Config, fun(Node) ->
+        PK = <<"p1_same_did_12_rounds">>,
+        Source = 4,
+        DNs = same_shard_device_names(PK, Source, 1200),
+        Did = off_shard_delivery_id(Node, Source),
+        run_ack_rounds(Node, PK, Did, DNs, 100, {normal, Source}, <<"p1 same did 12 rounds">>)
+    end).
+
+-doc "Force seven delta writes and one marker-free completion across device shards.".
+t_mnesia_ack_flush_append_scaled(Config) ->
+    with_ack_node(Config, fun(Node) ->
+        PK = <<"p1_ack_append_scaled">>,
+        Did = erpc:call(Node, emqx_bcast_utils, gen_guid, []),
+        run_ack_rounds(Node, PK, Did, device_names(1200), 150, forced, <<"p1 ack append scaled">>)
+    end).
+
+with_ack_node(Config, Run) ->
     OldTrapExit = process_flag(trap_exit, true),
+    try
+        Run(start_perf_node(Config))
+    after
+        process_flag(trap_exit, OldTrapExit)
+    end.
+
+start_perf_node(Config) ->
     [Node] = emqx_cth_cluster:start(?config(cluster, Config)),
     settle_cluster([Node], [Node]),
-    PK = <<"p1_scaled_burst">>,
-    ShardCount = erpc:call(Node, emqx_bcast_index_owner, shard_count, []),
-    DNs = erpc:call(Node, fun() -> burst_devices(PK, ShardCount) end),
+    Node.
+
+prepare_deliveries(Node, PK, Dids, DNs, Payload) ->
     {ApiMsgId, MsgGuid} = erpc:call(Node, emqx_bcast_id, generate_message_id, []),
-    Payload = <<"p1 scaled part completion burst">>,
-    Hash = crypto:hash(sha256, Payload),
     ok = erpc:call(Node, emqx_bcast_storage, create_message, [
-        ApiMsgId, MsgGuid, Hash, Payload
+        ApiMsgId, MsgGuid, crypto:hash(sha256, Payload), Payload
     ]),
-    DeliveryIds = [
+    [
+        {ok, _} = erpc:call(Node, emqx_bcast_storage, create_delivery, [
+            Did, MsgGuid, PK, <<"tpl">>, DNs, length(DNs)
+        ])
+     || Did <- Dids
+    ],
+    ?assert(wait_pending_count(Node, length(Dids) * length(DNs), 600)),
+    disable_cleanup(Node).
+
+run_ack_rounds(Node, PK, Did, DNs, Size, Mode, Payload) ->
+    prepare_deliveries(Node, PK, [Did], DNs, Payload),
+    Parts = chunks(DNs, Size),
+    Rounds = length(Parts),
+    Markers = [
+        #bcast_msg_acked{delivery_id = Did, device_names = lists:sort(Part)}
+     || Part <- lists:droplast(Parts)
+    ],
+    ok = maybe_start_mnesia_perf(Node),
+    try
+        trace_marker_lookups(Node, Mode, Did),
+        lists:foreach(
+            fun({Round, Part}) ->
+                Flush = prepare_round(Node, Did, Mode),
+                Started = mono_us(),
+                ack_batch(Node, [{PK, DN, Did} || DN <- Part]),
+                Applied = mono_us(),
+                Flush(Part),
+                Latency = mono_us() - Started,
+                ct:pal("BCAST_ACK_ROUND round=~p apply_us=~p confirmed_us=~p", [
+                    Round, Applied - Started, Latency
+                ]),
+                case Mode of
+                    {normal, _} ->
+                        ?assert(Latency =< ?MNESIA_ACK_CONFIRM_LATENCY_US_MAX);
+                    forced ->
+                        Expected =
+                            case Round of
+                                Rounds -> [];
+                                _ -> lists:sublist(Markers, Round)
+                            end,
+                        Actual = erpc:call(Node, mnesia, dirty_read, [bcast_msg_acked, Did]),
+                        ?assertEqual(lists:sort(Expected), lists:sort(Actual))
+                end,
+                assert_management_pending(Node, Did, length(DNs) - Round * Size)
+            end,
+            lists:enumerate(Parts)
+        ),
+        ?assert(wait_pipeline_drained(Node, 200)),
+        Stats = stop_mnesia_perf(Node),
+        emqx_bcast_mnesia_perf:report(PK, Stats),
+        assert_instrumented(fun() ->
+            ?assertEqual(Rounds, assert_ack_stats(1, length(DNs), Stats)),
+            Events = maps:get(Did, maps:get(deliveries, Stats)),
+            ?assertEqual(
+                [erlang:external_size([Row]) || Row <- Markers],
+                [Bytes || {marker, Bytes} <- lists:reverse(Events)]
+            ),
+            case Mode of
+                {normal, _} ->
+                    Ops = maps:get(ops, Stats),
+                    ?assertEqual(Rounds, mnesia_op_calls(transaction, Ops)),
+                    ?assertEqual(5 * Rounds, mnesia_op_calls(lock, Ops)),
+                    Lookups = maps:get(marker_lookups, Stats, []),
+                    ?assert(lists:keymember(?MODULE, 1, Lookups), Lookups),
+                    ?assertEqual([], [Call || {emqx_bcast_storage, _, _} = Call <- Lookups]),
+                    assert_no_retries(Stats);
+                forced ->
+                    ok
+            end
+        end)
+    after
+        trace_marker_lookups(Node, Mode, false),
+        _ = stop_mnesia_perf(Node)
+    end.
+
+trace_marker_lookups(_Node, forced, _) ->
+    ok;
+trace_marker_lookups(Node, {normal, _}, Did) ->
+    assert_instrumented(fun() ->
+        erpc:call(Node, fun() ->
+            case Did of
+                false ->
+                    erlang:trace_pattern({ets, lookup, 2}, false, [local]);
+                _ ->
+                    Pattern = [{[bcast_msg_acked, Did], [], [{message, {caller}}]}],
+                    1 = erlang:trace_pattern({ets, lookup, 2}, Pattern, [local]),
+                    [] = ets:lookup(bcast_msg_acked, Did)
+            end
+        end)
+    end).
+
+ack_batch(Node, Acks) ->
+    Results = erpc:call(Node, emqx_bcast_storage, process_ack_batch, [Acks]),
+    ?assertEqual([counted || _ <- Acks], Results).
+
+prepare_round(Node, Did, {normal, Source}) ->
+    fun(_) -> wait_source_ack_confirmed(Node, Source, Did, 1000) end;
+prepare_round(Node, Did, forced) ->
+    Owner = owner_name(emqx_bcast_index_owner:shard_of_delivery(Did)),
+    Ref = make_ref(),
+    erpc:call(Node, fun() ->
+        _ = sys:replace_state(Owner, fun(#{delivery_ack_flush_ref := undefined} = State) ->
+            State#{delivery_ack_flush_ref := Ref}
+        end),
+        ok
+    end),
+    fun(Part) ->
+        ?assert(
+            wait_until(
+                fun() ->
+                    erpc:call(Node, fun() ->
+                        #{delivery_acks := Pending} = sys:get_state(Owner),
+                        lists:sort(Part) =:= lists:sort(maps:keys(maps:get(Did, Pending, #{})))
+                    end)
+                end,
+                100
+            )
+        ),
+        {Owner, Node} ! {timeout, Ref, flush_delivery_acks},
+        ?assert(
+            wait_until(
+                fun() ->
+                    erpc:call(Node, fun() ->
+                        lists:all(
+                            fun(State) ->
+                                not maps:is_key(Did, maps:get(pending_delivery_acks, State))
+                            end,
+                            index_owner_states()
+                        )
+                    end)
+                end,
+                300
+            )
+        )
+    end.
+
+-doc "Scaled QoS1 delivery-completion probe. Run 25 deliveries with one device\n"
+"in every index shard, then submit all 1200 ACKs in one batch. Each delivery\n"
+"owner must coalesce its 48 device ACKs into one aggregate transaction, rather\n"
+"than one transaction per shard/part.".
+t_mnesia_qos1_part_completion_burst_scaled(Config) ->
+    with_ack_node(Config, fun run_ack_burst/1).
+
+run_ack_burst(Node) ->
+    PK = <<"p1_scaled_burst">>,
+    Shards = erpc:call(Node, emqx_bcast_index_owner, shard_count, []),
+    DNs = erpc:call(Node, fun() -> burst_devices(PK, Shards) end),
+    Dids = [
         erpc:call(Node, emqx_bcast_utils, gen_guid, [])
      || _ <- lists:seq(1, ?MNESIA_BURST_DELIVERIES)
     ],
-    [
-        {ok, _} = erpc:call(Node, emqx_bcast_storage, create_delivery, [
-            DeliveryId, MsgGuid, PK, <<"tpl">>, DNs, ShardCount
-        ])
-     || DeliveryId <- DeliveryIds
-    ],
-    PartReports = ?MNESIA_BURST_DELIVERIES * ShardCount,
-    ?assert(wait_pending_count(Node, PartReports, 600)),
-    disable_cleanup(Node),
-    ok = erpc:call(Node, emqx_bcast_mnesia_perf, start, []),
+    prepare_deliveries(Node, PK, Dids, DNs, <<"p1 scaled part completion burst">>),
+    Acks = [{PK, DN, Did} || Did <- Dids, DN <- DNs],
+    Parts = length(Acks),
+    Ref = make_ref(),
+    ok = erpc:call(Node, meck, new, [emqx_bcast_storage, [passthrough, no_link, no_history]]),
     try
-        Reductions0 = index_owner_reductions(Node),
+        ok = erpc:call(Node, ?MODULE, probe_ack_workers, [self(), Ref]),
+        ok = maybe_start_mnesia_perf(Node),
+        memory_report(Node, <<"burst-before">>),
+        {Pids, Owners0} = index_owner_reductions(Node),
         Restarts0 = erpc:call(Node, mnesia, system_info, [transaction_restarts]),
-        Acks = [
-            {PK, DN, DeliveryId}
-         || DeliveryId <- DeliveryIds,
-            DN <- DNs
-        ],
-        Started = erlang:monotonic_time(microsecond),
-        Results = erpc:call(Node, emqx_bcast_storage, process_ack_batch, [Acks]),
-        ElapsedUs = erlang:monotonic_time(microsecond) - Started,
-        ?assertEqual([counted || _ <- Acks], Results),
+        Started = mono_us(),
+        ack_batch(Node, Acks),
+        Applied = mono_us(),
         ?assert(wait_pipeline_drained(Node, 600)),
+        Drained = mono_us(),
+        {Pids, Owners1} = index_owner_reductions(Node),
+        Owners = Owners1 - Owners0,
+        Restarts = erpc:call(Node, mnesia, system_info, [transaction_restarts]) - Restarts0,
+        Samples = worker_samples(Ref, Dids, #{}),
+        Workers = lists:sum(maps:values(maps:without(Pids, Samples))),
+        ?assert(Workers > 0),
+        PerPart = (Owners + Workers) div Parts,
         Stats = stop_mnesia_perf(Node),
-        Reductions1 = index_owner_reductions(Node),
-        Restarts1 = erpc:call(Node, mnesia, system_info, [transaction_restarts]),
-        ReductionsPerPart = (Reductions1 - Reductions0) div PartReports,
+        memory_report(Node, <<"burst-drained">>),
         ct:pal(
-            "P1_SCALED_BURST deliveries=~p shards=~p part_reports=~p "
-            "elapsed_us=~p reductions_per_part=~p transaction_restarts=~p",
+            "P1_SCALED_BURST deliveries=~p shards=~p part_reports=~p elapsed_us=~p drain_us=~p "
+            "owner_reductions=~p worker_reductions=~p reductions_per_part=~p transaction_restarts=~p",
             [
-                ?MNESIA_BURST_DELIVERIES,
-                ShardCount,
-                PartReports,
-                ElapsedUs,
-                ReductionsPerPart,
-                Restarts1 - Restarts0
+                length(Dids),
+                Shards,
+                Parts,
+                Drained - Started,
+                Drained - Applied,
+                Owners,
+                Workers,
+                PerPart,
+                Restarts
             ]
         ),
         emqx_bcast_mnesia_perf:report(<<"p1-scaled-burst">>, Stats),
-        assert_p1_scaled_baseline(
-            ?MNESIA_BURST_DELIVERIES,
-            PartReports,
-            ReductionsPerPart,
-            Restarts1 - Restarts0,
-            ElapsedUs,
-            Stats
-        )
-    catch
-        Class:Reason:Stacktrace ->
-            _ = stop_mnesia_perf(Node),
-            erlang:raise(Class, Reason, Stacktrace)
-    end,
-    process_flag(trap_exit, OldTrapExit).
+        ?assert(PerPart =< ?MNESIA_BURST_REDUCTIONS_PER_PART_MAX),
+        ?assert(Drained - Started =< ?MNESIA_BURST_ELAPSED_US_MAX),
+        ?assert(Restarts =< ?MNESIA_BURST_RESTARTS_MAX),
+        assert_instrumented(fun() -> assert_p1_scaled_baseline(length(Dids), Parts, Stats) end)
+    after
+        _ = stop_mnesia_perf(Node),
+        erpc:call(Node, meck, unload, [emqx_bcast_storage])
+    end.
+
+probe_ack_workers(Collector, Ref) ->
+    meck:expect(emqx_bcast_storage, flush_delivery_acks, fun(Did, Names, Mode) ->
+        Result = meck:passthrough([Did, Names, Mode]),
+        {reductions, Total} = process_info(self(), reductions),
+        Collector ! {Ref, Did, self(), Total},
+        Result
+    end).
+
+worker_samples(_Ref, [], Samples) ->
+    Samples;
+worker_samples(Ref, [Did | Rest], Samples) ->
+    receive
+        {Ref, Did, Pid, Total} ->
+            worker_samples(Ref, Rest, Samples#{Pid => max(Total, maps:get(Pid, Samples, 0))})
+    after ?MNESIA_BURST_ELAPSED_US_MAX div 1000 ->
+        ct:fail({missing_ack_worker_sample, Did})
+    end.
+
+memory_report(Node, Phase) ->
+    Snapshot = erpc:call(Node, fun() ->
+        Owners = [
+            begin
+                Pid = whereis(owner_name(Shard)),
+                garbage_collect(Pid),
+                process_info(Pid, [memory, heap_size, message_queue_len])
+            end
+         || Shard <- lists:seq(0, emqx_bcast_index_owner:shard_count() - 1)
+        ],
+        #{
+            total => erlang:memory(total),
+            processes => erlang:memory(processes),
+            ets => erlang:memory(ets),
+            owners_memory => lists:sum([proplists:get_value(memory, Info) || Info <- Owners])
+        }
+    end),
+    ct:pal("BCAST_MEMORY ~s ~p", [Phase, Snapshot]).
 
 run_perf(ApiNode, AckNode, DN, Label) ->
     Qos0 = perf_qos0(ApiNode, DN),
@@ -663,24 +880,24 @@ disable_cleanup(Node) ->
     ).
 
 maybe_start_mnesia_perf(Node) ->
-    case os:getenv("MNESIA_PERF_INSTRUMENT") of
-        "0" -> ok;
-        _ -> erpc:call(Node, emqx_bcast_mnesia_perf, start, [])
+    case mnesia_perf_enabled() of
+        true -> erpc:call(Node, emqx_bcast_mnesia_perf, start, []);
+        false -> ok
     end.
 
 stop_mnesia_perf(Node) ->
-    case os:getenv("MNESIA_PERF_INSTRUMENT") of
-        "0" ->
-            #{
-                calls => 0,
-                in_bytes => 0,
-                out_bytes => 0,
-                ops => #{},
-                hot_paths => #{},
-                transaction_log_writes => 0
-            };
-        _ ->
-            erpc:call(Node, emqx_bcast_mnesia_perf, stop, [])
+    case mnesia_perf_enabled() of
+        false -> emqx_bcast_mnesia_perf:empty_stats();
+        true -> erpc:call(Node, emqx_bcast_mnesia_perf, stop, [])
+    end.
+
+mnesia_perf_enabled() ->
+    os:getenv("MNESIA_PERF_INSTRUMENT") =/= "0".
+
+assert_instrumented(Assertion) ->
+    case mnesia_perf_enabled() of
+        true -> Assertion();
+        false -> ok
     end.
 
 publish_varied_requests(Node, DNs) ->
@@ -716,101 +933,170 @@ split_requests(DNs, [Size | Rest], Acc) ->
 pending_delivery_count(Node) ->
     erpc:call(Node, emqx_bcast_storage, pending_delivery_count, []).
 
-wait_pipeline_drained(_Node, 0) ->
-    false;
 wait_pipeline_drained(Node, Attempts) ->
-    wait_until(
-        fun() ->
-            pending_delivery_count(Node) =:= 0 andalso
-                erpc:call(Node, mnesia, table_info, [bcast_msg, size]) =:= 0
-        end,
-        Attempts
-    ).
+    wait_until(fun() -> pipeline_settled(Node) end, Attempts).
+
+pipeline_settled(Node) ->
+    pending_delivery_count(Node) =:= 0 andalso
+        erpc:call(Node, fun() ->
+            mnesia:table_info(bcast_msg, size) =:= 0 andalso
+                mnesia:table_info(bcast_msg_acked, size) =:= 0 andalso
+                lists:all(fun owner_acks_settled/1, index_owner_states())
+        end).
+
+owner_name(Shard) ->
+    list_to_atom("emqx_bcast_index_owner_" ++ integer_to_list(Shard)).
+
+index_owner_states() ->
+    [
+        sys:get_state(owner_name(Shard))
+     || Shard <- lists:seq(0, emqx_bcast_index_owner:shard_count() - 1)
+    ].
+
+owner_acks_settled(State) ->
+    maps:get(delivery_ack_worker, State, undefined) =:= undefined andalso
+        lists:all(
+            fun(Field) -> map_size(maps:get(Field, State, #{})) =:= 0 end,
+            [
+                pending_delivery_acks,
+                delivery_acks,
+                delivery_ack_progress,
+                delivery_ack_backoff,
+                delivery_ack_missing
+            ]
+        ).
 
 wait_pending_count(Node, Expected, Attempts) ->
     wait_until(fun() -> pending_delivery_count(Node) =:= Expected end, Attempts).
 
-mnesia_recv(Count, Timeout) ->
-    mnesia_recv(Count, Timeout, []).
+wait_source_ack_confirmed(Node, Shard, Did, Attempts) ->
+    Settled = erpc:call(Node, fun() ->
+        State = sys:get_state(owner_name(Shard)),
+        not maps:is_key(Did, maps:get(pending_delivery_acks, State, #{}))
+    end),
+    case Settled of
+        true ->
+            ok;
+        false when Attempts > 0 ->
+            timer:sleep(2),
+            wait_source_ack_confirmed(Node, Shard, Did, Attempts - 1);
+        false ->
+            ct:fail({source_ack_confirmation_timeout, Shard, Did})
+    end.
 
-mnesia_recv(0, _Timeout, Messages) ->
-    Messages;
-mnesia_recv(Count, Timeout, Messages) ->
-    receive
-        {publish, Msg} ->
-            mnesia_recv(Count - 1, Timeout, [Msg | Messages])
-    after Timeout ->
-        Messages
+assert_management_pending(Node, Did, 0) ->
+    ?assertEqual(
+        {error, not_found},
+        erpc:call(Node, emqx_bcast_storage, get_delivery, [Did])
+    );
+assert_management_pending(Node, Did, Remaining) ->
+    ?assertMatch(
+        {ok, #bcast_msg{counter = Remaining}, _},
+        erpc:call(Node, emqx_bcast_storage, get_delivery, [Did])
+    ).
+
+same_shard_device_names(PK, TargetShard, Count) ->
+    same_shard_device_names(PK, TargetShard, Count, 1, []).
+
+same_shard_device_names(_PK, _TargetShard, 0, _I, Acc) ->
+    lists:reverse(Acc);
+same_shard_device_names(PK, TargetShard, Need, I, Acc) ->
+    DN = <<"same_did_dn_", (integer_to_binary(I))/binary>>,
+    case emqx_bcast_index_owner:shard_of({PK, DN}) of
+        TargetShard ->
+            same_shard_device_names(PK, TargetShard, Need - 1, I + 1, [DN | Acc]);
+        _ ->
+            same_shard_device_names(PK, TargetShard, Need, I + 1, Acc)
+    end.
+
+off_shard_delivery_id(Node, ExcludedShard) ->
+    Did = erpc:call(Node, emqx_bcast_utils, gen_guid, []),
+    case emqx_bcast_index_owner:shard_of_delivery(Did) of
+        ExcludedShard -> off_shard_delivery_id(Node, ExcludedShard);
+        _ -> Did
     end.
 
 plugin_version(Node) ->
     {ok, Vsn} = erpc:call(Node, application, get_key, [emqx_bcast, vsn]),
     list_to_binary(Vsn).
 
-assert_mnesia_baseline(_Phase, Stats) ->
-    ?assertEqual(12000, hot_path_calls(emqx_bcast_index_owner, ack_one_index, Stats)),
-    ?assert(
-        hot_path_calls(emqx_bcast_index_owner, report_part_accounted, Stats) >= 384
-    ),
-    %% A retry can call report_part_done after its delivery completed. That
-    %% call performs no transaction. The transaction and read budgets below
-    %% fail if a live part takes the legacy recovery path.
-    %% Recovery notification retries must not rewrite the immutable account row.
-    ?assertEqual(
-        384,
-        mnesia_table_metric(dirty_write, bcast_msg_part_accounted, calls, Stats)
-    ),
-    PartialFlushes = hot_path_calls(
-        emqx_bcast_index_owner, flush_partial_ack_marker, Stats
-    ),
-    ?assert(maps:get(calls, Stats) - 2 * PartialFlushes =< ?MNESIA_FIXED_CALLS_MAX),
-    ?assert(
-        mnesia_table_metric(dirty_read, bcast_msg, calls, Stats) =<
-            ?MNESIA_BATCH_MSG_READ_CALLS_MAX
-    ),
-    ?assert(
-        mnesia_table_metric(dirty_read, bcast_msg, out_bytes, Stats) =<
-            ?MNESIA_BATCH_MSG_READ_BYTES_MAX
-    ),
+assert_mnesia_baseline(Phase, ElapsedMs, Stats) ->
+    assert_instrumented(fun() ->
+        Deliveries = length(?MNESIA_REQUEST_SIZES),
+        Flushes = assert_ack_stats(Deliveries, ?MNESIA_CLIENTS, Stats),
+        assert_no_retries(Stats),
+        Ops = maps:get(ops, Stats),
+        ?assert(maps:get(calls, Stats) =< ?MNESIA_FIXED_CALLS_MAX),
+        ?assert(maps:get(in_bytes, Stats) =< ?MNESIA_FIXED_IN_BYTES_MAX),
+        ?assert(maps:get(out_bytes, Stats) =< ?MNESIA_OUT_BYTES_MAX),
+        ?assert(mnesia_op_calls(dirty_write, Ops) =< ?MNESIA_FIXED_DIRTY_WRITE_CALLS_MAX),
+        ?assert(
+            mnesia_table_metric(dirty_read, bcast_msg, calls, Stats) =<
+                ?MNESIA_BATCH_MSG_READ_CALLS_MAX
+        ),
+        ?assert(
+            mnesia_table_metric(dirty_read, bcast_msg, out_bytes, Stats) =<
+                ?MNESIA_BATCH_MSG_READ_BYTES_MAX
+        ),
+        maps:foreach(
+            fun(Op, Limit) -> ?assert(mnesia_op_calls(Op, Ops) =< Limit, Op) end,
+            ?MNESIA_OP_CALLS_MAX
+        ),
+        ?assert(Flushes =< hot_path_calls(emqx_bcast_index_owner, add_delivery_acks, Stats)),
+        Transactions = mnesia_op_calls(transaction, Ops),
+        Locks = mnesia_op_calls(lock, Ops),
+        ?assert(Transactions >= Flushes),
+        ?assert(Transactions =< Flushes + 2 * Deliveries),
+        ?assert(Locks >= 5 * Flushes),
+        ?assert(Locks =< 5 * (Flushes + Deliveries) + 16),
+        Window = ?MNESIA_DELIVERY_ACK_WINDOW_MS,
+        Extra =
+            case Phase of
+                online ->
+                    ?assert(Transactions =< ?MNESIA_ONLINE_TRANSACTION_CALLS_MAX),
+                    0;
+                offline_replay ->
+                    (ElapsedMs + Window - 1) div Window
+            end,
+        ?assert(ElapsedMs >= 0),
+        ?assert(Flushes =< ?MNESIA_DELIVERY_ACK_FLUSHES_MAX + Extra),
+        ct:pal(
+            "BCAST_ACK_WINDOW_BUDGET phase=~p elapsed_ms=~p flushes=~p transactions=~p locks=~p", [
+                Phase, ElapsedMs, Flushes, Transactions, Locks
+            ]
+        )
+    end).
+
+assert_ack_stats(Deliveries, Targets, Stats) ->
+    ?assertEqual(Targets, hot_path_calls(emqx_bcast_index_owner, ack_one_index, Stats)),
+    ?assertEqual(0, legacy_table_write_calls(bcast_msg_meta, Stats)),
+    ?assertEqual(0, legacy_table_write_calls(bcast_msg_meta_counter, Stats)),
+    ?assertEqual(0, legacy_table_write_calls(bcast_msg_part_accounted, Stats)),
+    ?assertEqual(0, mnesia_table_metric(dirty_write, bcast_msg_acked, calls, Stats)),
     ?assertEqual(0, mnesia_table_metric(dirty_select, bcast_msg, calls, Stats)),
-    PartialWriteCalls = mnesia_table_metric(
-        dirty_write, bcast_msg_acked, calls, Stats
-    ),
-    PartialDeleteCalls = mnesia_table_metric(
-        dirty_delete_object, bcast_msg_acked, calls, Stats
-    ),
-    ?assertEqual(PartialFlushes, PartialWriteCalls),
-    ?assertEqual(PartialFlushes, PartialDeleteCalls),
-    ?assert(
-        mnesia_op_calls(dirty_write, maps:get(ops, Stats)) - PartialFlushes =<
-            ?MNESIA_FIXED_DIRTY_WRITE_CALLS_MAX
-    ),
-    ?assert(maps:get(calls, Stats) > 0),
-    PartialWriteBytes = mnesia_table_metric(
-        dirty_write, bcast_msg_acked, in_bytes, Stats
-    ),
-    PartialDeleteBytes = mnesia_table_metric(
-        dirty_delete_object, bcast_msg_acked, in_bytes, Stats
-    ),
-    FixedInBytes =
-        maps:get(in_bytes, Stats) - PartialWriteBytes - PartialDeleteBytes,
-    ?assert(FixedInBytes =< ?MNESIA_FIXED_IN_BYTES_MAX),
-    ?assert(
-        PartialWriteBytes =<
-            PartialFlushes * ?MNESIA_PARTIAL_MARKER_IN_BYTES_PER_FLUSH_MAX
-    ),
-    ?assert(
-        PartialDeleteBytes =<
-            PartialFlushes * ?MNESIA_PARTIAL_MARKER_IN_BYTES_PER_FLUSH_MAX
-    ),
-    ?assert(maps:get(out_bytes, Stats) =< ?MNESIA_OUT_BYTES_MAX),
-    Ops = maps:get(ops, Stats),
-    maps:foreach(
-        fun(Op, MaxCalls) ->
-            ?assert(mnesia_op_calls(Op, Ops) =< MaxCalls)
+    ByDid = maps:get(deliveries, Stats),
+    ?assertEqual(Deliveries, map_size(ByDid)),
+    maps:foreach(fun assert_delivery_budget/2, ByDid),
+    hot_path_calls(emqx_bcast_storage, flush_delivery_acks, Stats).
+
+assert_delivery_budget(Did, Events) ->
+    lists:foreach(
+        fun(Table) ->
+            Count = length([Read || Read <- Events, Read =:= Table]),
+            ?assert(Count =< ?MNESIA_ACK_READS_PER_DELIVERY_MAX, {Did, Table, Count})
         end,
-        ?MNESIA_OP_CALLS_MAX
-    ).
+        [bcast_msg, bcast_msg_acked]
+    ),
+    Actions = [Event || Event <- Events, Event =:= flush orelse is_tuple(Event)],
+    ?assertMatch([flush | _], Actions, Did),
+    assert_partial_flushes(Did, tl(Actions)).
+
+assert_partial_flushes(Did, [{marker, _}, flush | Rest]) -> assert_partial_flushes(Did, Rest);
+assert_partial_flushes(Did, [flush | Rest]) -> assert_partial_flushes(Did, Rest);
+assert_partial_flushes(Did, Rest) -> ?assertEqual([], Rest, Did).
+
+assert_no_retries(Stats) ->
+    ?assertEqual(0, hot_path_calls(emqx_bcast_index_owner, send_delivery_acks, Stats)).
 
 mnesia_op_calls(Op, Ops) ->
     maps:get(calls, maps:get(Op, Ops, #{}), 0).
@@ -821,23 +1107,16 @@ mnesia_table_metric(Op, Table, Metric, Stats) ->
     Tables = maps:get(tables, OpStats, #{}),
     maps:get(Metric, maps:get(Table, Tables, #{}), 0).
 
-assert_p1_scaled_baseline(
-    Deliveries, PartReports, ReductionsPerPart, Restarts, ElapsedUs, Stats
-) ->
-    AccountedReports = hot_path_calls(
-        emqx_bcast_index_owner, report_part_accounted, Stats
-    ),
-    LegacyReports = hot_path_calls(emqx_bcast_index_owner, report_part_done, Stats),
-    ?assertEqual(PartReports, AccountedReports + LegacyReports),
+legacy_table_write_calls(Table, Stats) ->
+    mnesia_table_metric(write, Table, calls, Stats) +
+        mnesia_table_metric(dirty_write, Table, calls, Stats).
+
+assert_p1_scaled_baseline(Deliveries, PartReports, Stats) ->
+    ?assertEqual(Deliveries, assert_ack_stats(Deliveries, PartReports, Stats)),
+    ?assertEqual(0, mnesia_table_metric(write, bcast_msg_acked, calls, Stats)),
     ?assert(maps:get(calls, Stats) =< ?MNESIA_BURST_CALLS_MAX),
     ?assert(maps:get(in_bytes, Stats) =< ?MNESIA_BURST_IN_BYTES_MAX),
     ?assert(maps:get(out_bytes, Stats) =< ?MNESIA_BURST_OUT_BYTES_MAX),
-    ?assert(ReductionsPerPart =< ?MNESIA_BURST_REDUCTIONS_PER_PART_MAX),
-    ?assert(ElapsedUs =< ?MNESIA_BURST_ELAPSED_US_MAX),
-    ?assert(Restarts =< ?MNESIA_BURST_RESTARTS_MAX),
-    ?assertEqual(0, mnesia_table_metric(dirty_select, bcast_msg, calls, Stats)),
-    %% 0.4.3 uses one completion transaction per delivery. A per-part
-    %% transaction adds one transaction per part and must fail this budget.
     ?assert(mnesia_op_calls(transaction, maps:get(ops, Stats)) =< 2 * Deliveries).
 
 burst_devices(PK, ShardCount) ->
@@ -862,16 +1141,9 @@ burst_devices(PK, ShardCount) ->
 
 index_owner_reductions(Node) ->
     erpc:call(Node, fun() ->
-        lists:sum([
-            element(
-                2,
-                process_info(
-                    whereis(list_to_atom("emqx_bcast_index_owner_" ++ integer_to_list(Shard))),
-                    reductions
-                )
-            )
-         || Shard <- lists:seq(0, emqx_bcast_index_owner:shard_count() - 1)
-        ])
+        Shards = lists:seq(0, emqx_bcast_index_owner:shard_count() - 1),
+        Pids = [whereis(owner_name(Shard)) || Shard <- Shards],
+        {Pids, lists:sum([element(2, process_info(Pid, reductions)) || Pid <- Pids])}
     end).
 
 hot_path_calls(Module, Function, Stats) ->

@@ -159,12 +159,8 @@
     expires_at :: non_neg_integer()
 }).
 
-%% Per-request delivery metadata for the drain hot path: claims read
-%% {msg_id, topic_template} from here instead of the full bcast_msg row
-%% (which carries the whole device_names list, ~47KB at bs=1000), and acks
-%% decrement the counter here (~200B dirty write vs the 47KB row rewrite).
-%% Written in the same promotion transaction as bcast_msg; deleted on
-%% completion, management delete or expiry.
+%% Legacy per-request delivery metadata. New deliveries do not write this
+%% table. It remains for read-only recovery and old-backlog drain only.
 -record(bcast_msg_meta, {
     delivery_id :: binary(),
     msg_id :: binary(),
@@ -172,31 +168,25 @@
     counter :: non_neg_integer()
 }).
 
-%% 3-tuple counter record for atomic mnesia:dirty_update_counter/3 from any
-%% shard process. bcast_msg_meta stays as the info row; this row owns the
-%% authoritative remaining-ack counter.
+%% Legacy 3-tuple remaining-ACK counter. New deliveries do not write this
+%% table, and recovery never uses it as evidence that a device ACKed.
 -record(bcast_msg_meta_counter, {
     delivery_id :: binary(),
     counter :: non_neg_integer()
 }).
 
-%% Replaceable partial-ACK markers for incomplete delivery parts. A shard
-%% writes one bag row containing all device names it has acknowledged so far;
-%% the next flush writes the expanded row before deleting the previous exact
-%% row. Consulted on index rebuilds so an already-acked device is not
-%% resurrected as pending. A completed part is represented by
-%% bcast_msg_part_accounted instead, so it needs no full marker row. Bag table
-%% keyed by delivery_id; all rows are deleted with the delivery row.
+%% Durable delivery ACK bag. New flushes append only their new DeviceNames;
+%% recovery unions all rows. A first legacy accounting consolidation may write
+%% the full set once. All rows are deleted with the delivery row.
 -record(bcast_msg_acked, {
     delivery_id :: binary(),
     device_names = [] :: [binary()]
 }).
 
-%% Durable per-part counter watermark. A row means the part's full ACK list
-%% has been reflected in bcast_msg_meta_counter. New deliveries write this row
-%% once with a dirty write and a delivery-level reporter projects the counter;
-%% the legacy recovery path uses a transaction so an older delivery cannot be
-%% left half-applied.
+%% Legacy per-part accounting row. New deliveries do not write this table.
+%% Recovery reads it only for old-backlog drain: a numeric shard row is valid
+%% only when acked equals the canonical partition's unique device count. The
+%% delivery sentinel is accounting only, not a device ACK.
 -record(bcast_msg_part_accounted, {
     delivery_id :: binary(),
     shard :: non_neg_integer() | delivery,

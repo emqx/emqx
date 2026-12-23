@@ -73,7 +73,12 @@ validate_per_device(Config) ->
 
 -spec update(map()) -> ok.
 update(Config) ->
-    persistent_term:put({?APP, config}, normalize(Config)),
+    Next = normalize(Config),
+    Changed =
+        maps:get(max_pending_deliveries_per_device, Next) =/=
+            ?MODULE:get(max_pending_deliveries_per_device),
+    persistent_term:put({?APP, config}, Next),
+    Changed andalso emqx_bcast_index_owner:refresh_full_devices(),
     %% Re-schedule the cleanup timer so a changed cleanup_interval takes
     %% effect without a node restart. The gen_server only runs on core
     %% nodes, so catch the cast on replicants.

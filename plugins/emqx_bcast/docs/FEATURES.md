@@ -119,8 +119,8 @@ pending-delivery quotas (429 `QuotaExceeded`).
 | `max_device_count` | `10000` | Max devices per BatchPub call |
 | `max_message_size_broadcast` | `65536` | Max PubBroadcast payload bytes |
 | `max_message_size_batch` | `10240` | Max BatchPub payload bytes (binary) |
-| `max_pending_deliveries` | `10000000` | Global cap on pending QoS=1 deliveries; QoS=1 BatchPub requests that would exceed it are rejected with 429 QuotaExceeded |
-| `max_pending_deliveries_per_device` | `100` | Per-device cap on pending QoS=1 deliveries (clamped 10-200); requests targeting a device over the cap are rejected with 429 QuotaExceeded and the over-limit device list |
+| `max_pending_deliveries` | `10000000` | Reject a QoS=1 batch if the global pending count has already reached the limit. The last accepted batch can cross it. |
+| `max_pending_deliveries_per_device` | `100` | Reject the whole batch if any device is marked full. This soft limit (10–200) applies to queued and in-flight deliveries. |
 | `delivery_pool_size` | `0` | Worker count for each delivery pool (the per-node claim pool and the core-side server pool); 0 = one per scheduler |
 
 Plugin config updates reject out-of-range limits and retain the previous
@@ -142,8 +142,9 @@ broker `messages.delivered`).
 - Request-level counters: `batch_pub_qos1_{in,enqueued,intake_rejected,promote_error}`,
   `broadcast_pub_*`, `register_message_*`.
 
-Ledger identity (eventually consistent, cluster-summed):
+When each logical delivery completes once, the cluster totals converge to:
 `wanted = acked + auto_acked + ttl_expired + canceled + queued + inflight`.
+Replays can produce additional confirmations. Use `queued + inflight` for live backlog.
 Delivery counters are updated by asynchronous workers and lag the API
 response. All counters are node-local - aggregate across all nodes. A
 guarded cluster-wide metric reset endpoint exists (see [API.md](API.md)).

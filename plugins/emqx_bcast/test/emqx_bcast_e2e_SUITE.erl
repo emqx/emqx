@@ -63,6 +63,8 @@ init_per_testcase(_Case, Config) ->
      || T <-
             [
                 bcast_msg,
+                %% Legacy tables stay in the cleanup list so old backlog from
+                %% an earlier test run cannot leak into this suite.
                 bcast_msg_meta,
                 bcast_msg_meta_counter,
                 bcast_msg_acked,
@@ -538,9 +540,16 @@ t_unacked_delivery_retries_after_clean_session_reconnect(_Config) ->
         )
     ),
     DeliveryUuid = emqx_bcast_utils:guid_to_uuid(DeliveryId),
-    ?assertMatch(
-        {error, 404, _, _},
-        emqx_bcast_api:handle(get, [<<"deliveries">>, DeliveryUuid], #{})
+    ?assert(
+        wait_until(
+            fun() ->
+                case emqx_bcast_api:handle(get, [<<"deliveries">>, DeliveryUuid], #{}) of
+                    {error, 404, _, _} -> true;
+                    _ -> false
+                end
+            end,
+            100
+        )
     ),
     disconnect(C2).
 
@@ -1049,9 +1058,7 @@ t_config_max_pending_deliveries_e2e(_Config) ->
     }),
     ?assert(maps:get(<<"Success">>, Resp)).
 
--doc "max_pending_deliveries_per_device controls the per-device pending\n"
-"quota: with the limit set to 10 the eleventh pending QoS=1 delivery for\n"
-"one offline device is rejected with 429.".
+-doc "BatchPub rejects a device once its offline queue reaches the configured limit.".
 t_config_max_pending_deliveries_per_device_e2e(_Config) ->
     try
         ok = emqx_bcast_config:update(#{
@@ -1069,6 +1076,10 @@ t_config_max_pending_deliveries_per_device_e2e(_Config) ->
                 ?assert(maps:get(<<"Success">>, Resp), #{i => I})
             end,
             lists:seq(1, 10)
+        ),
+        Key = {<<"default">>, <<"e2e_cfg_ppd_1">>},
+        ?assert(
+            wait_until(fun() -> emqx_bcast_storage:pending_delivery_count_for(Key) =:= 10 end, 100)
         ),
         {ok, 429, _, Body} = api_call(#{
             <<"Action">> => <<"BatchPub">>,
