@@ -53,11 +53,16 @@ remembers the subscriber PID.
 ]).
 
 -ifdef(TEST).
+
+-include_lib("proper/include/proper.hrl").
+-include_lib("eunit/include/eunit.hrl").
+
 -export([
     destination_local/5,
     pick_slot/3,
     choose/4
 ]).
+
 -endif.
 
 -export_type([local_state/0, dispatch_selection/0, group_alias/0]).
@@ -326,16 +331,16 @@ choose(Strategy, G, T, Weights) ->
                 {rand:uniform(S) - 1, selection_random()};
             round_robin ->
                 %% NOTE
-                %% Contiguous ranges: each owner node gets consecutive counters across
-                %% its slots.
+                %% Index into node weights is permuted to avoid long same-node pick sequences.
                 Counter = next_counter(G, T, S),
-                {Counter rem S, Counter};
+                {Epoch, I} = permute_epoch_counter(Counter, S),
+                {I, Epoch * S + I};
             round_robin_per_group ->
                 %% NOTE
-                %% Contiguous ranges: each owner node gets consecutive counters across
-                %% its slots.
+                %% Index into node weights is permuted to avoid long same-node pick sequences.
                 Counter = next_group_counter(G, T),
-                {Counter rem S, Counter};
+                {Epoch, I} = permute_epoch_counter(Counter, S),
+                {I, Epoch * S + I};
             Hash ->
                 {Hash rem S, Hash}
         end,
@@ -359,6 +364,23 @@ next_counter(G, T, S) ->
 next_group_counter(G, T) ->
     Key = {G, T},
     ets:update_counter(?SHARED_SUBS_ROUND_ROBIN_COUNTER, Key, 1, {Key, -1}).
+
+permute_epoch_counter(I, EpochSize) ->
+    Epoch = I div EpochSize,
+    EpochI = I rem EpochSize,
+    {Epoch, permute_index(EpochI, 0, EpochSize)}.
+
+%% Permute the index I ∈ [0, EpochSize) by recursively partitioning [Start, End).
+%% Even inputs select the lower half [Start, Mid), odd inputs the upper half
+%% [Mid, End). The lower half gets the extra position when the range size is odd.
+permute_index(_, Start, End) when End - Start =:= 1 ->
+    Start;
+permute_index(I, Start, End) ->
+    Mid = (Start + End + 1) bsr 1,
+    case I band 1 of
+        0 -> permute_index(I bsr 1, Start, Mid);
+        1 -> permute_index(I bsr 1, Mid, End)
+    end.
 
 selection(random, _) ->
     selection_random();
@@ -523,3 +545,27 @@ lookup_slot(G, T, Pid) ->
         {Alias, _} ?= lookup_population(G, T),
         ets:lookup_element(?SHARED_SUBSCRIBER, {Alias, Pid}, 2, false)
     end.
+
+-ifdef(TEST).
+
+permute_index_test() ->
+    ?assert(proper:quickcheck(prop_permute_index())).
+
+prop_permute_index() ->
+    ?FORALL(
+        Size,
+        range(1, 1024),
+        begin
+            Is = lists:seq(0, Size - 1),
+            Ps = [permute_index(I, 0, Size) || I <- Is],
+            proper:conjunction([
+                %% Resulting sequence is a permutation:
+                {permutation, lists:sort(Ps) =:= Is},
+                %% Permutation is not identical to the input sequence:
+                %% With the exception of {0} and {0, 1}, where is nothing to interleave.
+                {non_identity, Size =< 2 orelse Ps =/= Is}
+            ])
+        end
+    ).
+
+-endif.

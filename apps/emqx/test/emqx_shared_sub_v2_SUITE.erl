@@ -123,12 +123,11 @@ t_round_robin_per_group(_) ->
     ],
     assert_weighted_cycles(Picks, Weights).
 
-assert_weighted_cycles(Picks = [{_, Start} | _], Weights) ->
+assert_weighted_cycles(Picks, Weights) ->
     NPicks = length(Picks),
     Choices = [
-        {Node, Sub}
-     || {Node, N} <- Picks,
-        Sub <- [N rem proplists:get_value(Node, Weights)]
+        {Node, Selection rem proplists:get_value(Node, Weights)}
+     || {Node, Selection} <- Picks
     ],
     ExpectedChoices = [
         {Node, Sub}
@@ -136,16 +135,21 @@ assert_weighted_cycles(Picks = [{_, Start} | _], Weights) ->
         Sub <- lists:seq(0, N - 1)
     ],
     Cycle = length(ExpectedChoices),
-    %% Each aligned cycle visits every subscriber once:
-    AlignedOffset0 = (Cycle - Start rem Cycle) rem Cycle,
-    lists:foreach(
-        fun(Offset) ->
-            ?assertSameSet(
-                ExpectedChoices,
-                lists:sublist(Choices, Offset + 1, Cycle)
-            )
-        end,
-        lists:seq(AlignedOffset0, NPicks - Cycle, Cycle)
+    %% Alignment exists where every complete window visits each subscriber once:
+    Expected = lists:sort(ExpectedChoices),
+    ?assert(NPicks >= 2 * Cycle),
+    ?assert(
+        lists:any(
+            fun(Start) ->
+                lists:all(
+                    fun(Pos) ->
+                        lists:sort(lists:sublist(Choices, Pos, Cycle)) =:= Expected
+                    end,
+                    lists:seq(Start, NPicks - Cycle + 1, Cycle)
+                )
+            end,
+            lists:seq(1, Cycle)
+        )
     ),
     %% In any consecutive 2×Cycle picks:
     lists:foreach(
@@ -176,30 +180,36 @@ assert_weighted_cycles(Picks = [{_, Start} | _], Weights) ->
     ).
 
 -doc """
-This testcase verifies per-publisher round-robin after a weight change.
-- The counter advances by one.
-- The next pick uses the new weights.
+This testcase verifies that per-publisher round-robin applies new weights
+immediately and respects them over two consecutive cycles.
 """.
 t_round_robin_weight_change(_) ->
     G = ~"round_robin",
     T = ~"weight_change",
     Pick = fun(W) -> emqx_shared_sub_v2:choose(round_robin, G, T, W) end,
-    {_, Start} = Pick([{a, 2}, {b, 3}, {c, 4}]),
-    Counter = Start + 1,
-    OwnerNode = lists:nth(Counter rem 6 + 1, [a, b, b, c, c, c]),
-    ?assertEqual({OwnerNode, Counter}, Pick([{a, 1}, {b, 2}, {c, 3}])).
+    assert_weight_change(Pick).
 
 -doc """
-This testcase verifies per-group round-robin after a weight change.
-- The counter advances by one.
-- The next pick uses the new weights.
+This testcase verifies that per-group round-robin applies new weights
+immediately and respects them over two consecutive cycles.
 """.
 t_round_robin_per_group_weight_change(_) ->
     G = ~"round_robin_per_group",
     T = ~"weight_change",
     Pick = fun(W) -> emqx_shared_sub_v2:choose(round_robin_per_group, G, T, W) end,
-    ?assertEqual({a, 0}, Pick([{a, 2}, {b, 3}, {c, 4}])),
-    ?assertEqual({b, 1}, Pick([{a, 1}, {b, 2}, {c, 3}])).
+    assert_weight_change(Pick).
+
+assert_weight_change(Pick) ->
+    {d, _} = Pick([{d, 42}]),
+    {d, _} = Pick([{d, 43}]),
+    {d, _} = Pick([{d, 44}]),
+    Weights = [{a, 1}, {b, 2}, {c, 3}],
+    Expected = [a, b, b, c, c, c],
+    Cycle = length(Expected),
+    First = [Pick(Weights) || _ <- lists:seq(1, Cycle)],
+    Second = [Pick(Weights) || _ <- lists:seq(1, Cycle)],
+    ?assertEqual(Expected, lists:sort([N || {N, _} <- First])),
+    ?assertEqual(Expected, lists:sort([N || {N, _} <- Second])).
 
 -doc """
 This testcase verifies subscriber selection after a slot disappears.
