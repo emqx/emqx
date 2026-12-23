@@ -359,42 +359,99 @@ t_is_subset(_) ->
         Cases
     ).
 
--doc """
-For valid filters, T1 is a subset of T2 when their intersection is T1. Checks all pairs of
-filters of up to 3 levels.
-""".
+-doc "For valid filters, T1 is a subset of T2 when their intersection is T1.".
 t_is_subset_same_as_intersection(_) ->
-    Filters = [F || F <- all_filters(3), is_valid_filter(F)],
-    ?assertEqual(
-        [],
-        [
-            {T1, T2}
-         || T1 <- Filters,
-            T2 <- Filters,
-            emqx_topic:is_subset(T1, T2) =/= (intersection(T1, T2) =:= T1)
-        ]
+    ?assert(
+        proper:quickcheck(
+            ?FORALL(
+                {T1, T2},
+                subset_pair_gen(),
+                emqx_topic:is_subset(T1, T2) =:= (intersection(T1, T2) =:= T1)
+            ),
+            [{numtests, 20000}, {to_file, user}]
+        )
     ).
 
 -doc "A filter with `#` before its last level is not valid and has no subset.".
 t_is_subset_invalid_filter(_) ->
-    {Valid, Invalid} = lists:partition(fun is_valid_filter/1, all_filters(3)),
-    ?assert(lists:member(<<"a/#/b">>, Invalid)),
-    ?assertEqual([], [{T1, T2} || T1 <- Valid, T2 <- Invalid, emqx_topic:is_subset(T1, T2)]).
+    ?assert(
+        proper:quickcheck(
+            ?FORALL(
+                {T1, T2},
+                invalid_pair_gen(),
+                not emqx_topic:is_subset(T1, T2)
+            ),
+            [{numtests, 20000}, {to_file, user}]
+        )
+    ).
 
-all_filters(MaxLevels) ->
-    Levels = [<<"a">>, <<"b">>, <<"$x">>, <<>>, <<"+">>, <<"#">>],
-    [
-        iolist_to_binary(lists:join($/, Filter))
-     || N <- lists:seq(1, MaxLevels), Filter <- all_filters(N, Levels), Filter =/= [<<>>]
-    ].
+subset_level_gen() ->
+    oneof([<<"a">>, <<"b">>, <<"$x">>, <<>>, <<"+">>]).
 
-all_filters(0, _Levels) ->
-    [[]];
-all_filters(N, Levels) ->
-    [[Level | Rest] || Level <- Levels, Rest <- all_filters(N - 1, Levels)].
+%% A valid filter that is not empty: + only as a whole level, # only as the whole last level.
+subset_filter_gen() ->
+    ?SUCHTHAT(
+        Filter,
+        ?LET(
+            {Levels, Last},
+            {non_empty(list(subset_level_gen())), oneof([[], [<<"#">>]])},
+            join_levels(Levels ++ Last)
+        ),
+        Filter =/= <<>>
+    ).
 
-is_valid_filter(Filter) ->
-    not lists:member('#', lists:droplast(words(Filter))).
+%% Two independent filters seldom contain one another, so most pairs have one filter made
+%% wider than the other.
+subset_pair_gen() ->
+    oneof([
+        {subset_filter_gen(), subset_filter_gen()},
+        ?LET(T1, subset_filter_gen(), {T1, widen_gen(T1)}),
+        ?LET(T2, subset_filter_gen(), {widen_gen(T2), T2})
+    ]).
+
+%% Replace some levels with +, and maybe replace the levels from a position on with #.
+widen_gen(Filter) ->
+    Levels = binary:split(Filter, <<"/">>, [global]),
+    N = length(Levels),
+    ?LET(
+        {Mask, Cut},
+        {vector(N, boolean()), choose(0, N)},
+        begin
+            Plus = [
+                case Wide of
+                    true -> <<"+">>;
+                    false -> Level
+                end
+             || {Level, Wide} <- lists:zip(Levels, Mask)
+            ],
+            case Cut of
+                0 -> join_levels(Plus);
+                _ -> join_levels(lists:sublist(Plus, Cut - 1) ++ [<<"#">>])
+            end
+        end
+    ).
+
+%% A filter with # before its last level.
+invalid_filter_gen() ->
+    ?LET(
+        {Prefix, Suffix},
+        {list(subset_level_gen()), non_empty(list(oneof([<<"#">>, subset_level_gen()])))},
+        join_levels(Prefix ++ [<<"#">> | Suffix])
+    ).
+
+%% T1 is a valid filter, or the invalid filter T2 with each # replaced by a level or by +.
+invalid_pair_gen() ->
+    oneof([
+        {subset_filter_gen(), invalid_filter_gen()},
+        ?LET(
+            {T2, Level},
+            {invalid_filter_gen(), oneof([<<"a">>, <<"+">>])},
+            {binary:replace(T2, <<"#">>, Level, [global]), T2}
+        )
+    ]).
+
+join_levels(Levels) ->
+    iolist_to_binary(lists:join($/, Levels)).
 
 t_union(_) ->
     Union = fun(Topics) -> lists:sort(emqx_topic:union(Topics)) end,
