@@ -14,8 +14,10 @@ the client processes drop their lines.
 -include_lib("emqx/include/logger.hrl").
 -include_lib("kernel/include/file.hrl").
 
--export([start_link/0, reconfigure/0, check_output/1]).
+-export([start_link/0, reconfigure/0, check_output/1, active_output/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+
+-define(APP, emqx_client_activity_log).
 
 %% Limits of one write call
 -define(BATCH_LINES, 500).
@@ -42,6 +44,14 @@ the old output. This call does not wait: the writer can be blocked in a write.
 reconfigure() ->
     gen_server:cast(?MODULE, reconfigure).
 
+-doc """
+The output that the writer uses now. It differs from the configured output while the
+writer is blocked in a write, or still has lines for the old output.
+""".
+-spec active_output() -> emqx_client_activity_log_config:output() | undefined.
+active_output() ->
+    application:get_env(?APP, active_output, undefined).
+
 -doc "Check that the output can be opened. This creates a missing file.".
 -spec check_output(emqx_client_activity_log_config:output()) -> ok | {error, map()}.
 check_output(stdout) ->
@@ -61,6 +71,8 @@ check_output(#{path := Path}) ->
 
 init([]) ->
     process_flag(trap_exit, true),
+    %% The mailbox is the queue. Off the heap, a garbage collection does not copy it.
+    process_flag(message_queue_data, off_heap),
     {ok, new_state()}.
 
 handle_call(_Request, _From, State) ->
@@ -86,8 +98,11 @@ terminate(_Reason, State) ->
 
 new_state() ->
     #{output := Output} = emqx_client_activity_log_config:settings(),
+    ok = application:set_env(?APP, active_output, Output),
     #{
         output => Output,
+        %% Only tests set this env
+        stdout => application:get_env(?APP, stdout_device, user),
         fd => undefined,
         size => 0,
         inode => undefined,
@@ -125,11 +140,12 @@ collect(Types, Lines, Count, Bytes) when Count < ?BATCH_LINES, Bytes < ?BATCH_BY
 collect(Types, Lines, _Count, Bytes) ->
     {Types, lists:reverse(Lines), Bytes}.
 
-write(Lines, _Bytes, #{output := stdout} = State) ->
-    try io:put_chars(user, Lines) of
-        ok -> {ok, State}
+write(Lines, _Bytes, #{output := stdout, stdout := Device} = State) ->
+    try io:put_chars(Device, Lines) of
+        ok -> {ok, State};
+        {error, Reason} -> {error, Reason, State}
     catch
-        error:Reason -> {error, Reason, State}
+        _:Reason -> {error, Reason, State}
     end;
 write(Lines, Bytes, State0) ->
     case prepare_file(Bytes, State0) of

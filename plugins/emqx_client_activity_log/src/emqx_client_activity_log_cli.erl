@@ -17,7 +17,9 @@ cmd(["status"]) ->
         publishes_over_topic_cap := OverCap,
         events := Events
     } = emqx_client_activity_log_queue:info(),
-    emqx_ctl:print("output: ~ts~n", [format_output(Output)]),
+    Active = emqx_client_activity_log_writer:active_output(),
+    emqx_ctl:print("configured output: ~ts~n", [format_output(Output)]),
+    emqx_ctl:print("active output: ~ts~n", [format_output(Active)]),
     emqx_ctl:print("queue: ~b of ~b bytes~n", [Queued, Max]),
     emqx_ctl:print("publishes over topic cap: ~b~n", [OverCap]),
     emqx_ctl:print("~-20s~12s~12s~12s~n", ["event", "logged", "dropped", "failed"]),
@@ -32,5 +34,6 @@ cmd(_) ->
         {"client_activity_log status", "Show the output and the line counters of this node"}
     ]).
 
+format_output(undefined) -> "none";
 format_output(stdout) -> "stdout";
 format_output(#{path := Path}) -> ["file ", Path].

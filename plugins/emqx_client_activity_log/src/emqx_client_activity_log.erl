@@ -100,8 +100,8 @@ on_publish(#message{headers = #{protocol := mqtt, peername := Peer}} = Msg) ->
 on_publish(#message{headers = #{protocol := _}}) ->
     ok;
 on_publish(#message{} = Msg) ->
-    case will_peer(Msg) of
-        {ok, Peer} -> on_client_publish(Msg, Peer);
+    case identify_will(Msg) of
+        {ok, ClientId, Peer} -> on_client_publish(Msg#message{from = ClientId}, Peer);
         not_will -> ok
     end.
 
@@ -113,26 +113,43 @@ on_client_publish(Msg, Peer) ->
 
 %% The connection process publishes the will message, except for a durable session.
 %% Then a durable timer worker publishes it, and the peer is not known there.
-will_peer(#message{headers = Headers}) ->
+identify_will(#message{from = From, headers = Headers}) ->
     case get('$initial_call') of
-        {emqx_durable_timer_worker, init, 1} -> {ok, {undefined, undefined}};
-        _ when is_map_key(username, Headers) -> connection_peer();
+        {emqx_durable_timer_worker, init, 1} -> {ok, From, {undefined, undefined}};
+        _ when is_map_key(username, Headers) -> identify_connection(From);
         _ -> not_will
     end.
 
-%% Each MQTT connection process puts its peer in the logger metadata when it starts, see
-%% `emqx_connection_util:label_process/2'. A gateway connection has no `listener' there.
-%% `emqx_cm' cannot give the peer: a takeover removes the channel before the will message.
-connection_peer() ->
+%% Each MQTT connection process puts its peer and client ID in the logger metadata, see
+%% `emqx_connection_util:label_process/2' and `emqx_channel:set_log_meta/2'. A gateway
+%% connection has no `listener' there. `emqx_cm' cannot give the peer: a takeover removes
+%% the channel before the will message.
+identify_connection(From) ->
     case logger:get_process_metadata() of
-        #{listener := _, peername := Peername} -> {ok, parse_peername(Peername)};
-        _ -> not_will
+        #{listener := _, peername := Peername, clientid := ClientId} ->
+            {ok, will_clientid(From, ClientId), parse_peername(Peername)};
+        _ ->
+            not_will
+    end.
+
+%% `From' is the client ID in the CONNECT packet. It is empty when the broker assigned
+%% the client ID, and different when the broker or the authentication replaced it.
+%% The metadata has the final client ID, but only the first characters of a long one.
+will_clientid(From, ClientId) ->
+    case string:prefix(From, ClientId) of
+        nomatch -> ClientId;
+        _ -> From
     end.
 
 parse_peername(Peername) ->
-    [Host, Port] = string:split(Peername, ":", trailing),
-    {ok, IP} = inet:parse_address(binary_to_list(Host)),
-    {IP, binary_to_integer(Port)}.
+    maybe
+        [Host, PortBin] ?= string:split(Peername, ":", trailing),
+        {ok, IP} ?= inet:parse_address(binary_to_list(Host)),
+        {Port, <<>>} ?= string:to_integer(PortBin),
+        {IP, Port}
+    else
+        _ -> {undefined, undefined}
+    end.
 
 %%--------------------------------------------------------------------
 %% First publish to each topic
@@ -164,7 +181,9 @@ get_topics(Epoch, ClientId) ->
 
 %% `emqx_delayed' publishes a delayed message a second time, from an `emqx_pool' worker,
 %% and removes the delayed header first. The process is then the only difference.
-%% The first publish, from the client connection, is already logged.
+%% The first publish, from the client connection, is already logged. The other users of
+%% `emqx_pool' (`emqx_broker_helper', `emqx_gateway_cm' and the reply callbacks of
+%% `emqx_resource_buffer_worker') do not publish messages with client headers.
 is_delayed_republish() ->
     get('$initial_call') =:= {emqx_pool, init, 1}.
 

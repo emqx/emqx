@@ -242,6 +242,58 @@ t_will_message(Config) ->
         Ends
     ).
 
+-doc """
+The line of a will message has the client ID of the connection, also when the CONNECT
+packet has no client ID, when the ID is replaced, and when the ID is long.
+topic is not logged again when the connection already published to it.
+""".
+t_will_clientid(Config) ->
+    LongId = binary:copy(<<"long">>, 50),
+    Override = fun(Value) ->
+        emqx_config:put_zone_conf(default, [mqtt, clientid_override], Value)
+    end,
+    {ok, Expression} = emqx_variform:compile(<<"username">>),
+    Cases = [
+        {<<>>, disabled},
+        {<<"orig">>, Expression},
+        {LongId, disabled}
+    ],
+    on_exit(fun() -> Override(disabled) end),
+    lists:foreach(
+        fun({N, {ConnectId, Conf}}) ->
+            ok = Override(Conf),
+            Topic = <<"wc/", (integer_to_binary(N))/binary>>,
+            C = connect(ConnectId, #{
+                username => <<"new-id">>, will_topic => Topic, will_payload => <<"x">>
+            }),
+            {ok, _} = emqtt:publish(C, <<Topic/binary, "/own">>, <<"x">>, 1),
+            ok = emqtt:disconnect(C, 4),
+            _ = wait_events(Config, <<"published">>, 2 * N),
+            _ = wait_events(Config, <<"disconnected">>, N),
+            #{<<"clientid">> := Expected} = lists:last(events(Config, <<"connected">>)),
+            Ids = [I || #{<<"clientid">> := I} <- lists:nthtail(2 * N - 2, published(Config))],
+            ?assertEqual([Expected, Expected], Ids)
+        end,
+        lists:enumerate(Cases)
+    ).
+
+-doc "A peer address that cannot be parsed gives a null peer and no crash.".
+t_will_unknown_peer(Config) ->
+    on_exit(fun() -> logger:unset_process_metadata() end),
+    lists:foreach(
+        fun({N, Peername}) ->
+            ok = logger:set_process_metadata(#{
+                listener => 'tcp:default', clientid => <<"p">>, peername => Peername
+            }),
+            Will = emqx_message:make(<<"p">>, 0, topic(N), <<>>, #{}, #{username => undefined}),
+            ok = ?APP:on_publish(Will)
+        end,
+        lists:enumerate([<<"unknown">>, <<"local:1">>, <<"127.0.0.1:x">>])
+    ),
+    logger:unset_process_metadata(),
+    Lines = wait_lines(Config, 3),
+    [?assertMatch(#{<<"peerhost">> := null, <<"peerport">> := null}, L) || L <- Lines].
+
 -doc "Each event type has its own enable flag.".
 t_event_flags(Config) ->
     All = [<<"connected">>, <<"disconnected">>, <<"subscribed">>, <<"published">>],
@@ -402,9 +454,9 @@ t_encode_failure(Config) ->
 %% Output
 %%--------------------------------------------------------------------
 
--doc "The stdout output writes complete JSON lines to the `user` device.".
+-doc "The stdout output writes complete JSON lines.".
 t_stdout(Config) ->
-    with_fake_user(fun(User) ->
+    with_fake_stdout(fun(Device) ->
         ok = configure(#{<<"output">> => <<"stdout">>}, ?config(path, Config)),
         C = connect(<<"out">>),
         ok = emqtt:disconnect(C),
@@ -416,7 +468,7 @@ t_stdout(Config) ->
                     #{<<"log">> := <<"client_activity">>, <<"event">> := <<"connected">>},
                     #{<<"log">> := <<"client_activity">>, <<"event">> := <<"disconnected">>}
                 ],
-                decode_lines(fake_user_output(User))
+                decode_lines(fake_stdout_output(Device))
             )
         )
     end).
@@ -485,6 +537,40 @@ t_change_output(Config) ->
     ?retry(100, 50, ?assertMatch([#{<<"topic">> := <<"after">>}], read_lines(Path2))),
     ?assertMatch([#{<<"event">> := <<"connected">>}], lines(Config)),
     ok = emqtt:disconnect(C).
+
+-doc """
+A config update returns while the writer is blocked. The status shows the old output
+as the active one until the writer is free.
+""".
+t_change_blocked_output(Config) ->
+    with_fake_stdout(fun(Device) ->
+        Path = ?config(path, Config),
+        ok = configure(#{<<"output">> => <<"stdout">>}, Path),
+        ok = fake_stdout_block(Device),
+        push_numbered(1, 1, 10),
+        ok = configure(#{}, Path),
+        push_numbered(2, 2, 10),
+        ?assertMatch(#{output := #{}}, emqx_client_activity_log_config:settings()),
+        ?assertEqual(stdout, ?WRITER:active_output()),
+        ok = fake_stdout_unblock(Device),
+        ?assertMatch([#{<<"n">> := 2}], wait_lines(Config, 1)),
+        ?assertMatch(#{path := _}, ?WRITER:active_output()),
+        ?assertMatch([#{<<"n">> := 1}], decode_lines(fake_stdout_output(Device)))
+    end).
+
+-doc "When the stdout device is gone, the lines are dropped and the writer stays alive.".
+t_stdout_gone(Config) ->
+    Writer = whereis(?WRITER),
+    with_fake_stdout(fun(Device) ->
+        ok = configure(#{<<"output">> => <<"stdout">>}, ?config(path, Config)),
+        _ = sys:get_state(Writer),
+        unlink(Device),
+        exit(Device, kill),
+        push_numbered(1, 3, 10),
+        ?assertMatch(#{queued_bytes := 0}, idle_info()),
+        ?assertMatch(#{dropped := 3, logged := 0}, counters(published)),
+        ?assertEqual(Writer, whereis(?WRITER))
+    end).
 
 -doc "A config that is not valid is refused, and the settings do not change.".
 t_refuse_config(Config) ->
@@ -578,11 +664,11 @@ A blocked stdout does not slow down clients. The queue stays inside its limit,
 the drops are counted, and a dropped topic is logged at its next publish.
 """.
 t_overload(Config) ->
-    with_fake_user(fun(User) ->
+    with_fake_stdout(fun(Device) ->
         ok = configure(
             #{<<"output">> => <<"stdout">>, <<"max_queue_bytes">> => 2097152}, ?config(path, Config)
         ),
-        ok = fake_user_block(User),
+        ok = fake_stdout_block(Device),
         C = connect(<<"over">>),
         %% Fill the queue.
         push_numbered(1, 30, 100_000),
@@ -598,11 +684,11 @@ t_overload(Config) ->
         ?assert(Time < 5_000_000),
         #{dropped := Dropped1} = counters(published),
         ?assert(Dropped1 - Dropped0 >= 99),
-        ok = fake_user_unblock(User),
+        ok = fake_stdout_unblock(Device),
         ?assertMatch(#{queued_bytes := 0}, idle_info()),
         {ok, _} = emqtt:publish(C, topic(100), <<"x">>, 1),
         ?retry(100, 50, begin
-            Topics = [T || #{<<"topic">> := T} <- decode_lines(fake_user_output(User))],
+            Topics = [T || #{<<"topic">> := T} <- decode_lines(fake_stdout_output(Device))],
             ?assert(lists:member(topic(100), Topics))
         end),
         ok = emqtt:disconnect(C)
@@ -659,7 +745,8 @@ t_cli_status(Config) ->
     ok = emqx_ctl:run_command(["client_activity_log", "status"]),
     Out = iolist_to_binary(collect_out()),
     ct:pal("~ts", [Out]),
-    ?assertMatch({match, _}, re:run(Out, "output: file .*activity.log")),
+    ?assertMatch({match, _}, re:run(Out, "configured output: file .*activity.log")),
+    ?assertMatch({match, _}, re:run(Out, "active output: file .*activity.log")),
     ?assertMatch({match, _}, re:run(Out, "published +3 +0 +0")).
 
 %%--------------------------------------------------------------------
@@ -771,48 +858,45 @@ collect_out() ->
     after 0 -> []
     end.
 
-%% A process that takes the name `user' and keeps what others print.
-with_fake_user(Fun) ->
-    User = whereis(user),
-    Fake = spawn_link(fun() -> fake_user_loop(#{out => <<>>, blocked => false}) end),
-    true = unregister(user),
-    true = register(user, Fake),
+%% Point the stdout output at a process that keeps what the writer prints.
+with_fake_stdout(Fun) ->
+    Fake = spawn_link(fun() -> fake_stdout_loop(#{out => <<>>, blocked => false}) end),
+    ok = application:set_env(?APP, stdout_device, Fake),
     try
         Fun(Fake)
     after
-        true = unregister(user),
-        true = register(user, User),
+        ok = application:unset_env(?APP, stdout_device),
         unlink(Fake),
         exit(Fake, kill)
     end.
 
-fake_user_loop(#{out := Out, blocked := Blocked} = St) ->
+fake_stdout_loop(#{out := Out, blocked := Blocked} = St) ->
     receive
         {io_request, From, Ref, Request} when not Blocked ->
             Data = element(3, Request),
             From ! {io_reply, Ref, ok},
-            fake_user_loop(St#{out := iolist_to_binary([Out, Data])});
+            fake_stdout_loop(St#{out := iolist_to_binary([Out, Data])});
         {get, From} ->
             From ! {out, self(), Out},
-            fake_user_loop(St);
+            fake_stdout_loop(St);
         {block, From, Value} ->
             From ! {blocked, self()},
-            fake_user_loop(St#{blocked := Value})
+            fake_stdout_loop(St#{blocked := Value})
     end.
 
-fake_user_output(User) ->
-    User ! {get, self()},
+fake_stdout_output(Device) ->
+    Device ! {get, self()},
     receive
-        {out, User, Out} -> Out
+        {out, Device, Out} -> Out
     after 5_000 -> error(timeout)
     end.
 
-fake_user_block(User) -> fake_user_set_blocked(User, true).
-fake_user_unblock(User) -> fake_user_set_blocked(User, false).
+fake_stdout_block(Device) -> fake_stdout_set_blocked(Device, true).
+fake_stdout_unblock(Device) -> fake_stdout_set_blocked(Device, false).
 
-fake_user_set_blocked(User, Value) ->
-    User ! {block, self(), Value},
+fake_stdout_set_blocked(Device, Value) ->
+    Device ! {block, self(), Value},
     receive
-        {blocked, User} -> ok
+        {blocked, Device} -> ok
     after 5_000 -> error(timeout)
     end.

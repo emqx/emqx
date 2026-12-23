@@ -48,7 +48,8 @@ Common fields: `log` (always `client_activity`), `event`, `time` (UTC), `node`, 
   dropped after it is logged, for example by schema validation.
 - A delayed publish is logged once, when the client sends it, without the `$delayed` prefix.
 - A will message is logged as a publish. The line can come after the `disconnected` line. For a
-  durable session the address is not known at that point, so `peerhost` and `peerport` are `null`.
+  durable session the address is not known at that point, so `peerhost` and `peerport` are `null`,
+  and `clientid` is the one in the CONNECT packet, which is empty when the broker assigned the ID.
 - Each QUIC data stream has its own topic set and cap. `publishes_over_topic_cap` covers only the
   control stream.
 - After a restart of the plugin, the topics of connected clients are logged again.
@@ -90,7 +91,8 @@ subscribes at a high rate can fill the queue and cause drops for other clients.
 emqx ctl client_activity_log status
 ```
 
-The command shows the counters of one node since plugin start. `dropped` is the number of lines
+The command shows the counters of one node since plugin start. `active output` differs from
+`configured output` while the writer still waits for the old output after a config change. `dropped` is the number of lines
 lost to a full queue or a write error. `failed` is the number of lines that the plugin could not
 encode, and must stay 0.
 

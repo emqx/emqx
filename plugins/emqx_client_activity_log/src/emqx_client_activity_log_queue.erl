@@ -36,9 +36,17 @@ A caller never waits for the writer.
 
 -define(ERROR_LOG_INTERVAL_S, 60).
 
+-doc "Create the counters, or set them to zero at a restart of the plugin.".
 -spec create() -> ok.
 create() ->
-    persistent_term:put(?PT_KEY, atomics:new(?SLOTS, [{signed, true}])).
+    %% Keep the array of an earlier plugin start: replacing a persistent term makes the
+    %% VM scan all processes.
+    case persistent_term:get(?PT_KEY, undefined) of
+        undefined ->
+            persistent_term:put(?PT_KEY, atomics:new(?SLOTS, [{signed, true}]));
+        Ref ->
+            lists:foreach(fun(Slot) -> atomics:put(Ref, Slot, 0) end, lists:seq(1, ?SLOTS))
+    end.
 
 -doc """
 Encode a line and send it to the writer. `Encode` does not run when the queue
@@ -104,6 +112,10 @@ result_slot(dropped, Type) -> ?DROPPED(Type).
 -doc """
 Start with an empty queue. The lines in the mailbox of a crashed writer are
 lost, so count them as dropped.
+
+This is not exact. A client process can find the old writer, and add its line to the
+counters after the reset. The counters then stay too high by that line. It needs a
+writer crash at that moment, so it is not worth a lock.
 """.
 -spec reset() -> ok.
 reset() ->
