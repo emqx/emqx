@@ -10,7 +10,9 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("common_test/include/ct.hrl").
 
+-include_lib("emqx/include/emqx.hrl").
 -include_lib("emqx/include/emqx_mqtt.hrl").
+-include_lib("emqx/include/asserts.hrl").
 -include_lib("emqx_auth/include/emqx_authn.hrl").
 
 -define(PATH, [authentication]).
@@ -152,6 +154,70 @@ t_authenticate(_Config) ->
     ok = sasl_auth_scram:check_server_final_message(
         ServerFinalMessage, ClientCache#{algorithm => Algorithm}
     ).
+
+-doc "A client that connects with SCRAM and then loses its connection has its will message published.".
+t_will_published_after_authenticate(_Config) ->
+    WillTopic = <<"t/scram/will">>,
+    ok = emqx_broker:subscribe(WillTopic),
+    {Pid, AuthContinuePacket} = start_auth_with_will(WillTopic),
+    ok = emqx_mqtt_test_client:send(Pid, AuthContinuePacket),
+    ?CONNACK_PACKET(?RC_SUCCESS, _, _) = receive_packet(),
+    %% Close the socket without a DISCONNECT.
+    ok = emqx_mqtt_test_client:stop(Pid),
+    ?assertReceive({deliver, WillTopic, #message{payload = <<"gone">>}}, 5_000),
+    ok = emqx_broker:unsubscribe(WillTopic).
+
+-doc "A client that closes the socket during the SCRAM exchange has no will message published.".
+t_will_not_published_before_authenticate(_Config) ->
+    WillTopic = <<"t/scram/will">>,
+    ok = emqx_broker:subscribe(WillTopic),
+    {Pid, _AuthContinuePacket} = start_auth_with_will(WillTopic),
+    ok = emqx_mqtt_test_client:stop(Pid),
+    ?assertNotReceive({deliver, WillTopic, _}, 1_000),
+    ok = emqx_broker:unsubscribe(WillTopic).
+
+start_auth_with_will(WillTopic) ->
+    Algorithm = sha512,
+    Username = <<"u">>,
+    Password = <<"p">>,
+    init_auth(Username, Password, Algorithm),
+    {ok, Pid} = emqx_mqtt_test_client:start_link("127.0.0.1", 1883),
+    ClientFirstMessage = sasl_auth_scram:client_first_message(Username),
+    ConnectPacket = ?CONNECT_PACKET(
+        #mqtt_packet_connect{
+            username = Username,
+            proto_ver = ?MQTT_PROTO_V5,
+            will_flag = true,
+            will_topic = WillTopic,
+            will_payload = <<"gone">>,
+            properties = #{
+                'Authentication-Method' => <<"SCRAM-SHA-512">>,
+                'Authentication-Data' => ClientFirstMessage
+            }
+        }
+    ),
+    ok = emqx_mqtt_test_client:send(Pid, ConnectPacket),
+    ?AUTH_PACKET(
+        ?RC_CONTINUE_AUTHENTICATION,
+        #{'Authentication-Data' := ServerFirstMessage}
+    ) = receive_packet(),
+    {continue, ClientFinalMessage, _ClientCache} =
+        sasl_auth_scram:check_server_first_message(
+            ServerFirstMessage,
+            #{
+                client_first_message => ClientFirstMessage,
+                password => Password,
+                algorithm => Algorithm
+            }
+        ),
+    AuthContinuePacket = ?AUTH_PACKET(
+        ?RC_CONTINUE_AUTHENTICATION,
+        #{
+            'Authentication-Method' => <<"SCRAM-SHA-512">>,
+            'Authentication-Data' => ClientFinalMessage
+        }
+    ),
+    {Pid, AuthContinuePacket}.
 
 -doc "A valid credential with a different CONNECT username produces one authentication failure.".
 t_authenticate_username_mismatch(_Config) ->

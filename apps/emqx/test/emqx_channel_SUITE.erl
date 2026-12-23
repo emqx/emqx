@@ -263,6 +263,47 @@ t_enhanced_auth_username(_) ->
         ok = emqx_hooks:del('client.authenticate', {?MODULE, authenticate_continue})
     end.
 
+-doc """
+The will message of a CONNECT that needs an AUTH exchange is passed to the session
+when the exchange succeeds, and is published when the socket closes.
+""".
+t_enhanced_auth_success_keeps_will(_) ->
+    Self = self(),
+    ok = mock_will_publish(),
+    on_exit(fun() -> ok = meck:delete(emqx_cm, open_session, 4) end),
+    ok = meck:expect(emqx_cm, open_session, fun(true, _ClientInfo, _ConnInfo, MaybeWillMsg) ->
+        Self ! {open_session, MaybeWillMsg},
+        {ok, #{session => session(), present => false}}
+    end),
+    {Agent, Channel0} = start_enhanced_auth_with_will(),
+    ok = emqx_utils_agent:set(Agent, {stop, {ok, #{}}}),
+    {continue, [{event, connected}, {connack, ?CONNACK_PACKET(?RC_SUCCESS)}], Channel} =
+        emqx_channel:handle_in(enhanced_auth_packet(), Channel0),
+    ?assertReceive(
+        {open_session, #message{topic = <<"will_topic">>, payload = <<"will_payload">>}}
+    ),
+    ?assertEqual(0, count_wills()),
+    {shutdown, _Reason, _} = emqx_channel:handle_info({sock_closed, closed}, Channel),
+    ?assertEqual(1, count_wills()).
+
+-doc "The will message is not published when the AUTH exchange fails.".
+t_enhanced_auth_failure_drops_will(_) ->
+    ok = mock_will_publish(),
+    {Agent, Channel0} = start_enhanced_auth_with_will(),
+    ok = emqx_utils_agent:set(Agent, {stop, {error, not_authorized}}),
+    {shutdown, not_authorized, ?CONNACK_PACKET(?RC_NOT_AUTHORIZED), Channel} =
+        emqx_channel:handle_in(enhanced_auth_packet(), Channel0),
+    _ = connection_terminate({shutdown, not_authorized}, Channel),
+    ?assertEqual(0, count_wills()).
+
+-doc "The will message is not published when the socket closes during the AUTH exchange.".
+t_enhanced_auth_sock_closed_drops_will(_) ->
+    ok = mock_will_publish(),
+    {_Agent, Channel0} = start_enhanced_auth_with_will(),
+    {shutdown, closed, Channel} = emqx_channel:handle_info({sock_closed, closed}, Channel0),
+    _ = connection_terminate({shutdown, closed}, Channel),
+    ?assertEqual(0, count_wills()).
+
 t_handle_in_unexpected_packet(_) ->
     Channel = emqx_channel:set_field(conn_state, idle, channel()),
     Packet = ?DISCONNECT_PACKET(?RC_PROTOCOL_ERROR),
@@ -1671,6 +1712,31 @@ mock_cm_open_session() ->
             {ok, #{session => session(), present => false}}
         end
     ).
+
+%% Send a CONNECT with a will message. The authentication hook asks for an AUTH packet.
+start_enhanced_auth_with_will() ->
+    {ok, Agent} = emqx_utils_agent:start_link({stop, {continue, #{}}}),
+    ok = emqx_hooks:add(
+        'client.authenticate', {?MODULE, authenticate_continue, [self(), Agent]}, ?HP_HIGHEST
+    ),
+    on_exit(fun() ->
+        emqx_hooks:del('client.authenticate', {?MODULE, authenticate_continue})
+    end),
+    ConnPkt = (connpkt(#{'Authentication-Method' => <<"method">>}))#mqtt_packet_connect{
+        proto_ver = ?MQTT_PROTO_V5,
+        will_flag = true,
+        will_qos = ?QOS_1,
+        will_topic = <<"will_topic">>,
+        will_payload = <<"will_payload">>
+    },
+    IdleChannel = channel(#{conn_state => idle, session => undefined}),
+    {ok, ?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION), Channel} =
+        emqx_channel:handle_in(?CONNECT_PACKET(ConnPkt), IdleChannel),
+    ?assertEqual(connecting, emqx_channel:info(conn_state, Channel)),
+    {Agent, Channel}.
+
+enhanced_auth_packet() ->
+    ?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION, #{'Authentication-Method' => <<"method">>}).
 
 will_channel(ConnState, ExpiryInterval, WillDelay) ->
     Will = emqx_message:make(
