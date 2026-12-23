@@ -1366,6 +1366,56 @@ t_missing_field(TCConfig) when is_list(TCConfig) ->
     ),
     ok.
 
+-doc "A malformed point rejects its message while another message in the batch reaches InfluxDB.".
+t_batch_conversion_isolation() ->
+    [{matrix, true}].
+t_batch_conversion_isolation(matrix) ->
+    [[?api_v2, ?tcp, Mode, ?with_batch] || Mode <- [?sync, ?async]];
+t_batch_conversion_isolation(TCConfig) when is_list(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    Syntax = <<
+        "${topic},clientid=${clientid} foo=${payload.foo}i\n"
+        "${topic},clientid=${clientid} bar=${payload.bar}i"
+    >>,
+    Mode = get_config(query_mode, TCConfig, ?async),
+    {201, #{<<"status">> := <<"connected">>}} = create_action_api(TCConfig, #{
+        <<"parameters">> => #{<<"write_syntax">> => Syntax},
+        <<"resource_opts">> => #{
+            <<"query_mode">> => atom_to_binary(Mode),
+            <<"worker_pool_size">> => 1,
+            <<"batch_size">> => 2,
+            <<"batch_time">> => <<"2s">>
+        }
+    }),
+    #{topic := Topic} = simple_create_rule_api(TCConfig),
+    BadId = emqx_guid:to_hexstr(emqx_guid:gen()),
+    GoodId = emqx_guid:to_hexstr(emqx_guid:gen()),
+    Bad = start_client(#{clientid => BadId}),
+    Good = start_client(#{clientid => GoodId}),
+    ct:timetrap({seconds, 30}),
+    ?check_trace(
+        emqx_bridge_v2_testlib:snk_timetrap(),
+        begin
+            emqtt:publish(Bad, Topic, emqx_utils_json:encode(#{foo => 1})),
+            emqtt:publish(Good, Topic, emqx_utils_json:encode(#{foo => 2, bar => 3})),
+            ?retry(200, 20, begin
+                Data = query_by_clientid(Topic, GoodId, TCConfig),
+                Expected = #{foo => {<<"2">>, <<"long">>}, bar => {<<"3">>, <<"long">>}},
+                assert_persisted_data(GoodId, Expected, Data)
+            end),
+            ?assertEqual(#{}, query_by_clientid(Topic, BadId, TCConfig))
+        end,
+        fun(Trace) ->
+            Calls = ?of_kind(call_batch_query, Trace) ++ ?of_kind(call_batch_query_async, Trace),
+            ?assertMatch([#{batch := [_, _]}], Calls),
+            ?assertMatch(
+                [#{error := points_trans_failed}],
+                ?of_kind(influxdb_connector_send_query_error, Trace)
+            )
+        end
+    ),
+    ok.
+
 t_dynamic_bucket() ->
     [{matrix, true}].
 t_dynamic_bucket(matrix) ->

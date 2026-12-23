@@ -42,6 +42,7 @@
     fields := map(),
     timestamp := term(),
     missing_timestamp => default | error | ignore,
+    ts_column => binary(),
     precision := {From :: ts_precision(), To :: ts_precision()}
 }.
 -type encoded_data() :: {ok, {map(), map()}} | {error, term()}.
@@ -91,9 +92,18 @@ parse_single_data(ConnResId, DbName, Data, SyntaxLines, DriverType) ->
 %% batch keeps the points it could build: failing the whole batch would drop
 %% valid messages because of one bad neighbour.
 do_parse_batch_data(ConnResId, DbName, BatchData, SyntaxLines, FieldTypes, DriverType) ->
+    Converted = [
+        data_to_points(Data, DbName, SyntaxLines, FieldTypes, DriverType)
+     || {_, Data} <- BatchData
+    ],
+    Conflicts =
+        case Converted of
+            [_] -> #{};
+            _ -> column_conflicts(Converted)
+        end,
     {Points0, BatchResults0, Errors} = lists:foldl(
-        fun({_, Data}, {ListOfPoints, BatchResultsAcc, ErrAccIn}) ->
-            case data_to_points(Data, DbName, SyntaxLines, FieldTypes, DriverType) of
+        fun(Result, {ListOfPoints, BatchResultsAcc, ErrAccIn}) ->
+            case check_conflicts(Result, Conflicts) of
                 {ok, Points} ->
                     {[Points | ListOfPoints], [valid | BatchResultsAcc], ErrAccIn};
                 {error, ErrorPoints} ->
@@ -103,7 +113,7 @@ do_parse_batch_data(ConnResId, DbName, BatchData, SyntaxLines, FieldTypes, Drive
             end
         end,
         {[], [], []},
-        BatchData
+        Converted
     ),
     Points = lists:flatten(lists:reverse(Points0)),
     case {Errors, Points} of
@@ -146,7 +156,52 @@ data_to_points(Data, DbName, SyntaxLines, DriverType) ->
 -endif.
 
 data_to_points(Data, DbName, SyntaxLines, FieldTypes, DriverType) ->
-    lines_to_points(Data, DbName, FieldTypes, DriverType, SyntaxLines, [], []).
+    Result = lines_to_points(Data, DbName, FieldTypes, DriverType, SyntaxLines, [], []),
+    case Result of
+        {ok, [_, _ | _]} -> check_conflicts(Result, column_conflicts([Result]));
+        _ -> Result
+    end.
+
+%% A column has one role per table. Reject both sides of a conflict so that
+%% changing the order of messages cannot silently change a column's role.
+column_conflicts(Results) ->
+    Columns = lists:foldl(
+        fun
+            ({ok, Points}, Acc) -> lists:foldl(fun collect_columns/2, Acc, Points);
+            ({error, _}, Acc) -> Acc
+        end,
+        #{},
+        Results
+    ),
+    maps:filtermap(
+        fun(_Table, {Tags, Fields}) ->
+            case maps:intersect(Tags, Fields) of
+                Keys when map_size(Keys) == 0 -> false;
+                Keys -> {true, Keys}
+            end
+        end,
+        Columns
+    ).
+
+collect_columns({#{table := Table}, [#{tags := Tags, fields := Fields}]}, Acc) ->
+    {PrevTags, PrevFields} = maps:get(Table, Acc, {#{}, #{}}),
+    Acc#{Table => {maps:merge(PrevTags, Tags), maps:merge(PrevFields, Fields)}}.
+
+check_conflicts({ok, Points} = Result, Conflicts) when map_size(Conflicts) > 0 ->
+    case
+        [
+            Key
+         || {#{table := Table}, [#{tags := Tags, fields := Fields}]} <- Points,
+            {ok, Keys} <- [maps:find(Table, Conflicts)],
+            Columns <- [Tags, Fields],
+            Key := _ <- maps:intersect(Keys, Columns)
+        ]
+    of
+        [] -> Result;
+        [Key | _] -> {error, [{error, {tag_field_conflict, Key}}]}
+    end;
+check_conflicts(Result, _Conflicts) ->
+    Result.
 
 %% Points configured for one message are strongly correlated. If any configured
 %% point fails to convert, all points for that message are treated as failed.
@@ -294,7 +349,7 @@ line_to_point_1(
     maybe
         {ok, {_, EncodedTags}} ?= render_tags(Tags, Data, DriverType),
         {ok, {_, EncodedFields0}} ?= maps:fold(FoldFieldFn, {ok, {Data, #{}}}, Fields),
-        ok ?= check_column_names(EncodedTags, EncodedFields0),
+        ok ?= check_column_names(time_index(DriverType, Item), EncodedTags, EncodedFields0),
         EncodedFields = apply_field_types(EncodedFields0, FieldTypes),
         {ok, TimestampFields} ?=
             timestamp_fields(
@@ -308,7 +363,15 @@ line_to_point_1(
         {ok, {Metric, [Point]}}
     end.
 
-check_column_names(Tags, Fields) ->
+time_index(erlang, Item) ->
+    maps:get(ts_column, Item, <<"greptime_timestamp">>);
+time_index(native, _Item) ->
+    %% The native driver resolves the existing table's time index.
+    undefined.
+
+check_column_names(Index, Tags, Fields) when is_map_key(Index, Tags); is_map_key(Index, Fields) ->
+    {error, {time_index_conflict, Index}};
+check_column_names(_Index, Tags, Fields) ->
     case maps:keys(maps:intersect(Tags, Fields)) of
         [] -> ok;
         [Key | _] -> {error, {tag_field_conflict, Key}}
@@ -333,11 +396,12 @@ apply_field_types(Fields, FieldTypes) ->
 do_parse_write_syntax([], Acc, _Precision) ->
     lists:reverse(Acc);
 do_parse_write_syntax([Item0 | Rest], Acc, Precision) ->
-    Ts0 = maps:get(timestamp, Item0, ?DEFAULT_TIMESTAMP_TMPL),
+    Ts0 = maps:get(timestamp, Item0, undefined),
     {Ts, FromPrecision, ToPrecision} = preproc_tmpl_timestamp(Ts0, Precision),
     Item = #{
         measurement => emqx_placeholder:preproc_tmpl(maps:get(measurement, Item0)),
         timestamp => Ts,
+        missing_timestamp => emqx_bridge_influxdb_write:legacy_missing_timestamp(Ts0),
         precision => {FromPrecision, ToPrecision},
         tags => to_kv_config(maps:get(tags, Item0), tag),
         fields => to_kv_config(maps:get(fields, Item0), field)

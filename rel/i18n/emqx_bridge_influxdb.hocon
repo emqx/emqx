@@ -36,13 +36,15 @@ TLDR:<br/>
 ```
 Use a literal `i` or `u` after a placeholder for a signed or unsigned integer, for example `${payload.int_value}i`. A letter supplied by a placeholder is part of the text.
 
+A custom timestamp placeholder such as `${payload.ts}` must resolve to an integer. If the rule result has no message timestamp, omitting the timestamp or using `${timestamp}` falls back to the current time.
+
 A standalone placeholder must produce a complete line of text. Use a binary string or a printable Unicode character list. A number such as `${timestamp}` cannot form a line on its own. Reference preformatted line protocol with a text placeholder, for example `write_syntax = "${payload.line}"`."""
 
 write_syntax.label:
 """Write Syntax"""
 
 write.desc:
-"""Structured data points to write. Each item defines one InfluxDB line protocol point. Line breaks are invalid. Measurement names, tag keys, tag values, and field keys cannot end in a backslash. This field is mutually exclusive with `write_syntax`, which remains available for legacy and raw line protocol configurations."""
+"""Structured data points to write. Each item defines one InfluxDB line protocol point. If a point fails to convert, EMQX rejects all points from that message and continues with other messages in the batch. Line breaks are invalid. Measurement names, tag keys, tag values, and field keys cannot end in a backslash. This field is mutually exclusive with `write_syntax`, which remains available for legacy and raw line protocol configurations."""
 
 write.label:
 """Write Points"""
@@ -72,7 +74,7 @@ influxdb_write_timestamp.desc:
 """A template-based point timestamp and the precision of its rendered value."""
 
 write_measurement.desc:
-"""Measurement name. Placeholders are supported."""
+"""Measurement name. Placeholders are supported. The rendered name cannot start with `#` because InfluxDB treats the line as a comment."""
 
 write_tags.desc:
 """Tag set for this point. Tag keys and values support placeholders. If keys render to the same name, EMQX logs a warning and keeps the last non-empty value in configuration order."""

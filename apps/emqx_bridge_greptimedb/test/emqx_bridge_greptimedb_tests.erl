@@ -1870,42 +1870,18 @@ native_timestamps_keep_action_precision_until_insert_test_() ->
         ]
     ].
 
-legacy_missing_custom_timestamp_fallback_unit_test_() ->
+legacy_missing_custom_timestamp_test_() ->
+    Lines = emqx_bridge_influxdb:to_influx_lines(<<"mqtt value=1 ${payload.ts}">>),
+    Syntax = emqx_bridge_greptimedb_utils:parse_write_syntax(Lines, us),
     [
-        ?_test(assert_legacy_missing_custom_timestamp_fallback(s)),
-        ?_test(assert_legacy_missing_custom_timestamp_fallback(us)),
-        ?_test(assert_legacy_missing_custom_timestamp_fallback(ns))
+        ?_assertEqual(
+            {error, [{error, {bad_timestamp, missing_timestamp}}]},
+            emqx_bridge_greptimedb_utils:data_to_points(
+                #{timestamp => 123, payload => #{}}, <<"mydb">>, Syntax, Driver
+            )
+        )
+     || Driver <- [erlang, native]
     ].
-
-assert_legacy_missing_custom_timestamp_fallback(TargetPrecision) ->
-    Lines = emqx_bridge_influxdb:to_influx_lines(
-        <<"mqtt,clientid=${clientid} value=1 ${payload.ts}">>
-    ),
-    SyntaxLines = emqx_bridge_greptimedb_utils:parse_action_parameters(
-        #{write_syntax => Lines}, TargetPrecision
-    ),
-    Before = timestamp_in_precision(TargetPrecision),
-    {ok, [{#{timeunit := TargetPrecision}, [#{timestamp := Timestamp}]}]} =
-        emqx_bridge_greptimedb_utils:data_to_points(
-            #{clientid => <<"client-1">>, payload => #{}},
-            <<"mydb">>,
-            SyntaxLines,
-            erlang
-        ),
-    After = timestamp_in_precision(TargetPrecision),
-    ?assert(Timestamp >= Before - 1),
-    ?assert(Timestamp =< After + 1).
-
-timestamp_in_precision(Precision) ->
-    erlang:convert_time_unit(
-        erlang:system_time(millisecond),
-        millisecond,
-        timestamp_unit(Precision)
-    ).
-
-timestamp_unit(s) -> second;
-timestamp_unit(us) -> microsecond;
-timestamp_unit(ns) -> nanosecond.
 
 render_timestamp(SourcePrecision, TargetPrecision) ->
     render_timestamp(erlang, SourcePrecision, TargetPrecision).
@@ -2108,6 +2084,74 @@ tag_field_collision_test_() ->
             render_write_result(Driver, Write, #{tag => <<"site">>})
         )
      || Driver <- [erlang, native]
+    ].
+
+multi_point_column_conflict_test_() ->
+    [Field] = rendered_key_write(<<"site">>, <<"42">>),
+    [Other] = rendered_key_write(<<"v">>, <<"1">>),
+    Tag = Other#{tags => [#{key => <<"site">>, value => <<"A">>}]},
+    [
+        ?_assertEqual(
+            {error, [{error, {tag_field_conflict, <<"site">>}}]},
+            render_write_result(Driver, [Tag, Field], #{})
+        )
+     || Driver <- [erlang, native]
+    ].
+
+batch_column_conflict_test_() ->
+    Point = #{
+        measurement => <<"${dst}">>,
+        tags => [#{key => <<"site">>, value => <<"${tag}">>}],
+        fields => [
+            #{key => <<"site">>, type => string, value => <<"${field}">>},
+            #{key => <<"v">>, type => integer, value => <<"1">>}
+        ]
+    },
+    Syntax = emqx_bridge_greptimedb_utils:parse_action_parameters(#{write => [Point]}, ms),
+    Batch = [
+        {ch, #{dst => <<"m">>, tag => <<"A">>}},
+        {ch, #{dst => <<"other">>, field => <<"B">>}},
+        {ch, #{dst => <<"m">>, field => <<"B">>}},
+        {ch, #{dst => <<"m">>}}
+    ],
+    Failed = {error, {unrecoverable_error, points_trans_failed}},
+    [
+        ?_assertMatch(
+            {ok, [{#{table := <<"other">>}, _}, {#{table := <<"m">>}, _}], [
+                Failed, valid, Failed, valid
+            ]},
+            emqx_bridge_greptimedb_utils:parse_batch_data(<<"c">>, <<"db">>, Batch, Syntax, Driver)
+        )
+     || Driver <- [erlang, native]
+    ].
+
+erlang_custom_time_index_test() ->
+    State = #{channels => #{}, ts_column => <<"event_time">>},
+    Write = rendered_key_write(<<"${key}">>, <<"1">>),
+    {ok, #{channels := #{ch := #{write_syntax := Syntax}}}} =
+        emqx_bridge_greptimedb_connector:on_add_channel(
+            connector, State, ch, #{parameters => #{write => Write}}
+        ),
+    Render = fun(Key) ->
+        emqx_bridge_greptimedb_utils:data_to_points(#{key => Key}, <<"mydb">>, Syntax, erlang)
+    end,
+    ?assertEqual(
+        {error, [{error, {time_index_conflict, <<"event_time">>}}]}, Render(<<"event_time">>)
+    ),
+    ?assertMatch({ok, [_]}, Render(<<"greptime_timestamp">>)).
+
+erlang_time_index_collision_test_() ->
+    Index = <<"greptime_timestamp">>,
+    [Point] = rendered_key_write(<<"v">>, <<"1">>),
+    [
+        ?_assertEqual(
+            {error, [{error, {time_index_conflict, Index}}]},
+            render_write_result(erlang, Write, #{})
+        )
+     || Write <- [
+            rendered_key_write(Index, <<"1">>),
+            [Point#{tags => [#{key => Index, value => <<"A">>}]}]
+        ]
     ].
 
 rendered_key_errors_test_() ->

@@ -11,6 +11,7 @@ Structured point templates, rendering and value parsing shared by InfluxDB and G
 
 -export([
     point/3,
+    legacy_missing_timestamp/1,
     template/1,
     render_measurement/2,
     render_tags/3,
@@ -35,6 +36,12 @@ point(Point, TargetPrecision, {Timestamp, SourcePrecision, MissingTimestamp}) ->
         missing_timestamp => MissingTimestamp,
         precision => {SourcePrecision, TargetPrecision}
     }.
+
+%% Legacy syntax treats ${timestamp} and an omitted timestamp alike.
+legacy_missing_timestamp(undefined) -> default;
+legacy_missing_timestamp("${timestamp}") -> default;
+legacy_missing_timestamp(<<"${timestamp}">>) -> default;
+legacy_missing_timestamp(_) -> error.
 
 template(Value) ->
     Tokens = emqx_placeholder:preproc_tmpl(bin(Value)),

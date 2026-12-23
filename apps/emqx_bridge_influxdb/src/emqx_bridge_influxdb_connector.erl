@@ -154,21 +154,15 @@ on_query(InstId, {Channel, Message}, #{channels := ChannelConf}) ->
     end.
 
 on_batch_query(InstId, [{Channel, _} | _] = Batch, #{channels := Channels}) ->
-    case prepare_batch(InstId, Batch, maps:get(Channel, Channels), sync) of
-        {ok, Groups, _} when map_size(Groups) == 0 ->
-            ok;
-        {ok, Groups, Keys} ->
-            Results = maps:map(
-                fun(_Key, {Client, Points}) ->
-                    trace_batch_query(Client, Points, sync),
-                    do_query(InstId, Channel, Client, Points)
-                end,
-                Groups
-            ),
-            batch_results(Keys, Results);
-        {error, _} = Error ->
-            Error
-    end.
+    {Groups, Keys} = prepare_batch(InstId, Batch, maps:get(Channel, Channels), sync),
+    Results = maps:map(
+        fun(_Key, {Client, Points}) ->
+            trace_batch_query(Client, Points, sync),
+            do_query(InstId, Channel, Client, Points)
+        end,
+        Groups
+    ),
+    batch_results(Keys, Results).
 
 on_query_async(
     InstId,
@@ -202,14 +196,12 @@ on_query_async(
 
 on_batch_query_async(InstId, [{Channel, _} | _] = Batch, Reply, #{channels := Channels}) ->
     case prepare_batch(InstId, Batch, maps:get(Channel, Channels), async) of
-        {ok, Groups, single} ->
+        {Groups, single} ->
             [{Client, Points}] = maps:values(Groups),
             trace_batch_query(Client, Points, async),
             do_async_query(InstId, Channel, Client, Points, Reply);
-        {ok, Groups, Keys} ->
-            write_groups_async(InstId, Channel, Groups, Keys, Reply);
-        {error, _} = Error ->
-            Error
+        {Groups, Keys} ->
+            write_groups_async(InstId, Channel, Groups, Keys, Reply)
     end.
 
 on_format_query_result(Result) ->
@@ -297,33 +289,42 @@ prepare_batch(InstId, Batch, ChannelConfig, Mode) ->
         true ->
             ?tp(influxdb_connector_send_query_error, #{
                 batch => true, mode => Mode, error => points_trans_failed
-            }),
-            {error, {unrecoverable_error, points_trans_failed}};
+            });
         false ->
-            Writes = maps:map(
-                fun(Key, PointLists) ->
-                    {bucket_group_client(Key, Client), lists:append(lists:reverse(PointLists))}
-                end,
-                Groups
-            ),
-            {ok, Writes, batch_keys(Keys, Writes)}
-    end.
+            ok
+    end,
+    Writes = maps:map(
+        fun(Key, PointLists) ->
+            {bucket_group_client(Key, Client), lists:append(lists:reverse(PointLists))}
+        end,
+        Groups
+    ),
+    {Writes, batch_keys(Keys, Writes)}.
 
-%% A single result covers the whole batch when every message used the same request.
+%% A single result covers the batch only if every message used the same request.
 batch_keys(Keys, Writes) when map_size(Writes) == 1 ->
-    case lists:member(skipped, Keys) of
-        true -> Keys;
-        false -> single
+    [Key] = maps:keys(Writes),
+    case lists:all(fun(K) -> K =:= Key end, Keys) of
+        true -> single;
+        false -> Keys
     end;
 batch_keys(Keys, _Writes) ->
     Keys.
 
+batch_results(Keys, Results) when map_size(Results) == 0 ->
+    case lists:member(failed, Keys) of
+        true -> message_results(Keys, Results);
+        false -> ok
+    end;
 batch_results(single, Results) ->
     [Result] = maps:values(Results),
     Result;
 batch_results(Keys, Results) ->
-    WithSkipped = Results#{skipped => ok},
-    [maps:get(Key, WithSkipped) || Key <- Keys].
+    message_results(Keys, Results).
+
+message_results(Keys, Results) ->
+    All = Results#{skipped => ok, failed => {error, {unrecoverable_error, points_trans_failed}}},
+    [maps:get(Key, All) || Key <- Keys].
 
 trace_batch_query(Client, Points, Mode) ->
     ?tp(influxdb_connector_send_query, #{
@@ -361,8 +362,8 @@ bucket_group_client(static, Client) ->
 bucket_group_client({ok, Bucket}, Client) ->
     influxdb:update_bucket(Client, Bucket).
 
-write_groups_async(_InstId, _Channel, Groups, _Keys, Reply) when map_size(Groups) == 0 ->
-    emqx_resource:apply_reply_fun(Reply, ok),
+write_groups_async(_InstId, _Channel, Groups, Keys, Reply) when map_size(Groups) == 0 ->
+    emqx_resource:apply_reply_fun(Reply, batch_results(Keys, #{})),
     ok;
 write_groups_async(InstId, Channel, Groups, Keys, Reply) ->
     trace_rendered_groups(Channel, maps:values(Groups), true),
@@ -838,7 +839,7 @@ protocol_config(#{
     [
         {protocol, http},
         {version, v1},
-        {database, str(DB)}
+        {database, DB}
     ] ++ username(Params) ++ password(Params) ++ ping_with_auth(Params) ++ ssl_config(SSL) ++
         v1_auth_transport(Params);
 %% api v2 config
@@ -850,8 +851,8 @@ protocol_config(#{
     [
         {protocol, http},
         {version, v2},
-        {bucket, str(Bucket)},
-        {org, str(Org)},
+        {bucket, Bucket},
+        {org, Org},
         %% TODO: teach `influxdb` to accept 0-arity closures as passwords.
         {token, emqx_secret:unwrap(Token)}
     ] ++ ping_with_auth(Params) ++ ssl_config(SSL);
@@ -1013,13 +1014,15 @@ to_config({structured, Points}, Precision) ->
 legacy_to_config([], Acc, _Precision) ->
     lists:reverse(Acc);
 legacy_to_config([#{line := Line0} | Rest], Acc, Precision) ->
-    legacy_to_config(Rest, [#{line => emqx_placeholder:preproc_tmpl(Line0)} | Acc], Precision);
+    Line = unicode:characters_to_binary(Line0),
+    legacy_to_config(Rest, [#{line => emqx_placeholder:preproc_tmpl(Line)} | Acc], Precision);
 legacy_to_config([Item0 | Rest], Acc, Precision) ->
     Ts0 = maps:get(timestamp, Item0, undefined),
     {Ts, FromPrecision, ToPrecision} = preproc_tmpl_timestamp(Ts0, Precision),
     Item = #{
         measurement => emqx_placeholder:preproc_tmpl(maps:get(measurement, Item0)),
         timestamp => Ts,
+        missing_timestamp => emqx_bridge_influxdb_write:legacy_missing_timestamp(Ts0),
         precision => {FromPrecision, ToPrecision},
         tags => to_kv_config(maps:get(tags, Item0)),
         fields => to_kv_config(maps:get(fields, Item0))
@@ -1242,7 +1245,10 @@ line_to_point_1(
     }).
 
 render_measurement({structured, Tmpl}, Data) ->
-    unquoted_text(measurement, emqx_bridge_influxdb_write:render_measurement(Tmpl, Data));
+    case emqx_bridge_influxdb_write:render_measurement(Tmpl, Data) of
+        <<"#", _/binary>> -> throw({invalid_measurement, leading_hash});
+        Name -> unquoted_text(measurement, Name)
+    end;
 render_measurement(Tmpl, Data) ->
     emqx_placeholder:proc_tmpl(Tmpl, Data).
 
@@ -2397,7 +2403,7 @@ group_batch_by_bucket_test_() ->
         fun() ->
             ok = meck:new(influxdb, [passthrough, no_link]),
             ok = meck:expect(influxdb, update_bucket, fun(_Client, Bucket) -> Bucket end),
-            {ok, Writes, _} = prepare_batch(inst, BatchData, ChannelConfig, sync),
+            {Writes, _} = prepare_batch(inst, BatchData, ChannelConfig, sync),
             maps:values(Writes)
         end,
         fun(_Groups) ->
@@ -2420,7 +2426,7 @@ group_batch_without_bucket_tmpl_test_() ->
     [
         {"a channel config without bucket_tmpl groups everything to the static client",
             ?_assertEqual(
-                {ok, #{static => {client, [<<"m f=1">>]}}, single},
+                {#{static => {client, [<<"m f=1">>]}}, single},
                 prepare_batch(inst, BatchData, test_batch_config(client, undefined), sync)
             )}
     ].
@@ -2440,10 +2446,66 @@ group_batch_by_effective_bucket_test_() ->
     [
         {"an explicit bucket equal to the connector fallback stays in one group",
             ?_assertEqual(
-                {ok, #{static => {Client, [<<"m f=1">>, <<"m f=1">>]}}, single},
+                {#{static => {Client, [<<"m f=1">>, <<"m f=1">>]}}, single},
                 prepare_batch(inst, BatchData, ChannelConfig, sync)
             )}
     ].
+
+raw_line_unicode_key_test_() ->
+    [
+        ?_test(begin
+            Lines = emqx_bridge_influxdb:to_influx_lines_with_raw(
+                <<"${payload.", Key/binary, "}">>
+            ),
+            Syntax = to_config({legacy, Lines}, ms),
+            ?assertEqual(
+                {ok, [<<"m f=1">>]},
+                data_to_points(#{payload => #{Key => <<"m f=1">>}}, Syntax)
+            )
+        end)
+     || Key <- [<<"café"/utf8>>, <<"行"/utf8>>]
+    ].
+
+structured_comment_measurement_test_() ->
+    [
+        ?_test(begin
+            Point = #{
+                measurement => Name,
+                fields => [#{key => <<"f">>, type => integer, value => <<"1">>}]
+            },
+            Syntax = to_config({structured, [Point]}, ms),
+            ?assertEqual(
+                {error, [{error, {invalid_measurement, leading_hash}}]},
+                data_to_points(#{name => <<"#metrics">>}, Syntax)
+            )
+        end)
+     || Name <- [<<"#metrics">>, <<"${name}">>]
+    ].
+
+unicode_destination_test() ->
+    Name = <<"杭州"/utf8>>,
+    V1 = #{influxdb_type => influxdb_api_v1, database => Name},
+    V2 = #{influxdb_type => influxdb_api_v2, bucket => Name, org => Name, token => <<"token">>},
+    Opts = fun(Params) -> protocol_config(#{parameters => Params, ssl => #{enable => false}}) end,
+    Path = fun(Params) ->
+        #{path := P} = influxdb:update_precision(#{protocol => http, opts => Opts(Params)}, ms),
+        P
+    end,
+    Encoded = "%E6%9D%AD%E5%B7%9E",
+    ?assertNotEqual(nomatch, string:find(Path(V1), "db=" ++ Encoded)),
+    ?assertNotEqual(nomatch, string:find(Path(V2), "bucket=" ++ Encoded)),
+    ?assertNotEqual(nomatch, string:find(Path(V2), "org=" ++ Encoded)),
+    Client = #{protocol => http, opts => Opts(V2)},
+    Tmpl = emqx_placeholder:preproc_tmpl(<<"${bucket}">>),
+    ?assertEqual(static, bucket_group_key(#{bucket => Name}, Tmpl, Client)),
+    ?assertEqual(static, bucket_group_key(#{}, Tmpl, Client)).
+
+legacy_missing_custom_timestamp_test() ->
+    Lines = emqx_bridge_influxdb:to_influx_lines(<<"m f=1 ${payload.ts}">>),
+    ?assertEqual(
+        {error, [{error, {bad_timestamp, missing_timestamp}}]},
+        data_to_points(#{timestamp => 123, payload => #{}}, to_config({legacy, Lines}, us))
+    ).
 
 raw_line_non_text_test_() ->
     Syntax = [#{line => emqx_placeholder:preproc_tmpl(<<"${line}">>)}],
@@ -2840,40 +2902,69 @@ empty_points_skip_test_() ->
     end).
 
 grouped_preparse_test_() ->
-    Syntax = [structured_syntax()],
-    OkData = #{payload => #{v => <<"1">>, ts => 1}},
-    BadData = #{payload => #{v => <<"1">>, ts => <<"abc">>}},
-    {_, #{channels := #{chan := Config}}} = mixed_bucket_batch(),
-    State = #{channels => #{chan => Config#{write_syntax := Syntax}}},
-    Valid = [{chan, OkData}],
-    Mixed = Valid ++ [{chan, BadData#{bucket => <<"b">>}}],
+    {_, State} = mixed_bucket_batch(),
+    Valid = {chan, #{line => <<"a1">>}},
+    Bad = {chan, #{line => null}},
+    Empty = {chan, #{}},
+    Failed = {error, {unrecoverable_error, points_trans_failed}},
+    Retry = {error, {recoverable_error, closed}},
+    Batch = [Bad, Valid, Empty, {chan, #{bucket => <<"b">>, line => <<"b1">>}}, Bad],
     with_influxdb_mock(fun(_) ->
         [
-            {"sync: a later group parse failure prevents every write", fun() ->
+            {"sync: only the valid message in the same bucket is written", fun() ->
                 meck:reset(influxdb),
-                ?assertMatch(
-                    {error, {unrecoverable_error, points_trans_failed}},
-                    on_batch_query(inst, Mixed, State)
-                ),
+                ?assertEqual([ok, Failed], on_batch_query(inst, [Valid, Bad], State)),
+                ?assertEqual(1, meck:num_calls(influxdb, write, ['_', [<<"a1">>]]))
+            end},
+            {"async: conversion failures are separate from retryable writes", fun() ->
+                Self = self(),
+                ok = meck:expect(influxdb, write_async, fun
+                    (_, [<<"a1">>], Callback) ->
+                        emqx_resource:apply_reply_fun(Callback, {ok, 204, []}),
+                        {ok, Self};
+                    (_, [<<"b1">>], _) ->
+                        {error, closed}
+                end),
+                Ref = make_ref(),
+                Reply = {fun(Result) -> Self ! {Ref, Result} end, []},
+                {ok, _} = on_batch_query_async(inst, Batch, Reply, State),
+                receive
+                    {Ref, Results} -> ?assertEqual([Failed, ok, ok, Retry, Failed], Results)
+                after 1000 -> error(missing_reply)
+                end
+            end},
+            {"sync: all invalid messages fail without writing", fun() ->
+                meck:reset(influxdb),
+                ?assertEqual([Failed, Failed], on_batch_query(inst, [Bad, Bad], State)),
                 ?assertEqual(0, meck:num_calls(influxdb, write, ['_', '_']))
             end},
-            {"async: a conversion failure prevents every write", fun() ->
+            {"async: an empty message succeeds alongside a failed conversion", fun() ->
                 meck:reset(influxdb),
                 ?assertEqual(
-                    {error, {unrecoverable_error, points_trans_failed}},
-                    on_batch_query_async(
-                        inst, Mixed, {fun(_) -> error(unexpected_reply) end, []}, State
-                    )
+                    [ok, Failed],
+                    run_async_reply(fun(Reply) ->
+                        on_batch_query_async(inst, [Empty, Bad], Reply, State)
+                    end)
                 ),
                 ?assertEqual(0, meck:num_calls(influxdb, write_async, ['_', '_', '_']))
-            end},
-            {"sync: a fully valid batch is still written", fun() ->
-                meck:reset(influxdb),
-                ?assertEqual(ok, on_batch_query(inst, Valid, State)),
-                ?assertEqual(1, meck:num_calls(influxdb, write, ['_', '_']))
             end}
         ]
     end).
+
+batch_multi_point_conversion_test() ->
+    Syntax = [
+        #{line => emqx_placeholder:preproc_tmpl(Template)}
+     || Template <- [<<"${a}">>, <<"${b}">>]
+    ],
+    Config = #{channel_client => client, write_syntax => Syntax},
+    Batch = [
+        {chan, #{a => <<"m f=1">>, b => null}},
+        {chan, #{a => <<"m f=2">>, b => <<"m f=3">>}}
+    ],
+    ?assertEqual(
+        {#{static => {client, [<<"m f=2">>, <<"m f=3">>]}}, [failed, static]},
+        prepare_batch(inst, Batch, Config, sync)
+    ).
 
 grouped_empty_points_skip_test_() ->
     {_, State} = mixed_bucket_batch(),
@@ -2912,18 +3003,6 @@ with_influxdb_mock(TestFun) ->
             meck:unload(influxdb)
         end,
         TestFun}.
-
-structured_syntax() ->
-    #{
-        measurement => emqx_placeholder:preproc_tmpl(<<"m">>),
-        tags => #{},
-        fields => #{
-            emqx_placeholder:preproc_tmpl(<<"f">>) =>
-                emqx_placeholder:preproc_tmpl(<<"${payload.v}">>)
-        },
-        timestamp => emqx_placeholder:preproc_tmpl(<<"${payload.ts}">>),
-        precision => {ms, ms}
-    }.
 
 run_async_reply(Run) ->
     Self = self(),
