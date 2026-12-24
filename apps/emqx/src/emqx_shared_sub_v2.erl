@@ -18,8 +18,9 @@ given group-topic.
    message and a "selection" integer.
 2. Owner node picks a slot using its current local count.
 
-For sticky delivery, the publisher remembers the owner node, and the owner node
-remembers the subscriber PID.
+For sticky delivery, the publisher remembers the owner node and initial selection,
+while the owner node remembers the subscriber PID and reuses the initial selection
+if it needs to bind another subscriber.
 """.
 
 -behaviour(emqx_shared_sub).
@@ -269,19 +270,20 @@ dispatch(Strategy, G, T, Msg, Exclude) ->
 
 destination(sticky, G, T, Msg, Exclude) ->
     Key = {shared_sub_sticky, G, T},
-    Node = get(Key),
-    Initial = emqx_shared_sub:initial_sticky_pick(G),
-    case Node =/= undefined andalso ets:member(?SHARED_SUBSCRIPTION_V2, {G, T, Node}) of
-        true ->
-            {Node, {sticky, self(), selection(Initial, Msg)}};
-        false ->
-            case destination(Initial, G, T, Msg, Exclude) of
+    maybe
+        {Node, Selection} ?= get(Key),
+        true ?= ets:member(?SHARED_SUBSCRIPTION_V2, {G, T, Node}),
+        {Node, {sticky, self(), Selection}}
+    else
+        _ ->
+            Strategy = emqx_shared_sub:initial_sticky_pick(G),
+            case destination(Strategy, G, T, Msg, Exclude) of
                 false ->
                     erase(Key),
                     false;
-                {OwnerNode, Selection} ->
-                    put(Key, OwnerNode),
-                    {OwnerNode, {sticky, self(), Selection}}
+                {OwnerNode, InitialSelection} = Binding ->
+                    put(Key, Binding),
+                    {OwnerNode, {sticky, self(), InitialSelection}}
             end
     end;
 destination(local, G, T, _Msg, Exclude) ->
@@ -396,15 +398,6 @@ permute_index(I, Start, End) ->
         0 -> permute_index(I bsr 1, Start, Mid);
         1 -> permute_index(I bsr 1, Mid, End)
     end.
-
-selection(random, _) ->
-    selection_random();
-selection(local, _) ->
-    selection_random();
-selection(hash_clientid, Msg) ->
-    hash(Msg#message.from);
-selection(hash_topic, Msg) ->
-    hash(Msg#message.topic).
 
 selection_random() ->
     %% NOTE
