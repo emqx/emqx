@@ -994,7 +994,8 @@ t_allow_subscribe_subset(_) ->
         {<<"t/#">>, "t/+/#", nomatch},
         {<<"#">>, "+", nomatch},
         {<<"+">>, "+", {matched, allow}},
-        {<<"#">>, "+/#", nomatch},
+        {<<"#">>, "+/#", {matched, allow}},
+        {<<"#">>, "+/+/#", nomatch},
         {<<"t/+/a">>, "t/a/+", nomatch},
         {<<"t/+">>, "t/+", {matched, allow}},
         {<<"t/+">>, "t/#", {matched, allow}},
@@ -1268,8 +1269,10 @@ word_match(Permission, Action, Topic, Filter, Username) ->
 
 word_match_mode(allow, #{action_type := subscribe}, TopicWords, FilterWords) ->
     %% A rule filter with `#` before its last level is not valid and matches nothing.
+    %% `#` and `+/#` match the same topics.
     not lists:member('#', lists:droplast(FilterWords)) andalso
-        emqx_topic:intersection(TopicWords, FilterWords) =:= emqx_topic:join(TopicWords);
+        (emqx_topic:intersection(TopicWords, FilterWords) =:= emqx_topic:join(TopicWords) orelse
+            {TopicWords, FilterWords} =:= {['#'], ['+', '#']});
 word_match_mode(deny, #{action_type := subscribe}, TopicWords, FilterWords) ->
     %% A rule filter with `#` before its last level is not valid. It refuses each topic filter
     %% that has a topic in common with it when the `#` is read as a `+`.

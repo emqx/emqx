@@ -280,13 +280,15 @@ wildcard_intersection(_, _) -> '+'.
 
 %% @doc Finds out if topic / topic filter T1 is a subset of topic / topic filter T2.
 %% Filters are compared level by level, up to the first level that differs. A filter T2 with `#`
-%% before its last level is not valid: it has no subset. The check is strict in one case: `#` is
-%% not reported as a subset of `+/#`, although both match the same topics.
+%% before its last level is not valid: it has no subset. `#` and `+/#` match the same topics, so
+%% each one is a subset of the other.
 -spec is_subset(topic() | words(), topic() | words()) -> boolean().
 is_subset(T1, T2) when is_binary(T1) ->
     is_subset(words(T1), T2);
 is_subset(T1, T2) when is_binary(T2) ->
     is_subset(T1, words(T2));
+is_subset(['#'], ['+', '#']) ->
+    true;
 is_subset([<<"$", _/bytes>> | _], [W | _]) when ?IS_WILDCARD(W) ->
     false;
 is_subset(Words1, Words2) ->

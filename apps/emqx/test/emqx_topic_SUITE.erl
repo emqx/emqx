@@ -344,7 +344,9 @@ t_is_subset(_) ->
         {<<"t/a/b">>, <<"t/a">>, false},
         {<<"t/a">>, <<"t/a/b">>, false},
         {<<"#">>, <<"+">>, false},
-        {<<"#">>, <<"+/#">>, false},
+        {<<"#">>, <<"+/#">>, true},
+        {<<"+/#">>, <<"#">>, true},
+        {<<"#">>, <<"+/+/#">>, false},
         {<<"$SYS/a">>, <<"#">>, false},
         {<<"$SYS/a">>, <<"+/a">>, false},
         {<<"+/a">>, <<"$SYS/a">>, false}
@@ -359,18 +361,28 @@ t_is_subset(_) ->
         Cases
     ).
 
--doc "For valid filters, T1 is a subset of T2 when their intersection is T1.".
+-doc """
+For valid filters, T1 is a subset of T2 when their intersection is T1. `#` and `+/#` match the
+same topics, so they count as the same filter.
+""".
 t_is_subset_same_as_intersection(_) ->
     ?assert(
         proper:quickcheck(
             ?FORALL(
                 {T1, T2},
                 subset_pair_gen(),
-                emqx_topic:is_subset(T1, T2) =:= (intersection(T1, T2) =:= T1)
+                emqx_topic:is_subset(T1, T2) =:=
+                    (same_filter(intersection(T1, T2), T1))
             ),
             [{numtests, 20000}, {to_file, user}]
         )
     ).
+
+same_filter(T1, T2) ->
+    normalize_filter(T1) =:= normalize_filter(T2).
+
+normalize_filter(<<"+/#">>) -> <<"#">>;
+normalize_filter(Filter) -> Filter.
 
 -doc "A filter with `#` before its last level is not valid and has no subset.".
 t_is_subset_invalid_filter(_) ->
