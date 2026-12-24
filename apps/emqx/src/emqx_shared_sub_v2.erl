@@ -458,7 +458,6 @@ destination_local(G, T, {sticky, Publisher, Selection}, Exclude) ->
     maybe
         {Alias, Pid} = Binding ?= emqx_shared_sub_sticky:lookup(Key),
         true ?= Pid =/= Exclude,
-        true ?= is_process_alive(Pid),
         true ?= ets:member(?SHARED_SUBSCRIBER, {Alias, Pid}),
         Binding
     else
