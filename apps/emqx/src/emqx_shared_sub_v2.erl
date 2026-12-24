@@ -273,6 +273,7 @@ destination(sticky, G, T, Msg, Exclude) ->
     maybe
         {Node, Selection} ?= get(Key),
         true ?= ets:member(?SHARED_SUBSCRIPTION_V2, {G, T, Node}),
+        true ?= Node =/= node() orelse has_local(G, T, Exclude),
         {Node, {sticky, self(), Selection}}
     else
         _ ->
@@ -294,12 +295,21 @@ destination(local, G, T, _Msg, Exclude) ->
             RemoteOwnerNodes = lists:keydelete(node(), 1, owners(G, T)),
             choose(random, G, T, RemoteOwnerNodes)
     end;
-destination(hash_clientid, G, T, Msg, _) ->
-    choose(hash(Msg#message.from), G, T, owners(G, T));
-destination(hash_topic, G, T, Msg, _) ->
-    choose(hash(Msg#message.topic), G, T, owners(G, T));
-destination(Strategy, G, T, _, _) ->
-    choose(Strategy, G, T, owners(G, T)).
+destination(hash_clientid, G, T, Msg, Exclude) ->
+    choose(hash(Msg#message.from), G, T, owners(G, T, Exclude));
+destination(hash_topic, G, T, Msg, Exclude) ->
+    choose(hash(Msg#message.topic), G, T, owners(G, T, Exclude));
+destination(Strategy, G, T, _, Exclude) ->
+    choose(Strategy, G, T, owners(G, T, Exclude)).
+
+owners(G, T, undefined) ->
+    owners(G, T);
+owners(G, T, Exclude) when is_pid(Exclude) ->
+    Owners = owners(G, T),
+    case has_local(G, T, Exclude) of
+        true -> Owners;
+        false -> lists:keydelete(node(), 1, Owners)
+    end.
 
 -doc "Return global subscriber counts by owner node.".
 -spec owners(emqx_types:group(), emqx_types:topic()) -> [{node(), population()}].

@@ -782,6 +782,53 @@ t_redispatch_qos1(Config) when is_list(Config) ->
     emqtt:stop(UsedSubPid2),
     ok.
 
+-doc """
+When the only subscriber on a node terminates without acknowledging a QoS 1
+message, the subscriber on the other node receives it despite topic affinity.
+""".
+t_redispatch_qos1_remote(Config) when is_list(Config) ->
+    Node = start_peer(redispatch_shared_sub_1, 24999),
+    try
+        ok = ensure_config(hash_topic),
+        ok = ensure_node_config(Node, hash_topic),
+        Group = <<"redispatch">>,
+        Topic = <<"t/redispatch">>,
+        Share = format_share(Group, Topic),
+        {ok, C1} = emqtt:start_link([{clientid, ?CLIENTID(1)}, {auto_ack, false}]),
+        {ok, C2} = emqtt:start_link([
+            {clientid, ?CLIENTID(2)},
+            {auto_ack, false},
+            {port, emqx_cth_cluster:get_tcp_mqtt_port(Node)}
+        ]),
+        {ok, _} = emqtt:connect(C1),
+        {ok, _} = emqtt:connect(C2),
+        {ok, _, [1]} = emqtt:subscribe(C1, Share, 1),
+        {ok, _, [1]} = emqtt:subscribe(C2, Share, 1),
+        ?retry(
+            100,
+            50,
+            ?assertMatch({ok, [_, _]}, emqx_shared_sub:list_subscribers(Group, Topic))
+        ),
+        ?retry(
+            100,
+            50,
+            ?assertMatch(
+                {ok, [_, _]},
+                erpc:call(Node, emqx_shared_sub, list_subscribers, [Group, Topic])
+            )
+        ),
+        emqx:publish(emqx_message:make(<<"publisher">>, 1, Topic, <<"hello">>)),
+        {true, First} = last_message(<<"hello">>, [C1, C2]),
+        [Other] = [C1, C2] -- [First],
+        ok = emqtt:stop(First),
+        ?assertReceive(
+            {publish, #{client_pid := Other, topic := Topic, payload := <<"hello">>, qos := 1}}
+        ),
+        ok = emqtt:stop(Other)
+    after
+        stop_peer(Node)
+    end.
+
 t_qos1_queued_when_all_members_offline(Config) when is_list(Config) ->
     ok = ensure_config(sticky),
     Group = iolist_to_binary(["group-", integer_to_list(?LINE)]),
