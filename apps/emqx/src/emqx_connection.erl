@@ -79,7 +79,7 @@
 ]).
 
 %% Internal callback
--export([wakeup_from_hib/2, recvloop/2, get_state/1]).
+-export([wakeup_from_hib/2, recvloop/2, recvloop/3, get_state/1]).
 
 %% Export for CT
 -export([set_field/3]).
@@ -427,7 +427,7 @@ run_loop(
                     %% Handle the error it left in the mailbox, so that an
                     %% oversized first packet is reported and counted as such
                     %% rather than as a plain close.
-                    handle_recv(ErrorMsg, Parent, State);
+                    handle_recv(ErrorMsg, Parent, State, 1);
                 none ->
                     ok = Transport:fast_close(Socket),
                     exit_on_sock_error(Reason)
@@ -453,38 +453,58 @@ exit_on_sock_error(Reason) ->
 %%--------------------------------------------------------------------
 %% Recv Loop
 
+recvloop(Parent, State) ->
+    recvloop(Parent, State, 0).
+
+%% `Handled' is the number of messages handled since the last GC. A minor GC runs
+%% every `N' messages, so that garbage does not grow the heap while the connection
+%% waits for more messages. When `N' is `infinity' the guard is always false,
+%% because a number compares less than an atom.
+recvloop(Parent, State = #state{conf = #conf{minor_gc_every = N}}, Handled) when Handled >= N ->
+    %% Each GC scans the whole mailbox, so wait until the mailbox is empty.
+    receive
+        Msg ->
+            handle_recv(Msg, Parent, State, Handled)
+    after 0 ->
+        run_minor_gc(),
+        ?MODULE:recvloop(Parent, State)
+    end;
 recvloop(
     Parent,
     State = #state{
         conf = #conf{
             zone = Zone, hibernate_after = HibernateTimeout
         }
-    }
+    },
+    Handled
 ) ->
     receive
         Msg ->
-            handle_recv(Msg, Parent, State)
+            handle_recv(Msg, Parent, State, Handled + 1)
     after HibernateTimeout ->
         case emqx_olp:backoff_hibernation(Zone) of
             true ->
-                recvloop(Parent, State);
+                recvloop(Parent, State, Handled);
             false ->
                 _ = try_set_chan_stats(State),
                 hibernate(Parent, cancel_stats_timer(State))
         end
     end.
 
-handle_recv({system, From, Request}, Parent, State) ->
+handle_recv({system, From, Request}, Parent, State, _Handled) ->
     sys:handle_system_msg(Request, From, Parent, ?MODULE, [], State);
-handle_recv(Msg, Parent, State) ->
+handle_recv(Msg, Parent, State, Handled) ->
     case process_msg(Msg, ensure_stats_timer(State)) of
         {ok, NewState = #state{sockstate = tarpit}} ->
             hibernate(Parent, NewState);
         {ok, NewState} ->
-            ?MODULE:recvloop(Parent, NewState);
+            ?MODULE:recvloop(Parent, NewState, Handled);
         {stop, Reason, NewState} ->
             terminate(Reason, NewState)
     end.
+
+run_minor_gc() ->
+    erlang:garbage_collect(self(), [{type, minor}]).
 
 hibernate(Parent, State = #state{channel = Channel}) ->
     NState = State#state{channel = emqx_channel:hibernate(Channel)},
@@ -1085,7 +1105,7 @@ with_channel(Fun, Args, State = #state{channel = Channel}) ->
     end.
 
 %% Stop reading, keep only the tarpit timer, and send nothing. The process
-%% hibernates in `handle_recv/3'.
+%% hibernates in `handle_recv/4'.
 enter_tarpit(Reason, Delay, State = #state{transport = Transport, socket = Socket}) ->
     case Transport:setopts(Socket, [{active, false}]) of
         ok ->

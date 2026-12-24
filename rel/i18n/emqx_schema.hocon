@@ -1438,10 +1438,22 @@ Changes apply to new connections only."""
 mqtt_min_heap_size.label:
 """Minimum connection heap size"""
 
+mqtt_minor_gc_every.desc:
+"""Run a minor garbage collection each time an MQTT connection process has handled this number of internal messages. Set to `infinity` to disable it.
+One MQTT packet can take more than one internal message.
+When more messages are waiting, the connection handles them first and then runs the collection.
+A lower value usually reduces memory usage and increases CPU usage.
+This setting applies to TCP, TLS and QUIC connections, with both the `gen_tcp` and the `socket` backend. It does not affect WebSocket connections.
+Changes apply to new connections only."""
+
+mqtt_minor_gc_every.label:
+"""Minor GC Every N Messages"""
+
 mqtt_minor_gc_after.desc:
 """Run a minor garbage collection after this period of mailbox inactivity on TCP connections using the `socket` backend, or set to `infinity` to disable it.
 For finite values, the connection then starts waiting for the `hibernate_after` timeout.
 This option exposes a CPU-vs-memory tradeoff: setting this delay to lower values generally leads to smaller VM memory footprints under a range of synthetic workloads at the cost of minor increase in CPU usage.
+This collection is in addition to the one that `minor_gc_every` configures.
 It does not affect the `gen_tcp` backend."""
 
 mqtt_minor_gc_after.label:
