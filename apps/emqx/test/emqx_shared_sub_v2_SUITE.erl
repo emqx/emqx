@@ -3,6 +3,7 @@
 %%--------------------------------------------------------------------
 -module(emqx_shared_sub_v2_SUITE).
 
+-include_lib("proper/include/proper.hrl").
 -include_lib("stdlib/include/assert.hrl").
 -include("emqx.hrl").
 -include("emqx_shared_sub.hrl").
@@ -90,93 +91,120 @@ t_list_subscribers_partial(_) ->
     ).
 
 -doc """
-This testcase verifies per-publisher round-robin selection.
-- Each aligned cycle of `N` picks, where `N` is total nodes population, visits
-  every subscriber exactly once.
-- In any `2N` consecutive picks, each subscriber receives one to three visits
-  and each owner node receives exactly twice its weight in picks.
+This testcase verifies per-publisher round-robin with one or more owner nodes.
+- Each aligned cycle visits every subscriber exactly once.
+- Any window of K cycle lengths gives each owner node K times its weight
+  in picks and each subscriber between K - 1 and K + 1 visits.
 """.
 t_round_robin(_) ->
-    G = ~"round_robin",
-    T = ~"cycles",
-    Weights = [{a, 2}, {b, 3}, {c, 4}],
-    Picks = [
-        emqx_shared_sub_v2:choose(round_robin, G, T, Weights)
-     || _ <- lists:seq(1, 100)
-    ],
-    assert_weighted_cycles(Picks, Weights).
+    ?assert(proper:quickcheck(prop_round_robin(round_robin))).
 
 -doc """
-This testcase verifies per-group round-robin selection.
-- Each aligned cycle of `N` picks, where `N` is total nodes population, visits
-  every subscriber exactly once.
-- In any `2N` consecutive picks, each subscriber receives one to three visits
-  and each owner node receives exactly twice its weight in picks.
+This testcase verifies per-group round-robin with one or more owner nodes.
+- Each aligned cycle visits every subscriber exactly once.
+- Any window of K cycle lengths gives each owner node K times its weight
+  in picks and each subscriber between K - 1 and K + 1 visits.
 """.
 t_round_robin_per_group(_) ->
-    G = ~"round_robin_per_group",
-    T = ~"cycles",
-    Weights = [{a, 2}, {b, 3}, {c, 4}],
-    Picks = [
-        emqx_shared_sub_v2:choose(round_robin_per_group, G, T, Weights)
-     || _ <- lists:seq(1, 100)
-    ],
-    assert_weighted_cycles(Picks, Weights).
+    ?assert(proper:quickcheck(prop_round_robin(round_robin_per_group))).
 
-assert_weighted_cycles(Picks, Weights) ->
-    NPicks = length(Picks),
-    Choices = [
-        {Node, Selection rem proplists:get_value(Node, Weights)}
-     || {Node, Selection} <- Picks
-    ],
-    ExpectedChoices = [
-        {Node, Sub}
-     || {Node, N} <- Weights,
-        Sub <- lists:seq(0, N - 1)
-    ],
-    Cycle = length(ExpectedChoices),
-    %% Alignment exists where every complete window visits each subscriber once:
-    Expected = lists:sort(ExpectedChoices),
-    ?assert(NPicks >= 2 * Cycle),
-    ?assert(
-        lists:any(
-            fun(Start) ->
-                lists:all(
-                    fun(Pos) ->
-                        lists:sort(lists:sublist(Choices, Pos, Cycle)) =:= Expected
-                    end,
-                    lists:seq(Start, NPicks - Cycle + 1, Cycle)
-                )
-            end,
-            lists:seq(1, Cycle)
+prop_round_robin(Strategy) ->
+    ?FORALL(
+        {Weights, Cycle},
+        owner_weights_t(),
+        ?FORALL(
+            {K, N0},
+            {range(2, 5), non_neg_integer()},
+            begin
+                NPicks = K * Cycle + N0,
+                Picks = [
+                    emqx_shared_sub_v2:choose(Strategy, ~"rr", ~"cycles", Weights)
+                 || _ <- lists:seq(1, NPicks)
+                ],
+                Choices = [
+                    {Node, S rem proplists:get_value(Node, Weights)}
+                 || {Node, S} <- Picks
+                ],
+                Expected = [
+                    {Node, I}
+                 || {Node, W} <- Weights, I <- lists:seq(0, W - 1)
+                ],
+                proper:conjunction([
+                    {aligned_cycles, aligned_cycles_p(Choices, Expected)},
+                    {owner_weights, owner_weights_p(Choices, Weights, Cycle, K)},
+                    {subscriber_visits, subscriber_visits_p(Choices, Expected, Cycle, K)}
+                ])
+            end
         )
-    ),
-    %% In any consecutive 2×Cycle picks:
-    lists:foreach(
-        fun(Offset) ->
-            Window = lists:sublist(Choices, Offset + 1, 2 * Cycle),
-            %% Each owner node receives exactly twice its weight:
-            lists:foreach(
-                fun({Node, Weight}) ->
-                    ?assertEqual(
-                        2 * Weight,
-                        length([1 || {N, _Sub} <- Window, N =:= Node])
-                    )
+    ).
+
+owner_weights_t() ->
+    Nodes = [a, b, c, d, e, f, g, h],
+    Weight = ?SIZED(Size, range(1, max(1, Size))),
+    ?LET(Sizes, non_empty(list(Weight)), begin
+        Weights = lists:zip(Nodes, Sizes, trim),
+        Cycle = lists:sum([N || {_, N} <- Weights]),
+        {Weights, Cycle}
+    end).
+
+%% Alignment exists where every complete window visits each subscriber once:
+aligned_cycles_p(Choices, ExpectedChoices) ->
+    NPicks = length(Choices),
+    Cycle = length(ExpectedChoices),
+    Expected = lists:sort(ExpectedChoices),
+    lists:any(
+        fun(Start) ->
+            lists:all(
+                fun(Pos) ->
+                    lists:sort(lists:sublist(Choices, Pos, Cycle)) =:= Expected
                 end,
-                Weights
-            ),
-            %% Each subscriber receives one to three visits:
-            lists:foreach(
-                fun(Choice) ->
-                    ?assertMatch(
-                        C when C >= 1 andalso C =< 3,
-                        length([1 || S <- Window, S =:= Choice])
-                    )
-                end,
-                ExpectedChoices
+                lists:seq(Start, NPicks - Cycle + 1, Cycle)
             )
         end,
-        lists:seq(0, NPicks - 2 * Cycle)
+        lists:seq(1, Cycle)
+    ).
+
+%% In every window of K × Cycle consecutive picks,
+%% Each owner node is picked exactly K times its weight:
+owner_weights_p(Choices, Weights, Cycle, K) ->
+    WindowSize = K * Cycle,
+    lists:all(
+        fun(Start) ->
+            Window = lists:sublist(Choices, Start, WindowSize),
+            lists:all(
+                fun({Node, Weight}) ->
+                    length([1 || {N, _} <- Window, N =:= Node]) =:= K * Weight
+                end,
+                Weights
+            )
+        end,
+        lists:seq(1, length(Choices) - WindowSize + 1)
+    ).
+
+%% In every window of K × Cycle consecutive picks,
+%% Each subscriber receives between K - 1 and K + 1 visits:
+%% Unaligned window has K - 1 full cycles and two partial cycles.
+subscriber_visits_p(Choices, Expected, Cycle, K) ->
+    WindowSize = Cycle * K,
+    lists:all(
+        fun(Start) ->
+            Window = lists:sublist(Choices, Start, WindowSize),
+            Visits = lists:foldl(
+                fun(Subscriber, Acc) ->
+                    maps:update_with(Subscriber, fun(N) -> N + 1 end, 1, Acc)
+                end,
+                #{},
+                Window
+            ),
+            lists:all(
+                fun(Subscriber) ->
+                    Count = maps:get(Subscriber, Visits, 0),
+                    Count >= K - 1 andalso Count =< K + 1
+                end,
+                Expected
+            )
+        end,
+        lists:seq(1, length(Choices) - WindowSize + 1)
     ).
 
 -doc """
