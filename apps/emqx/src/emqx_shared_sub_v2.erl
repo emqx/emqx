@@ -323,6 +323,21 @@ has_local(G, T, Exclude) ->
 ) -> {node(), non_neg_integer()} | false.
 choose(_, _, _, []) ->
     false;
+choose(Strategy, G, T, [{Node, Count}]) ->
+    %% NOTE
+    %% With one owner node there are no destinations to interleave.
+    Selection =
+        case Strategy of
+            random ->
+                selection_random();
+            round_robin ->
+                next_counter(G, T, Count);
+            round_robin_per_group ->
+                next_group_counter(G, T);
+            Hash ->
+                Hash
+        end,
+    {Node, Selection};
 choose(Strategy, G, T, Weights) ->
     S = lists:foldl(fun({_, N}, Sum) -> Sum + N end, 0, Weights),
     {Index, Selection} =
