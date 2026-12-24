@@ -525,14 +525,12 @@ handle_subscribe(Group, Topic, Pid, Local) ->
     Mod = get_impl_mod(get_schema_vsn()),
     {First, NewLocal} = Mod:subscribe(Group, Topic, Pid, Local),
     First andalso add_route(Group, Topic),
-    update_stats(Mod),
     NewLocal.
 
 handle_unsubscribe(Group, Topic, Pid, Local) ->
     Mod = get_impl_mod(get_schema_vsn()),
     {Last, NewLocal} = Mod:unsubscribe(Group, Topic, Pid, Local),
     Last andalso delete_route(Group, Topic),
-    update_stats(Mod),
     NewLocal.
 
 add_route(Group, Topic) ->
