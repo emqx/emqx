@@ -81,6 +81,14 @@ groups() ->
         t_raw_publish,
         t_auth_deny,
         t_acl_deny,
+        t_acl_share_checks_real_topic_filter,
+        t_acl_queue_checks_real_topic_filter,
+        t_acl_exclusive_checks_real_topic_filter,
+        t_acl_share_allowed_by_real_topic_filter,
+        t_subscribe_invalid_share_filter,
+        t_subscribe_share_empty_group,
+        t_subscribe_share_empty_filter,
+        t_subscribe_queue_empty_filter,
         t_auth_expire,
         t_hook_connected_disconnected,
         t_hook_session_subscribed_unsubscribed,
@@ -498,6 +506,98 @@ t_acl_deny(Cfg) ->
     {ok, PubBinSuccesAck} = recv(Sock, 5000),
     close(Sock).
 
+t_acl_share_checks_real_topic_filter(Cfg) ->
+    with_authz_rules(
+        <<"{deny, all, subscribe, [\"secret/#\"]}.\n{allow, all}.">>,
+        fun() -> assert_subscribe_refused(Cfg, <<"$share/g/secret/#">>, <<"ct/secret/a">>) end
+    ).
+
+t_acl_queue_checks_real_topic_filter(Cfg) ->
+    with_authz_rules(
+        <<"{deny, all, subscribe, [\"secret/#\"]}.\n{allow, all}.">>,
+        fun() -> assert_subscribe_refused(Cfg, <<"$queue/secret/#">>, <<"ct/secret/a">>) end
+    ).
+
+t_acl_exclusive_checks_real_topic_filter(Cfg) ->
+    with_authz_rules(
+        <<"{deny, all, subscribe, [\"secret/#\"]}.\n{allow, all}.">>,
+        fun() -> assert_subscribe_refused(Cfg, <<"$exclusive/secret/a">>, <<"ct/secret/a">>) end
+    ).
+
+t_acl_share_allowed_by_real_topic_filter(Cfg) ->
+    with_authz_rules(
+        <<"{allow, all, subscribe, [\"t/#\"]}.\n{deny, all}.">>,
+        fun() ->
+            Sock = open_connected(Cfg),
+            SubAckBin = frame_suback(0),
+            send(Sock, frame_subscribe(<<"$share/g/t/#">>, 1)),
+            ?assertEqual({ok, SubAckBin}, recv(Sock, 5000)),
+            _ = emqx:publish(emqx_message:make(<<"ct/t/dn">>, <<"echo">>)),
+            PubBin = frame_publish(<<"t/dn">>, 0, <<"echo">>),
+            ?assertEqual({ok, PubBin}, recv(Sock, 5000)),
+            UnsubAckBin = frame_unsuback(0),
+            send(Sock, frame_unsubscribe(<<"$share/g/t/#">>)),
+            ?assertEqual({ok, UnsubAckBin}, recv(Sock, 5000)),
+            _ = emqx:publish(emqx_message:make(<<"ct/t/dn">>, <<"echo">>)),
+            ?assertEqual({error, timeout}, recv(Sock, 500)),
+            close(Sock)
+        end
+    ).
+
+t_subscribe_invalid_share_filter(Cfg) ->
+    assert_invalid_filter_rejected(Cfg, <<"$share/g">>).
+
+t_subscribe_share_empty_group(Cfg) ->
+    assert_invalid_filter_rejected(Cfg, <<"$share//t/#">>).
+
+t_subscribe_share_empty_filter(Cfg) ->
+    assert_invalid_filter_rejected(Cfg, <<"$share/g/">>).
+
+t_subscribe_queue_empty_filter(Cfg) ->
+    assert_invalid_filter_rejected(Cfg, <<"$queue/">>).
+
+with_authz_rules(Rules, Fun) ->
+    OldAuthz = emqx:get_raw_config([authorization]),
+    Source = #{<<"type">> => <<"file">>, <<"enable">> => true, <<"rules">> => Rules},
+    {ok, _} = emqx_authz:update(replace, [Source]),
+    try
+        Fun()
+    after
+        {ok, _} = emqx:update_config([authorization], OldAuthz)
+    end.
+
+open_connected(Cfg) ->
+    Sock = open(proplists:get_value(listener_type, Cfg)),
+    Client = #{
+        proto_name => <<"demo">>,
+        proto_ver => <<"v0.1">>,
+        clientid => <<"test_client_1">>
+    },
+    ConnAckBin = frame_connack(0),
+    send(Sock, frame_connect(Client, <<"123456">>)),
+    ?assertEqual({ok, ConnAckBin}, recv(Sock, 5000)),
+    Sock.
+
+%% The gateway rejects the filter, then accepts a valid one on the same connection.
+assert_invalid_filter_rejected(Cfg, TopicFilter) ->
+    Sock = open_connected(Cfg),
+    SubFailedAckBin = frame_suback(1),
+    send(Sock, frame_subscribe(TopicFilter, 1)),
+    ?assertEqual({ok, SubFailedAckBin}, recv(Sock, 5000)),
+    SubAckBin = frame_suback(0),
+    send(Sock, frame_subscribe(<<"$share/valid/valid/#">>, 1)),
+    ?assertEqual({ok, SubAckBin}, recv(Sock, 5000)),
+    close(Sock).
+
+assert_subscribe_refused(Cfg, TopicFilter, Topic) ->
+    Sock = open_connected(Cfg),
+    SubAckBin = frame_suback(1),
+    send(Sock, frame_subscribe(TopicFilter, 1)),
+    ?assertEqual({ok, SubAckBin}, recv(Sock, 5000)),
+    _ = emqx:publish(emqx_message:make(Topic, <<"echo">>)),
+    ?assertEqual({error, timeout}, recv(Sock, 500)),
+    close(Sock).
+
 t_keepalive_timeout(Cfg) ->
     SockType = proplists:get_value(listener_type, Cfg),
     Sock = open(SockType),
@@ -790,8 +890,10 @@ recv(Sock) ->
 recv({tcp, Sock}, Ts) ->
     gen_tcp:recv(Sock, 0, Ts);
 recv({udp, Sock}, Ts) ->
-    {ok, {_, _, Bin}} = gen_udp:recv(Sock, 0, Ts),
-    {ok, Bin};
+    case gen_udp:recv(Sock, 0, Ts) of
+        {ok, {_, _, Bin}} -> {ok, Bin};
+        {error, _} = Error -> Error
+    end;
 recv({ssl, Sock}, Ts) ->
     ssl:recv(Sock, 0, Ts);
 recv({dtls, Sock}, Ts) ->
