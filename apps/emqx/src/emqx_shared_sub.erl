@@ -471,7 +471,7 @@ validate_cluster_schema_view(#{v1 := V1 = [_ | _], v2 := V2 = [_ | _]} = Cluster
         1. Upgrade all nodes to 6.3.5 or newer.
         2. Stop ALL running nodes, then restart them one by one.
         """,
-        [V1, V2]
+        [V2, V1]
     ),
     io:format(standard_error, "Error: ~ts", [Message]),
     ?SLOG(critical, #{
