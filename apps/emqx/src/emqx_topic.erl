@@ -229,20 +229,52 @@ intersection(Topic1, Topic2) ->
         Intersection -> join(Intersection)
     end.
 
-%% @doc Tells if two topics or filters have a topic in common. For valid filters it is the same as
-%% `intersection(T1, T2) =/= false', but it does not build the intersection, so it does not fail
-%% when a filter has `#` before its last level.
+%% @doc Tells if two topics or filters have a valid topic name in common. It compares the words
+%% level by level and builds no intersection, so it does not fail when a filter has `#` before
+%% its last level: that `#` is read as a `+`. The empty topic is not valid, so `+` and `/#`,
+%% whose only common topic is the empty one, do not intersect.
 -spec intersects(TopicOrFilter, TopicOrFilter) -> boolean() when
     TopicOrFilter :: topic() | words().
 intersects(T1, T2) when is_binary(T1) ->
     intersects(words(T1), T2);
 intersects(T1, T2) when is_binary(T2) ->
     intersects(T1, words(T2));
-intersects(T1, T2) ->
-    case intersect_start(T1, T2) of
-        false -> false;
-        _ -> true
-    end.
+intersects([<<"$", _/bytes>> | _], [W | _]) when ?IS_WILDCARD(W) ->
+    false;
+intersects([W | _], [<<"$", _/bytes>> | _]) when ?IS_WILDCARD(W) ->
+    false;
+intersects(Words1, Words2) ->
+    not only_empty_topic(Words1, Words2) andalso intersects_words(Words1, Words2).
+
+intersects_words(_, ['#']) ->
+    true;
+intersects_words(['#'], _) ->
+    true;
+intersects_words([W1 | T1], [W2 | T2]) when ?IS_WILDCARD(W1); ?IS_WILDCARD(W2); W1 =:= W2 ->
+    intersects_words(T1, T2);
+intersects_words([], []) ->
+    true;
+intersects_words(_, _) ->
+    false.
+
+%% The only topic the two filters have in common is the empty topic: one level, the empty one.
+only_empty_topic([''], ['#']) ->
+    true;
+only_empty_topic(['#'], ['']) ->
+    true;
+only_empty_topic([W1 | T1], [W2 | T2]) ->
+    empty_level(W1, W2) andalso no_more_levels(T1, T2);
+only_empty_topic(_, _) ->
+    false.
+
+empty_level('', W) -> W =:= '' orelse W =:= '+';
+empty_level('+', W) -> W =:= '';
+empty_level(_, _) -> false.
+
+no_more_levels([], []) -> true;
+no_more_levels([], ['#']) -> true;
+no_more_levels(['#'], []) -> true;
+no_more_levels(_, _) -> false.
 
 intersect_start([<<"$", _/bytes>> | _], [W | _]) when ?IS_WILDCARD(W) ->
     false;
@@ -280,14 +312,17 @@ wildcard_intersection(_, _) -> '+'.
 
 %% @doc Finds out if topic / topic filter T1 is a subset of topic / topic filter T2.
 %% Filters are compared level by level, up to the first level that differs. A filter T2 with `#`
-%% before its last level is not valid: it has no subset. `#` and `+/#` match the same topics, so
-%% each one is a subset of the other.
+%% before its last level is not valid: it has no subset. The empty topic is not valid, so `#` and
+%% `+/#` match the same topics and each one is a subset of the other, and `/#` is a subset of
+%% `/+/#` and `+/+/#`. `t/#` is not a subset of `t/+/#`, because `t/#` also matches `t`.
 -spec is_subset(topic() | words(), topic() | words()) -> boolean().
 is_subset(T1, T2) when is_binary(T1) ->
     is_subset(words(T1), T2);
 is_subset(T1, T2) when is_binary(T2) ->
     is_subset(T1, words(T2));
 is_subset(['#'], ['+', '#']) ->
+    true;
+is_subset(['', '#'], [W, '+', '#']) when W =:= ''; W =:= '+' ->
     true;
 is_subset([<<"$", _/bytes>> | _], [W | _]) when ?IS_WILDCARD(W) ->
     false;

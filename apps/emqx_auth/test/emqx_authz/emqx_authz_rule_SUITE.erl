@@ -996,6 +996,9 @@ t_allow_subscribe_subset(_) ->
         {<<"+">>, "+", {matched, allow}},
         {<<"#">>, "+/#", {matched, allow}},
         {<<"#">>, "+/+/#", nomatch},
+        {<<"/#">>, "/+/#", {matched, allow}},
+        {<<"/#">>, "+/+/#", {matched, allow}},
+        {<<"/a/#">>, "/a/+/#", nomatch},
         {<<"t/+/a">>, "t/a/+", nomatch},
         {<<"t/+">>, "t/+", {matched, allow}},
         {<<"t/+">>, "t/#", {matched, allow}},
@@ -1060,6 +1063,10 @@ t_deny_subscribe_intersection(_) ->
         {<<"t/+">>, "t/#/a", nomatch},
         {<<"#">>, "$SYS/#", nomatch},
         {<<"+/a">>, "$SYS/a", nomatch},
+        %% The only topic in common is the empty topic, which is not valid.
+        {<<"+">>, "/#", nomatch},
+        {<<"/#">>, "+", nomatch},
+        {<<"/+">>, "/#", {matched, deny}},
         {<<"$SYS/+">>, "$SYS/a", {matched, deny}},
         %% A shared subscription is checked by its topic filter.
         {#share{group = <<"g">>, topic = <<"t/#">>}, "t/+", {matched, deny}},
@@ -1209,31 +1216,43 @@ t_allow_subscribe_invalid_rule_filter(_) ->
     ).
 
 -doc """
-The cost to check a subscription to a very long topic filter does not grow with the length of
-the topic filter for each rule. The topic filter is split once, and the check of a rule stops at
-the first level that differs.
+The cost to check a subscription to a very long topic does not grow with its length for each
+rule. Whether the topic has a wildcard is found once, the topic is split at most once, and the
+check of a rule stops at the first level that differs. This holds for topic names and filters,
+for allow and deny rules, and for rule filters with `#`, without a wildcard, and with a
+placeholder.
 """.
 t_subscribe_long_topic_filter_cost(_) ->
-    Topic = <<"devices/", (binary:copy(<<"/">>, 60_000))/binary>>,
-    Rules = fun(Permission, Prefix, N) ->
+    Long = <<"devices/", (binary:copy(<<"/">>, 60_000))/binary>>,
+    Rules = fun(Permission, Prefix, Suffix, N) ->
         [
             emqx_authz_rule:compile(
-                {Permission, all, subscribe, [Prefix ++ integer_to_list(I) ++ "/#"]}
+                {Permission, all, subscribe, [Prefix ++ integer_to_list(I) ++ Suffix]}
             )
          || I <- lists:seq(1, N)
         ]
     end,
     lists:foreach(
-        fun({Permission, Prefix}) ->
-            One = subscribe_reductions(Topic, Rules(Permission, Prefix, 1)),
-            Many = subscribe_reductions(Topic, Rules(Permission, Prefix, 100)),
-            ct:pal("~s, prefix: ~s, reductions with 1 rule: ~p, 100 rules: ~p", [
-                Permission, Prefix, One, Many
-            ]),
-            Info = #{permission => Permission, prefix => Prefix, one => One, many => Many},
+        fun({Topic, Permission, Prefix, Suffix}) ->
+            One = subscribe_reductions(Topic, Rules(Permission, Prefix, Suffix, 1)),
+            Many = subscribe_reductions(Topic, Rules(Permission, Prefix, Suffix, 100)),
+            Info = #{
+                topic_end => binary:last(Topic),
+                permission => Permission,
+                rule => Prefix ++ "N" ++ Suffix,
+                one => One,
+                many => Many
+            },
+            ct:pal("reductions: ~0p", [Info]),
             ?assert(Many < 5 * One, Info)
         end,
-        [{P, Prefix} || P <- [allow, deny], Prefix <- ["devices/", "devices/${clientid}/"]]
+        [
+            {Topic, P, Prefix, Suffix}
+         || Topic <- [Long, <<Long/binary, "+">>],
+            P <- [allow, deny],
+            Prefix <- ["devices/", "devices/${clientid}/"],
+            Suffix <- ["/#", ""]
+        ]
     ).
 
 %% Runs in a new process, so that the heap of the test process does not change the result.
@@ -1269,17 +1288,27 @@ word_match(Permission, Action, Topic, Filter, Username) ->
 
 word_match_mode(allow, #{action_type := subscribe}, TopicWords, FilterWords) ->
     %% A rule filter with `#` before its last level is not valid and matches nothing.
-    %% `#` and `+/#` match the same topics.
     not lists:member('#', lists:droplast(FilterWords)) andalso
-        (emqx_topic:intersection(TopicWords, FilterWords) =:= emqx_topic:join(TopicWords) orelse
-            {TopicWords, FilterWords} =:= {['#'], ['+', '#']});
+        case emqx_topic:intersection(TopicWords, FilterWords) of
+            false -> false;
+            Intersection -> same_filter(emqx_topic:words(Intersection), TopicWords)
+        end;
 word_match_mode(deny, #{action_type := subscribe}, TopicWords, FilterWords) ->
     %% A rule filter with `#` before its last level is not valid. It refuses each topic filter
     %% that has a topic in common with it when the `#` is read as a `+`.
     Words = [hash_as_plus(W) || W <- lists:droplast(FilterWords)] ++ [lists:last(FilterWords)],
-    emqx_topic:intersection(TopicWords, Words) =/= false;
+    %% The empty topic is not valid, so it is not a topic in common.
+    not lists:member(emqx_topic:intersection(TopicWords, Words), [false, <<>>]);
 word_match_mode(_Permission, _Action, TopicWords, FilterWords) ->
     emqx_topic:match(TopicWords, FilterWords).
+
+%% The empty topic is not valid, so `#` and `+/#` match the same topics, as do `/#` and `/+/#`.
+same_filter(Words1, Words2) ->
+    normalize_filter(Words1) =:= normalize_filter(Words2).
+
+normalize_filter(['+', '#']) -> ['#'];
+normalize_filter(['', '+', '#']) -> ['', '#'];
+normalize_filter(Words) -> Words.
 
 hash_as_plus('#') -> '+';
 hash_as_plus(W) -> W.
@@ -1321,18 +1350,25 @@ topic_gen() ->
         ?LET(Topic, valid_topic_gen(), #share{group = <<"g">>, topic = Topic})
     ]).
 
+%% The empty topic is not valid.
 valid_topic_gen() ->
-    ?LET(
-        {Levels, Last},
-        {
-            non_empty(
-                list(
-                    oneof([<<"a">>, <<"b">>, <<"$SYS">>, <<"+">>, <<>>, <<"abcde">>, <<"abcdefgh">>])
-                )
-            ),
-            oneof([[], [<<"#">>]])
-        },
-        iolist_to_binary(lists:join(<<"/">>, Levels ++ Last))
+    ?SUCHTHAT(
+        Topic,
+        ?LET(
+            {Levels, Last},
+            {
+                non_empty(
+                    list(
+                        oneof([
+                            <<"a">>, <<"b">>, <<"$SYS">>, <<"+">>, <<>>, <<"abcde">>, <<"abcdefgh">>
+                        ])
+                    )
+                ),
+                oneof([[], [<<"#">>]])
+            },
+            iolist_to_binary(lists:join(<<"/">>, Levels ++ Last))
+        ),
+        Topic =/= <<>>
     ).
 
 topic_filter_gen() ->
