@@ -2314,7 +2314,7 @@ handle_deliver(
 ) when ConnState =:= disconnected orelse ConnState =:= asleep ->
     NSession = emqx_mqttsn_session:enqueue(
         ClientInfo,
-        ignore_local(maybe_nack(Delivers), ClientId, Session, Ctx),
+        ignore_local(Delivers, ClientId, Session, Ctx),
         Session
     ),
     {ok, Channel#channel{session = NSession}};
@@ -2336,7 +2336,7 @@ handle_deliver(
 ->
     NPendings = lists:append(
         Pendings,
-        ignore_local(maybe_nack(Delivers), ClientId, Session, Ctx)
+        ignore_local(Delivers, ClientId, Session, Ctx)
     ),
     {ok, Channel#channel{pendings = NPendings}};
 handle_deliver(
@@ -2367,14 +2367,6 @@ ignore_local(Delivers, Subscriber, Session, Ctx) ->
         end,
         Delivers
     ).
-
-%% Nack delivers from shared subscription
-maybe_nack(Delivers) ->
-    lists:filter(fun not_nacked/1, Delivers).
-
-not_nacked({deliver, _Topic, Msg}) ->
-    not (emqx_shared_sub:is_ack_required(Msg) andalso
-        (ok == emqx_shared_sub:nack_no_connection(Msg))).
 
 %%--------------------------------------------------------------------
 %% Handle timeout

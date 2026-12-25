@@ -29,7 +29,6 @@
 
 -export([
     subscriber_down/1,
-    heal_subscriptions/0,
     purge_node/1
 ]).
 
@@ -47,6 +46,7 @@
 
 %% PubSub Infos
 -export([
+    subscription_topics/1,
     subscriptions/1,
     subopts_by_clientid/1,
     subscriptions_via_topic/1,
@@ -78,8 +78,6 @@
 -compile(export_all).
 -compile(nowarn_export_all).
 -endif.
-
--define(BROKER, ?MODULE).
 
 %% Guards
 -define(IS_SUBID(Id), (is_binary(Id) orelse is_atom(Id))).
@@ -419,7 +417,7 @@ do_route2({To, Node}, Delivery) when Node =:= node() ->
     {Node, To, do_dispatch(To, Delivery)};
 do_route2({To, Node}, Delivery) when is_atom(Node) ->
     {Node, To, forward(Node, To, Delivery, emqx:get_config([rpc, mode]))};
-do_route2({To, Group}, Delivery) when is_tuple(Group); is_binary(Group) ->
+do_route2({To, Group}, Delivery) when is_binary(Group) ->
     {share, To, emqx_shared_sub:dispatch(Group, To, Delivery)}.
 
 aggre([]) ->
@@ -563,7 +561,7 @@ subscriber_down(SubPid) ->
                     ok
             end
         end,
-        lookup_value(?SUBSCRIPTION, SubPid, [])
+        subscription_topics(SubPid)
     ),
     ets:delete(?SUBSCRIPTION, SubPid).
 
@@ -577,47 +575,21 @@ do_unsubscribe_down(Topic, SubPid, SubOpts) ->
     end.
 
 %%--------------------------------------------------------------------
-%% Heal after a network partition
-%%--------------------------------------------------------------------
-
--doc """
-Write the shared subscriptions of the calling process to the cluster again.
-
-The cluster can lose them while the subscriber stays connected. When a network
-partition between core nodes heals, the core node that rejoins takes the tables of
-the other side. The shared subscriptions that were made through this core node
-during the partition are then gone from the cluster.
-
-Routes need no such repair with routing schema v3: each node owns its routes, and
-Mria publishes them again.
-""".
--spec heal_subscriptions() -> ok.
-heal_subscriptions() ->
-    SubPid = self(),
-    lists:foreach(
-        fun
-            (#share{group = Group, topic = RealTopic}) ->
-                %% Writes the same record again, so it is safe when nothing is lost.
-                ok = emqx_shared_sub:subscribe(Group, RealTopic, SubPid);
-            (_Topic) ->
-                ok
-        end,
-        lookup_value(?SUBSCRIPTION, SubPid, [])
-    ).
-
-%%--------------------------------------------------------------------
 %% Node Cleanup APIs
 %%--------------------------------------------------------------------
 
 -spec purge_node(node()) -> ok.
 purge_node(Node) ->
     ok = emqx_router:cleanup_routes(Node),
-    _ = emqx_shared_sub:purge_node(Node),
-    ok.
+    emqx_shared_sub:purge_node(Node).
 
 %%--------------------------------------------------------------------
 %% Management APIs
 %%--------------------------------------------------------------------
+
+-spec subscription_topics(pid()) -> [emqx_types:topic() | emqx_types:share()].
+subscription_topics(SubPid) when is_pid(SubPid) ->
+    lookup_value(?SUBSCRIPTION, SubPid, []).
 
 -doc """
 Return the subscriptions of a subscriber, given its pid or its subscription id.
@@ -631,7 +603,7 @@ when the caller has it.
 subscriptions(SubPid) when is_pid(SubPid) ->
     [
         {Topic, lookup_value(?SUBOPTION, {Topic, SubPid}, #{})}
-     || Topic <- lookup_value(?SUBSCRIPTION, SubPid, [])
+     || Topic <- subscription_topics(SubPid)
     ];
 subscriptions(SubId) ->
     subopts_by_clientid(SubId).

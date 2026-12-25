@@ -8,7 +8,10 @@
 %% Shard
 %%--------------------------------------------------------------------
 -define(COMMON_SHARD, emqx_common_shard).
--define(SHARED_SUB_SHARD, emqx_shared_sub_shard).
+%% V1 shared subscription shard (uses regular mria tables)
+-define(SHARED_SUB_SHARD_V1, emqx_shared_sub_shard).
+%% V2 shared subscription shard (uses merged mria tables)
+-define(SHARED_SUB_SHARD_V2, emqx_shared_sub_shard_m).
 -define(CM_SHARD, emqx_cm_shard).
 %% V2 route shard (uses regular mria tables)
 -define(ROUTE_SHARD_V2, route_shard).
@@ -21,8 +24,6 @@
 %%--------------------------------------------------------------------
 
 -define(PROTOCOL_VERSION, "MQTT/5.0").
-
--define(ERTS_MINIMUM_REQUIRED, "10.0").
 
 %%--------------------------------------------------------------------
 %% Topics' prefix: $SYS | $queue | $share
