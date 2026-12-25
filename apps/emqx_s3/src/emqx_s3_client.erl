@@ -109,8 +109,7 @@ get_status(S3ClientConfig) ->
         {error, Reason} ->
             {?status_disconnected, emqx_s3_utils:map_error_details(Reason)};
         AWSConfig ->
-            Opts = #{max_buckets => 1},
-            try erlcloud_s3:list_buckets(Opts, AWSConfig) of
+            try health_check_list_buckets(AWSConfig) of
                 Props when is_list(Props) ->
                     ?status_connected
             catch
@@ -274,6 +273,36 @@ format(#{aws_config := AWSConfig} = Client) ->
 %%--------------------------------------------------------------------
 %% Internal functions
 %%--------------------------------------------------------------------
+
+%% Lists at most one bucket, so that the response stays small for accounts with many buckets.
+%% `max-buckets' is an AWS parameter that some S3-compatible services reject, for example
+%% Cloudflare R2 answers `501 NotImplemented'. When the bounded request fails with 400 or 501
+%% and an unbounded one succeeds, the endpoint is remembered and later health checks send
+%% only the unbounded request.
+health_check_list_buckets(AWSConfig) ->
+    Endpoint = health_check_endpoint(AWSConfig),
+    case persistent_term:get(Endpoint, bounded) of
+        unbounded ->
+            erlcloud_s3:list_buckets(AWSConfig);
+        bounded ->
+            try
+                erlcloud_s3:list_buckets(#{max_buckets => 1}, AWSConfig)
+            catch
+                error:{aws_error, {http_error, Status, _, _}} when Status =:= 400; Status =:= 501 ->
+                    Props = erlcloud_s3:list_buckets(AWSConfig),
+                    ?SLOG(info, #{
+                        msg => "s3_health_check_max_buckets_unsupported",
+                        host => AWSConfig#aws_config.s3_host,
+                        port => AWSConfig#aws_config.s3_port,
+                        status => Status
+                    }),
+                    ok = persistent_term:put(Endpoint, unbounded),
+                    Props
+            end
+    end.
+
+health_check_endpoint(#aws_config{s3_scheme = Scheme, s3_host = Host, s3_port = Port}) ->
+    {?MODULE, list_buckets, Scheme, Host, Port}.
 
 erlcloud_upload_options(#{acl := Acl}) when Acl =/= undefined ->
     [{acl, Acl}];
