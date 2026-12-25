@@ -262,6 +262,52 @@ t_no_license_alarm(Config) when is_list(Config) ->
     ?assertEqual(Pid, whereis(emqx_license_resources)),
     ok.
 
+-doc """
+Verifies that the resource monitor does not crash when the local `bpapi` table has no
+cluster version of the `emqx_license` API, as on a replicant that bootstraps the shard
+again. The monitor keeps the cached values in these rounds, and updates them in the
+first round after the version is back.
+""".
+t_missing_cluster_api_version({init, Config}) ->
+    meck:new(emqx_license_proto_v3, [passthrough]),
+    Config;
+t_missing_cluster_api_version({'end', _Config}) ->
+    meck:unload(emqx_license_proto_v3),
+    ok;
+t_missing_cluster_api_version(Config) when is_list(Config) ->
+    MockSessions = fun(Sessions) ->
+        meck:expect(
+            emqx_license_proto_v3,
+            stats,
+            fun(_Nodes, _Now) -> [{ok, #{sessions => Sessions, tps => 0}}] end
+        )
+    end,
+    MockSessions(7),
+    ok = update_now(),
+    ?assertEqual(7, emqx_license_resources:cached_connection_count()),
+    Sup = whereis(emqx_license_sup),
+    Pid = whereis(emqx_license_resources),
+    Key = {multicall, emqx_license},
+    [Record] = ets:lookup(bpapi, Key),
+    true = ets:delete(bpapi, Key),
+    MockSessions(9),
+    try
+        ?check_trace(
+            lists:foreach(fun(_) -> ok = update_now() end, lists:seq(1, 3)),
+            fun(Trace) ->
+                ?assertMatch([_, _, _], ?of_kind(emqx_license_resources_skipped, Trace))
+            end
+        )
+    after
+        true = ets:insert(bpapi, Record)
+    end,
+    ?assertEqual(Pid, whereis(emqx_license_resources)),
+    ?assertEqual(Sup, whereis(emqx_license_sup)),
+    ?assertEqual(7, emqx_license_resources:cached_connection_count()),
+    ok = update_now(),
+    ?assertEqual(9, emqx_license_resources:cached_connection_count()),
+    ok.
+
 %% `license.tps_alarm_sustain_duration' holds the alarm back until the limit has
 %% been exceeded for that long without interruption.
 t_alarm_tps_sustain_duration({init, Config}) ->
