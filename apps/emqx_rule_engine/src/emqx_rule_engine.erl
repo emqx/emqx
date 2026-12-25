@@ -4,6 +4,12 @@
 
 -module(emqx_rule_engine).
 
+-elvis([
+    {elvis_style, no_common_caveats_call, #{
+        ignore => [{emqx_rule_engine, external_functions_specs, 2}]
+    }}
+]).
+
 -behaviour(gen_server).
 
 -include("rule_engine.hrl").

@@ -3,6 +3,12 @@
 %%--------------------------------------------------------------------
 
 -module(emqx_lwm2m_channel).
+
+-elvis([
+    {elvis_style, no_invalid_dynamic_calls, #{
+        ignore => [{emqx_lwm2m_channel, call_session, 3}]
+    }}
+]).
 -behaviour(emqx_gateway_channel).
 
 -include("emqx_lwm2m.hrl").

@@ -3,6 +3,12 @@
 %%--------------------------------------------------------------------
 -module(emqx_connector).
 
+-elvis([
+    {elvis_style, no_common_caveats_call, #{
+        ignore => [{emqx_connector, get_basic_usage_info, 0}]
+    }}
+]).
+
 -behaviour(emqx_config_handler).
 -behaviour(emqx_config_backup).
 
