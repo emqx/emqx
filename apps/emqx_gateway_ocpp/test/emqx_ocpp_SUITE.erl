@@ -304,6 +304,30 @@ t_adjust_keepalive_timer(_Config) ->
     ?assertEqual(undefined, emqx_gateway_cm:get_chan_info(ocpp, <<"client1">>)),
     ok.
 
+-doc "The client info keeps the cookies of the upgrade request, except `emqx_auth`.".
+t_cookies(_Config) ->
+    ClientId = <<"cookies">>,
+    {ok, ConnPid} = gun:open("127.0.0.1", 33033, #{connect_timeout => 5000, retry => 0}),
+    try
+        {ok, _} = gun:await_up(ConnPid, 5000),
+        Headers = [{<<"cookie">>, <<"a=1; emqx_auth=v; b=2">>}],
+        StreamRef = gun:ws_upgrade(ConnPid, "/ocpp/cookies", Headers, #{
+            protocols => [{<<"ocpp1.6">>, gun_ws_h}]
+        }),
+        {ok, _Client, _} = await_handshake(ConnPid, StreamRef),
+        ?retry(
+            100,
+            50,
+            ?assertMatch(
+                #{clientinfo := #{ws_cookie := [{<<"a">>, <<"1">>}, {<<"b">>, <<"2">>}]}},
+                emqx_gateway_cm:get_chan_info(ocpp, ClientId)
+            )
+        )
+    after
+        gun:close(ConnPid),
+        ?retry(100, 50, ?assertEqual(undefined, emqx_gateway_cm:get_chan_info(ocpp, ClientId)))
+    end.
+
 -doc "OCPP uses version 1.6 without a response subprotocol when the supported list is empty.".
 t_optional_subprotocol_empty(_Config) ->
     check_optional_subprotocol(<<>>).
