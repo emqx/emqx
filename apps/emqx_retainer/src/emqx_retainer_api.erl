@@ -258,7 +258,7 @@ to_bin_string(Data) ->
 
 check_backend(Type, Params, Cont) ->
     case emqx_retainer:backend_module() of
-        emqx_retainer_mnesia ->
+        emqx_retainer_mnesia_v2 ->
             Cont(Type, Params);
         _ ->
             {400, 'BAD_REQUEST', <<"This API only support built in database">>}

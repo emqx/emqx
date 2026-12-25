@@ -141,6 +141,9 @@ jobs:
       - name: Check BPAPI baselines
         run: |
           ./scripts/check-bpapi-baselines.exs
+      - name: Check frozen modules
+        run: |
+          ./scripts/check-frozen-modules.sh
       - name: Check API module scopes
         run: |
           ./scripts/check-api-scopes.sh

@@ -172,6 +172,20 @@ t_rolling_upgrade(Config) ->
     ok = emqtt:stop(C).
 
 -doc """
+A replicant that runs an older release writes through `emqx_retainer_mnesia', which sends
+an anonymous function to a core node. The core node can call it.
+""".
+t_old_replicant(Config) ->
+    Repl = ?config(repl, Config),
+    Topic = <<"old-replicant/1/a/b">>,
+    Msg = emqx_message:make(<<"client">>, 1, Topic, <<"payload">>, #{retain => true}, #{}),
+    State = #{storage_type => ram, max_retained_messages => 0},
+    ?assertEqual(ok, ?ON(Repl, emqx_retainer_mnesia:store_retained(State, Msg))),
+    ok = wait_stored(Config, [Topic]),
+    ?assertEqual(ok, ?ON(Repl, emqx_retainer_mnesia:delete_message(State, Topic))),
+    ok = wait_empty(Config).
+
+-doc """
 When the call fails on the core node, or the core node refuses it, the replicant writes
 through mria, and the message is stored and deleted.
 """.
@@ -203,10 +217,10 @@ t_core_not_ready(Config) ->
     Topic = <<"not-ready/1/a/b">>,
     Msg = emqx_message:make(<<"client">>, 1, Topic, <<"payload">>, #{retain => true}, #{}),
     Store = fun(Upstream) ->
-        ?ON(Core1, emqx_retainer_mnesia:do_store_retained_on_core(Msg, 0, Upstream))
+        ?ON(Core1, emqx_retainer_mnesia_v2:do_store_retained_on_core(Msg, 0, Upstream))
     end,
     Delete = fun(Upstream) ->
-        ?ON(Core1, emqx_retainer_mnesia:do_delete_message_on_core(Topic, Upstream))
+        ?ON(Core1, emqx_retainer_mnesia_v2:do_delete_message_on_core(Topic, Upstream))
     end,
     Unknown = 'unknown@127.0.0.1',
     ?assertEqual({error, {not_replicated_to, Unknown}}, Store(Unknown)),
@@ -326,7 +340,7 @@ wait_stored([Node | _] = Nodes, Topics) when is_atom(Node) ->
         50,
         lists:foreach(
             fun(N) ->
-                ?assertEqual(Expected, lists:sort(?ON(N, emqx_retainer_mnesia:topics()))),
+                ?assertEqual(Expected, lists:sort(?ON(N, emqx_retainer_mnesia_v2:topics()))),
                 ?assertEqual(
                     {length(Topics), length(Topics) * ?N_INDICES}, table_sizes(N), #{node => N}
                 )
@@ -354,16 +368,16 @@ table_sizes(Node) ->
     }.
 
 mock_writes(Node) ->
-    erpc:call(Node, meck, new, [emqx_retainer_mnesia, [passthrough, no_link]]).
+    erpc:call(Node, meck, new, [emqx_retainer_mnesia_v2, [passthrough, no_link]]).
 
 mock_write_result(Node, Result) ->
     _ = erpc:call(Node, meck, unload, []),
     ok = mock_writes(Node),
     ok = erpc:call(Node, meck, expect, [
-        emqx_retainer_mnesia, do_store_retained_on_core, 3, Result
+        emqx_retainer_mnesia_v2, do_store_retained_on_core, 3, Result
     ]),
     ok = erpc:call(Node, meck, expect, [
-        emqx_retainer_mnesia, do_delete_message_on_core, 2, Result
+        emqx_retainer_mnesia_v2, do_delete_message_on_core, 2, Result
     ]).
 
 mock_bpapi_v2(Node, OldNodes) ->
@@ -391,7 +405,7 @@ deleted_topics(Node) ->
     [Topic || {_, {_, do_delete_message_on_core, [Topic, _]}, ok} <- history(Node)].
 
 history(Node) ->
-    erpc:call(Node, meck, history, [emqx_retainer_mnesia]).
+    erpc:call(Node, meck, history, [emqx_retainer_mnesia_v2]).
 
 %% The state of a table that mnesia has not loaded on `Node' yet.
 set_where_to_read(Node, Tab, ReadNode) ->

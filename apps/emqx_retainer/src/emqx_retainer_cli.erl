@@ -43,7 +43,7 @@ retainer(["clean"]) ->
     end);
 retainer(["reindex", "status"]) ->
     if_mnesia_enabled(fun() ->
-        case emqx_retainer_mnesia:reindex_status() of
+        case emqx_retainer_mnesia_v2:reindex_status() of
             true ->
                 ?PRINT_MSG("Reindexing is in progress~n");
             false ->
@@ -98,7 +98,7 @@ unload() ->
 
 do_reindex(Force) ->
     ?PRINT_MSG("Starting reindexing~n"),
-    emqx_retainer_mnesia:reindex(
+    emqx_retainer_mnesia_v2:reindex(
         Force,
         fun(Done) ->
             ?SLOG(
@@ -135,7 +135,7 @@ if_enabled(Fun) ->
 
 if_mnesia_backend(Fun) ->
     case emqx_retainer:backend_module() of
-        emqx_retainer_mnesia -> Fun();
+        emqx_retainer_mnesia_v2 -> Fun();
         _ -> ?PRINT_MSG("Command only applicable for builtin backend~n")
     end.
 

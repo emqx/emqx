@@ -84,7 +84,7 @@ init_per_group(Group, Config) ->
     start_apps(Group, Config).
 
 end_per_group(_Group, Config) ->
-    emqx_retainer_mnesia:populate_index_meta(),
+    emqx_retainer_mnesia_v2:populate_index_meta(),
     stop_apps(Config),
     Config.
 
@@ -97,7 +97,7 @@ init_per_testcase(_TestCase, Config) ->
         false ->
             mria:clear_table(?TAB_INDEX_META);
         _ ->
-            emqx_retainer_mnesia:populate_index_meta()
+            emqx_retainer_mnesia_v2:populate_index_meta()
     end,
     emqx_retainer:clean(),
     reset_rates_to_default(),
@@ -941,7 +941,7 @@ t_reindex(_) ->
     {ok, _} = emqtt:connect(C),
 
     ok = emqx_retainer:clean(),
-    ok = emqx_retainer_mnesia:reindex([[1, 3]], false, fun(_Done) -> ok end),
+    ok = emqx_retainer_mnesia_v2:reindex([[1, 3]], false, fun(_Done) -> ok end),
 
     %% Prepare retained messages for "retained/N1/N2" topics
     ?check_trace(
@@ -977,7 +977,7 @@ t_reindex(_) ->
                 spawn_link(
                     fun() ->
                         timer:sleep(1000),
-                        emqx_retainer_mnesia:reindex(
+                        emqx_retainer_mnesia_v2:reindex(
                             [[1, 4]],
                             false,
                             fun(Done) ->

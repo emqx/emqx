@@ -28,7 +28,7 @@ wait_dispatch_complete(Nodes, Timeout) ->
 -spec active_mnesia_indices(list(node())) ->
     emqx_rpc:multicall_result({list(emqx_retainer_index:index()), list(emqx_retainer_index:index())}).
 active_mnesia_indices(Nodes) ->
-    rpc:multicall(Nodes, emqx_retainer_mnesia, active_indices, [], ?TIMEOUT).
+    rpc:multicall(Nodes, emqx_retainer_mnesia_v2, active_indices, [], ?TIMEOUT).
 
 -doc """
 Store a retained message and its index entries on a core node.
@@ -42,7 +42,7 @@ can still end later and overwrite a newer message.
 -spec store_retained(node(), emqx_types:message(), non_neg_integer(), node()) ->
     emqx_rpc:call_result(ok | {error, term()}).
 store_retained(Core, Msg, ExpiryTime, Upstream) ->
-    rpc:call(Core, emqx_retainer_mnesia, do_store_retained_on_core, [
+    rpc:call(Core, emqx_retainer_mnesia_v2, do_store_retained_on_core, [
         Msg, ExpiryTime, Upstream
     ]).
 
@@ -54,6 +54,6 @@ Delete the retained message of a topic, and its index entries, on a core node.
 -spec delete_message(node(), emqx_types:topic(), node()) ->
     emqx_rpc:call_result(ok | {error, term()}).
 delete_message(Core, Topic, Upstream) ->
-    rpc:call(Core, emqx_retainer_mnesia, do_delete_message_on_core, [
+    rpc:call(Core, emqx_retainer_mnesia_v2, do_delete_message_on_core, [
         Topic, Upstream
     ]).
