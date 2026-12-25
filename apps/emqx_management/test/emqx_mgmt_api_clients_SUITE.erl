@@ -68,6 +68,7 @@ persistent_session_testcases() ->
         t_persistent_sessions5,
         t_persistent_sessions6,
         t_persistent_sessions_subscriptions1,
+        t_persistent_sessions_ws_internal_fields,
         t_list_clients_v2,
         t_list_clients_v2_exact_filters,
         t_list_clients_v2_regular_filters,
@@ -686,6 +687,28 @@ t_persistent_sessions_subscriptions1(Config) ->
     ),
     ok.
 
+%% The clients API returns the offline durable session of a WebSocket client without the
+%% internal field `ws_cookie`.
+t_persistent_sessions_ws_internal_fields(Config) ->
+    [N1, _N2] = ?config(nodes, Config),
+    ClientId = atom_to_binary(?FUNCTION_NAME),
+    Cookie = <<"test-cookie-value">>,
+    Port = get_mqtt_port(N1, ws),
+    C1 = connect_ws_client(#{port => Port, clientid => ClientId}, Cookie),
+    assert_ws_cookie_stored(N1, ClientId, Cookie),
+    stop_and_commit(C1),
+    ?retry(
+        100,
+        20,
+        ?assertMatch(
+            {ok, {?HTTP200, _, #{<<"connected">> := false}}},
+            get_client_request(ClientId, Config)
+        )
+    ),
+    assert_ws_cookie_not_returned(ClientId, Cookie, false, Config),
+    C2 = connect_client(#{port => get_mqtt_port(N1, tcp), clientid => ClientId}),
+    disconnect_and_destroy_session(C2).
+
 t_clients_bad_value_type(Config) ->
     %% get /clients
     ClientsPath = emqx_mgmt_api_test_util:api_path(["clients"]),
@@ -1060,6 +1083,40 @@ t_query_clients_with_fields(Config) ->
     ?assertMatch({error, _}, get_clients_expect_error(Auth, "fields=bad_field_name")),
     ?assertMatch({error, _}, get_clients_expect_error(Auth, "fields=all,bad_field_name")),
     ?assertMatch({error, _}, get_clients_expect_error(Auth, "fields=all,username,clientid")).
+
+%% The clients API returns a WebSocket client without the internal field `ws_cookie`,
+%% and does not accept it as a requested field.
+t_ws_client_internal_fields(Config) ->
+    ClientId = atom_to_binary(?FUNCTION_NAME),
+    Cookie = <<"test-cookie-value">>,
+    Port = get_mqtt_port(node(), ws),
+    C = connect_ws_client(#{port => Port, clientid => ClientId}, Cookie),
+    assert_ws_cookie_stored(node(), ClientId, Cookie),
+    assert_ws_cookie_not_returned(ClientId, Cookie, true, Config),
+    ?assertMatch({error, {?HTTP400, _, _}}, list_request(#{fields => ws_cookie}, Config)),
+    ?assertMatch({error, {?HTTP400, _, _}}, list_v2_request(#{fields => ws_cookie}, Config)),
+    disconnect_and_destroy_session(C).
+
+%% The clients API returns a disconnected WebSocket client that still has a session without
+%% the internal field `ws_cookie`.
+t_disconnected_ws_client_internal_fields(Config) ->
+    ClientId = atom_to_binary(?FUNCTION_NAME),
+    Cookie = <<"test-cookie-value">>,
+    Port = get_mqtt_port(node(), ws),
+    C = connect_ws_client(#{port => Port, clientid => ClientId}, Cookie),
+    ok = emqtt:disconnect(C),
+    ?retry(
+        100,
+        20,
+        ?assertMatch(
+            {ok, {?HTTP200, _, #{<<"connected">> := false}}},
+            get_client_request(ClientId, Config)
+        )
+    ),
+    assert_ws_cookie_stored(node(), ClientId, Cookie),
+    assert_ws_cookie_not_returned(ClientId, Cookie, false, Config),
+    Path = emqx_mgmt_api_test_util:api_path(["clients", ClientId]),
+    ?assertMatch({ok, {?HTTP204, _, _}}, request(delete, Path, [], Config)).
 
 get_clients_all_fields(Auth, Qs) ->
     get_clients(Auth, Qs, false, false).
@@ -2257,6 +2314,57 @@ connect_client(Opts) ->
     {ok, C} = emqtt:start_link(ConnOpts),
     {ok, _} = emqtt:connect(C),
     C.
+
+connect_ws_client(Opts, Cookie) ->
+    {ok, C} = emqtt:start_link(
+        maps:merge(
+            #{
+                proto_ver => v5,
+                clean_start => false,
+                properties => #{'Session-Expiry-Interval' => 30},
+                ws_headers => [{<<"cookie">>, <<"k=", Cookie/binary>>}]
+            },
+            Opts
+        )
+    ),
+    {ok, _} = emqtt:ws_connect(C),
+    C.
+
+assert_ws_cookie_stored(Node, ClientId, Cookie) ->
+    ?retry(
+        100,
+        20,
+        ?assertMatch(
+            #{clientinfo := #{ws_cookie := [{<<"k">>, Cookie}]}},
+            erpc:call(Node, emqx_cm, get_chan_info, [ClientId])
+        )
+    ).
+
+assert_ws_cookie_not_returned(ClientId, Cookie, IsConnected, Config) ->
+    ListRequests = [
+        fun() -> list_request(Config) end,
+        fun() -> list_request(#{fields => all}, Config) end,
+        fun() -> list_v2_request(#{}, Config) end,
+        fun() -> list_v2_request(#{fields => all}, Config) end
+    ],
+    Listed = [
+        begin
+            {ok, {?HTTP200, _, #{<<"data">> := [Client]}}} = Request(),
+            Client
+        end
+     || Request <- ListRequests
+    ],
+    {ok, {?HTTP200, _, Single}} = get_client_request(ClientId, Config),
+    lists:foreach(
+        fun(Client) ->
+            ?assertMatch(
+                #{<<"clientid">> := ClientId, <<"connected">> := IsConnected}, Client
+            ),
+            ?assertNot(is_map_key(<<"ws_cookie">>, Client), Client),
+            ?assertEqual(nomatch, binary:match(emqx_utils_json:encode(Client), Cookie), Client)
+        end,
+        [Single | Listed]
+    ).
 
 assert_contains_clientids(Results, ExpectedClientIds, Line) ->
     ContainedClientIds = [
