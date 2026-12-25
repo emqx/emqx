@@ -479,7 +479,7 @@ t_mqtt_conn_bridge_ingress_shared_subscription(TCConfig) ->
     lists:foreach(fun(_) -> ?assertReceive({publish, _}) end, Ns),
     ?assertEqual(
         PoolSize,
-        length(emqx_shared_sub:subscribers(<<"ingress">>, <<RemoteTopic/binary, "/#">>))
+        length(emqx_shared_sub:list_local_subscribers(<<"ingress">>, <<RemoteTopic/binary, "/#">>))
     ),
     ok.
 

@@ -812,13 +812,13 @@ dequeue(ClientInfo, Zone, Congested, S, Allowance, Budget, Acc0, Q0, Inflight0, 
             {true, Limiter} ->
                 case Msg#message.qos of
                     ?QOS_0 ->
-                        Publish = {undefined, maybe_ack(Msg)},
+                        Publish = {undefined, Msg},
                         Inflight = Inflight0,
                         %% NOTE: QoS0 consumes inflight allowance under congestion.
                         Left = Allowance - boolean_to_int(Congested),
                         NextPktId = PktId;
                     _Qos12 ->
-                        Publish = {PktId, maybe_ack(Msg)},
+                        Publish = {PktId, Msg},
                         Inflight = insert_inflight(PktId, Msg, Inflight0),
                         Left = Allowance - 1,
                         NextPktId = next_pkt_id(PktId)
@@ -843,10 +843,7 @@ dequeue(ClientInfo, Zone, Congested, S, Allowance, Budget, Acc0, Q0, Inflight0, 
                         %% NOTE
                         %% Limiter policy is "drop and continue": a sequence of over-limit
                         %% QoS0 messages may be lost. Mirrors `deliver/9` policy.
-                        _ = maybe_ack(Msg),
-                        _ = emqx_session_events:handle_event(
-                            ClientInfo, {dropped, Msg, rate_limited}
-                        ),
+                        emqx_session_events:handle_event(ClientInfo, {dropped, Msg, rate_limited}),
                         dequeue(
                             ClientInfo,
                             Zone,
@@ -944,8 +941,6 @@ deliver(
     L0,
     PktId
 ) ->
-    %% Ensure `maybe_ack` is called here, even if rate limit is hit.
-    Publish = {undefined, maybe_ack(Msg)},
     QoS0Queued =
         case Q0 of
             {empty, _} -> false;
@@ -959,7 +954,7 @@ deliver(
         false ->
             case try_consume_delivery_rate_limit(Msg, L0) of
                 {true, Limiter} ->
-                    Acc = [Publish | Acc0],
+                    Acc = [{undefined, Msg} | Acc0],
                     deliver(ClientInfo, Congested, S, More, Acc, Q0, Inflight, Limiter, PktId);
                 {false, Limiter, _Reason} ->
                     %% NOTE
@@ -999,10 +994,7 @@ deliver(
         false ?= emqx_inflight:is_full(Inflight0),
         case try_consume_delivery_rate_limit(Msg, L0) of
             {true, Limiter} ->
-                %% Note that we publish message without shared ack header
-                %% But add to inflight with ack headers
-                %% This ack header is required for redispatch-on-terminate feature to work
-                Publish = {PktId, maybe_ack(Msg)},
+                Publish = {PktId, Msg},
                 Inflight = insert_inflight(PktId, Msg, Inflight0),
                 Acc = [Publish | Acc0],
                 NextPktId = next_pkt_id(PktId),
@@ -1025,11 +1017,7 @@ deliver(
         end
     else
         _Blocked = true ->
-            Q1 =
-                case maybe_nack(ClientInfo, S, Msg) of
-                    true -> Q0;
-                    false -> enqueue_msg(ClientInfo, Msg, Q0)
-                end,
+            Q1 = enqueue_unless_nacked(ClientInfo, S, Msg, Q0),
             deliver(ClientInfo, Congested, S, More, Acc0, Q1, Inflight0, L0, PktId)
     end.
 
@@ -1107,19 +1095,8 @@ enqueue_msg(ClientInfo, Msg, Q0) ->
             Q0
     end.
 
-maybe_ack(Msg) ->
-    emqx_shared_sub:maybe_ack(Msg).
-
-maybe_nack(ClientInfo, S, Msg) ->
-    maybe
-        false ?= emqx_shared_sub:maybe_nack_dropped(Msg),
-        nack_by_hook(ClientInfo, S, Msg)
-    end.
-
-%% Sources with their own buffer, for example ExtSub, take back the messages that the
-%% delivery rate limit refuses. Other messages go to mqueue.
-%% TODO: decide whether shared subscription messages refused by the rate limit go to
-%% another group member, as they do when inflight is full.
+%% Sources with their own buffer, for example ExtSub, can take back messages
+%% when delivery is blocked. Other messages go to mqueue.
 enqueue_unless_nacked(ClientInfo, S, Msg, Q) ->
     case nack_by_hook(ClientInfo, S, Msg) of
         true -> Q;

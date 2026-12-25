@@ -39,8 +39,9 @@ start(_Type, _Args) ->
 prep_stop(_State) ->
     ok = emqx_alarm_handler:unload(),
     emqx_config:remove_handlers(),
-    emqx_boot:is_enabled(listeners) andalso
-        emqx_listeners:stop().
+    emqx_boot:is_enabled(listeners) andalso emqx_listeners:stop(),
+    %% Reject broker RPCs before the supervision tree starts shutting down:
+    unregister(emqx).
 
 stop(_State) ->
     %% The supervision tree is down by now. Anything it left in persistent_term
