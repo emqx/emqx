@@ -685,6 +685,35 @@ t_clientinfo_override_with_prefix_and_empty_clientid(Config) ->
     update_nats_with_clientinfo_override(#{}),
     emqx_nats_client:stop(Client).
 
+-doc """
+After a successful CONNECT, the channel info does not contain the password:
+not in the client info and not in the stored CONNECT parameters.
+""".
+t_connect_credentials_not_kept(Config) ->
+    Password = <<"nats-password-not-kept">>,
+    ClientOpts = maps:merge(
+        ?config(client_opts, Config),
+        #{
+            user => <<"test_user">>,
+            pass => Password,
+            verbose => true
+        }
+    ),
+    {ok, Client} = emqx_nats_client:start_link(ClientOpts),
+    try
+        {ok, [_]} = emqx_nats_client:receive_message(Client),
+        ok = emqx_nats_client:connect(Client),
+        {ok, [_]} = emqx_nats_client:receive_message(Client),
+        [#{clientid := ClientId}] = ?retry(100, 50, [_] = find_client_by_username(<<"test_user">>)),
+        Info = emqx_gateway_cm:get_chan_info(nats, ClientId),
+        ?assertMatch(#{conninfo := #{conn_params := #{<<"user">> := <<"test_user">>}}}, Info),
+        ?assertNot(maps:is_key(password, maps:get(clientinfo, Info))),
+        Rendered = unicode:characters_to_binary(io_lib:format("~0p", [Info])),
+        ?assertEqual(nomatch, binary:match(Rendered, Password))
+    after
+        emqx_nats_client:stop(Client)
+    end.
+
 t_schema_coverage(_Config) ->
     _ = emqx_nats_schema:fields(wss_listener),
     _ = emqx_nats_schema:desc(wss_listener),
@@ -789,11 +818,13 @@ needs_gateway(TestCase) ->
     lists:member(
         TestCase,
         [
+            t_connect_hook_rejection,
             t_gateway_client_management,
             t_gateway_client_subscription_management,
             t_clientinfo_override_with_empty_clientid,
             t_clientinfo_override_with_prefix_and_empty_clientid,
-            t_gateway_api_preserves_redacted_internal_authn
+            t_gateway_api_preserves_redacted_internal_authn,
+            t_connect_credentials_not_kept
         ]
     ).
 
@@ -817,3 +848,109 @@ find_client_by_username(Username) ->
         end,
         ClientInfos
     ).
+
+-doc "The NATS gateway exchanges INFO and PING/PONG after an upgrade without a subprotocol.".
+t_ws_optional_subprotocol(_Config) ->
+    {ok, _} = application:ensure_all_started(gun),
+    lists:foreach(fun check_ws_optional_subprotocol/1, [<<>>, <<"NATS">>]).
+
+check_ws_optional_subprotocol(SupportedSubprotocols) ->
+    Port = emqx_common_test_helpers:select_free_port(tcp),
+    Listener = #{
+        <<"type">> => <<"ws">>,
+        <<"name">> => <<"default">>,
+        <<"bind">> => Port,
+        <<"websocket">> => #{
+            <<"path">> => <<"/nats">>,
+            <<"fail_if_no_subprotocol">> => false,
+            <<"supported_subprotocols">> => SupportedSubprotocols
+        }
+    },
+    {ok, _} = emqx_gateway_conf:load_gateway(nats, nats_conf_list([Listener])),
+    try
+        check_nats_ws_exchange(Port)
+    after
+        _ = emqx_gateway_conf:unload_gateway(nats)
+    end.
+
+check_nats_ws_exchange(Port) ->
+    {ok, ConnPid} = gun:open("127.0.0.1", Port, #{retry => 0, protocols => [http]}),
+    try
+        {ok, _} = gun:await_up(ConnPid, 5000),
+        StreamRef = gun:ws_upgrade(ConnPid, "/nats"),
+        receive
+            {gun_upgrade, ConnPid, StreamRef, [<<"websocket">>], Headers} ->
+                ?assertEqual(false, lists:keymember(<<"sec-websocket-protocol">>, 1, Headers));
+            {gun_response, ConnPid, StreamRef, _, Status, _} ->
+                ct:fail({unexpected_upgrade_status, Status});
+            {gun_error, ConnPid, StreamRef, Reason} ->
+                ct:fail({ws_upgrade_error, Reason})
+        after 5000 ->
+            ct:fail(ws_upgrade_timeout)
+        end,
+        receive
+            {gun_ws, ConnPid, StreamRef, {binary, <<"INFO ", _/binary>>}} -> ok
+        after 5000 ->
+            ct:fail(nats_info_timeout)
+        end,
+        ok = gun:ws_send(ConnPid, StreamRef, {text, <<"PING", 13, 10>>}),
+        receive
+            {gun_ws, ConnPid, StreamRef, {binary, <<"PONG", 13, 10>>}} -> ok
+        after 5000 ->
+            ct:fail(nats_pong_timeout)
+        end
+    after
+        gun:close(ConnPid)
+    end.
+
+-doc "NATS returns a numeric hook rejection as -ERR and connects after the hook is removed.".
+t_connect_hook_rejection(Config) ->
+    Port = ?config(nats_port, Config),
+    emqx_gateway_test_utils:with_quota_exceeded(fun() ->
+        check_hook_connect(Port, rejected)
+    end),
+    ListenerId = emqx_gateway_utils:listener_id(nats, tcp, default),
+    ?retry(
+        20,
+        100,
+        ?assertEqual(
+            1,
+            proplists:get_value(quota_exceeded, esockd:get_shutdown_count({ListenerId, Port}))
+        )
+    ),
+    check_hook_connect(Port, accepted).
+
+check_hook_connect(Port, Expected) ->
+    Options = maps:put(verbose, true, default_client_opts(Port)),
+    {ok, Client} = emqx_nats_client:start_link(Options),
+    try
+        ?assertMatch(
+            {ok, [#nats_frame{operation = ?OP_INFO}]},
+            emqx_nats_client:receive_message(Client)
+        ),
+        ok = emqx_nats_client:connect(Client),
+        case Expected of
+            rejected ->
+                ?assertMatch(
+                    {ok, [
+                        #nats_frame{
+                            operation = ?OP_ERR, message = <<"Login Failed: Quota exceeded">>
+                        },
+                        tcp_closed
+                    ]},
+                    emqx_nats_client:receive_message(Client, 2)
+                );
+            accepted ->
+                ?assertMatch(
+                    {ok, [#nats_frame{operation = ?OP_OK}]},
+                    emqx_nats_client:receive_message(Client)
+                ),
+                ok = emqx_nats_client:ping(Client),
+                ?assertMatch(
+                    {ok, [#nats_frame{operation = ?OP_PONG}]},
+                    emqx_nats_client:receive_message(Client)
+                )
+        end
+    after
+        emqx_nats_client:stop(Client)
+    end.

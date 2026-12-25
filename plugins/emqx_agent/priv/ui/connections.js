@@ -1,5 +1,5 @@
 import { api } from './api.js';
-import { esc, setMsg, toast } from './ui_helpers.js';
+import { esc, setMsg, toast, withUnmanagedFields } from './ui_helpers.js';
 import { loadedConnections, editingConnectionId } from './state.js';
 
 export async function loadConnections() {
@@ -20,8 +20,8 @@ export async function loadConnections() {
       : '<span class="tag draft">○ disabled</span>';
     const runtimeStatus = renderRuntimeStatus(statuses?.[c.id]);
     const action = c.enable === true
-      ? `<button class="btn sm" onclick="stopConnection('${esc(c.id)}')">stop</button>`
-      : `<button class="btn sm" onclick="startConnection('${esc(c.id)}')">start</button>`;
+      ? `<button class="btn sm" onclick="stopConnection(this.dataset.id)">stop</button>`
+      : `<button class="btn sm" onclick="startConnection(this.dataset.id)">start</button>`;
     return `<tr>
       <td><code>${esc(c.id)}</code></td>
       <td><span class="tag ch">${esc(c.type)}</span></td>
@@ -29,11 +29,16 @@ export async function loadConnections() {
       <td style="color:var(--muted)">${esc(c.config?.server ?? '')}</td>
       <td><div style="display:flex;gap:4px">
         ${action}
-        <button class="btn sm" onclick="editConnection('${esc(c.id)}')">edit</button>
-        <button class="btn sm danger" onclick="deleteConnection('${esc(c.id)}')">delete</button>
+        <button class="btn sm" onclick="editConnection(this.dataset.id)">edit</button>
+        <button class="btn sm danger" onclick="deleteConnection(this.dataset.id)">delete</button>
       </div></td>
     </tr>`;
   }).join('');
+  list.forEach((connection, index) => {
+    for (const button of tbody.rows[index].querySelectorAll('button')) {
+      button.dataset.id = connection.id;
+    }
+  });
 }
 
 async function loadConnectionStatuses() {
@@ -49,6 +54,20 @@ function renderRuntimeStatus(status) {
   const value = status.status ?? 'unknown';
   const cls = value === 'connected' ? 'active' : 'danger';
   return `<span class="tag ${cls}">${esc(value)}</span>`;
+}
+
+// Connection fields that the connection form edits, by level.
+const CONNECTION_FORM_KEYS = ['id', 'type', 'enable', 'config'];
+const CONFIG_FORM_KEYS = [
+  'server', 'database', 'username', 'password', 'pool_size', 'connect_timeout',
+  'disable_prepared_statements', 'ssl'
+];
+const SSL_FORM_KEYS = ['enable'];
+
+function withUnmanagedConnectionFields(loaded, body) {
+  const ssl = withUnmanagedFields(loaded?.config?.ssl, body.config.ssl, SSL_FORM_KEYS);
+  const config = withUnmanagedFields(loaded?.config, { ...body.config, ssl }, CONFIG_FORM_KEYS);
+  return withUnmanagedFields(loaded, { ...body, config }, CONNECTION_FORM_KEYS);
 }
 
 export function collectConnectionBody() {
@@ -76,7 +95,9 @@ export async function saveConnection() {
   if (!body.config.server) return setMsg('conn-msg', 'Server is required', true);
   try {
     if (editingConnectionId.value) {
-      await api('PUT', `/connections/${encodeURIComponent(editingConnectionId.value)}`, body);
+      const loaded = loadedConnections.find(c => c.id === editingConnectionId.value);
+      const update = withUnmanagedConnectionFields(loaded, body);
+      await api('PUT', `/connections/${encodeURIComponent(editingConnectionId.value)}`, update);
       toast('Connection "' + body.id + '" updated', 'ok');
     } else {
       await api('POST', '/connections', body);

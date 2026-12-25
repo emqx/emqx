@@ -311,10 +311,12 @@ sysmem
 sysmon
 systemd
 tablestore
+tarpit
 Tablestore
 tcp
 TCP
 TDengine
+tarpit
 templated
 ticktime
 timeseries

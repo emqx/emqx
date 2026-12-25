@@ -24,6 +24,7 @@
 -include_lib("emqx/include/emqx_config.hrl").
 -include_lib("emqx/include/emqx.hrl").
 -include_lib("emqx/include/emqx_hooks.hrl").
+-include_lib("emqx/include/emqx_mqtt.hrl").
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("common_test/include/ct.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
@@ -64,7 +65,10 @@ groups() ->
         {legacy, [], profile_groups()},
         {hardened, [], profile_groups()},
         {test_grp_0_register, [RepeatOpt], [
+            t_connect_hook_rejection,
+            t_register_mountpoint_wildcard_level_refused,
             case01_register,
+            case01_register_password_not_kept,
             case01_auth_expire,
             case01_update_not_restart_listener,
             case01_register_additional_opts,
@@ -599,6 +603,39 @@ case01_register(Config) ->
     MsgId3 = RspId3,
     timer:sleep(50),
     false = lists:member(SubTopic, test_mqtt_broker:get_subscrbied_topics()).
+
+-doc """
+After a successful REGISTER, the channel does not keep the password from the
+query: it is not in the channel info, the channel info table or the connection
+process state.
+""".
+case01_register_password_not_kept(Config) ->
+    UdpSock = ?config(sock, Config),
+    Epn = "urn:oma:lwm2m:oma:3",
+    ClientId = list_to_binary(Epn),
+    Password = <<"lwm2m-password-not-kept">>,
+    test_send_coap_request(
+        UdpSock,
+        post,
+        sprintf("coap://127.0.0.1:~b/rd?ep=~ts&lt=345&lwm2m=1&password=~ts", [
+            ?PORT, Epn, Password
+        ]),
+        #coap_content{
+            content_format = <<"text/plain">>,
+            payload = <<"</1>, </2>, </3>, </4>, </5>">>
+        },
+        [],
+        12
+    ),
+    #coap_message{method = {ok, created}} = test_recv_coap_response(UdpSock),
+    [Pid] = ?retry(100, 20, [_] = emqx_gateway_cm:lookup_channels(lwm2m, ClientId)),
+    Info = ?retry(
+        100, 20, #{clientinfo := _} = emqx_gateway_cm:get_chan_info(lwm2m, ClientId, Pid)
+    ),
+    ?assertNot(maps:is_key(password, maps:get(clientinfo, Info))),
+    ?assertNot(term_contains(Info, Password)),
+    ?assertNot(term_contains(sys:get_state(Pid), Password)),
+    ok.
 
 case01_auth_expire(Config) ->
     ok = emqx_gateway_auth_ct:start_auth(authn_http),
@@ -7348,6 +7385,58 @@ request(
         [{content_format, Format} | Opts]
     ).
 
+-doc "LwM2M returns a readable numeric hook rejection and registers after recovery.".
+t_connect_hook_rejection(Config) ->
+    Socket = ?config(sock, Config),
+    emqx_gateway_test_utils:with_connect_rejection(?RC_QUOTA_EXCEEDED, fun() ->
+        check_hook_register(Socket, 12, {error, bad_request}, <<"Login Failed: Quota exceeded">>)
+    end),
+    check_hook_register(Socket, 13, {ok, created}, <<>>).
+
+-doc """
+REGISTER fails when the endpoint name renders `+` or `#` into the mountpoint.
+""".
+t_register_mountpoint_wildcard_level_refused(Config) ->
+    Socket = ?config(sock, Config),
+    LoginFailed = <<"Login Failed: not_authorized">>,
+    %% the query value is URI-decoded by the test helper
+    ok = check_epn_register(Socket, "%2B", 12, {error, bad_request}, LoginFailed),
+    ok = check_epn_register(Socket, "%23", 13, {error, bad_request}, LoginFailed),
+    ok = check_epn_register(Socket, "a%23b", 14, {error, bad_request}, LoginFailed),
+    ok = check_epn_register(Socket, "a%2Bb", 15, {error, bad_request}, LoginFailed),
+    ?assertEqual([], lwm2m_channels()),
+    ok = check_epn_register(Socket, "a-b", 16, {ok, created}, <<>>),
+    ?assertMatch([{<<"a-b">>, _}], lwm2m_channels()).
+
+check_epn_register(Socket, Epn, MsgId, Method, Payload) ->
+    test_send_coap_request(
+        Socket,
+        post,
+        sprintf("coap://127.0.0.1:~b/rd?ep=~ts&lt=60&lwm2m=1", [?PORT, Epn]),
+        #coap_content{content_format = <<"text/plain">>, payload = <<"</1>,</2>,</3>">>},
+        [],
+        MsgId
+    ),
+    ?assertMatch(
+        #coap_message{id = MsgId, method = Method, payload = Payload},
+        test_recv_coap_response(Socket)
+    ),
+    ok.
+
+check_hook_register(Socket, MsgId, Method, Payload) ->
+    test_send_coap_request(
+        Socket,
+        post,
+        sprintf("coap://127.0.0.1:~b/rd?ep=hook-rejection&lt=60&lwm2m=1", [?PORT]),
+        #coap_content{content_format = <<"text/plain">>, payload = <<"</1>,</2>,</3>">>},
+        [],
+        MsgId
+    ),
+    ?assertMatch(
+        #coap_message{id = MsgId, method = Method, payload = Payload},
+        test_recv_coap_response(Socket)
+    ).
+
 with_context_stub() ->
     fun
         (publish, [_Msg]) -> ok;
@@ -7370,3 +7459,7 @@ lwm2m_ctx(CmPid) ->
         cm => CmPid,
         metrics_tab => emqx_gateway_metrics:tabname(lwm2m)
     }.
+
+term_contains(Term, Needle) ->
+    Rendered = unicode:characters_to_binary(io_lib:format("~0p", [Term])),
+    binary:match(Rendered, Needle) =/= nomatch.

@@ -100,7 +100,7 @@
     retry_timer => retry_delivery
 }).
 
--define(INFO_KEYS, [ctx, conninfo, zone, clientid, clientinfo, session, conn_state, authcode]).
+-define(INFO_KEYS, [ctx, conninfo, zone, clientid, clientinfo, session, conn_state]).
 
 -define(DN_TOPIC_SUBOPTS, #{rap => 0, nl => 0, qos => 0, rh => 0}).
 
@@ -143,9 +143,7 @@ info(clientinfo, #channel{clientinfo = ClientInfo}) ->
 info(session, #channel{session = Session}) ->
     Session;
 info(conn_state, #channel{conn_state = ConnState}) ->
-    ConnState;
-info(authcode, #channel{authcode = AuthCode}) ->
-    AuthCode.
+    ConnState.
 
 -spec stats(channel()) -> emqx_types:stats().
 stats(#channel{inflight = Inflight, mqueue = Queue}) ->
@@ -299,7 +297,7 @@ do_handle_in(Frame = ?MSG(?MC_GENERAL_RESPONSE), Channel = #channel{inflight = I
     dispatch_and_reply(Channel#channel{inflight = NewInflight});
 do_handle_in(Frame = ?MSG(?MC_REGISTER), Channel0) ->
     #{<<"header">> := #{<<"msg_sn">> := MsgSn}} = Frame,
-    case
+    {ok, _NFrame, Channel} =
         emqx_utils:pipeline(
             [
                 fun enrich_conninfo/2,
@@ -308,15 +306,12 @@ do_handle_in(Frame = ?MSG(?MC_REGISTER), Channel0) ->
             ],
             Frame,
             Channel0
-        )
-    of
-        {ok, _NFrame, Channel} ->
-            case register_(Frame, Channel) of
-                {ok, NChannel} ->
-                    handle_out({?MS_REGISTER_ACK, 0}, MsgSn, NChannel);
-                {error, ResCode} ->
-                    handle_out({?MS_REGISTER_ACK, ResCode}, MsgSn, Channel)
-            end
+        ),
+    case register_(Frame, Channel) of
+        {ok, NChannel} ->
+            handle_out({?MS_REGISTER_ACK, 0}, MsgSn, NChannel);
+        {error, ResCode} ->
+            handle_out({?MS_REGISTER_ACK, ResCode}, MsgSn, Channel)
     end;
 do_handle_in(Frame = ?MSG(?MC_AUTH), Channel0) ->
     #{<<"header">> := #{<<"msg_sn">> := MsgSn}} = Frame,
@@ -335,12 +330,13 @@ do_handle_in(Frame = ?MSG(?MC_AUTH), Channel0) ->
         {ok, _NFrame, Channel} ->
             case authenticate(Frame, Channel) of
                 true ->
-                    NChannel0 = normalize_authenticated_phone(Frame, Channel),
-                    NChannel = process_connect(Frame, ensure_connected(NChannel0)),
-                    authack({0, MsgSn, NChannel});
+                    accept_authenticated(Frame, MsgSn, Channel);
                 false ->
                     authack({1, MsgSn, Channel})
-            end
+            end;
+        {error, Reason, Channel} ->
+            log(warning, #{msg => "login_failed", reason => Reason}, Channel),
+            handle_auth_error(Frame, Channel)
     end;
 do_handle_in(Frame = ?MSG(?MC_HEARTBEAT), Channel) ->
     handle_out({?MS_GENERAL_RESPONSE, 0, ?MC_HEARTBEAT}, msgsn(Frame), Channel);
@@ -465,7 +461,7 @@ handle_deliver(
             metrics_inc('messages.delivered', Channel, erlang:length(NMessages)),
             discard_downlink_messages(Dropped, Channel),
             {Frames, NChannel1} = msgs2frame(NMessages, Channel),
-            NQueue = lists:foldl(fun(F, Q) -> queue:in(F, Q) end, Queue, Frames),
+            NQueue = lists:foldl(fun queue:in/2, Queue, Frames),
             {Outgoings, NChannel} = dispatch_frame(NChannel1#channel{mqueue = NQueue}),
             {ok, [{outgoing, Outgoings}], NChannel}
     end.
@@ -512,6 +508,37 @@ msgs2frame(Messages, Channel) ->
         Messages
     ),
     {lists:reverse(Frames), NChannel}.
+
+handle_auth_error(
+    #{<<"header">> := Header = #{<<"phone">> := Phone, <<"msg_sn">> := MsgSn}},
+    Channel = #channel{msg_sn = TxMsgSn}
+) ->
+    ProtoVer = maps:get(<<"proto_ver">>, Header, ?PROTO_VER_2013),
+    Reply = #{
+        <<"header">> => build_frame_header(?MS_GENERAL_RESPONSE, 0, Phone, TxMsgSn, ProtoVer),
+        <<"body">> => #{<<"seq">> => MsgSn, <<"result">> => 1, <<"id">> => ?MC_AUTH}
+    },
+    {ok, [{outgoing, Reply}], state_inc_sn(Channel)}.
+
+accept_authenticated(Frame, MsgSn, Channel) ->
+    NChannel0 = normalize_authenticated_phone(Frame, Channel),
+    #channel{clientinfo = #{mountpoint := Mountpoint}} = NChannel0,
+    case emqx_mountpoint:check(Mountpoint) of
+        ok ->
+            NChannel = process_connect(Frame, ensure_connected(NChannel0)),
+            authack({0, MsgSn, NChannel});
+        {error, Reason} ->
+            log(
+                warning,
+                #{
+                    msg => "connection_refused_due_to_invalid_mountpoint",
+                    reason => Reason,
+                    mountpoint => Mountpoint
+                },
+                NChannel0
+            ),
+            authack({1, MsgSn, Channel})
+    end.
 
 authack(
     {Code, MsgSn,

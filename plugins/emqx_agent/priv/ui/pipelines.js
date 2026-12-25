@@ -30,12 +30,17 @@ export async function loadPipelines() {
       <td>${steps}</td>
       <td>${statusBadge}</td>
       <td><div style="display:flex;gap:4px">
-        <button class="btn sm" onclick="togglePipelineActive('${esc(p.pipeline_id)}')">${toggleLabel}</button>
-        <button class="btn sm" onclick="editPipeline('${esc(p.pipeline_id)}')">edit</button>
-        <button class="btn sm danger" onclick="deletePipeline('${esc(p.pipeline_id)}')">delete</button>
+        <button class="btn sm" onclick="togglePipelineActive(this.dataset.id)">${toggleLabel}</button>
+        <button class="btn sm" onclick="editPipeline(this.dataset.id)">edit</button>
+        <button class="btn sm danger" onclick="deletePipeline(this.dataset.id)">delete</button>
       </div></td>
     </tr>`;
   }).join('');
+  list.forEach((pipeline, index) => {
+    for (const button of tbody.rows[index].querySelectorAll('button')) {
+      button.dataset.id = pipeline.pipeline_id;
+    }
+  });
 }
 
 function stepClass(t) {
@@ -109,7 +114,7 @@ export function editPipeline(id) {
   document.getElementById('pipe-cancel-btn').style.display = '';
 
   pipelineSteps.length = 0;
-  pipelineSteps.push(...(pipeline.steps ?? []).map((s, i) => deserializeStep(s, i)));
+  pipelineSteps.push(...(pipeline.steps ?? []).map((s, i) => ({ ...deserializeStep(s, i), source: s })));
   renderSteps();
 
   document.getElementById('pipe-card-title').closest('.card').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -126,7 +131,7 @@ function deserializeStep(s, i) {
   if (type === 'llm_loop') {
     const input = s.input ? Object.entries(s.input) : [['event', '$.event']];
     const setResultSchema = s.set_result_schema || null;
-    return { id, type, provider_name: s.provider_name ?? '', model: s.model ?? '', key_expression: s.key_expression ?? 'message.topic', persistent: s.persistent ?? false, tools: s.tools ?? [], input, instructions: s.instructions ?? '', set_result_schema: setResultSchema, result_path: s.result_path ?? '' };
+    return { id, type, provider_name: s.provider_name ?? '', model: s.model ?? '', key_expression: s.key_expression ?? 'message.topic', max_tokens: s.max_tokens, max_total_tokens: s.max_total_tokens, persistent: s.persistent ?? false, tools: s.tools ?? [], input, instructions: s.instructions ?? '', set_result_schema: setResultSchema, result_path: s.result_path ?? '' };
   }
   if (type === 'break') {
     return { id, type, path: s.path ?? '', not: s.not === true };

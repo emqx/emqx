@@ -752,6 +752,137 @@ t_listeners_enable_not_found(_Config) ->
     ?assertEqual(ok, Res),
     ?assertEqual(<<"Listener not found: \"tcp:nosuch\"\n">>, iolist_to_binary(Prints)).
 
+-doc """
+`listeners monitor` returns at once. When the time is up, the node writes the
+counts to the file. `--abort` stops the counting early and writes the counts
+so far. Errors are printed for humans, and the command fails.
+""".
+t_listeners_monitor(Config) ->
+    Run = fun(Args) ->
+        {Res, Prints} = emqx_common_test_helpers:capture_io_format(fun() ->
+            emqx_ctl:run_command(["listeners", "monitor" | Args])
+        end),
+        {Res, iolist_to_binary(Prints)}
+    end,
+    Started = fun(F, Duration) ->
+        {ok, iolist_to_binary(["Started, will write ", F, " in ", Duration, "\n"])}
+    end,
+    AssertFailed = fun(Expected, Args) ->
+        {{error, _}, Printed} = Run(Args),
+        ?assertEqual(iolist_to_binary([Expected, "\n"]), Printed, Args)
+    end,
+    Dir = ?config(priv_dir, Config),
+    File = filename:join(Dir, "monitor.json"),
+    Port = emqx_config:get([listeners, tcp, default, bind]),
+    HandlerOf = fun() ->
+        proplists:get_value(
+            access_event_handler,
+            esockd:get_options({'tcp:default', emqx_default_address:listen_on(mqtt, Port)})
+        )
+    end,
+    ?assertEqual(Started(File, "1s"), Run(["tcp:default", "1s", "--top", "1", "--out", File])),
+    ?assertNotEqual(undefined, HandlerOf()),
+    %% The file is created at the start, and written when the time is up.
+    ?assertEqual({ok, <<>>}, file:read_file(File)),
+    AssertFailed(
+        "Listener already monitored: \"tcp:default\"",
+        ["tcp:default", "1s", "--out", File ++ ".2"]
+    ),
+    ?assertNot(filelib:is_file(File ++ ".2")),
+    {ok, C} = emqtt:start_link([{clientid, <<"listeners_monitor">>}]),
+    {ok, _} = emqtt:connect(C),
+    ok = emqtt:disconnect(C),
+    ?retry(100, 30, ?assertNotEqual({ok, <<>>}, file:read_file(File))),
+    ?assertEqual(undefined, HandlerOf()),
+    {ok, Json} = file:read_file(File),
+    ?assertMatch(
+        #{
+            <<"listener">> := <<"tcp:default">>,
+            <<"duration">> := <<"1s">>,
+            <<"aborted">> := false,
+            <<"totals">> := #{<<"accepted">> := 1},
+            <<"peer_count">> := 1,
+            <<"top">> := [#{<<"ip">> := <<"127.0.0.1">>, <<"total">> := 1, <<"accepted">> := 1}]
+        },
+        emqx_utils_json:decode(Json)
+    ),
+    %% An existing file is refused, and kept.
+    AssertFailed(["File already exists: ", File], ["tcp:default", "1s", "--out", File]),
+    ?assertEqual(undefined, HandlerOf()),
+    ?assertEqual({ok, Json}, file:read_file(File)),
+    %% So is a file that cannot be created.
+    NoDir = filename:join([Dir, "nosuch", "new.json"]),
+    AssertFailed(
+        ["Cannot write ", NoDir, ": no such file or directory"],
+        ["tcp:default", "1s", "--out", NoDir]
+    ),
+    ?assertEqual(undefined, HandlerOf()),
+    %% Abort: the handler is removed, and the counts so far are written.
+    New = filename:join(Dir, "new.json"),
+    ?assertEqual(Started(New, "1h"), Run(["tcp:default", "1h", "--out", New])),
+    ?assertNotEqual(undefined, HandlerOf()),
+    ?assertEqual(
+        {ok, iolist_to_binary(["Aborted, wrote the counts so far to ", New, "\n"])},
+        Run(["tcp:default", "--abort"])
+    ),
+    ?assertEqual(undefined, HandlerOf()),
+    {ok, AbortedJson} = file:read_file(New),
+    ?assertMatch(
+        #{
+            <<"duration">> := <<"1h">>,
+            <<"aborted">> := true,
+            <<"totals">> := #{},
+            <<"peer_count">> := 0,
+            <<"top">> := []
+        },
+        emqx_utils_json:decode(AbortedJson)
+    ),
+    ok = file:delete(New),
+    AssertFailed("Listener not monitored: \"tcp:default\"", ["tcp:default", "--abort"]),
+    AssertFailed("Listener not found: \"tcp:nosuch\"", ["tcp:nosuch", "--abort"]),
+    %% An abort that cannot write the file reports it. A directory cannot be
+    %% written as a file, also by root.
+    ?assertEqual(Started(New, "1h"), Run(["tcp:default", "1h", "--out", New])),
+    ok = file:delete(New),
+    ok = file:make_dir(New),
+    AssertFailed(
+        ["Cannot write ", New, ": illegal operation on a directory"],
+        ["tcp:default", "--abort"]
+    ),
+    ?assertEqual(undefined, HandlerOf()),
+    ok = file:del_dir(New),
+    %% Invalid arguments.
+    AssertFailed(
+        "Invalid duration: 10ms, expected 1s to 1h, e.g. 30s",
+        ["tcp:default", "10ms", "--out", New]
+    ),
+    lists:foreach(
+        fun({Opts, Shown}) ->
+            Expected = ["Invalid options: ", Shown, ", expected --out <Path> [--top <N>], N > 0"],
+            AssertFailed(Expected, ["tcp:default", "1s" | Opts])
+        end,
+        [
+            {[], "none"},
+            {["--top", "5"], "--top 5"},
+            {["--out", New, "--top", "0"], ["--out ", New, " --top 0"]},
+            {["--out"], "--out"},
+            {["--out", New, "x"], ["--out ", New, " x"]}
+        ]
+    ),
+    %% Too few arguments print the usage.
+    lists:foreach(
+        fun(Args) ->
+            {ok, Usage} = Run(Args),
+            ?assertNotEqual(nomatch, binary:match(Usage, <<"listeners monitor">>), Args)
+        end,
+        [["tcp:default"], []]
+    ),
+    AssertFailed("Invalid listener: \"nosuch\"", ["nosuch", "1s", "--out", New]),
+    %% No file is left when the listener cannot be monitored.
+    AssertFailed("Listener not found: \"tcp:nosuch\"", ["tcp:nosuch", "1s", "--out", New]),
+    AssertFailed("Not a TCP or SSL listener: \"ws:default\"", ["ws:default", "1s", "--out", New]),
+    ?assertNot(filelib:is_file(New)).
+
 t_authz(_Config) ->
     %% authz cache-clean all         # Clears authorization cache on all nodes
     ?assertMatch(ok, emqx_ctl:run_command(["authz", "cache-clean", "all"])),
@@ -931,6 +1062,7 @@ t_leave_rejected_ds_nonempty(Config) ->
     %% Make N1 forget about S2
     ct:pal("N2 is forgotten", []),
     LostSite = binary_to_list(S2),
+    ?retry(500, 10, ?assertEqual(lost, ?ON(N1, emqx_ds_builtin_raft_meta:node_status(N2)))),
     ?assertEqual(ok, ?ON(N1, emqx_mgmt_cli:ds(["forget", LostSite]))),
     ?retry(500, 10, undefined = ?ON(N1, emqx_ds_builtin_raft_meta:node(S2))),
     ?ON(N1, emqx_mgmt_cli:ds(["info"])),

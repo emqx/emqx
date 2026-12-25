@@ -32,7 +32,7 @@ t_run_gc(_) ->
         ?assert(is_reference(Timer)),
         ok = timer:sleep(1500),
         ?assertEqual(ok, emqx_global_gc:run()),
-        ?assertMatch(#{worker := {_Pid, _MRef}}, sys:get_state(Pid))
+        ?assertMatch(#{worker := Worker} when is_pid(Worker), sys:get_state(Pid))
     after
         ok = emqx_global_gc:stop()
     end.
@@ -66,6 +66,47 @@ t_chunk_pause(_) ->
     ?assertEqual(3, emqx_global_gc:chunk_pause(timer:minutes(10), 10000000)),
     %% Never zero, whatever the arithmetic comes to.
     ?assertEqual(1, emqx_global_gc:chunk_pause(1, 1000000)).
+
+-doc """
+A collection is requested for every process in a chunk before any reply is
+waited for, and the wait has no timeout, so the sweep depends on every request
+being answered even when the process is already gone. `garbage_collect/2`
+guarantees that: the reply still arrives, carrying `false` because the process
+"terminated before the request could be satisfied".
+
+Without this, a chunk that caught a process mid-exit would block the sweep
+forever.
+""".
+t_async_collect_answers_for_a_dead_process(_) ->
+    Dead = spawn(fun() -> ok end),
+    ?retry(20, 20, ?assertNot(is_process_alive(Dead))),
+    Ref = make_ref(),
+    ?assertEqual(async, erlang:garbage_collect(Dead, [{async, Ref}])),
+    receive
+        {garbage_collect, Ref, Result} ->
+            %% `false' means the process terminated before the request could be
+            %% satisfied, which is exactly this case.
+            ?assertEqual(false, Result)
+    after 5000 ->
+        ct:fail("no reply for a dead process: a sweep would block forever")
+    end,
+    %% The synchronous form answers the same way, so neither can stall a chunk.
+    ?assertEqual(false, erlang:garbage_collect(Dead)),
+    %% A live process still answers `true', so the counter stays meaningful.
+    Live = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    LiveRef = make_ref(),
+    ?assertEqual(async, erlang:garbage_collect(Live, [{async, LiveRef}])),
+    receive
+        {garbage_collect, LiveRef, LiveResult} ->
+            ?assertEqual(true, LiveResult)
+    after 5000 ->
+        ct:fail("no reply for a live process")
+    end,
+    exit(Live, kill).
 
 -doc """
 The walk uses `erlang:processes_iterator/0`, so a sweep reaches every process
@@ -129,16 +170,76 @@ t_no_overlapping_sweeps(_) ->
     Idle = [spawn(fun idle/0) || _ <- lists:seq(1, 5000)],
     try
         ?assertEqual(ok, emqx_global_gc:run()),
-        #{worker := {Worker1, _}} = sys:get_state(Pid),
+        #{worker := Worker1} = sys:get_state(Pid),
         ?assert(is_process_alive(Worker1)),
         ?assertEqual(ok, emqx_global_gc:run()),
-        #{worker := {Worker2, _}} = sys:get_state(Pid),
+        #{worker := Worker2} = sys:get_state(Pid),
         ?assertNotEqual(Worker1, Worker2),
         ?retry(20, 100, ?assertNot(is_process_alive(Worker1)))
     after
         lists:foreach(fun(P) -> exit(P, kill) end, Idle),
         ok = emqx_global_gc:stop()
     end.
+
+-doc """
+A supervisor that stops the server also stops the sweep in progress, the same
+as `stop/0` does.
+""".
+t_supervisor_shutdown_kills_worker(_) ->
+    ok = load_interval(<<"1h">>),
+    {ok, Sup} = supervisor:start_link(?MODULE, sup),
+    unlink(Sup),
+    Idle = [spawn(fun idle/0) || _ <- lists:seq(1, 5000)],
+    try
+        ?assertEqual(ok, emqx_global_gc:run()),
+        #{worker := Worker} = sys:get_state(emqx_global_gc),
+        ?assert(is_process_alive(Worker)),
+        MRef = monitor(process, Worker),
+        ok = supervisor:terminate_child(Sup, emqx_global_gc),
+        receive
+            {'DOWN', MRef, process, Worker, _} -> ok
+        after 5000 ->
+            ct:fail("sweep worker survived the supervisor shutdown")
+        end
+    after
+        lists:foreach(fun(P) -> exit(P, kill) end, Idle),
+        ok = proc_lib:stop(Sup)
+    end.
+
+-doc """
+A server that is killed, and so never runs `terminate/2`, still takes the sweep
+in progress down with it.
+""".
+t_server_kill_kills_worker(_) ->
+    ok = load_interval(<<"1h">>),
+    {ok, Pid} = emqx_global_gc:start_link(),
+    unlink(Pid),
+    Idle = [spawn(fun idle/0) || _ <- lists:seq(1, 5000)],
+    try
+        ?assertEqual(ok, emqx_global_gc:run()),
+        #{worker := Worker} = sys:get_state(Pid),
+        ?assert(is_process_alive(Worker)),
+        MRef = monitor(process, Worker),
+        true = exit(Pid, kill),
+        receive
+            {'DOWN', MRef, process, Worker, _} -> ok
+        after 5000 ->
+            ct:fail("sweep worker survived the server")
+        end
+    after
+        lists:foreach(fun(P) -> exit(P, kill) end, Idle)
+    end.
+
+%% supervisor callback for t_supervisor_shutdown_kills_worker
+init(sup) ->
+    Child = #{
+        id => emqx_global_gc,
+        start => {emqx_global_gc, start_link, []},
+        restart => permanent,
+        shutdown => 5000,
+        type => worker
+    },
+    {ok, {#{strategy => one_for_one, intensity => 0, period => 1}, [Child]}}.
 
 idle() ->
     receive

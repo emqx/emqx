@@ -79,7 +79,7 @@
 ]).
 
 %% Internal callback
--export([wakeup_from_hib/2, recvloop/2, get_state/1]).
+-export([wakeup_from_hib/2, recvloop/2, recvloop/3, get_state/1]).
 
 %% Export for CT
 -export([set_field/3]).
@@ -103,8 +103,9 @@
     socket :: esockd:socket() | emqx_quic_stream:socket(),
     %% Sock State.
     %% `congested` or the reference of the send queue check timer denotes
-    %% send queue congestion.
-    sockstate :: emqx_types:sockstate() | congested | reference(),
+    %% send queue congestion. `tarpit` denotes a banned client that is held
+    %% until the tarpit timer fires; the socket is not read any more.
+    sockstate :: emqx_types:sockstate() | congested | reference() | tarpit,
     %% Packet parser / serializer (undefined before initialization)
     parser :: undefined | parser(),
     serialize :: emqx_frame:serialize_opts(),
@@ -112,11 +113,8 @@
     channel :: emqx_channel:channel(),
     %% FIXME
     thresholds :: #thresholds{},
-    %% Stats Timer
-    %% When `disabled` stats are never reported.
-    %% Until complete CONNECT packet received acts as idle timer, which shuts
-    %% the connection down once triggered.
-    stats_timer :: disabled | option(reference()) | {idle, reference()},
+    %% The idle timer ends at CONNECT. Keep stats paused until the connected event.
+    stats_timer :: {idle, option(reference())} | paused | disabled | option(reference()),
 
     %% Conf tuple, rarely changes:
     conf :: #conf{},
@@ -210,7 +208,9 @@
 
 start_link(Transport, Socket, Options) ->
     Args = [self(), Transport, Socket, Options],
-    CPid = proc_lib:spawn_link(?MODULE, init, Args),
+    #{listener := Listener, zone := Zone} = Options,
+    SpawnOpts = [link | emqx_connection_conf:spawn_opts(Listener, Zone)],
+    CPid = proc_lib:spawn_opt(?MODULE, init, Args, SpawnOpts),
     {ok, CPid}.
 
 %%--------------------------------------------------------------------
@@ -321,10 +321,17 @@ stop(Pid) ->
 %%--------------------------------------------------------------------
 
 init(Parent, Transport, RawSocket, Options) ->
-    case emqx_node_readiness:is_ready() of
-        true ->
+    case emqx_node_readiness:check_new_connection() of
+        ok ->
             do_init(Parent, Transport, RawSocket, Options);
-        false ->
+        {error, too_many_processes} ->
+            %% Checked before wait/1, so that a refused TLS connection
+            %% does not start the TLS processes.
+            %% The exit reason feeds the listener's shutdown counter.
+            ok = emqx_node_readiness:log_process_limit_refusal(#{transport => Transport}),
+            ok = Transport:fast_close(RawSocket),
+            erlang:exit({shutdown, too_many_processes});
+        {error, node_not_ready} ->
             %% Refuse to serve before node boot completes: authn/authz
             %% hooks (e.g. from plugins) may not be installed yet.
             %% The exit reason feeds the listener's shutdown counter.
@@ -408,7 +415,8 @@ run_loop(
     case activate_socket_for_connect(State) of
         {ok, NState} ->
             ok = set_tcp_keepalive(Listener),
-            IdleTimer = start_timer(get_zone_idle_timeout(Zone), idle_timeout),
+            IdleTimeout = emqx_channel:get_mqtt_conf(Zone, idle_timeout),
+            IdleTimer = start_timer(IdleTimeout, idle_timeout),
             hibernate(Parent, NState#state{stats_timer = {idle, IdleTimer}});
         {error, Reason} ->
             case pending_transport_error() of
@@ -419,7 +427,7 @@ run_loop(
                     %% Handle the error it left in the mailbox, so that an
                     %% oversized first packet is reported and counted as such
                     %% rather than as a plain close.
-                    handle_recv(ErrorMsg, Parent, State);
+                    handle_recv(ErrorMsg, Parent, State, 1);
                 none ->
                     ok = Transport:fast_close(Socket),
                     exit_on_sock_error(Reason)
@@ -445,36 +453,58 @@ exit_on_sock_error(Reason) ->
 %%--------------------------------------------------------------------
 %% Recv Loop
 
+recvloop(Parent, State) ->
+    recvloop(Parent, State, 0).
+
+%% `Handled' is the number of messages handled since the last GC. A minor GC runs
+%% every `N' messages, so that garbage does not grow the heap while the connection
+%% waits for more messages. When `N' is `infinity' the guard is always false,
+%% because a number compares less than an atom.
+recvloop(Parent, State = #state{conf = #conf{minor_gc_every = N}}, Handled) when Handled >= N ->
+    %% Each GC scans the whole mailbox, so wait until the mailbox is empty.
+    receive
+        Msg ->
+            handle_recv(Msg, Parent, State, Handled)
+    after 0 ->
+        run_minor_gc(),
+        ?MODULE:recvloop(Parent, State)
+    end;
 recvloop(
     Parent,
     State = #state{
         conf = #conf{
             zone = Zone, hibernate_after = HibernateTimeout
         }
-    }
+    },
+    Handled
 ) ->
     receive
         Msg ->
-            handle_recv(Msg, Parent, State)
+            handle_recv(Msg, Parent, State, Handled + 1)
     after HibernateTimeout ->
         case emqx_olp:backoff_hibernation(Zone) of
             true ->
-                recvloop(Parent, State);
+                recvloop(Parent, State, Handled);
             false ->
                 _ = try_set_chan_stats(State),
                 hibernate(Parent, cancel_stats_timer(State))
         end
     end.
 
-handle_recv({system, From, Request}, Parent, State) ->
+handle_recv({system, From, Request}, Parent, State, _Handled) ->
     sys:handle_system_msg(Request, From, Parent, ?MODULE, [], State);
-handle_recv(Msg, Parent, State) ->
+handle_recv(Msg, Parent, State, Handled) ->
     case process_msg(Msg, ensure_stats_timer(State)) of
+        {ok, NewState = #state{sockstate = tarpit}} ->
+            hibernate(Parent, NewState);
         {ok, NewState} ->
-            ?MODULE:recvloop(Parent, NewState);
+            ?MODULE:recvloop(Parent, NewState, Handled);
         {stop, Reason, NewState} ->
             terminate(Reason, NewState)
     end.
+
+run_minor_gc() ->
+    erlang:garbage_collect(self(), [{type, minor}]).
 
 hibernate(Parent, State = #state{channel = Channel}) ->
     NState = State#state{channel = emqx_channel:hibernate(Channel)},
@@ -486,18 +516,11 @@ wakeup_from_hib(Parent, State = #state{channel = Channel}) ->
 %%--------------------------------------------------------------------
 %% Ensure/cancel stats timer
 
-init_stats_timer(#state{conf = #conf{zone = Zone}}) ->
-    case emqx_config:get_zone_conf(Zone, [stats, enable]) of
-        true -> undefined;
-        false -> disabled
-    end.
-
 -compile({inline, [ensure_stats_timer/1]}).
 ensure_stats_timer(
     State = #state{stats_timer = undefined, conf = #conf{zone = Zone}}
 ) ->
-    Timeout = get_zone_idle_timeout(Zone),
-    State#state{stats_timer = start_timer(Timeout, emit_stats)};
+    State#state{stats_timer = emqx_connection_util:start_stats_timer(Zone)};
 ensure_stats_timer(State) ->
     %% Either already active, disabled, or paused.
     State.
@@ -514,10 +537,6 @@ cancel_idle_timer(#state{stats_timer = {idle, TRef}}) ->
     emqx_utils:cancel_timer(TRef);
 cancel_idle_timer(_State) ->
     ok.
-
--compile({inline, [get_zone_idle_timeout/1]}).
-get_zone_idle_timeout(Zone) ->
-    emqx_channel:get_mqtt_conf(Zone, idle_timeout).
 
 %%--------------------------------------------------------------------
 %% Process next Msg
@@ -585,6 +604,8 @@ handle_msg({'$gen_call', From, Req}, State) ->
             gen_server:reply(From, Reply),
             stop(Reason, NState)
     end;
+handle_msg(Msg, State = #state{sockstate = tarpit}) ->
+    handle_tarpit_msg(Msg, State);
 handle_msg({'$gen_cast', Req}, State) ->
     NewState = handle_cast(Req, State),
     {ok, NewState};
@@ -634,7 +655,10 @@ handle_msg({Passive, _Sock}, State0) when
         {ok, State} ->
             {ok, Msgs1, State};
         {ok, Msgs2, State} ->
-            {ok, append_msgs(Msgs1, Msgs2), State}
+            {ok, append_msgs(Msgs1, Msgs2), State};
+        {stop, _Reason, _State} = Stop ->
+            %% The socket closed before it could be activated again.
+            Stop
     end;
 handle_msg(
     Deliver = #deliver{},
@@ -669,7 +693,8 @@ handle_msg(
     ClientId = emqx_channel:info(clientid, Channel),
     ok = set_chan_stats(State),
     emqx_cm:insert_channel_info(ClientId, info(State), emqx_chan_stats:ref()),
-    {ok, ensure_stats_timer(State)};
+    Timer = emqx_connection_util:init_stats_timer(info(zone, State)),
+    {ok, State#state{stats_timer = Timer}};
 handle_msg({event, disconnected}, State = #state{channel = Channel}) ->
     ClientId = emqx_channel:info(clientid, Channel),
     emqx_cm:set_chan_info(ClientId, info(State)),
@@ -690,16 +715,27 @@ handle_msg(Shutdown = {shutdown, _Reason}, State) ->
 handle_msg(Msg, State) ->
     handle_info(Msg, State).
 
+%% A banned client in the tarpit. Data, socket notifications and packets
+%% left over from the CONNECT batch are dropped: the client gets nothing
+%% before the close. A peer close is seen only when the tarpit timer fires.
+handle_tarpit_msg({timeout, _TRef, {tarpit, Reason}}, State) ->
+    shutdown(Reason, State);
+handle_tarpit_msg(Shutdown = {shutdown, _Reason}, State) ->
+    stop(Shutdown, State);
+handle_tarpit_msg(_Msg, _State) ->
+    ok.
+
 %%--------------------------------------------------------------------
 %% Terminate
 
 -spec terminate(any(), state()) -> no_return().
 terminate(
-    Reason,
+    Reason0,
     State = #state{
         channel = Channel
     }
 ) ->
+    Reason = scrub_exception(Reason0),
     try
         Channel1 = emqx_channel:set_conn_state(disconnected, Channel),
         emqx_congestion:cancel_alarms(?MODULE, State),
@@ -708,7 +744,8 @@ terminate(
         ?TRACE("SOCKET", "emqx_connection_terminated", #{reason => Reason})
     catch
         E:C:S ->
-            ?tp(warning, unclean_terminate, #{exception => E, context => C, stacktrace => S})
+            Exception = scrub_exception(#{exception => E, context => C, stacktrace => S}),
+            ?tp(warning, unclean_terminate, Exception)
     end,
     ?tp(terminate_log_level(Reason), terminate, #{reason => Reason}),
     maybe_raise_exception(Reason).
@@ -740,6 +777,17 @@ maybe_raise_exception({shutdown, {tls_alert, _} = Alert}) ->
     exit({shutdown, emqx_connection_util:sock_error_shutdown(Alert)});
 maybe_raise_exception(Reason) ->
     exit(Reason).
+
+%% The reason and the stacktrace arguments of an exception can hold the
+%% connection state, and with it client data. Keep their shape only, so that
+%% the data reaches neither the logs nor the `session.terminated` hook.
+scrub_exception(#{context := Context, stacktrace := Stacktrace} = Reason) ->
+    Reason#{
+        context := emqx_utils_scrub:term(Context),
+        stacktrace := emqx_utils_scrub:stacktrace(Stacktrace)
+    };
+scrub_exception(Reason) ->
+    Reason.
 
 %%--------------------------------------------------------------------
 %% Sys callbacks
@@ -954,6 +1002,10 @@ run_stream_parser(<<>>, Acc, N, NParseState, State) ->
     {N, Acc, State#state{parser = NParseState}};
 run_stream_parser(Data, Acc, N, ParseState, State) ->
     case emqx_frame:parse(Data, ParseState) of
+        {?PACKET(?DISCONNECT) = Packet, _Rest, NParseState} ->
+            %% A client must not send more packets after DISCONNECT.
+            %% Do not parse the rest of the data.
+            {N + 1, [Packet | Acc], State#state{parser = NParseState}};
         {Packet, Rest, NParseState} ->
             run_stream_parser(Rest, [Packet | Acc], N + 1, NParseState, State);
         {_More, NParseState} ->
@@ -1014,7 +1066,7 @@ handle_incoming(Packet = ?PACKET(Type), #state{quic_conn_ss = QSS} = State) ->
             NState = State#state{
                 parser = Parser,
                 serialize = Serialize,
-                stats_timer = init_stats_timer(State)
+                stats_timer = paused
             },
             with_channel(handle_in, [Packet], NState);
         _ ->
@@ -1047,7 +1099,21 @@ with_channel(Fun, Args, State = #state{channel = Channel}) ->
                 {ok, {sock_error, _}, NState2} ->
                     %% Ignore send errors during shutdown to avoid crashing.
                     shutdown(Reason, NState2)
-            end
+            end;
+        {tarpit, Reason, Delay, NChannel} ->
+            enter_tarpit(Reason, Delay, State#state{channel = NChannel})
+    end.
+
+%% Stop reading, keep only the tarpit timer, and send nothing. The process
+%% hibernates in `handle_recv/4'.
+enter_tarpit(Reason, Delay, State = #state{transport = Transport, socket = Socket}) ->
+    case Transport:setopts(Socket, [{active, false}]) of
+        ok ->
+            _ = start_timer(Delay, {tarpit, Reason}),
+            NState = cancel_stats_timer(State),
+            {ok, NState#state{sockstate = tarpit, stats_timer = disabled}};
+        {error, _} ->
+            shutdown(Reason, State)
     end.
 
 %%--------------------------------------------------------------------
@@ -1109,6 +1175,7 @@ serialize_and_inc_stats(#state{serialize = Serialize} = State, Packet) ->
             emqx_metrics:inc_global('delivery.dropped.too_large'),
             emqx_metrics:inc_global('delivery.dropped'),
             inc_dropped_stats(),
+            ok = emqx_channel:notify_discarded(Packet),
             <<>>;
         Data ->
             ?TRACE("MQTT", "mqtt_packet_sent", #{packet => Packet}),
@@ -1388,7 +1455,7 @@ handle_info(activate_socket, State) ->
             handle_info({sock_error, Reason}, State)
     end;
 handle_info({sock_error, Reason}, State) ->
-    case connect_too_large_error(Reason, State) of
+    case transport_too_large_error(Reason, State) of
         {true, FrameError} ->
             %% The transport has already closed the socket with the error:
             %% gen_tcp closes the port after `tcp_error', ssl stops the
@@ -1423,8 +1490,8 @@ handle_sock_error(Reason, State) ->
 
 %% The first activation of a whole-frame transport.
 %%
-%% The listener accepts with `packet_size' set to the CONNECT limit
-%% (`emqx_listeners:choose_packet_opts/1'), which bounds what the transport
+%% The listener accepts with `packet_size' set from the CONNECT limit
+%% (`emqx_listeners:choose_packet_opts/1', `emqx_frame:transport_packet_size/1'), which bounds what the transport
 %% buffers for a client that has not connected yet. It is set again here
 %% because `ssl' does not carry `packet_size' over from the TCP socket when it
 %% upgrades the connection (`ssl:emulated_options/4' merges the socket's
@@ -1452,15 +1519,16 @@ activate_socket_for_connect(
             true -> 1;
             false -> active_n(State)
         end,
-    case Transport:setopts(Socket, [{packet_size, Limit}, {active, Active}]) of
+    PacketSize = emqx_frame:transport_packet_size(Limit),
+    case Transport:setopts(Socket, [{packet_size, PacketSize}, {active, Active}]) of
         ok -> {ok, State#state{sockstate = running}};
         Error -> Error
     end;
 activate_socket_for_connect(State) ->
     activate_socket(State).
 
-%% CONNECT has been received: raise `packet_size' to `max_packet_size' so
-%% the packets that follow are not held to the CONNECT limit.
+%% CONNECT has been received: raise `packet_size' to match `max_packet_size'
+%% so the packets that follow are not held to the CONNECT limit.
 raise_packet_size_limit(#state{
     parser = {frame, _},
     transport = Transport,
@@ -1469,7 +1537,9 @@ raise_packet_size_limit(#state{
 }) ->
     case connect_packet_size_limits(Zone) of
         {Limit, MaxSize} when Limit < MaxSize ->
-            _ = Transport:setopts(Socket, [{packet_size, MaxSize}]),
+            _ = Transport:setopts(Socket, [
+                {packet_size, emqx_frame:transport_packet_size(MaxSize)}
+            ]),
             ok;
         _ ->
             ok
@@ -1487,35 +1557,45 @@ active_n(#state{conf = #conf{active_n = ActiveN}}) ->
     ActiveN.
 
 -doc """
-Recognise a first frame the transport refused for being over `packet_size'.
+Recognise a frame the transport refused for being over `packet_size'.
 
-Before CONNECT, the whole-frame transports are set up with `packet_size' equal
-to `max_connect_packet_size', so they reject an oversized CONNECT before the
-parser sees a byte of it. `gen_tcp' reports `emsgsize'; `ssl' reports
-`{invalid_packet, Data}', carrying the client's bytes. Report both the way the
-stream parser reports the same packet, so the shutdown counter does not depend
-on the transport, and the client's bytes stay out of the exit reason.
+The whole-frame transports reject an oversized packet before the parser sees a
+byte of it. `gen_tcp' reports `emsgsize'; `ssl' reports `{invalid_packet,
+Data}', carrying the client's bytes. Convert both to a frame error and keep
+only the transport error tag. Do not include the client's bytes in the log or
+the exit reason.
 
-Only the error tag is kept: whether the refused frame really was a CONNECT is
-not knowable here, and neither is it in the stream parser's case.
+Before CONNECT, report `connect_packet_too_large' with the effective CONNECT
+limit: the smaller of `max_connect_packet_size' and `max_packet_size'.
+After CONNECT, report `frame_too_large' with `max_packet_size'.
+
+After DISCONNECT the error is left to the socket error path, which closes the
+connection.
 """.
-connect_too_large_error(Reason, #state{
+transport_too_large_error(Reason, #state{
     parser = {frame, _}, channel = Channel, conf = #conf{zone = Zone}
 }) ->
     case transport_frame_too_large(Reason) andalso emqx_channel:info(conn_state, Channel) of
+        false ->
+            false;
+        disconnected ->
+            false;
         idle ->
-            Limit = emqx_config:get_zone_conf(Zone, [mqtt, max_connect_packet_size]),
-            {true,
-                {frame_error, #{
-                    cause => connect_packet_too_large,
-                    limit => Limit,
-                    transport_error => transport_error_tag(Reason)
-                }}};
-        _ ->
-            false
+            {Limit, _MaxSize} = connect_packet_size_limits(Zone),
+            {true, transport_frame_error(connect_packet_too_large, Limit, Reason)};
+        _Connected ->
+            Limit = emqx_config:get_zone_conf(Zone, [mqtt, max_packet_size]),
+            {true, transport_frame_error(frame_too_large, Limit, Reason)}
     end;
-connect_too_large_error(_Reason, _State) ->
+transport_too_large_error(_Reason, _State) ->
     false.
+
+transport_frame_error(Cause, Limit, Reason) ->
+    {frame_error, #{
+        cause => Cause,
+        limit => Limit,
+        transport_error => transport_error_tag(Reason)
+    }}.
 
 transport_frame_too_large(emsgsize) -> true;
 transport_frame_too_large({invalid_packet, _Data}) -> true;

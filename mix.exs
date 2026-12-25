@@ -116,7 +116,7 @@ defmodule EMQXUmbrella.MixProject do
       common_dep(:gpb),
       common_dep(:hackney),
       # set by hackney (dependency)
-      {:ssl_verify_fun, "1.1.7", override: true},
+      {:ssl_verify_fun, "1.1.9", override: true},
       common_dep(:bcrypt),
       common_dep(:uuid),
       {:quickrand,
@@ -132,7 +132,6 @@ defmodule EMQXUmbrella.MixProject do
       common_dep(:crc32cer),
       # transitive dependency of pulsar-client-erl, and direct dep in s3tables bridge
       common_dep(:murmerl3),
-      common_dep(:unicode_util_compat),
       # Used by :sbom, we need the fixes with Elixir 1.19 warnings, and the security fix
       # about the ':max_nesting_depth' option
       {:protobuf, github: "elixir-protobuf/protobuf", tag: "v0.17.0", override: true},
@@ -175,13 +174,13 @@ defmodule EMQXUmbrella.MixProject do
     end
   end
 
-  def common_dep(:ekka), do: {:ekka, github: "emqx/ekka", tag: "1.0.4", override: true}
-  def common_dep(:esockd), do: {:esockd, github: "emqx/esockd", tag: "5.18.2", override: true}
+  def common_dep(:ekka), do: {:ekka, github: "emqx/ekka", tag: "1.0.5", override: true}
+  def common_dep(:esockd), do: {:esockd, github: "emqx/esockd", tag: "5.19.3", override: true}
   def common_dep(:gproc), do: {:gproc, "1.0.0", override: true}
   def common_dep(:hocon), do: {:hocon, github: "emqx/hocon", tag: "1.0.4", override: true}
   def common_dep(:lc), do: {:lc, github: "emqx/lc", tag: "0.3.7", override: true}
   # in conflict by ehttpc and emqtt
-  def common_dep(:gun), do: {:gun, "2.7.0", override: true}
+  def common_dep(:gun), do: {:gun, "2.8.0", override: true}
   # in conflict by cowboy_swagger and cowboy
   def common_dep(:ranch), do: {:ranch, github: "emqx/ranch", tag: "2.2.0-emqx-5", override: true}
 
@@ -196,10 +195,10 @@ defmodule EMQXUmbrella.MixProject do
        github: "emqx/grpc-erl", tag: "0.7.7", override: true, system_env: emqx_app_system_env()}
 
   def common_dep(:cowboy),
-    do: {:cowboy, github: "emqx/cowboy", tag: "2.13.0-emqx-5", override: true}
+    do: {:cowboy, github: "emqx/cowboy", tag: "2.13.0-emqx-6", override: true}
 
   def common_dep(:hackney),
-    do: {:hackney, github: "emqx/hackney", tag: "2.0.0", override: true}
+    do: {:hackney, github: "emqx/hackney", tag: "2.0.1", override: true}
 
   def common_dep(:jsone), do: {:jsone, github: "emqx/jsone", tag: "1.7.1", override: true}
   def common_dep(:ecpool), do: {:ecpool, github: "emqx/ecpool", tag: "0.7.0", override: true}
@@ -215,12 +214,15 @@ defmodule EMQXUmbrella.MixProject do
   def common_dep(:telemetry), do: {:telemetry, "1.3.0", manager: :rebar3, override: true}
   # in conflict by grpc and eetcd
   def common_dep(:gpb), do: {:gpb, "4.21.5", override: true, runtime: false}
-  def common_dep(:ra), do: {:ra, github: "emqx/ra", tag: "v2.16.13-emqx-2", override: true}
+  def common_dep(:ra), do: {:ra, github: "emqx/ra", tag: "v2.17.3-emqx-2", override: true}
+
+  # also a dependency of ra, which requires the same version
+  def common_dep(:gen_batch_server), do: {:gen_batch_server, "0.8.9"}
 
   # in conflict by emqx_connector and system_monitor
   def common_dep(:epgsql), do: {:epgsql, github: "emqx/epgsql", tag: "4.7.1.5", override: true}
-  def common_dep(:sasl_auth), do: {:sasl_auth, "2.3.3", override: true}
-  def common_dep(:gen_rpc), do: {:gen_rpc, github: "emqx/gen_rpc", tag: "4.0.1", override: true}
+  def common_dep(:sasl_auth), do: {:sasl_auth, "2.4.0", override: true}
+  def common_dep(:gen_rpc), do: {:gen_rpc, github: "emqx/gen_rpc", tag: "4.0.5", override: true}
 
   def common_dep(:uuid), do: {:uuid, github: "okeuday/uuid", tag: "v2.0.7.1", override: true}
   def common_dep(:redbug), do: {:redbug, github: "emqx/redbug", tag: "2.0.10"}
@@ -236,7 +238,7 @@ defmodule EMQXUmbrella.MixProject do
     do: {:bcrypt, github: "emqx/erlang-bcrypt", tag: "0.6.3", override: true}
 
   def common_dep(:minirest),
-    do: {:minirest, github: "emqx/minirest", tag: "1.5.6", override: true}
+    do: {:minirest, github: "emqx/minirest", tag: "1.5.7", override: true}
 
   # maybe forbid to fetch quicer
   def common_dep(:emqtt),
@@ -257,7 +259,7 @@ defmodule EMQXUmbrella.MixProject do
     do: {:emqx_http_lib, github: "emqx/emqx_http_lib", tag: "0.5.3", override: true}
 
   def common_dep(:cowlib),
-    do: {:cowlib, "2.21.0", override: true}
+    do: {:cowlib, "2.22.0", override: true}
 
   def common_dep(:snabbkaffe),
     do: {
@@ -276,11 +278,11 @@ defmodule EMQXUmbrella.MixProject do
   def common_dep(:influxdb),
     do: {:influxdb, github: "emqx/influxdb-client-erl", tag: "1.1.18", override: true}
 
-  def common_dep(:wolff), do: {:wolff, "4.2.3"}
+  def common_dep(:wolff), do: {:wolff, "4.2.3", override: true}
+
   def common_dep(:brod_gssapi), do: {:brod_gssapi, "0.1.3"}
 
-  def common_dep(:kafka_protocol),
-    do: {:kafka_protocol, "4.3.7", override: true}
+  def common_dep(:kafka_protocol), do: {:kafka_protocol, "4.3.8", override: true}
 
   def common_dep(:brod), do: {:brod, "4.5.5"}
   ## TODO: remove `mix.exs` from `wolff` and remove this override
@@ -292,7 +294,7 @@ defmodule EMQXUmbrella.MixProject do
   def common_dep(:erlavro),
     do: {:erlavro, github: "emqx/erlavro", tag: "2.11.2-emqx-1", override: true}
 
-  def common_dep(:erlcloud), do: {:erlcloud, github: "emqx/erlcloud", tag: "3.8.3.3"}
+  def common_dep(:erlcloud), do: {:erlcloud, github: "emqx/erlcloud", tag: "3.8.3.4"}
 
   # transitive dependency of pulsar-client-erl, and direct dep in s3tables bridge
   def common_dep(:murmerl3),
@@ -300,9 +302,6 @@ defmodule EMQXUmbrella.MixProject do
 
   def common_dep(:brod_oauth),
     do: {:brod_oauth, github: "emqx/brod_oauth", tag: "0.1.1.1"}
-
-  def common_dep(:unicode_util_compat),
-    do: {:unicode_util_compat, "0.7.1", override: true}
 
   def common_dep(:egbk), do: {:egbk, github: "emqx/egbk-conv", tag: "0.1.1", override: true}
 
@@ -1198,7 +1197,7 @@ defmodule EMQXUmbrella.MixProject do
       # in conflict with emqx and emqtt
       do: [
         {:quicer,
-         github: "emqx/quic", tag: "0.4.11", override: true, system_env: quicer_build_env()}
+         github: "emqx/quic", tag: "0.4.13", override: true, system_env: quicer_build_env()}
       ],
       else: []
   end

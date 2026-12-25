@@ -8,6 +8,7 @@
 -include_lib("emqx/include/emqx.hrl").
 -include_lib("emqx/include/emqx_hooks.hrl").
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("emqx/include/emqx_mqtt.hrl").
 -include_lib("common_test/include/ct.hrl").
 -include_lib("emqx/include/asserts.hrl").
 
@@ -358,6 +359,220 @@ t_adjust_keepalive_timer(_Config) ->
     ?assertEqual(undefined, emqx_gateway_cm:get_chan_info(ocpp, <<"client1">>)),
     ok.
 
+-doc "OCPP uses version 1.6 without a response subprotocol when the supported list is empty.".
+t_optional_subprotocol_empty(_Config) ->
+    check_optional_subprotocol(<<>>).
+
+-doc "OCPP uses version 1.6 when the client omits an optional subprotocol header.".
+t_optional_subprotocol_absent(_Config) ->
+    lists:foreach(
+        fun check_optional_subprotocol/1,
+        [<<"ocpp1.6, ocpp2.0">>, <<"ocpp2.0, ocpp1.6">>]
+    ).
+
+check_optional_subprotocol(Supported) ->
+    with_handshake_config(Supported, false, fun() ->
+        with_handshake_client(<<"optional-protocol">>, [], valid_credentials(), fun(
+            {ok, Client, Headers}
+        ) ->
+            ?assertEqual(undefined, proplists:get_value(<<"sec-websocket-protocol">>, Headers)),
+            assert_authenticated_exchange(Client, <<"optional-protocol">>)
+        end)
+    end).
+
+-doc "OCPP rejects wrong or missing credentials when the client omits an optional subprotocol.".
+t_optional_subprotocol_authentication(_Config) ->
+    lists:foreach(
+        fun(Supported) ->
+            with_handshake_config(Supported, false, fun check_handshake_credentials/0)
+        end,
+        [<<>>, <<"ocpp1.6, ocpp2.0">>]
+    ).
+
+check_handshake_credentials() ->
+    lists:foreach(
+        fun(Credentials) ->
+            with_handshake_client(<<"rejected-credentials">>, [], Credentials, fun(Result) ->
+                ?assertMatch({error, 400, _}, Result),
+                ?assertEqual(
+                    undefined, emqx_gateway_cm:get_chan_info(ocpp, <<"rejected-credentials">>)
+                )
+            end)
+        end,
+        [undefined, {<<"optional-user">>, <<"wrong-password">>}]
+    ).
+
+-doc "OCPP rejects a request that omits a required subprotocol header.".
+t_required_subprotocol_absent(_Config) ->
+    lists:foreach(
+        fun(Supported) ->
+            with_handshake_config(Supported, true, fun() ->
+                assert_handshake_rejected([])
+            end)
+        end,
+        [<<>>, <<"ocpp1.6, ocpp2.0">>]
+    ).
+
+-doc "OCPP selects a supported subprotocol in the client's preference order.".
+t_subprotocol_negotiation(_Config) ->
+    with_handshake_config(<<"ocpp2.0, ocpp1.6">>, true, fun() ->
+        with_handshake_client(
+            <<"negotiated-protocol">>,
+            [<<"ocpp1.6">>, <<"ocpp2.0">>],
+            valid_credentials(),
+            fun({ok, Client, Headers}) ->
+                ?assertEqual(
+                    <<"ocpp1.6">>, proplists:get_value(<<"sec-websocket-protocol">>, Headers)
+                ),
+                assert_authenticated_exchange(Client, <<"negotiated-protocol">>)
+            end
+        )
+    end).
+
+-doc "OCPP rejects a request when no requested subprotocol is supported.".
+t_subprotocol_not_supported(_Config) ->
+    lists:foreach(
+        fun(Supported) ->
+            with_handshake_config(Supported, false, fun() ->
+                assert_handshake_rejected([<<"unsupported">>])
+            end)
+        end,
+        [<<>>, <<"ocpp1.6">>]
+    ).
+
+-doc "Only an absent subprotocol uses the internal OCPP 1.6 default.".
+t_protocol_version_default(_Config) ->
+    ?assertEqual({<<"OCPP">>, <<"1.6">>}, emqx_ocpp_connection:parse_protocol_name(undefined)),
+    ?assertEqual({<<"OCPP">>, <<"1.6">>}, emqx_ocpp_connection:parse_protocol_name(<<"ocpp1.6">>)),
+    ?assertError(function_clause, emqx_ocpp_connection:parse_protocol_name(<<"ocpp2.0">>)),
+    ?assertError(function_clause, emqx_ocpp_connection:parse_protocol_name(<<"unknown">>)).
+
+-doc """
+OCPP answers the WebSocket upgrade with HTTP 503 when the process count is
+close to the process limit, and accepts it once the count drops.
+""".
+t_process_limit_refusal(_Config) ->
+    ok = meck:new(emqx_node_readiness, [passthrough, no_history, no_link]),
+    try
+        ok = meck:expect(emqx_node_readiness, process_usage, 0, {95, 100}),
+        with_handshake_client(<<"process-limit">>, [<<"ocpp1.6">>], undefined, fun(Result) ->
+            ?assertMatch({error, 503, _}, Result)
+        end)
+    after
+        meck:unload(emqx_node_readiness)
+    end,
+    with_handshake_client(<<"process-limit">>, [<<"ocpp1.6">>], undefined, fun(Result) ->
+        ?assertMatch({ok, _, _}, Result)
+    end).
+
+with_handshake_config(Supported, Required, Fun) ->
+    Saved = emqx:get_raw_config([gateway, ocpp]),
+    Listener = emqx_utils_maps:deep_get([<<"listeners">>, <<"ws">>, <<"default">>], Saved),
+    ok = create_authenticator(),
+    try
+        ok = add_authenticator_user(<<"optional-user">>, <<"optional-password">>),
+        Websocket = maps:get(<<"websocket">>, Listener, #{}),
+        {ok, _} = emqx_gateway_conf:update_listener(ocpp, {ws, default}, Listener#{
+            <<"enable_authn">> => true,
+            <<"websocket">> => Websocket#{
+                <<"supported_subprotocols">> => Supported,
+                <<"fail_if_no_subprotocol">> => Required
+            }
+        }),
+        Fun()
+    after
+        restore_handshake_config(Listener)
+    end.
+
+restore_handshake_config(Listener) ->
+    try
+        delete_authenticators()
+    after
+        {ok, _} = emqx_gateway_conf:update_listener(ocpp, {ws, default}, Listener)
+    end.
+
+valid_credentials() ->
+    {<<"optional-user">>, <<"optional-password">>}.
+
+with_handshake_client(ClientId, Protocols, Credentials, Fun) ->
+    {ok, ConnPid} = gun:open("127.0.0.1", 33033, #{connect_timeout => 5000, retry => 0}),
+    try
+        {ok, _} = gun:await_up(ConnPid, 5000),
+        Headers = handshake_auth_header(Credentials),
+        Path = binary_to_list(<<"/ocpp/", ClientId/binary>>),
+        WsOpts =
+            case Protocols of
+                [] -> #{};
+                _ -> #{protocols => [{Protocol, gun_ws_h} || Protocol <- Protocols]}
+            end,
+        StreamRef = gun:ws_upgrade(ConnPid, Path, Headers, WsOpts),
+        Fun(await_handshake(ConnPid, StreamRef))
+    after
+        gun:close(ConnPid),
+        ?retry(100, 50, ?assertEqual(undefined, emqx_gateway_cm:get_chan_info(ocpp, ClientId)))
+    end.
+
+handshake_auth_header(undefined) ->
+    [];
+handshake_auth_header({Username, Password}) ->
+    Encoded = base64:encode(<<Username/binary, ":", Password/binary>>),
+    [{<<"authorization">>, <<"Basic ", Encoded/binary>>}].
+
+await_handshake(ConnPid, StreamRef) ->
+    receive
+        {gun_upgrade, ConnPid, StreamRef, [<<"websocket">>], Headers} ->
+            {ok, {ConnPid, StreamRef}, Headers};
+        {gun_response, ConnPid, StreamRef, _, Status, Headers} ->
+            {error, Status, Headers};
+        {gun_error, ConnPid, StreamRef, Reason} ->
+            ct:fail({upgrade_error, Reason})
+    after 5000 ->
+        ct:fail(upgrade_timeout)
+    end.
+
+assert_handshake_rejected(Protocols) ->
+    with_handshake_client(<<"rejected-protocol">>, Protocols, valid_credentials(), fun(Result) ->
+        ?assertMatch({error, 400, _}, Result),
+        ?assertEqual(undefined, emqx_gateway_cm:get_chan_info(ocpp, <<"rejected-protocol">>))
+    end).
+
+assert_authenticated_exchange(Client, ClientId) ->
+    ?retry(
+        100,
+        50,
+        ?assertMatch(
+            #{
+                conninfo := #{proto_name := <<"OCPP">>, proto_ver := <<"1.6">>},
+                clientinfo := #{
+                    protocol := ocpp, clientid := ClientId, username := <<"optional-user">>
+                }
+            },
+            emqx_gateway_cm:get_chan_info(ocpp, ClientId)
+        )
+    ),
+    Upstream = <<"ocpp/cp/", ClientId/binary>>,
+    Downstream = <<"ocpp/cs/", ClientId/binary>>,
+    ?retry(100, 50, ?assert(lists:member(Downstream, get_subscriptions()))),
+    ok = emqx:subscribe(Upstream),
+    try
+        UniqueId = <<"optional-handshake-message">>,
+        ok = send_msg(Client, boot_notification(UniqueId)),
+        ?assertReceive(
+            {deliver, Upstream, #message{
+                from = ClientId,
+                headers = #{
+                    protocol := ocpp, proto_ver := <<"1.6">>, username := <<"optional-user">>
+                }
+            }}
+        ),
+        _ = emqx:publish(emqx_message:make(Downstream, ack_payload(UniqueId))),
+        ?assertMatch(
+            {ok, #{type := ?OCPP_MSG_TYPE_ID_CALLRESULT, id := UniqueId}}, receive_msg(Client)
+        )
+    after
+        emqx:unsubscribe(Upstream)
+    end.
+
 t_auth_expire(_Config) ->
     ok = meck:new(emqx_access_control, [passthrough, no_history]),
     ok = meck:expect(
@@ -579,15 +794,12 @@ t_active_n(_Config) ->
     ok.
 
 -doc """
-A WebSocket message larger than the listener's `websocket.max_frame_size`
-closes the connection with status code 1009. The default limit applies when
-the option is not set, and an explicit value replaces it.
+An advertised WebSocket frame length larger than the listener's
+`websocket.max_frame_size` closes the connection with status code 1009.
+The default limit applies when the option is not set, and an explicit value replaces it.
 """.
 t_ws_max_frame_size(_Config) ->
-    {ok, Client1} = connect("127.0.0.1", 33033, <<"client_frame_default">>),
-    ok = send_text(Client1, binary:copy(<<"a">>, 2097152 + 1)),
-    ?assertEqual(1009, receive_close_code(Client1)),
-    close(Client1),
+    assert_ws_frame_limit(<<"client_frame_default">>, 2097152 + 1),
     RawCfg = emqx_conf:get_raw([gateway, ocpp], #{}),
     ListenerCfg = emqx_utils_maps:deep_get([<<"listeners">>, <<"ws">>, <<"default">>], RawCfg),
     WsCfg = maps:get(<<"websocket">>, ListenerCfg, #{}),
@@ -595,10 +807,7 @@ t_ws_max_frame_size(_Config) ->
         <<"websocket">> => WsCfg#{<<"max_frame_size">> => 1024}
     }),
     try
-        {ok, Client2} = connect("127.0.0.1", 33033, <<"client_frame_explicit">>),
-        ok = send_text(Client2, binary:copy(<<"a">>, 1025)),
-        ?assertEqual(1009, receive_close_code(Client2)),
-        close(Client2)
+        assert_ws_frame_limit(<<"client_frame_explicit">>, 1025)
     after
         {ok, _} = emqx_gateway_conf:update_listener(ocpp, {ws, default}, ListenerCfg)
     end.
@@ -609,8 +818,25 @@ t_ws_max_frame_size(_Config) ->
 connect(Host, Port, ClientId) ->
     connect(Host, Port, ClientId, []).
 
-send_text({ConnPid, StreamRef}, Text) ->
-    gun:ws_send(ConnPid, StreamRef, {text, Text}).
+assert_ws_frame_limit(ClientId, PayloadSize) when PayloadSize > 125 ->
+    {ok, Client = {ConnPid, _}} = connect("127.0.0.1", 33033, ClientId),
+    try
+        #{socket := Socket, transport := tcp} = gun:info(ConnPid),
+        Length =
+            case PayloadSize of
+                N when N =< 16#ffff -> <<126:7, N:16>>;
+                N -> <<127:7, N:64>>
+            end,
+        MaskKey = crypto:strong_rand_bytes(4),
+        %% Cowboy rejects the advertised length before reading the payload.
+        %% Keep Gun free to receive the close: an outgoing payload write can
+        %% fail and discard the queued close frame before Gun reports it.
+        Header = <<16#81, 1:1, Length/bits, MaskKey/binary>>,
+        ok = gen_tcp:send(Socket, Header),
+        ?assertEqual(1009, receive_close_code(Client))
+    after
+        close(Client)
+    end.
 
 receive_close_code({ConnPid, StreamRef}) ->
     receive
@@ -678,3 +904,64 @@ receive_msg({ConnPid, StreamRef}) ->
 
 close({ConnPid, _StreamRef}) ->
     gun:shutdown(ConnPid).
+
+-doc "OCPP returns HTTP 400 for a numeric hook rejection and upgrades after recovery.".
+t_connect_hook_rejection(_) ->
+    check_ocpp_hook_reason(?RC_QUOTA_EXCEEDED, <<"Quota exceeded">>).
+
+-doc "OCPP preserves UTF-8 byte lists, binaries, and Unicode character-list hook reasons.".
+t_ocpp_utf8_reason(_) ->
+    Text = <<"拒绝"/utf8>>,
+    Reasons = [
+        binary_to_list(Text),
+        [binary_to_list(<<"拒"/utf8>>), <<"绝"/utf8>>],
+        Text,
+        [16#62D2, 16#7EDD],
+        [<<"拒"/utf8>>, [16#7EDD]]
+    ],
+    lists:foreach(fun(Reason) -> check_ocpp_hook_reason(Reason, Text) end, Reasons),
+    check_ocpp_hook_reason([16#E9], <<"é"/utf8>>).
+
+-doc "OCPP returns readable HTTP 400 text for a hook reason containing invalid UTF-8 bytes.".
+t_ocpp_invalid_utf8_reason(_) ->
+    check_ocpp_hook_reason(<<255>>, <<"<<255>>">>).
+
+-doc "OCPP returns readable HTTP 400 text for a hook reason containing incomplete UTF-8 bytes.".
+t_ocpp_incomplete_utf8_reason(_) ->
+    check_ocpp_hook_reason(<<16#E4, 16#B8>>, <<"<<228,184>>">>).
+
+-doc "OCPP returns readable HTTP 400 text when a hook reason is not valid character data.".
+t_ocpp_invalid_chardata_reason(_) ->
+    check_ocpp_hook_reason([invalid], <<"[invalid]">>).
+
+check_ocpp_hook_reason(Reason, ExpectedText) ->
+    emqx_gateway_test_utils:with_connect_rejection(Reason, fun() ->
+        check_hook_connect({rejected, ExpectedText})
+    end),
+    check_hook_connect(accepted).
+
+check_hook_connect(Expected) ->
+    {ok, Conn} = gun:open("127.0.0.1", 33033, #{retry => 0}),
+    try
+        {ok, _} = gun:await_up(Conn, 5000),
+        Stream = gun:ws_upgrade(
+            Conn,
+            <<"/ocpp/hook-rejection">>,
+            handshake_auth_header(valid_credentials()),
+            #{protocols => [{<<"ocpp1.6">>, gun_ws_h}]}
+        ),
+        case Expected of
+            accepted ->
+                ?assertMatch({ok, _, _}, await_handshake(Conn, Stream));
+            {rejected, ExpectedText} ->
+                ?assertMatch({response, _, 400, _}, gun:await(Conn, Stream, 5000)),
+                ?assertEqual({ok, ExpectedText}, gun:await_body(Conn, Stream, 5000))
+        end
+    after
+        gun:close(Conn),
+        ?retry(
+            100,
+            50,
+            ?assertEqual(undefined, emqx_gateway_cm:get_chan_info(ocpp, <<"hook-rejection">>))
+        )
+    end.

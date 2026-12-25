@@ -81,6 +81,7 @@
     %% Listener Tag
     listener :: listener() | undefined,
     %% Defer UDP proxy ownership changes until the channel validates the packet.
+    %% The channel module must then export handle_udp_proxy_in/3.
     defer_udp_proxy_takeover = false :: boolean()
 }).
 
@@ -269,10 +270,14 @@ is_datadram_socket({esockd_udp_proxy, _ProxyId, Sock}) -> erlang:is_port(Sock).
 %%--------------------------------------------------------------------
 
 init(Parent, WrappedSock, Peername0, Options, FrameMod, ChannMod) ->
-    case emqx_node_readiness:is_ready() of
-        true ->
+    case emqx_node_readiness:check_new_connection() of
+        ok ->
             do_init(Parent, WrappedSock, Peername0, Options, FrameMod, ChannMod);
-        false ->
+        {error, too_many_processes} ->
+            ok = emqx_node_readiness:log_process_limit_refusal(#{channel_module => ChannMod}),
+            ok = esockd_close(WrappedSock),
+            erlang:exit({shutdown, too_many_processes});
+        {error, node_not_ready} ->
             %% Refuse to serve before node boot completes: authn/authz
             %% hooks (e.g. from plugins) may not be installed yet.
             ?SLOG(warning, #{
@@ -332,7 +337,7 @@ init_state(WrappedSock, Peername, Options, FrameMod, ChannMod) ->
     FrameOpts = emqx_gateway_utils:frame_options(Options),
     ParseState = FrameMod:initial_parse_state(FrameOpts),
     Serialize = get_serialize_opts(FrameMod, FrameOpts),
-    Channel = ChannMod:init(ConnInfo, Options),
+    Channel = ChannMod:init(ConnInfo, channel_options(WrappedSock, Options)),
     GcState = emqx_gateway_utils:init_gc_state(Options),
     StatsTimer = emqx_gateway_utils:stats_timer(Options),
     IdleTimeout = emqx_gateway_utils:idle_timeout(Options),
@@ -358,6 +363,15 @@ init_state(WrappedSock, Peername, Options, FrameMod, ChannMod) ->
         listener = maps:get(listener, Options, undefined),
         defer_udp_proxy_takeover = maps:get(defer_udp_proxy_takeover, Options, false)
     }.
+
+%% A channel that receives datagrams from more than one UDP proxy gets the
+%% proxy that opened the connection, so that it can tell the sources apart.
+channel_options(
+    {esockd_udp_proxy, ProxyId, _Sock}, Options = #{defer_udp_proxy_takeover := true}
+) ->
+    Options#{udp_proxy_id => ProxyId};
+channel_options(_WrappedSock, Options) ->
+    Options.
 
 run_loop(
     Parent,
@@ -473,7 +487,7 @@ process_msg([Msg | More], State) ->
                 #{
                     exception => Exception,
                     context => Context,
-                    stacktrace => Stack
+                    stacktrace => emqx_utils_scrub:stacktrace(Stack)
                 },
                 State}
     end.
@@ -510,6 +524,13 @@ handle_msg({'$gen_cast', Req}, State) ->
     with_channel(handle_cast, [Req], State);
 handle_msg({datagram, _SockPid, Data}, State) ->
     parse_incoming(Data, State);
+handle_msg({{esockd_udp_proxy, _, _}, Data, _Packets}, State = #state{socket = Socket}) when
+    element(1, Socket) =/= esockd_udp_proxy
+->
+    %% This connection has its own transport, for example a DTLS session.
+    %% It does not handle datagrams that a UDP proxy dispatches to it.
+    ?SLOG(debug, #{msg => "drop_udp_proxy_data_on_other_transport", size => iolist_size(Data)}),
+    {ok, State};
 handle_msg(
     {{esockd_udp_proxy, ProxyId, _Socket} = NSock, Data, Packets},
     State = #state{
@@ -912,13 +933,13 @@ parse_incoming(Data, Packets, State) ->
             parse_incoming(Rest, [Packet | Packets], NState)
     catch
         error:Reason:Stack ->
-            ?SLOG(error, #{
-                msg => "parse_frame_failed",
-                at_state => ParseState,
-                input_bytes => binary_to_list(binary:encode_hex(Data)),
-                reason => Reason,
-                stacktrace => Stack
-            }),
+            ?SLOG(
+                error,
+                (emqx_gateway_utils:parse_failure_log_fields(Data, Reason, Stack))#{
+                    msg => "parse_frame_failed",
+                    frame_mod => FrameMod
+                }
+            ),
             {[{frame_error, Reason} | Packets], State}
     end.
 
@@ -945,12 +966,12 @@ do_handle_incoming(Packet, FrameMod, State) ->
     ?SLOG(debug, #{msg => "packet_received", packet => FrameMod:format(Packet)}),
     with_channel(handle_in, [Packet], State).
 
-handle_udp_proxy_incoming(Packet, NSock, State) ->
+handle_udp_proxy_incoming(Packet, {esockd_udp_proxy, ProxyId, _} = NSock, State) ->
     #state{channel = Channel, frame_mod = FrameMod, chann_mod = ChannMod} = State,
     Ctx = ChannMod:info(ctx, Channel),
     ok = inc_incoming_stats(Ctx, FrameMod, Packet),
     ?SLOG(debug, #{msg => "packet_received", packet => FrameMod:format(Packet)}),
-    with_udp_proxy_channel(handle_in, [Packet], NSock, State).
+    with_udp_proxy_channel(handle_udp_proxy_in, [Packet, ProxyId], NSock, State).
 
 %%--------------------------------------------------------------------
 %% With Channel

@@ -14,6 +14,7 @@
     selected_ciphers/1,
     integral_ciphers/2,
     all_ciphers_set_cached/0,
+    all_signature_schemes/0,
     cipher_to_rfc/1,
     convert_ciphers_to_rfc/2
 ]).
@@ -28,13 +29,18 @@
     ssl_file_conf_keypaths/0,
     pem_dir/1,
     is_managed_ssl_file/1,
-    resolve_cacertfile_path/1
+    resolve_cacertfile_path/1,
+    validate_certs_pem/1,
+    validate_key_pem/2
 ]).
 
 -export([
     to_server_opts/2,
     to_client_opts/1,
-    to_client_opts/2
+    to_client_opts/2,
+    to_emqtt_client_opts/2,
+    resolve_signature_algs/1,
+    to_disabled_client_signature_opts/1
 ]).
 
 %% ssl:tls_version/0 is not exported.
@@ -172,6 +178,22 @@ all_ciphers_set_cached() ->
             S;
         Set ->
             Set
+    end.
+
+-doc """
+Returns the names of the signature schemes that the `signature_algs` option
+of `ssl` accepts. TLS 1.2 `{Hash, Sign}` pairs are not included.
+""".
+-spec all_signature_schemes() -> [atom()].
+all_signature_schemes() ->
+    Key = {?MODULE, ?FUNCTION_NAME},
+    case persistent_term:get(Key, undefined) of
+        undefined ->
+            Schemes = [S || S <- ssl:signature_algs(all, 'tlsv1.3'), is_atom(S)],
+            persistent_term:put(Key, Schemes),
+            Schemes;
+        Schemes ->
+            Schemes
     end.
 
 %% @doc Convert an OpenSSL cipher name to RFC/IANA format.
@@ -492,33 +514,57 @@ is_pem(MaybePem) ->
         _:_ -> false
     end.
 
--define(catching(BODY, ON_ERROR),
-    try
-        {ok, BODY}
+-doc """
+Checks that `PEM` holds one or more X.509 certificates and nothing else, such
+as the content of a `certfile` or a `cacertfile`. Each certificate must decode.
+""".
+-spec validate_certs_pem(binary()) -> ok | {error, #{reason := atom(), type => atom()}}.
+validate_certs_pem(PEM) ->
+    try public_key:pem_decode(PEM) of
+        [] -> {error, #{reason => no_certificate_found}};
+        Entries -> validate_cert_entries(Entries)
     catch
-        _:_ -> ON_ERROR
-    end
-).
--define(catching(BODY), ?catching(BODY, error)).
+        _:_ -> {error, #{reason => failed_to_parse_certfile}}
+    end.
+
+validate_cert_entries([]) ->
+    ok;
+validate_cert_entries([{'Certificate', DER, not_encrypted} | Rest]) ->
+    try public_key:pkix_decode_cert(DER, otp) of
+        _ -> validate_cert_entries(Rest)
+    catch
+        _:_ -> {error, #{reason => failed_to_decode_certificate}}
+    end;
+validate_cert_entries([{Type, _DER, _EncryptionData} | _]) ->
+    {error, #{reason => not_a_certificate, type => Type}}.
+
+-doc """
+Checks that `PEM` holds exactly one private key, and that the key decodes. An
+encrypted key is decrypted with `Password`. These are the checks that a
+`keyfile` in a TLS configuration gets. A binary password is converted to a
+string, as a managed bundle's `key_password` file is converted for `ssl`.
+""".
+-spec validate_key_pem(binary(), undefined | binary()) -> ok | {error, #{reason := atom()}}.
+validate_key_pem(PEM, Password) ->
+    do_validate_keyfile(PEM, ensure_str(Password)).
+
 try_validate_pem(PEM, keyfile, Password) ->
     do_validate_keyfile(PEM, Password);
 try_validate_pem(PEM, _, _Password) ->
     do_validate_certfile(PEM).
 
 do_validate_certfile(PEM) ->
-    maybe
-        {ok, [{'Certificate' = Type, DER, not_encrypted} | _]} ?=
-            ?catching(public_key:pem_decode(PEM)),
-        {ok, _} ?= ?catching(public_key:der_decode(Type, DER)),
+    try
+        [{'Certificate' = Type, DER, not_encrypted} | _] = public_key:pem_decode(PEM),
+        _ = public_key:der_decode(Type, DER),
         ok
-    else
-        _ -> {error, #{reason => failed_to_parse_certfile}}
+    catch
+        _:_ -> {error, #{reason => failed_to_parse_certfile}}
     end.
 
 do_validate_keyfile(PEM, Password) ->
-    case ?catching(public_key:pem_decode(PEM)) of
-        {ok, [Entry]} ->
-            {Type, _DER, _EncryptionData} = Entry,
+    try public_key:pem_decode(PEM) of
+        [{Type, _DER, _EncryptionData} = Entry] ->
             %% Ensure it's actually a key type, not a certificate
             case is_key_type(Type) andalso der_decode_file(Entry, Password) of
                 {ok, _} ->
@@ -530,6 +576,8 @@ do_validate_keyfile(PEM, Password) ->
             end;
         _ ->
             {error, #{reason => failed_to_parse_keyfile}}
+    catch
+        _:_ -> {error, #{reason => failed_to_parse_keyfile}}
     end.
 
 is_key_type('RSAPrivateKey') -> true;
@@ -539,17 +587,19 @@ is_key_type('PrivateKeyInfo') -> true;
 is_key_type(_) -> false.
 
 der_decode_file({Type, DER, not_encrypted}, _Password) ->
-    ?catching(
-        public_key:der_decode(Type, DER), {error, #{reason => failed_to_decode, type => Type}}
-    );
+    try
+        {ok, public_key:der_decode(Type, DER)}
+    catch
+        _:_ -> {error, #{reason => failed_to_decode, type => Type}}
+    end;
 der_decode_file({_EncType, _EncDER, _EncryptionData}, Password) when ?NO_PWD(Password) ->
     {error, #{reason => encrypted_keyfile_missing_password}};
 der_decode_file({_EncType, _EncDER, _EncryptionData} = EncryptedEntry, Password) ->
-    ?catching(
-        public_key:pem_entry_decode(EncryptedEntry, emqx_secret:unwrap(Password)),
-        {error, #{reason => bad_password_or_invalid_keyfile}}
-    ).
--undef(catching).
+    try
+        {ok, public_key:pem_entry_decode(EncryptedEntry, emqx_secret:unwrap(Password))}
+    catch
+        _:_ -> {error, #{reason => bad_password_or_invalid_keyfile}}
+    end.
 
 %% Write the pem file to the given dir.
 %% To make it simple, the file is always overwritten.
@@ -719,11 +769,115 @@ to_server_opts(Type, Opts) ->
         emqx_tls_lib_auth_ext:opt_partial_chain(Opts),
         emqx_tls_lib_auth_ext:opt_verify_fun(Opts)
     ),
+    SignatureOpts = signature_algs_opts(Versions, Opts),
     ensure_no_early_data(
         session_tickets(
-            ensure_valid_options(TLSServerOptsWithSeed ++ CertsOpts ++ TLSAuthExt)
+            ensure_valid_options(TLSServerOptsWithSeed ++ CertsOpts ++ TLSAuthExt ++ SignatureOpts)
         )
     ).
+
+%% Returns the `ssl' options `signature_algs' and `signature_algs_cert'.
+%%
+%% * Not set: the default lists of `ssl', plus the SLH-DSA schemes that `crypto'
+%%   supports, when TLS 1.3 is enabled. Otherwise no option, so `ssl' applies its
+%%   defaults.
+%% * `[default]': no option, so `ssl' applies its defaults.
+%% * Other lists: `signature_algs' only, which replaces the default list of `ssl'.
+%%   `default' in the list is replaced with that default list.
+signature_algs_opts(Versions, Opts) ->
+    case conf_get_opt(signature_algs, Opts) of
+        [default] ->
+            [];
+        [_ | _] = Schemes ->
+            configured_signature_algs_opts(Versions, Schemes);
+        _ ->
+            default_signature_algs_opts(Versions)
+    end.
+
+configured_signature_algs_opts(Versions, Schemes) ->
+    case lists:any(fun is_signature_algs_version/1, Versions) of
+        true ->
+            Expanded = lists:flatmap(
+                fun
+                    (default) -> ssl_default_signature_algs(Versions);
+                    (Scheme) -> [Scheme]
+                end,
+                Schemes
+            ),
+            Translated =
+                case lists:member('tlsv1.3', Versions) of
+                    true -> Expanded;
+                    false -> lists:map(fun tls12_signature_scheme/1, Expanded)
+                end,
+            [{signature_algs, dedup(Translated)}];
+        false ->
+            ?SLOG(warning, #{
+                msg => "drop_incompatible_tls_option",
+                option => signature_algs,
+                versions => Versions
+            }),
+            []
+    end.
+
+%% Without TLS 1.3, `ssl' takes the RSA PKCS#1 and ECDSA schemes only in the
+%% `{Hash, Sign}' form of TLS 1.2, and rejects their TLS 1.3 names. With TLS 1.3
+%% enabled, it takes the TLS 1.3 names for TLS 1.2 handshakes too.
+tls12_signature_scheme(rsa_pkcs1_sha512) -> {sha512, rsa};
+tls12_signature_scheme(rsa_pkcs1_sha384) -> {sha384, rsa};
+tls12_signature_scheme(rsa_pkcs1_sha256) -> {sha256, rsa};
+tls12_signature_scheme(rsa_pkcs1_sha1) -> {sha, rsa};
+tls12_signature_scheme(ecdsa_secp521r1_sha512) -> {sha512, ecdsa};
+tls12_signature_scheme(ecdsa_secp384r1_sha384) -> {sha384, ecdsa};
+tls12_signature_scheme(ecdsa_secp256r1_sha256) -> {sha256, ecdsa};
+tls12_signature_scheme(ecdsa_sha1) -> {sha, ecdsa};
+tls12_signature_scheme(Scheme) -> Scheme.
+
+%% `ssl' adds `rsa_pkcs1_sha1' to its default `signature_algs_cert' list, so that
+%% peers with a SHA-1 RSA certificate chain can still connect. Keep that.
+default_signature_algs_opts(Versions) ->
+    case lists:member('tlsv1.3', Versions) andalso supported_slh_dsa_schemes() of
+        [_ | _] = SlhDsa ->
+            Base = ssl_default_signature_algs(Versions),
+            [
+                {signature_algs, Base ++ SlhDsa},
+                {signature_algs_cert, Base ++ SlhDsa ++ [rsa_pkcs1_sha1]}
+            ];
+        _ ->
+            []
+    end.
+
+%% The default `signature_algs' list of `ssl' for the enabled versions. The TLS 1.2
+%% `{Hash, Sign}' pairs are in the list only when TLS 1.2 is enabled too.
+ssl_default_signature_algs(Versions) ->
+    case {lists:member('tlsv1.3', Versions), lists:member('tlsv1.2', Versions)} of
+        {true, true} ->
+            ssl:signature_algs(default, 'tlsv1.3');
+        {true, false} ->
+            [S || S <- ssl:signature_algs(default, 'tlsv1.3'), is_atom(S)];
+        {false, _} ->
+            ssl:signature_algs(default, 'tlsv1.2')
+    end.
+
+%% The SLH-DSA schemes of `ssl' that the linked `crypto' library can verify.
+supported_slh_dsa_schemes() ->
+    Key = {?MODULE, ?FUNCTION_NAME},
+    case persistent_term:get(Key, undefined) of
+        undefined ->
+            PubKeys = proplists:get_value(public_keys, crypto:supports(), []),
+            Schemes = [
+                S
+             || S <- all_signature_schemes(),
+                lists:prefix("slh_dsa_", atom_to_list(S)),
+                lists:member(S, PubKeys)
+            ],
+            persistent_term:put(Key, Schemes),
+            Schemes;
+        Schemes ->
+            Schemes
+    end.
+
+is_signature_algs_version(V) ->
+    lists:member(V, tls_option_compatible_versions(signature_algs)).
 
 conf_crl_check(#{enable_crl_check := true}) ->
     %% `{crl_check, true}' doesn't work
@@ -777,7 +931,8 @@ to_client_opts(Type, Opts = #{enable := true}) ->
             )
         ],
     CertsOpts = resolve_managed_certs(conf_get_opt(managed_certs, Opts), Opts),
-    TLSClientOpts = ensure_trusted_certs(Verify, CertsOpts ++ TLSClientOpts0),
+    SignatureOpts = signature_algs_opts(Versions, Opts),
+    TLSClientOpts = ensure_trusted_certs(Verify, CertsOpts ++ TLSClientOpts0 ++ SignatureOpts),
     ensure_valid_options(TLSClientOpts);
 to_client_opts(_Type, #{}) ->
     [].
@@ -806,6 +961,108 @@ has_ca_opt(Opts) ->
         end,
         Opts
     ).
+
+-doc """
+Converts hocon-checked TLS client options (a map) to the option list that the
+`emqtt' client takes. `Namespace' is the namespace of the resource that owns the
+options.
+
+Unlike `to_client_opts/1', the configured options are passed on as they are. So
+`emqtt' and `ssl' apply their own defaults, for example for cipher suites, and a
+configured file that does not exist makes the connection fail. Only these
+options change:
+
+* A `managed_certs' reference is replaced with the files of the bundle. A
+  resource in a namespace can only use a bundle of its own namespace.
+* CA options follow the node trust settings, including an explicit `system_default'.
+* `middlebox_comp_mode' is left out when TLS 1.3 is not enabled, because `ssl'
+  accepts it only together with TLS 1.3.
+* `signature_algs' is replaced with the `ssl' options that it stands for. See
+  `resolve_signature_algs/1'.
+""".
+-spec to_emqtt_client_opts(emqx_config:maybe_namespace(), map()) ->
+    {ok, [ssl:tls_client_option()]} | {error, map()}.
+to_emqtt_client_opts(Namespace, #{enable := true} = Opts0) ->
+    Opts = resolve_signature_algs(
+        drop_middlebox_comp_mode_without_tls13(maps:without([enable, managed_certs], Opts0))
+    ),
+    case conf_get_opt(managed_certs, Opts0) of
+        undefined ->
+            {ok, emqtt_trust_opts(maps:to_list(Opts))};
+        Ref ->
+            maybe
+                {ok, CertOpts} ?= resolve_owned_managed_certs(Namespace, Ref),
+                OtherOpts = maps:without([cacertfile, certfile, keyfile, password], Opts),
+                {ok, emqtt_trust_opts(CertOpts ++ maps:to_list(OtherOpts))}
+            end
+    end;
+to_emqtt_client_opts(_Namespace, #{}) ->
+    {ok, []}.
+
+emqtt_trust_opts(Opts) ->
+    case is_system_default(proplists:get_value(cacertfile, Opts)) of
+        true ->
+            Rest = lists:keydelete(cacertfile, 1, Opts),
+            case system_default_ca_opt() of
+                {cacertfile, undefined} -> Rest;
+                CA -> [CA | Rest]
+            end;
+        false ->
+            ensure_trusted_certs(proplists:get_value(verify, Opts), Opts)
+    end.
+
+resolve_owned_managed_certs(OwnerNamespace, Ref) ->
+    Namespace = conf_get_opt(namespace, Ref, ?global_ns),
+    case OwnerNamespace =:= ?global_ns orelse Namespace =:= OwnerNamespace of
+        true ->
+            try
+                {ok, resolve_managed_certs(Ref, #{})}
+            catch
+                throw:Reason -> {error, Reason}
+            end;
+        false ->
+            {error, #{
+                error => <<"managed_certs_bundle_not_allowed">>,
+                namespace => OwnerNamespace,
+                bundle => conf_get_opt(bundle_name, Ref)
+            }}
+    end.
+
+-doc """
+Replaces `signature_algs` in a map of hocon-checked TLS client options with the
+`ssl` options `signature_algs` and `signature_algs_cert`, as `to_client_opts/2`
+sets them. For code that passes the options on to `ssl` as they are, instead of
+with `to_client_opts/2`.
+""".
+-spec resolve_signature_algs(map()) -> map().
+resolve_signature_algs(Opts) ->
+    Versions = integral_versions(tls, conf_get_opt(versions, Opts)),
+    SignatureOpts = signature_algs_opts(Versions, Opts),
+    maps:merge(maps:remove(signature_algs, Opts), maps:from_list(SignatureOpts)).
+
+-doc """
+Returns the `ssl` options `signature_algs` and `signature_algs_cert` for a TLS
+client whose SSL options are disabled or not set, but that still uses TLS, for
+example for an `https` URL. Only the `signature_algs` field of the options is
+used: `["default"]` turns off the SLH-DSA default there too. The `ssl` versions
+are not set for such a client, so the schemes are resolved for the versions that
+`ssl` uses by default: the `supported` versions of `ssl:versions/0`, which follow
+the `protocol_version` setting of the `ssl` application.
+""".
+-spec to_disabled_client_signature_opts(undefined | map()) -> [ssl:tls_client_option()].
+to_disabled_client_signature_opts(undefined) ->
+    to_disabled_client_signature_opts(#{});
+to_disabled_client_signature_opts(Opts) ->
+    Versions = proplists:get_value(supported, ssl:versions()),
+    signature_algs_opts(Versions, maps:with([signature_algs], Opts)).
+
+drop_middlebox_comp_mode_without_tls13(#{versions := Versions} = Opts) when is_list(Versions) ->
+    case lists:member('tlsv1.3', Versions) of
+        true -> Opts;
+        false -> maps:remove(middlebox_comp_mode, Opts)
+    end;
+drop_middlebox_comp_mode_without_tls13(Opts) ->
+    Opts.
 
 resolve_managed_certs(undefined, Opts) ->
     Password = conf_get_password(password, Opts),
@@ -1074,6 +1331,10 @@ tls_option_compatible_versions(supported_groups) ->
     ['tlsv1.3'];
 tls_option_compatible_versions(use_ticket) ->
     ['tlsv1.3'];
+tls_option_compatible_versions(signature_algs) ->
+    ['dtlsv1.2', 'tlsv1.2', 'tlsv1.3'];
+tls_option_compatible_versions(signature_algs_cert) ->
+    ['tlsv1.2', 'tlsv1.3'];
 tls_option_compatible_versions(_) ->
     all.
 

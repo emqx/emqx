@@ -31,10 +31,10 @@
 ]).
 
 -include("emqx_cluster_link.hrl").
+-include("emqx_cluster_link_internal.hrl").
 -include_lib("emqx/include/emqx.hrl").
 -include_lib("emqx/include/emqx_hooks.hrl").
 -include_lib("emqx/include/logger.hrl").
--include_lib("snabbkaffe/include/trace.hrl").
 
 %%--------------------------------------------------------------------
 %% emqx_external_broker API
@@ -200,6 +200,28 @@ handle_route_op_msg(
                 ok = update_routes(ClusterName, Actor, RouteOps);
             {heartbeat, #{actor := Actor}} ->
                 ok = actor_heartbeat(ClusterName, Actor);
+            {error, invalid_route_op} ->
+                ?tp(error, "cluster_link_routerepl_protocol_error", #{
+                    reason => invalid_route_op,
+                    local_cluster => emqx_cluster_link_config:cluster(),
+                    from_cluster => ClusterName
+                }),
+                error;
+            {error, {invalid_payload, Reason}} ->
+                ?tp(error, "cluster_link_routerepl_protocol_error", #{
+                    reason => Reason,
+                    payload_bytes => byte_size(Payload),
+                    local_cluster => emqx_cluster_link_config:cluster(),
+                    from_cluster => ClusterName
+                }),
+                error;
+            {error, {unknown_operation, Operation}} ->
+                ?tp(warning, "cluster_link_routerepl_protocol_error", #{
+                    operation => Operation,
+                    local_cluster => emqx_cluster_link_config:cluster(),
+                    from_cluster => ClusterName
+                }),
+                error;
             {error, {unknown_payload, ParsedPayload}} ->
                 ?tp(warning, "cluster_link_routerepl_protocol_error", #{
                     payload => ParsedPayload,
@@ -331,6 +353,14 @@ maybe_filter_incoming_msg(#message{topic = T} = Msg, ClusterName) ->
     %% the remote routing state lags behind the local config changes.
     #{enable := Enable, topics := Topics} = emqx_cluster_link_config:link(ClusterName),
     case Enable andalso emqx_topic:match_any(T, Topics) of
-        true -> with_sender_name(Msg, ClusterName);
-        false -> []
+        true ->
+            %% An older remote forwards every header.
+            IncomingMsg = with_sender_name(emqx_message:keep_portable_headers(Msg), ClusterName),
+            ?tp_debug("cluster_link_message_received", #{
+                from_cluster => ClusterName,
+                message => IncomingMsg
+            }),
+            IncomingMsg;
+        false ->
+            []
     end.

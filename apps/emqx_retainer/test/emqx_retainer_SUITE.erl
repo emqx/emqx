@@ -39,10 +39,10 @@ groups() ->
             %% disabled__t_takeover,
             %% disabled__t_resume,
             t_resume_and_resubscribe,
-            t_extsub_ignore_non_mqtt,
-            t_extsub_no_handler_no_wildcard_empty,
-            t_extsub_handler_no_wildcard_retained,
-            t_extsub_handler_wildcard_empty,
+            t_read_ignore_non_mqtt,
+            t_read_no_wildcard_empty,
+            t_read_no_wildcard_retained,
+            t_read_wildcard_empty,
             t_extsub_no_leak_wildcard_multi_batch,
             t_extsub_no_leak_wildcard_single_batch,
             t_extsub_no_leak_wildcard_empty,
@@ -69,10 +69,10 @@ index_related_tests() ->
             t_disable_then_start,
             t_disabled,
             t_start_stop_on_setting_change,
-            t_extsub_ignore_non_mqtt,
-            t_extsub_no_handler_no_wildcard_empty,
-            t_extsub_handler_no_wildcard_retained,
-            t_extsub_handler_wildcard_empty,
+            t_read_ignore_non_mqtt,
+            t_read_no_wildcard_empty,
+            t_read_no_wildcard_retained,
+            t_read_wildcard_empty,
             t_extsub_no_leak_wildcard_multi_batch,
             t_extsub_no_leak_wildcard_single_batch,
             t_extsub_no_leak_wildcard_empty,
@@ -143,6 +143,7 @@ end_per_testcase(t_disabled, _Config) ->
     snabbkaffe:stop(),
     ok;
 end_per_testcase(_TestCase, _Config) ->
+    emqx_common_test_helpers:call_janitor(),
     snabbkaffe:stop(),
     reset_rates_to_default(),
     ok.
@@ -165,7 +166,8 @@ start_apps(Group, Config) ->
     Apps = emqx_cth_suite:start(
         [
             mria,
-            emqx,
+            %% Periodic retained $SYS messages would change the table size during a case.
+            {emqx, <<"sys_topics.sys_msg_interval = disabled">>},
             emqx_conf_app_spec(Group),
             emqx_retainer_app_spec(Group)
         ],
@@ -541,6 +543,7 @@ t_message_expiry_2(Config) ->
     end,
     with_conf(Config, ConfMod, Case).
 
+-doc "When the table is full, a retained message for a new topic is not stored.".
 t_table_full(Config) ->
     ConfMod = fun(Conf) ->
         Conf#{<<"backend">> => #{<<"max_retained_messages">> => <<"1">>}}
@@ -548,9 +551,10 @@ t_table_full(Config) ->
     Case = fun() ->
         {ok, C1} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}]),
         {ok, _} = emqtt:connect(C1),
-        emqtt:publish(C1, <<"retained/t/1">>, <<"a">>, [{qos, 0}, {retain, true}]),
-        emqtt:publish(C1, <<"retained/t/2">>, <<"b">>, [{qos, 0}, {retain, true}]),
-        ct:sleep(100),
+        wait_cached_retained_count(0),
+        {ok, _} = emqtt:publish(C1, <<"retained/t/1">>, <<"a">>, [{qos, 1}, {retain, true}]),
+        wait_cached_retained_count(1),
+        {ok, _} = emqtt:publish(C1, <<"retained/t/2">>, <<"b">>, [{qos, 1}, {retain, true}]),
         {ok, #{}, [0]} = emqtt:subscribe(C1, <<"retained/t/1">>, [{qos, 0}, {rh, 0}]),
         ?assertEqual(1, length(receive_messages(1))),
         {ok, #{}, [0]} = emqtt:subscribe(C1, <<"retained/t/2">>, [{qos, 0}, {rh, 0}]),
@@ -559,6 +563,105 @@ t_table_full(Config) ->
         ok = emqtt:disconnect(C1)
     end,
     with_conf(Config, ConfMod, Case).
+
+-doc "When the table is full, a retained message for a topic that is already stored replaces it.".
+t_table_full_update_existing(Config) ->
+    ConfMod = fun(Conf) ->
+        Conf#{<<"backend">> => #{<<"max_retained_messages">> => <<"1">>}}
+    end,
+    Case = fun() ->
+        {ok, C1} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}]),
+        {ok, _} = emqtt:connect(C1),
+        wait_cached_retained_count(0),
+        {ok, _} = emqtt:publish(C1, <<"retained/t/1">>, <<"a">>, [{qos, 1}, {retain, true}]),
+        wait_cached_retained_count(1),
+        {ok, _} = emqtt:publish(C1, <<"retained/t/1">>, <<"b">>, [{qos, 1}, {retain, true}]),
+        {ok, #{}, [0]} = emqtt:subscribe(C1, <<"retained/t/1">>, [{qos, 0}, {rh, 0}]),
+        ?assertMatch([#{payload := <<"b">>}], receive_messages(1)),
+
+        ok = emqtt:disconnect(C1)
+    end,
+    with_conf(Config, ConfMod, Case).
+
+-doc """
+When the cached count is too high, a retained message for a new topic is stored if the
+table has room.
+""".
+t_table_full_stale_count(Config) ->
+    ConfMod = fun(Conf) ->
+        Conf#{<<"backend">> => #{<<"max_retained_messages">> => <<"1">>}}
+    end,
+    Case = fun() ->
+        {ok, C1} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}]),
+        {ok, _} = emqtt:connect(C1),
+        wait_cached_retained_count(0),
+        {ok, _} = emqtt:publish(C1, <<"retained/t/1">>, <<"a">>, [{qos, 1}, {retain, true}]),
+        wait_cached_retained_count(1),
+        %% Stop the periodic refresh, so that the cached count stays at 1.
+        ok = sys:suspend(emqx_retainer),
+        try
+            {ok, _} = emqtt:publish(C1, <<"retained/t/1">>, <<>>, [{qos, 1}, {retain, true}]),
+            ?assertEqual(0, emqx_retainer:retained_count()),
+            ?assertEqual(1, emqx_retainer:cached_retained_count()),
+            {ok, _} = emqtt:publish(C1, <<"retained/t/2">>, <<"b">>, [{qos, 1}, {retain, true}])
+        after
+            ok = sys:resume(emqx_retainer)
+        end,
+        {ok, #{}, [0]} = emqtt:subscribe(C1, <<"retained/t/2">>, [{qos, 0}, {rh, 0}]),
+        ?assertMatch([#{payload := <<"b">>}], receive_messages(1)),
+
+        ok = emqtt:disconnect(C1)
+    end,
+    with_conf(Config, ConfMod, Case).
+
+-doc "When the stats server restarts, a full table still refuses a new topic.".
+t_table_full_after_stats_restart(Config) ->
+    ConfMod = fun(Conf) ->
+        Conf#{<<"backend">> => #{<<"max_retained_messages">> => <<"1">>}}
+    end,
+    Case = fun() ->
+        {ok, C1} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}]),
+        {ok, _} = emqtt:connect(C1),
+        wait_cached_retained_count(0),
+        {ok, _} = emqtt:publish(C1, <<"retained/t/1">>, <<"a">>, [{qos, 1}, {retain, true}]),
+        wait_cached_retained_count(1),
+        OldStats = whereis(emqx_stats),
+        exit(OldStats, kill),
+        ?retry(100, 50, begin
+            NewStats = whereis(emqx_stats),
+            ?assert(is_pid(NewStats) andalso NewStats =/= OldStats)
+        end),
+        {ok, _} = emqtt:publish(C1, <<"retained/t/2">>, <<"b">>, [{qos, 1}, {retain, true}]),
+        {ok, #{}, [0]} = emqtt:subscribe(C1, <<"retained/t/2">>, [{qos, 0}, {rh, 0}]),
+        ?assertEqual(0, length(receive_messages(1))),
+
+        ok = emqtt:disconnect(C1)
+    end,
+    with_conf(Config, ConfMod, Case).
+
+-doc """
+When `max_retained_messages` changes, the new limit applies to the next publish,
+without a wait for the periodic refresh.
+""".
+t_table_full_after_config_change(Config) ->
+    {ok, C1} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}]),
+    {ok, _} = emqtt:connect(C1),
+    {ok, _} = emqtt:publish(C1, <<"retained/t/1">>, <<"a">>, [{qos, 1}, {retain, true}]),
+    {ok, _} = emqtt:publish(C1, <<"retained/t/2">>, <<"b">>, [{qos, 1}, {retain, true}]),
+    ConfMod = fun(Conf) ->
+        Conf#{<<"backend">> => #{<<"max_retained_messages">> => <<"2">>}}
+    end,
+    Case = fun() ->
+        {ok, _} = emqtt:publish(C1, <<"retained/t/3">>, <<"c">>, [{qos, 1}, {retain, true}]),
+        {ok, #{}, [0]} = emqtt:subscribe(C1, <<"retained/t/3">>, [{qos, 0}, {rh, 0}]),
+        ?assertEqual(0, length(receive_messages(1)))
+    end,
+    with_conf(Config, ConfMod, Case),
+    ok = emqtt:disconnect(C1).
+
+%% Wait for the periodic refresh of the cached count that the table-full check reads.
+wait_cached_retained_count(Expected) ->
+    ?retry(200, 20, ?assertEqual(Expected, emqx_retainer:cached_retained_count())).
 
 t_clean(Config) ->
     {ok, C1} = emqtt:start_link([{clean_start, true}, {proto_ver, v5}]),
@@ -770,39 +873,36 @@ t_delete_rate_limit(_) ->
     ok.
 
 -doc """
-Checks that, even if we hit the dispatch rate limit while subscribing to a non-wildcard
-topic.
+Checks that non-wildcard subscriptions receive their retained messages at once, also when the
+dispatch rate limit is exhausted.
 """.
 t_dispatch_rate_limit_non_wildcard(_) ->
     %% Setup tight dispatch rates
     update_retainer_config(#{<<"delivery_rate">> => <<"1/2s">>}),
 
-    %% Prepare a retained message
+    %% Prepare retained messages
     QoS = 1,
-    Payload = <<"a">>,
-    Topic = <<"t/", Payload/binary>>,
-    Msg = emqx_message:make(<<"sender">>, QoS, Topic, Payload, #{retain => true}, #{}),
-    emqx:publish(Msg),
+    lists:foreach(
+        fun(Topic) ->
+            Msg = emqx_message:make(<<"sender">>, QoS, Topic, Topic, #{retain => true}, #{}),
+            emqx:publish(Msg)
+        end,
+        [<<"t/a">>, <<"t/b">>]
+    ),
     %% Sanity check
-    ?assertEqual(1, emqx_retainer:retained_count()),
+    ?assertEqual(2, emqx_retainer:retained_count()),
 
-    %% Now consume the global retainer limit to make client hit the limit
+    %% Exhaust the global retainer limit, then subscribe to both topics
     hit_delivery_rate_limit(),
-
-    %% Start and subscribe: should immediately hit limit, but eventually receive the
-    %% retained message.
+    snabbkaffe:start_trace(),
     {ok, C1} = emqtt:start_link(#{clean_start => true, proto_ver => v5}),
     {ok, _} = emqtt:connect(C1),
-    snabbkaffe:start_trace(),
+    {ok, _, _} = emqtt:subscribe(C1, <<"t/a">>, 1),
+    {ok, _, _} = emqtt:subscribe(C1, <<"t/b">>, 1),
 
-    {_, {ok, _}} =
-        ?wait_async_action(
-            emqtt:subscribe(C1, Topic, 1),
-            #{?snk_kind := retained_fetch_rate_limit_exceeded},
-            5_000
-        ),
-    Msgs1 = receive_messages(1, 5_000),
-    ?assertMatch([_], Msgs1),
+    %% Both messages arrive without waiting for the limit
+    ?assertMatch([_, _], receive_messages(2, 1_000)),
+    ?assertEqual([], ?of_kind(retained_fetch_rate_limit_exceeded, snabbkaffe:collect_trace())),
     ok = emqtt:stop(C1),
 
     update_retainer_config(#{<<"delivery_rate">> => <<"1000/1s">>}),
@@ -1280,6 +1380,45 @@ t_compatibility_for_deliver_rate(_) ->
         Parser(DeliveryInf)
     ).
 
+t_delivery_rate_alias_conflict(_) ->
+    Conf = #{
+        <<"retainer">> => #{
+            <<"deliver_rate">> => <<"10/s">>,
+            <<"delivery_rate">> => <<"20/s">>
+        }
+    },
+    Checked = hocon_tconf:check_plain(emqx_retainer_schema, Conf, #{
+        required => false, atom_key => false
+    }),
+    ?assertMatch(
+        #{<<"retainer">> := #{<<"flow_control">> := #{<<"batch_deliver_limiter">> := {20, 1000}}}},
+        Checked
+    ).
+
+t_delivery_rate_alias_update(_) ->
+    Legacy = <<"deliver_rate">>,
+    Canonical = <<"delivery_rate">>,
+    Limiter = {?RETAINER_LIMITER_GROUP, ?DISPATCHER_LIMITER_NAME},
+    {ok, _} = emqx_retainer:update_config(#{Legacy => <<"10/s">>}),
+    ?assertMatch(#{capacity := 10}, emqx_limiter_registry:get_limiter_options(Limiter)),
+    lists:foreach(
+        fun({Update, Rate, Capacity}) ->
+            {ok, _} = emqx_retainer:update_config(Update),
+            Raw = emqx_config:get_raw([retainer]),
+            ?assertMatch(
+                #{capacity := Capacity}, emqx_limiter_registry:get_limiter_options(Limiter)
+            ),
+            ?assertEqual(Rate, maps:get(Canonical, Raw)),
+            ?assertNot(maps:is_key(Legacy, Raw))
+        end,
+        [
+            {#{Canonical => <<"20/s">>}, <<"20/s">>, 20},
+            {#{Legacy => <<"30/s">>}, <<"30/s">>, 30},
+            {#{Legacy => <<"40/s">>, Canonical => <<"50/s">>}, <<"50/s">>, 50},
+            {#{<<"max_payload_size">> => <<"1MB">>}, <<"50/s">>, 50}
+        ]
+    ).
+
 t_update_config(_) ->
     OldConf = emqx_config:get_raw([retainer]),
     NewConf = emqx_utils_maps:deep_put([<<"backend">>, <<"storage_type">>], OldConf, <<"disc">>),
@@ -1434,57 +1573,35 @@ t_resume_and_resubscribe(_TCConfig) ->
     ),
     ok.
 
--doc "Non-MQTT subscriptions do not start a retained-message handler.".
-t_extsub_ignore_non_mqtt(_Config) ->
-    Ref = make_ref(),
-    SubCtx = #{
-        clientinfo => #{protocol => lwm2m},
-        subopts => #{rh => 0},
-        message_target => emqx_extsub_handler:message_target(Ref)
-    },
-    ?assertEqual(
-        ignore,
-        emqx_retainer_extsub_handler:handle_subscribe(
-            subscribe, SubCtx, undefined, <<"retained/test">>
-        )
-    ),
-    receive
-        #info_to_extsub{handler_ref = Ref} ->
-            ?assert(false, unexpected_handler_message)
-    after 100 ->
-        ok
-    end.
+-doc "Non-MQTT subscriptions start no retained read.".
+t_read_ignore_non_mqtt(_Config) ->
+    ok = channel_subscribe(#{protocol => lwm2m}, <<"retained/test">>),
+    ?assertNotReceive(#retained_batch{}, 100).
 
--doc "A subscription to a topic without wildcards and without a retained message starts no handler.".
-t_extsub_no_handler_no_wildcard_empty(_Config) ->
-    Ref = make_ref(),
-    ?assertEqual(
-        ignore,
-        emqx_retainer_extsub_handler:handle_subscribe(
-            subscribe, extsub_sub_ctx(Ref), undefined, <<"skip_empty/none">>
-        )
-    ),
-    ?assertNotReceive(#info_to_extsub{handler_ref = Ref}, 100).
+-doc "An unlimited exact-topic subscription without a retained message sends no batch.".
+t_read_no_wildcard_empty(_Config) ->
+    update_retainer_config(#{<<"delivery_rate">> => <<"infinity">>}),
+    ok = channel_subscribe(#{protocol => mqtt}, <<"skip_empty/none">>),
+    ?assertNotReceive(#retained_batch{}, 100).
 
 -doc """
-A subscription to a topic without wildcards that has a retained message starts a handler.
-The handler delivers the message that was read at subscribe time: the backend is read once.
+An unlimited exact-topic subscription that has a retained message reads the backend once in the
+channel and sends the message to the channel itself.
 """.
-t_extsub_handler_no_wildcard_retained(_Config) ->
+t_read_no_wildcard_retained(_Config) ->
+    update_retainer_config(#{<<"delivery_rate">> => <<"infinity">>}),
     Topic = <<"skip_empty/retained">>,
     ok = emqx_retainer_publisher:store_retained(emqx_message:make(Topic, <<"payload">>)),
-    Ref = make_ref(),
     ok = meck:new(emqx_retainer_mnesia, [passthrough, no_link]),
     try
-        {ok, Handler} = emqx_retainer_extsub_handler:handle_subscribe(
-            subscribe, extsub_sub_ctx(Ref), undefined, Topic
-        ),
-        #info_to_extsub{info = Next} = ?assertReceive(
-            #info_to_extsub{handler_ref = Ref}, 1000
-        ),
-        ?assertMatch(
-            {ok, _, [#message{topic = Topic, payload = <<"payload">>}]},
-            emqx_retainer_extsub_handler:handle_info(Handler, #{}, Next)
+        ok = channel_subscribe(#{protocol => mqtt}, Topic),
+        ?assertReceive(
+            #retained_batch{
+                topic_filter = Topic,
+                messages = [#message{topic = Topic, payload = <<"payload">>}],
+                cursor = done
+            },
+            1000
         ),
         ?assertEqual(1, meck:num_calls(emqx_retainer_mnesia, read_message, '_'))
     after
@@ -1492,23 +1609,17 @@ t_extsub_handler_no_wildcard_retained(_Config) ->
         ok = emqx_retainer_publisher:delete_message(Topic)
     end.
 
--doc "A wildcard subscription starts a handler also when no retained message matches.".
-t_extsub_handler_wildcard_empty(_Config) ->
-    Ref = make_ref(),
-    ?assertMatch(
-        {ok, _},
-        emqx_retainer_extsub_handler:handle_subscribe(
-            subscribe, extsub_sub_ctx(Ref), undefined, <<"skip_empty/none/+">>
-        )
-    ),
-    ?assertReceive(#info_to_extsub{handler_ref = Ref}, 1000).
+-doc "A wildcard subscription requests a batch from the dispatcher also when no message matches.".
+t_read_wildcard_empty(_Config) ->
+    ok = channel_subscribe(#{protocol => mqtt}, <<"skip_empty/none/+">>),
+    ?assertReceive(#retained_batch{messages = [], cursor = done}, 1000).
 
-extsub_sub_ctx(Ref) ->
-    #{
-        clientinfo => #{protocol => mqtt},
-        subopts => #{rh => 0},
-        message_target => emqx_extsub_handler:message_target(Ref)
-    }.
+%% Run the subscribe hook of `emqx_retainer_channel' in the test process.
+channel_subscribe(ClientInfo, TopicFilter) ->
+    emqx_common_test_helpers:on_exit(fun() ->
+        emqx_retainer_channel:on_session_disconnected(ClientInfo, #{})
+    end),
+    emqx_retainer_channel:on_session_subscribed(ClientInfo, TopicFilter, #{rh => 0}).
 
 -doc """
 Checks that the extsub handler removes itself after it finishes iterating over wildcard
@@ -1629,18 +1740,22 @@ test_extsub_no_leak(_TCConfig, Opts) ->
     {ok, _, _} = emqtt:subscribe(C0, TopicFilter, 1),
     Msgs = receive_messages(ExpectedRetained),
 
-    ?assertMatch(
-        {ok, #{
-            registry := #{
-                buffer := #{
-                    message_buffer_size := 0,
-                    delivering := EmptyMap
-                },
-                by_ref := [],
-                by_topic_cbm := EmptyMap
-            }
-        }},
-        emqx_extsub:inspect(ChanPid)
+    ?retry(
+        20,
+        100,
+        ?assertMatch(
+            {ok, #{
+                registry := #{
+                    buffer := #{
+                        message_buffer_size := 0,
+                        delivering := EmptyMap
+                    },
+                    by_ref := [],
+                    by_topic_cbm := EmptyMap
+                }
+            }},
+            emqx_extsub:inspect(ChanPid)
+        )
     ),
     ?assertEqual(ExpectedRetained, length(Msgs)),
     ?assertNotReceive({publish, _}),
@@ -1718,6 +1833,20 @@ t_extsub_no_leak_subscribe_unsubscribe(_TCConfig) ->
     emqtt:stop(C0),
 
     ok.
+
+-doc """
+A runtime change of `delivery_rate` sets the dispatcher limiter to the new rate
+at once, also for two changes in a row and for `infinity`.
+""".
+t_delivery_rate_update(_) ->
+    check_rate_update(<<"delivery_rate">>, ?DISPATCHER_LIMITER_NAME).
+
+-doc """
+A runtime change of `max_publish_rate` sets the publisher limiter to the new rate
+at once, also for two changes in a row and for `infinity`.
+""".
+t_max_publish_rate_update(_) ->
+    check_rate_update(<<"max_publish_rate">>, ?PUBLISHER_LIMITER_NAME).
 
 %%--------------------------------------------------------------------
 %% Helper functions
@@ -1870,6 +1999,26 @@ reset_delivery_rate_to_default() ->
 restart_retainer_limiter() ->
     ok = emqx_retainer_limiter:delete(),
     ok = emqx_retainer_limiter:create().
+
+%% Update with `emqx_retainer:update_config/1' only: the limiter must follow
+%% the config update without a restart.
+check_rate_update(RateKey, LimiterName) ->
+    LimiterId = {?RETAINER_LIMITER_GROUP, LimiterName},
+    lists:foreach(
+        fun({Rate, Expected}) ->
+            {ok, _} = emqx_retainer:update_config(#{RateKey => Rate}),
+            ?assertEqual(
+                Expected,
+                emqx_limiter_registry:get_limiter_options(LimiterId),
+                #{rate => Rate}
+            )
+        end,
+        [
+            {<<"10/s">>, #{capacity => 10, interval => 1000, burst_capacity => 0}},
+            {<<"20/s">>, #{capacity => 20, interval => 1000, burst_capacity => 0}},
+            {<<"infinity">>, #{capacity => infinity}}
+        ]
+    ).
 
 update_retainer_config(Conf) ->
     {ok, _} = emqx_retainer:update_config(Conf),

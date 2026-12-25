@@ -990,6 +990,53 @@ t_asleep_pingreq_resume_rearms_auth_expiry(_) ->
         gen_udp:close(Socket2)
     end.
 
+-doc """
+A client logs in and the login returns ACL rules. The client goes to sleep and
+wakes up from a new UDP source with a PINGREQ. The channel that resumes the
+session applies the same rules.
+""".
+t_asleep_pingreq_resume_keeps_acl(_) ->
+    ClientId = <<"asleep-resume-acl">>,
+    SleepDuration = 5,
+    QoS = 1,
+    Allowed = <<"al">>,
+    Denied = <<"dn">>,
+    Rules = [emqx_authz_rule:compile({deny, all, publish, [Denied]})],
+    {ok, Socket1} = gen_udp:open(0, [binary]),
+    {ok, Socket2} = gen_udp:open(0, [binary]),
+    ok = meck:new(emqx_access_control, [passthrough, no_history]),
+    ok = meck:expect(
+        emqx_access_control,
+        authenticate,
+        fun(_) ->
+            {ok, #{is_superuser => false, acl => #{rules => Rules}}}
+        end
+    ),
+    PubAck = fun(Topic, MsgId, ReturnCode) ->
+        <<7, ?SN_PUBACK, Topic/binary, MsgId:16, ReturnCode>>
+    end,
+    try
+        send_connect_msg(Socket1, ClientId),
+        ?assertEqual(<<3, ?SN_CONNACK, ?SN_RC_ACCEPTED>>, receive_response(Socket1)),
+        send_publish_msg_short_topic(Socket1, QoS, 1, Denied, <<"x">>),
+        ?assertEqual(PubAck(Denied, 1, ?SN_RC2_NOT_AUTHORIZE), receive_response(Socket1)),
+        send_disconnect_msg(Socket1, SleepDuration),
+        ?assertEqual(<<2, ?SN_DISCONNECT>>, receive_response(Socket1)),
+        timer:sleep(100),
+
+        send_pingreq_msg(Socket2, ClientId),
+        ?assertEqual(<<2, ?SN_PINGRESP>>, receive_response(Socket2)),
+        send_publish_msg_short_topic(Socket2, QoS, 2, Allowed, <<"x">>),
+        ?assertEqual(PubAck(Allowed, 2, ?SN_RC_ACCEPTED), receive_response(Socket2)),
+        send_publish_msg_short_topic(Socket2, QoS, 3, Denied, <<"x">>),
+        ?assertEqual(PubAck(Denied, 3, ?SN_RC2_NOT_AUTHORIZE), receive_response(Socket2))
+    after
+        _ = catch meck:unload(emqx_access_control),
+        _ = catch emqx_gateway_cm:kick_session(mqttsn, ClientId),
+        gen_udp:close(Socket1),
+        gen_udp:close(Socket2)
+    end.
+
 t_asleep_pingreq_resume_drains_takeover_deliveries(_) ->
     QoS = 1,
     SleepDuration = 5,
@@ -2478,6 +2525,111 @@ t_will_publish_mountpoint(_) ->
     timer:sleep(3000),
     ?assertReceive({deliver, MountedTopic, #message{payload = WillMsg}}, 1000),
     ?assertNotReceive({deliver, WillTopic, #message{payload = WillMsg}}, 100).
+
+t_publish_negqos_idle_authn_rejected(_) ->
+    Topic = <<"ab">>,
+    Payload = <<"idle-negqos-authn-rejected">>,
+    ok = emqx:subscribe(Topic),
+    ok = emqx_gateway_test_utils:enable_gateway_auth(<<"mqttsn">>),
+    ok = emqx_gateway_test_utils:add_gateway_auth_user(<<"mqttsn">>, #{
+        user_id => <<"user1">>,
+        password => <<"pw123">>,
+        is_superuser => false
+    }),
+    {ok, Socket} = gen_udp:open(0, [binary]),
+    try
+        ?assertMatch(
+            {_, {ok, #{return_code := ?SN_RC2_NOT_AUTHORIZE}}},
+            ?wait_async_action(
+                send_publish_msg_short_topic(Socket, 3, 1, Topic, Payload),
+                #{?snk_kind := idle_negative_qos_publish_rejected, topic := Topic},
+                3000
+            )
+        ),
+        ?assertNotReceive({deliver, Topic, #message{payload = Payload}}, 100)
+    after
+        gen_udp:close(Socket),
+        emqx_gateway_test_utils:delete_gateway_auth_user(<<"mqttsn">>, <<"user1">>),
+        emqx_gateway_test_utils:disable_gateway_auth(<<"mqttsn">>),
+        emqx:unsubscribe(Topic)
+    end.
+
+t_publish_negqos_idle_authz_denied(_) ->
+    Topic = <<"ab">>,
+    Payload = <<"idle-negqos-authz-denied">>,
+    ok = emqx:subscribe(Topic),
+    {ok, Socket} = gen_udp:open(0, [binary]),
+    try
+        with_gateway_authz_result('mqtt-sn', publish, Topic, deny, fun() ->
+            ?assertMatch(
+                {_, {ok, #{return_code := ?SN_RC2_NOT_AUTHORIZE}}},
+                ?wait_async_action(
+                    send_publish_msg_short_topic(Socket, 3, 1, Topic, Payload),
+                    #{?snk_kind := idle_negative_qos_publish_rejected, topic := Topic},
+                    3000
+                )
+            ),
+            ?assertNotReceive({deliver, Topic, #message{payload = Payload}}, 100)
+        end)
+    after
+        gen_udp:close(Socket),
+        emqx:unsubscribe(Topic)
+    end.
+
+t_publish_negqos_idle_authz_allowed(_) ->
+    Topic = <<"ab">>,
+    Payload = <<"idle-negqos-authz-allowed">>,
+    OldAuthz = emqx:get_raw_config([authorization]),
+    ok = emqx:subscribe(Topic),
+    ok = emqx_gateway_test_utils:update_authz_file_rule(
+        <<
+            "{allow, {clientid, \"NegQoS-Client\"}, {publish, [{qos, 0}, {retain, false}]}, [\"ab\"]}.\n"
+            "{deny, all}."
+        >>
+    ),
+    Recorder = {?MODULE, record_authorize, [self()]},
+    ok = emqx_hooks:put('client.authorize', Recorder, ?HP_HIGHEST),
+    {ok, Socket} = gen_udp:open(0, [binary]),
+    try
+        send_publish_msg_short_topic(Socket, 3, 1, Topic, Payload),
+        ?assertReceive(
+            {authorize, #{clientid := <<"NegQoS-Client">>, protocol := 'mqtt-sn'},
+                #{action_type := publish, qos := 0}, Topic},
+            3000
+        ),
+        ?assertReceive({deliver, Topic, #message{payload = Payload}}, 3000)
+    after
+        gen_udp:close(Socket),
+        ok = emqx_hooks:del('client.authorize', Recorder),
+        {ok, _} = emqx:update_config([authorization], OldAuthz),
+        emqx:unsubscribe(Topic)
+    end.
+
+t_publish_negqos_idle_disabled(_) ->
+    Topic = <<"ab">>,
+    Payload = <<"idle-negqos-disabled">>,
+    ok = emqx:subscribe(Topic),
+    update_mqttsn_with_neg_qos_off(),
+    {ok, Socket} = gen_udp:open(0, [binary]),
+    try
+        ?assertMatch(
+            {_, {ok, #{return_code := ?SN_RC_NOT_SUPPORTED}}},
+            ?wait_async_action(
+                send_publish_msg_short_topic(Socket, 3, 1, Topic, Payload),
+                #{?snk_kind := ignore_negative_qos},
+                3000
+            )
+        ),
+        ?assertNotReceive({deliver, Topic, #message{payload = Payload}}, 100)
+    after
+        gen_udp:close(Socket),
+        update_mqttsn_with_neg_qos_on(),
+        emqx:unsubscribe(Topic)
+    end.
+
+record_authorize(ClientInfo, Action, Topic, Result, TestPid) ->
+    TestPid ! {authorize, ClientInfo, Action, Topic},
+    {ok, Result}.
 
 t_will_test2(_) ->
     QoS = 2,
@@ -5493,3 +5645,27 @@ channel_timer(Pid, Timer) ->
 channel_timers(Pid) ->
     Channel = element(11, sys:get_state(Pid)),
     element(15, Channel).
+
+-doc "MQTT-SN maps MQTT quota rejection to congestion and accepts connections after recovery.".
+t_connect_hook_quota_rejection(_) ->
+    ClientId = ?CLIENTID,
+    emqx_gateway_test_utils:with_connect_rejection(?RC_QUOTA_EXCEEDED, fun() ->
+        check_hook_connect(ClientId, ?SN_RC_CONGESTION)
+    end),
+    check_hook_connect(ClientId, ?SN_RC_ACCEPTED).
+
+check_hook_connect(ClientId, ReturnCode) ->
+    {ok, Socket} = gen_udp:open(0, [binary]),
+    try
+        send_connect_msg(Socket, ClientId),
+        ?assertEqual(<<3, ?SN_CONNACK, ReturnCode>>, receive_response(Socket)),
+        case ReturnCode of
+            ?SN_RC_ACCEPTED ->
+                send_disconnect_msg(Socket, undefined),
+                ?assertEqual(<<2, ?SN_DISCONNECT>>, receive_response(Socket));
+            _ ->
+                ok
+        end
+    after
+        gen_udp:close(Socket)
+    end.

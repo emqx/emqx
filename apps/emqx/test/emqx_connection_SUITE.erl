@@ -194,6 +194,12 @@ t_handle_msg_tcp_closed(_) ->
 t_handle_msg_passive(_) ->
     ?assertMatch({ok, _Event, _St}, handle_msg({tcp_passive, sock}, st())).
 
+%% The socket closes before the passive notification is handled. Re-activating
+%% it fails, and the channel shuts down the connection.
+t_handle_msg_passive_socket_closed(_) ->
+    ok = meck:expect(emqx_transport, setopts, fun(_Sock, _Opts) -> {error, closed} end),
+    ?assertMatch({stop, {shutdown, closed}, _St}, handle_msg({ssl_passive, sock}, st())).
+
 t_handle_msg_deliver(_) ->
     ok = meck:expect(emqx_channel, handle_deliver, fun(_, Channel) -> {ok, Channel} end),
     ?assertMatch(
@@ -442,6 +448,25 @@ t_zone_change_mid_frame(_) ->
     after
         emqx_config:put_zone_conf(default, [mqtt, max_packet_size], Old)
     end.
+-doc """
+The stream parser stops at a DISCONNECT and does not parse the data after it in
+the same read: a valid PUBLISH is not returned, and a malformed SUBSCRIBE does
+not give a frame error.
+""".
+t_parse_incoming_stops_at_disconnect(_) ->
+    Data = disconnect_then_more_data(),
+    ?assertMatch(
+        {1, [?PACKET(?DISCONNECT)], _NState},
+        emqx_connection:parse_incoming(Data, st_after_connect())
+    ).
+
+%% A DISCONNECT, a valid PUBLISH and a SUBSCRIBE with a bad QoS, in one binary.
+disconnect_then_more_data() ->
+    iolist_to_binary([
+        emqx_frame:serialize(?DISCONNECT_PACKET()),
+        emqx_frame:serialize(?PUBLISH_PACKET(?QOS_0, <<"t">>, undefined, <<"after">>)),
+        <<16#82, 16#06, 16#00, 16#01, 16#00, 16#01, $t, 16#03>>
+    ]).
 
 t_next_incoming_msgs(_) ->
     ?assertEqual(
@@ -854,6 +879,76 @@ t_cancel_congestion_alarm(_) ->
     ),
     ok.
 
+-doc "By default a connection runs one minor garbage collection after every 4 messages.".
+t_minor_gc_by_message_count(_) ->
+    with_traced_conn(fun(CPid) ->
+        Send = fun(N) -> [CPid ! {tcp_passive, sock} || _ <- lists:seq(1, N)] end,
+        Send(3),
+        ?assertEqual(timeout, await_minor_gc(CPid, 300)),
+        Send(1),
+        ?assertEqual(ok, await_minor_gc(CPid, 2000)),
+        Send(3),
+        ?assertEqual(timeout, await_minor_gc(CPid, 300)),
+        Send(1),
+        ?assertEqual(ok, await_minor_gc(CPid, 2000)),
+        ?assertEqual(timeout, await_minor_gc(CPid, 300))
+    end).
+
+t_minor_gc_every(init, Config) ->
+    ok = set_mqtt_conf(minor_gc_every, 2),
+    Config;
+t_minor_gc_every('end', _Config) ->
+    ok = set_mqtt_conf(minor_gc_every, 4).
+
+-doc "`mqtt.minor_gc_every` sets the number of messages between two collections.".
+t_minor_gc_every(_) ->
+    with_traced_conn(fun(CPid) ->
+        CPid ! {tcp_passive, sock},
+        ?assertEqual(timeout, await_minor_gc(CPid, 300)),
+        CPid ! {tcp_passive, sock},
+        ?assertEqual(ok, await_minor_gc(CPid, 2000)),
+        ?assertEqual(timeout, await_minor_gc(CPid, 300))
+    end).
+
+t_minor_gc_every_zone_change(init, Config) ->
+    ok = set_mqtt_conf(minor_gc_every, infinity),
+    {ok, _} = emqx:update_config(
+        [zones], #{<<"gc_zone">> => #{<<"mqtt">> => #{<<"minor_gc_every">> => 6}}}
+    ),
+    ok = emqx_connection_conf:sync(),
+    Config;
+t_minor_gc_every_zone_change('end', _Config) ->
+    {ok, _} = emqx:update_config([zones], #{}),
+    ok = set_mqtt_conf(minor_gc_every, 4).
+
+-doc """
+With `mqtt.minor_gc_every = infinity` a connection runs no minor garbage
+collection. After it moves to another zone, it uses the setting of that zone.
+""".
+t_minor_gc_every_zone_change(_) ->
+    with_traced_conn(fun(CPid) ->
+        lists:foreach(fun(_) -> CPid ! {tcp_passive, sock} end, lists:seq(1, 4)),
+        ?assertEqual(timeout, await_minor_gc(CPid, 300)),
+        CPid ! {event, {zone_changed, gc_zone}},
+        ?assertEqual(timeout, await_minor_gc(CPid, 300)),
+        CPid ! {tcp_passive, sock},
+        ?assertEqual(ok, await_minor_gc(CPid, 2000)),
+        ?assertEqual(timeout, await_minor_gc(CPid, 300))
+    end).
+
+-doc """
+A connection with messages in its mailbox handles all of them before it runs the
+minor garbage collection that is due, because each collection scans the mailbox.
+""".
+t_minor_gc_waits_for_empty_mailbox(_) ->
+    with_traced_conn(fun(CPid) ->
+        true = erlang:suspend_process(CPid),
+        lists:foreach(fun(_) -> CPid ! {tcp_passive, sock} end, lists:seq(1, 12)),
+        true = erlang:resume_process(CPid),
+        ?assertEqual(ok, await_minor_gc(CPid, 2000)),
+        ?assertEqual(timeout, await_minor_gc(CPid, 300))
+    end).
+
 %%--------------------------------------------------------------------
 %% Helper functions
 %%--------------------------------------------------------------------
@@ -911,6 +1006,28 @@ with_conn(TestFun, Opts) when is_map(Opts) ->
     TestFun(CPid),
     TrapExit orelse emqx_connection:stop(CPid),
     ok.
+
+%% Start a connection and trace the garbage collections that it requests.
+with_traced_conn(TestFun) ->
+    with_conn(fun(CPid) ->
+        _ = erlang:trace_pattern({erlang, garbage_collect, 2}, true, []),
+        1 = erlang:trace(CPid, true, [call]),
+        try
+            TestFun(CPid)
+        after
+            erlang:trace_pattern({erlang, garbage_collect, 2}, false, [])
+        end
+    end).
+
+set_mqtt_conf(Name, Value) ->
+    {ok, _} = emqx:update_config([mqtt, Name], Value),
+    emqx_connection_conf:sync().
+
+await_minor_gc(CPid, Timeout) ->
+    receive
+        {trace, CPid, call, {erlang, garbage_collect, [CPid, [{type, minor}]]}} -> ok
+    after Timeout -> timeout
+    end.
 
 trap_exit(Pid, Reason) ->
     receive

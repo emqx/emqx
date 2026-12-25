@@ -119,7 +119,7 @@ arrow_flight_sni_disable_checked_value_test() ->
         }
         """
     ),
-    ?assertEqual("disable", maps:get(<<"server_name_indication">>, SSL)),
+    ?assertEqual(disable, maps:get(<<"server_name_indication">>, SSL)),
     ?assertEqual(verify_peer, maps:get(<<"verify">>, SSL)).
 
 checked_connector_tls(Raw) ->

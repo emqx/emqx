@@ -28,6 +28,73 @@ This makes EMQX a place where connected-device events can directly trigger safe 
 
 MQTT Agent uses MQTT topics to provide features. Agent topics use `$` prefixes so they are MQTT system topics and are not matched by ordinary `#` subscriptions.
 
+### MQTT Access Control (ACL)
+
+Before enabling MQTT Agent, configure MQTT authentication and authorization for `$cap/#`, `$sess/#`, and `$pipe/#`.
+Deny publish and subscribe access to these topics unless a client needs an explicit grant.
+The `$` prefix does not restrict access.
+
+Use authenticated usernames in the examples below. Do not give these clients superuser access.
+Place the rules before broader rules in `acl.conf`. If you use multiple authorization sources, make sure no earlier source grants broader access to these topics.
+
+#### Basic usage
+
+To trigger pipelines without monitoring Agent activity, allow each authenticated publisher to publish only to the event topics it needs.
+Deny all other publish and subscribe access to `$evt/#`, `$cap/#`, `$sess/#`, and `$pipe/#`.
+
+Suppose the `temperature-check` pipeline triggers on `$evt/factory/line-1/temperature`.
+Allow `temperature-sensor` to publish to that exact topic.
+
+```erlang
+{allow, {username, "temperature-sensor"}, publish, ["$evt/factory/line-1/temperature"]}.
+{deny, all, all, ["$evt/#", "$cap/#", "$sess/#", "$pipe/#"]}.
+```
+
+If other authenticated clients publish events, add a separate publish rule for each client and its required topics before the deny rule. Do not grant publish access to all of `$evt/#`.
+
+#### Monitor interactions or call tools
+
+- Give monitoring clients subscribe access only to the interactions they need to watch. Agent messages can contain application data.
+- Give tool callers publish access only to the request topics for the tool instances they need. Give them subscribe access to the corresponding response topics.
+- Keep session topics read-only for monitoring clients. If a client needs to send session frames directly, grant publish access only to the required session input topics.
+- Keep tool responses, session output, and pipeline events read-only for MQTT clients. If you use `message__request`, grant trusted MQTT responders publish access to the reply topics they need.
+
+To add monitoring or tool calls to the policy above, insert these rules before its deny rule. They let `agent-monitor` watch the `alerts` tool and the `temperature-check` pipeline. They let `alerts-caller` invoke only the `alerts` tool and subscribe to its replies.
+
+```erlang
+{allow, {username, "agent-monitor"}, subscribe, [
+    "$cap/message__publish/alerts/request/+",
+    "$cap/message__publish/alerts/response/+",
+    "$pipe/temperature-check/inst/+/events"
+]}.
+{allow, {username, "alerts-caller"}, publish, ["$cap/message__publish/alerts/request/+"]}.
+{allow, {username, "alerts-caller"}, subscribe, ["$cap/message__publish/alerts/response/+"]}.
+```
+
+#### Authorize a `message__request` responder
+
+Set **Response topic scope** (`response_topic_scope`) in the tool configuration
+to choose which responders may answer. For example, `foo/bar` produces
+`$cap/mqtt_response/foo/bar/<nonce>`. Grant the responder subscribe access to
+its request topic and publish access to the matching reply topics:
+
+```erlang
+{allow, {username, "camera-a"}, subscribe, ["devices/room1/camera/a"]}.
+{allow, {username, "camera-a"}, publish, ["$cap/mqtt_response/foo/bar/+"]}.
+```
+
+Place these grants before the deny rule. The scope must consist of nonempty
+topic levels without wildcards, and no level may start or end with whitespace.
+Leave the scope blank for `$cap/mqtt_response/<nonce>` and grant publish access
+to `$cap/mqtt_response/+`. That grant does not match replies of tools that set a
+scope. Tools that share a scope also share a responder publish grant.
+
+Responders must publish to the exact
+MQTT 5 Response Topic supplied with each request. Responders that already do
+this need no code change. Before upgrading, add the grants for the new reply
+topics. Remove the old `$cap/tmp/response/+` grant after all nodes
+have upgraded and outstanding requests have completed.
+
 ## Tools
 
 Tools are restricted actions that may be used directly by a pipeline step or provided to an LLM step of a pipeline.
@@ -37,6 +104,18 @@ Tools are addressed by type and ID: `type@id`. Type identifies the tool implemen
 ### Tool Topics
 
 Tool calls are MQTT request/response exchanges. The caller publishes a JSON request to the tool instance request topic (`$cap/<type>/<tool_id>/request/<req_id>`) and waits for a JSON response on the matching response topic (`$cap/<type>/<tool_id>/response/<req_id>`):
+
+Percent-encode the type, tool ID, and request ID separately. Leave letters `A-Z` and `a-z`, digits, and `-._~` unchanged. Encode every other UTF-8 byte as `%` followed by two uppercase hex digits. Use `%20` for a space. For example, tool `echo@a/b` with request ID `1` uses `$cap/echo/a%2Fb/request/1` and `$cap/echo/a%2Fb/response/1`. JSON fields keep their original values.
+
+Use the encoded levels in MQTT clients, subscriptions, and ACLs. The broker ignores a request topic that does not follow this encoding and sends no response.
+
+Before upgrading, find types, tool IDs, and request IDs that contain characters other than letters, digits, and `-._~`. Update exact ACL rules, publishers, and response subscriptions that use them. For example:
+
+- The tool ID `a:b` becomes `a%3Ab`.
+- The tool ID `a%2Fb` becomes `a%252Fb`. The level `a%2Fb` now names the tool ID `a/b`.
+- The request ID `a/b` becomes the single level `a%2Fb`. Publish requests to `.../request/a%2Fb` instead of `.../request/a/b`.
+
+Topics for types and IDs that use only letters, digits, and `-._~` do not change. Response filters that end in `/response/+` still match.
 
 The tool decodes the request payload, validates the `args` field against the tool input schema, executes the action, and publishes the result to the response topic with the same `req_id`.
 
@@ -113,6 +192,12 @@ The same pattern applies to other tool types: a `message__publish` instance fixe
 | `kv__read_all` | Read all key-value entries from a last-value EMQX stream. |
 | `kv__del` | Delete one key-value entry from a last-value EMQX stream. |
 | `kv__clear` | Clear all key-value entries from a last-value EMQX stream. |
+
+### HTTP Tool Headers
+
+The Agent API masks the values of sensitive `http` tool headers, such as `Authorization` and `Cookie`, as `******`. When a tool is saved with masked values, the stored values are kept.
+
+When a tool is saved, its header names are converted to lowercase, and only the last header with each name is kept. HTTP header names are case-insensitive, and a header that allows several values takes them as one comma-separated value.
 
 ### Image Handling
 
@@ -245,7 +330,10 @@ The root payload is represented as `Image .` and the PNG bytes are attached sepa
 
 ### Meta-Tools
 
-Meta-tools let users build pipelines that modify Agent configuration. They are ordinary tools, but are usually exposed only to trusted builder workflows.
+Meta-tools read and modify Agent configuration. The plugin does not run them by default.
+The configuration can store meta-tool definitions, but the plugin does not start them and
+rejects their invocation. To run them for a trusted builder workflow, set
+`enable_builder_tools = true` in the Agent plugin configuration.
 
 - `agent__create_tool`
 - `agent__update_tool`
@@ -313,7 +401,7 @@ $pipe/<pipeline_id>/inst/<iid>/events
 Supported step types:
 
 - `call_tool`: invoke a tool such as MQTT publish, HTTP, PostgreSQL, KV, or stream storage and write its result into context.
-- `llm_loop`: send work to a session, expose selected tools as LLM tools, and store the final or structured result when the session replies.
+- `llm_loop`: send work to a session, expose selected tools as LLM tools, and store the final or structured result when the session replies. The LLM tool name is the tool reference with each character other than letters, digits, `_`, and `-` replaced by `_`, cut to its last 64 characters. The tools of one step must have distinct LLM tool names.
 - `break`: stop the pipeline early based on a context value.
 
 ### Pipeline Context
@@ -340,13 +428,6 @@ The main admin UI is served through the plugin API gateway:
 /api/v5/plugin_api/emqx_agent/ui
 ```
 
-Additional pages:
-
-```text
-/api/v5/plugin_api/emqx_agent/builder/ui
-/api/v5/plugin_api/emqx_agent/apple-box/ui
-```
-
 The same management surface is available through plugin API paths under `/api/v5/plugin_api/emqx_agent`:
 
 | Path | Purpose |
@@ -365,12 +446,19 @@ The same management surface is available through plugin API paths under `/api/v5
 
 ## Demo Pages
 
-The plugin includes two browser demos:
+The source tree includes two standalone browser demos. The plugin bundle does not include them.
 
-- **Pipeline Builder** at `/builder/ui`: a chat-style interface for building event-driven AI workflows.
-- **Apple Box Conveyor** at `/apple-box/ui`: an MQTT/AI workflow demo that simulates inspecting apple boxes.
+- **Pipeline Builder**: a chat-style interface for building event-driven AI workflows.
+- **Apple Box Conveyor**: an MQTT/AI workflow demo that simulates inspecting apple boxes.
 
-Provision demo resources from the repository root after EMQX is running with the plugin enabled. Both demos require an OpenAI-compatible API key:
+Serve the demo files locally from the repository root:
+
+```bash
+python3 -m http.server 8000 --bind 127.0.0.1 --directory plugins/emqx_agent/examples
+```
+
+Run EMQX with the plugin enabled before provisioning demo resources.
+Both demos require an OpenAI-compatible API key:
 
 ```bash
 export OPENAI_API_KEY='sk-...'
@@ -393,23 +481,22 @@ Provision the Apple Box Conveyor demo:
 python3 plugins/emqx_agent/demo_apple_box_init.py
 ```
 
-The script creates the `apple-inspector` AI provider, a PostgreSQL connection, apple-box tools, a database table, and an active `apple-box-inspection` pipeline. Open the UI at:
+The script creates the `apple-inspector` AI provider, a PostgreSQL connection, apple-box tools,
+a database table, and an active `apple-box-inspection` pipeline.
+Open the [Apple Box Conveyor page](http://127.0.0.1:8000/apple-box.html).
 
-```text
-/api/v5/plugin_api/emqx_agent/apple-box/ui
-```
-
-Provision the Pipeline Builder demo:
+Enable the [meta-tools](#meta-tools) before provisioning the Pipeline Builder demo:
 
 ```bash
 python3 plugins/emqx_agent/demo_builder_init.py
 ```
 
-The script creates the builder AI provider, a PostgreSQL connection, builder meta-tools, a reply tool, a database table, and an active `pipeline-builder` pipeline. Open the UI at:
+The script creates the builder AI provider, a PostgreSQL connection, builder meta-tools,
+a reply tool, a database table, and an active `pipeline-builder` pipeline.
+Open the [Pipeline Builder page](http://127.0.0.1:8000/builder.html).
 
-```text
-/api/v5/plugin_api/emqx_agent/builder/ui
-```
+In either demo, set **Broker WS** to your EMQX MQTT WebSocket URL and select **Connect**.
+The default URL is `ws://localhost:8083/mqtt`.
 
 The Apple Box initializer recreates its named demo assets. The Pipeline Builder initializer and the teardown script delete all configured Agent pipelines, tools, and connections, including resources unrelated to the demos. To run the teardown script:
 

@@ -25,6 +25,8 @@ config. API code should use the raw CRUD functions so responses preserve the
 same external shape that was submitted by users.
 """.
 
+-include_lib("emqx/include/logger.hrl").
+
 -export([
     init_config/0,
     update_config/2,
@@ -72,7 +74,15 @@ same external shape that was submitted by users.
 -define(CONNECTION_ID, <<"id">>).
 -define(PIPELINES, <<"pipelines">>).
 -define(PIPELINE_ID, <<"pipeline_id">>).
+-define(ID_SECTIONS, [
+    {?TOOLS, duplicate_tools},
+    {?CONNECTIONS, duplicate_connections},
+    {?PIPELINES, duplicate_pipelines}
+]).
 -define(DEFAULT_PIPELINE_KEY_EXPRESSION, <<"message.topic">>).
+-define(HEADERS, <<"headers">>).
+-define(HEADER_NAME, <<"name">>).
+-define(HEADER_VALUE, <<"value">>).
 
 -type tool_type() :: binary().
 -type tool_id() :: binary().
@@ -98,11 +108,12 @@ init_config() ->
 
 -spec update_config(raw_config(), raw_config()) -> ok | {error, term()}.
 update_config(_OldConfig, NewConfig) ->
-    case parse_config(NewConfig) of
-        {ok, Parsed} ->
-            cache_config(Parsed);
-        {error, _} = Error ->
-            Error
+    Config = plain_config(NewConfig),
+    maybe
+        ok ?= validate_unique_ids(Config),
+        ok ?= validate_llm_tool_names(Config),
+        {ok, Parsed} ?= parse_config(Config),
+        cache_config(Parsed)
     end.
 
 -spec parsed_config() -> map().
@@ -173,17 +184,10 @@ lookup_tool(Type, ToolId) ->
 -spec update_tool(tool_type(), tool_id(), raw_tool()) ->
     {ok, raw_tool()} | {error, term()}.
 update_tool(Type, ToolId, Body) when is_map(Body) ->
-    case wrap_tool(put_entry_fields(Body, [{?TOOL_TYPE, Type}, {?TOOL_ID, ToolId}])) of
+    Entry = put_entry_fields(Body, [{?TOOL_TYPE, Type}, {?TOOL_ID, ToolId}]),
+    case wrap_tool(Entry) of
         {ok, Tool} ->
-            case
-                update_raw_config(fun(Config0) ->
-                    Tools0 = entries(Config0, ?TOOLS),
-                    case replace_entry(tool_pred(Type, ToolId), Tool, Tools0) of
-                        {ok, Tools} -> {ok, Config0#{?TOOLS => Tools}};
-                        {error, _} = Error -> Error
-                    end
-                end)
-            of
+            case update_config_entry(?TOOLS, tool_pred(Type, ToolId), Tool) of
                 ok -> lookup_tool(Type, ToolId);
                 {error, _} = Error -> Error
             end;
@@ -239,15 +243,7 @@ lookup_connection(ConnectionId) ->
     {ok, raw_connection()} | {error, term()}.
 update_connection(ConnectionId, Body) when is_map(Body) ->
     Conn = wrap_connection(put_entry_fields(Body, [{?CONNECTION_ID, ConnectionId}])),
-    case
-        update_raw_config(fun(Config0) ->
-            Connections0 = entries(Config0, ?CONNECTIONS),
-            case replace_entry(id_pred(ConnectionId), Conn, Connections0) of
-                {ok, Connections} -> {ok, Config0#{?CONNECTIONS => Connections}};
-                {error, _} = Error -> Error
-            end
-        end)
-    of
+    case update_config_entry(?CONNECTIONS, id_pred(ConnectionId), Conn) of
         ok -> lookup_connection(ConnectionId);
         {error, _} = Error -> Error
     end;
@@ -364,7 +360,64 @@ update_raw_config(Fun) ->
             Error
     end.
 
-normalize_config_for_storage(Config) ->
+update_config_entry(Section, Pred, Entry) ->
+    update_raw_config(fun(Config) ->
+        Entries = entries(Config, Section),
+        case find_entry(Pred, Entries) of
+            {ok, OldEntry} ->
+                Restored = restore_config_entry(Entry, unwrap_union(OldEntry)),
+                {ok, Updated} = replace_entry(Pred, Restored, Entries),
+                {ok, Config#{Section => Updated}};
+            {error, _} = Error ->
+                Error
+        end
+    end).
+
+%% Both the submitted and the stored headers are normalized first, so that
+%% masked headers are restored by their normalized names.
+restore_config_entry(Entry0, OldEntry0) ->
+    Entry = normalize_headers(Entry0),
+    OldEntry = normalize_headers(OldEntry0),
+    case unwrap_union(Entry) of
+        Entry ->
+            emqx_agent_redact:deobfuscate(Entry, OldEntry);
+        Body ->
+            [Record] = maps:keys(Entry),
+            #{Record => emqx_agent_redact:deobfuscate(Body, OldEntry)}
+    end.
+
+%% In every header list, lowercase the header names and keep only the last
+%% header with each name.
+normalize_headers(Map) when is_map(Map) ->
+    maps:map(
+        fun
+            (?HEADERS, Headers) when is_list(Headers) -> normalize_header_list(Headers);
+            (_K, V) -> normalize_headers(V)
+        end,
+        Map
+    );
+normalize_headers(List) when is_list(List) ->
+    [normalize_headers(X) || X <- List];
+normalize_headers(Term) ->
+    Term.
+
+normalize_header_list(Headers) ->
+    {Normalized, _Seen} = lists:foldr(fun keep_last_header/2, {[], #{}}, Headers),
+    Normalized.
+
+keep_last_header(#{?HEADER_NAME := Name0} = Header, {Acc, Seen}) when
+    is_binary(Name0), map_size(Header) == 2, is_map_key(?HEADER_VALUE, Header)
+->
+    Name = string:lowercase(Name0),
+    case Seen of
+        #{Name := _} -> {Acc, Seen};
+        #{} -> {[Header#{?HEADER_NAME := Name} | Acc], Seen#{Name => true}}
+    end;
+keep_last_header(Other, {Acc, Seen}) ->
+    {[Other | Acc], Seen}.
+
+normalize_config_for_storage(Config0) ->
+    Config = normalize_headers(Config0),
     %% NOTE
     %% This is frontend issue workaround.
     %% It renders missing values as `null` instead of defaults, and
@@ -381,10 +434,86 @@ normalize_config_for_storage(Config) ->
     end.
 
 validate_config(Config) ->
-    case validate_tools(Config) of
-        ok -> validate_config_schemas_and_refs(Config);
-        {error, _} = Error -> Error
+    maybe
+        ok ?= validate_unique_ids(Config),
+        ok ?= validate_llm_tool_names(Config),
+        ok ?= validate_tools(Config),
+        validate_config_schemas_and_refs(Config)
     end.
+
+%% The LLM selects a tool by name, so the tools of one LLM step need distinct names.
+validate_llm_tool_names(Config) ->
+    Errors = [
+        {duplicate_llm_tool_names, PipelineId, StepId, Names}
+     || Pipeline <- entries(Config, ?PIPELINES),
+        #{?PIPELINE_ID := PipelineId, <<"steps">> := Steps} <- [unwrap_union(Pipeline)],
+        Step <- Steps,
+        #{?TOOL_TYPE := <<"llm_loop">>, <<"id">> := StepId, <<"tools">> := Tools} <- [
+            unwrap_union(Step)
+        ],
+        Names <- [emqx_agent_pipeline:duplicate_llm_tool_names(Tools)],
+        Names =/= []
+    ],
+    case Errors of
+        [] -> ok;
+        [Error | _] -> {error, Error}
+    end.
+
+%% Every section must have unique entry IDs: the CRUD functions match entries by ID.
+validate_unique_ids(Config) ->
+    validate_unique_ids(Config, ?ID_SECTIONS).
+
+validate_unique_ids(_Config, []) ->
+    ok;
+validate_unique_ids(Config, [{Section, Error} | Rest]) ->
+    Keys = [entry_key(Section, Entry) || Entry <- entries(Config, Section)],
+    case Keys -- lists:usort(Keys) of
+        [] -> validate_unique_ids(Config, Rest);
+        Duplicates -> {error, {Error, lists:usort(Duplicates)}}
+    end.
+
+%% A config stored before IDs were checked can repeat an ID. Keep the first entry
+%% with each ID, the entry that the CRUD functions return, and drop the others.
+drop_duplicate_entries(Config) ->
+    lists:foldl(
+        fun({Section, _Error}, Acc) -> drop_duplicate_entries(Section, Acc) end,
+        Config,
+        ?ID_SECTIONS
+    ).
+
+drop_duplicate_entries(Section, Config) ->
+    {Kept, _Seen} = lists:foldl(
+        fun(Entry, {Acc, Seen}) ->
+            Key = entry_key(Section, Entry),
+            case Seen of
+                #{Key := _} ->
+                    ?SLOG(warning, #{
+                        msg => "agent_config_duplicate_entry_ignored", section => Section, id => Key
+                    }),
+                    {Acc, Seen};
+                #{} ->
+                    {[Entry | Acc], Seen#{Key => true}}
+            end
+        end,
+        {[], #{}},
+        entries(Config, Section)
+    ),
+    Config#{Section => lists:reverse(Kept)}.
+
+entry_key(?TOOLS, Entry) ->
+    #{?TOOL_TYPE := Type, ?TOOL_ID := Id} = unwrap_union(Entry),
+    <<Type/binary, "@", Id/binary>>;
+entry_key(?CONNECTIONS, Entry) ->
+    #{?CONNECTION_ID := Id} = unwrap_union(Entry),
+    Id;
+entry_key(?PIPELINES, Entry) ->
+    #{?PIPELINE_ID := Id} = unwrap_union(Entry),
+    Id.
+
+plain_config({avro_value, _Type, Value}) ->
+    avro_to_plain(Value);
+plain_config(Config) ->
+    Config.
 
 validate_config_schemas_and_refs(Config) ->
     case validate_oai_schemas(Config) of
@@ -576,7 +705,7 @@ parse_config(Config) when is_map(Config) ->
     case validate_pipelines(maps:get(?PIPELINES, Config, [])) of
         ok ->
             case validate_pipeline_tool_refs(Config) of
-                ok -> {ok, normalize_config(Config)};
+                ok -> {ok, normalize_config(drop_duplicate_entries(Config))};
                 {error, _} = Error -> Error
             end;
         {error, _} = Error ->
@@ -691,15 +820,17 @@ pipeline_pred(PipelineId) ->
     end.
 
 normalize_config(Config) ->
-    Config1 = maybe_put(#{}, ?TOOLS, normalize_entries(maps:get(?TOOLS, Config, []))),
+    Root = maps:with([<<"enable_builder_tools">>], Config),
+    Config1 = maybe_put(Root, ?TOOLS, normalize_entries(maps:get(?TOOLS, Config, []))),
     Config2 = maybe_put(
         Config1, ?CONNECTIONS, normalize_entries(maps:get(?CONNECTIONS, Config, []))
     ),
     maybe_put(Config2, ?PIPELINES, normalize_pipelines(maps:get(?PIPELINES, Config, []))).
 
 prepare_config_for_storage(Config) when is_map(Config) ->
+    Root = maps:with([<<"enable_builder_tools">>], Config),
     Config1 = maybe_put(
-        #{}, ?TOOLS, [wrap_tool_for_storage(Entry) || Entry <- maps:get(?TOOLS, Config, [])]
+        Root, ?TOOLS, [wrap_tool_for_storage(Entry) || Entry <- maps:get(?TOOLS, Config, [])]
     ),
     Config2 = maybe_put(
         Config1,

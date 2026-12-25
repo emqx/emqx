@@ -36,8 +36,14 @@ groups() ->
         {parse, [parallel], [
             t_parse_cont,
             t_parse_frame_too_large,
+            t_parse_max_size_counts_fixed_header,
+            t_transport_packet_size,
             t_serialize_frame_at_max_size,
             t_parse_frame_malformed_variable_byte_integer,
+            t_parse_remaining_len_five_bytes_pingreq,
+            t_parse_remaining_len_five_bytes_disconnect,
+            t_parse_remaining_len_five_bytes_publish,
+            t_parse_remaining_len_four_bytes_max,
             t_parse_malformed_utf8_string,
             t_parse_utf8_topic_byte_positions,
             t_default_parse_state_is_strict,
@@ -60,6 +66,8 @@ groups() ->
             t_parse_repeated_user_property_strict,
             t_parse_connect_user_property_limit,
             t_parse_connect_packet_too_large,
+            t_parse_max_connect_size_counts_fixed_header,
+            t_parse_connect_uses_lower_packet_limit,
             t_serialize_parse_connect_without_clientid,
             t_serialize_parse_connect_with_will,
             t_serialize_parse_connect_with_malformed_will,
@@ -233,6 +241,77 @@ t_parse_frame_too_large(_) ->
     ?ASSERT_FRAME_THROW(#{cause := frame_too_large}, parse_serialize(Packet, #{max_size => 512})),
     ?assertEqual(Packet, parse_serialize(Packet, #{max_size => 2048, version => ?MQTT_PROTO_V4})).
 
+-doc """
+`max_size' is a limit on the whole packet, fixed header included. A PUBLISH of
+exactly the limit parses; with the limit one byte lower it is refused, and the
+error reports the whole packet size. The Remaining Length takes 1, 2, 3 and 4
+bytes.
+""".
+t_parse_max_size_counts_fixed_header(_) ->
+    lists:foreach(
+        fun(RemLen) ->
+            assert_packet_size_limit(max_size, frame_too_large, publish_frame(RemLen))
+        end,
+        [127, 128, 16383, 16384, 2097151, 2097152]
+    ).
+
+-doc """
+The transport `packet_size' is 2 bytes below the limit on the whole packet, and
+never 0, which means no limit.
+""".
+t_transport_packet_size(_) ->
+    ?assertEqual(1, emqx_frame:transport_packet_size(1)),
+    ?assertEqual(1, emqx_frame:transport_packet_size(2)),
+    ?assertEqual(1, emqx_frame:transport_packet_size(3)),
+    ?assertEqual(1024, emqx_frame:transport_packet_size(1026)).
+
+%% A QoS 0 PUBLISH to topic `t' with the given Remaining Length.
+publish_frame(RemLen) ->
+    Payload = binary:copy(<<0>>, RemLen - 3),
+    <<(?PUBLISH bsl 4), (encode_vbi(RemLen))/binary, 0, 1, "t", Payload/binary>>.
+
+%% Parse `Frame' with the limit `Key' at the frame size minus 1, the frame size
+%% and the frame size plus 1: whole, with the first 5 bytes one at a time, and
+%% with `parse_complete/2'.
+assert_packet_size_limit(Key, Cause, Frame) ->
+    Size = byte_size(Frame),
+    <<Head:5/binary, Tail/binary>> = Frame,
+    Chunks = [<<B>> || <<B>> <= Head] ++ [Tail],
+    lists:foreach(
+        fun(Limit) ->
+            State = emqx_frame:initial_parse_state(#{Key => Limit}),
+            case Limit < Size of
+                true ->
+                    Err = #{cause => Cause, limit => Limit, received => Size},
+                    ?assertThrow({?FRAME_PARSE_ERROR, Err}, emqx_frame:parse(Frame, State)),
+                    ?assertThrow({?FRAME_PARSE_ERROR, Err}, parse_chunks(Chunks, State)),
+                    ?assertThrow(
+                        {?FRAME_PARSE_ERROR, Err}, emqx_frame:parse_complete(Frame, State)
+                    );
+                false ->
+                    {Packet, <<>>, _} = emqx_frame:parse(Frame, State),
+                    ?assertMatch(#mqtt_packet{}, Packet),
+                    ?assertEqual(Packet, parse_chunks(Chunks, State)),
+                    ?assertEqual(Packet, parse_complete_packet(Frame, State))
+            end
+        end,
+        [Size - 1, Size, Size + 1]
+    ).
+
+%% `parse_complete/2' returns a CONNECT together with the next parse state.
+parse_complete_packet(Frame, State) ->
+    case emqx_frame:parse_complete(Frame, State) of
+        [Packet, _NState] -> Packet;
+        Packet -> Packet
+    end.
+
+parse_chunks([Chunk], State) ->
+    {Packet, <<>>, _} = emqx_frame:parse(Chunk, State),
+    Packet;
+parse_chunks([Chunk | Rest], State) ->
+    {_More, NState} = emqx_frame:parse(Chunk, State),
+    parse_chunks(Rest, NState).
+
 %% MQTT-3.1.2-24 forbids only packets *exceeding* Maximum Packet Size, so a
 %% packet whose serialized size is exactly the limit must still be sent.
 t_serialize_frame_at_max_size(_) ->
@@ -257,6 +336,42 @@ t_parse_frame_malformed_variable_byte_integer(_) ->
     ?ASSERT_FRAME_THROW(
         malformed_variable_byte_integer,
         emqx_frame:parse(MalformedPayload, ParseState)
+    ).
+
+-doc """
+A Remaining Length is at most four bytes long. A five-byte zero Remaining
+Length on PINGREQ is rejected, whole and in chunks.
+""".
+t_parse_remaining_len_five_bytes_pingreq(_) ->
+    assert_remaining_len_too_long(<<16#C0, 16#80, 16#80, 16#80, 16#80, 0>>).
+
+-doc """
+A five-byte zero Remaining Length on DISCONNECT is rejected, whole and in
+chunks.
+""".
+t_parse_remaining_len_five_bytes_disconnect(_) ->
+    assert_remaining_len_too_long(<<16#E0, 16#80, 16#80, 16#80, 16#80, 0>>).
+
+-doc """
+A five-byte non-zero Remaining Length on PUBLISH is rejected, whole and in
+chunks. The body that follows is a valid MQTT 5 PUBLISH of 5 bytes.
+""".
+t_parse_remaining_len_five_bytes_publish(_) ->
+    assert_remaining_len_too_long(
+        <<16#30, 16#85, 16#80, 16#80, 16#80, 0, 0, 1, $t, 0, $x>>
+    ).
+
+-doc """
+The largest four-byte Remaining Length is accepted. The parser waits for the
+body, whole and in chunks.
+""".
+t_parse_remaining_len_four_bytes_max(_) ->
+    Bin = <<16#30, 16#FF, 16#FF, 16#FF, 16#7F>>,
+    lists:foreach(
+        fun(Chunks) ->
+            ?assertMatch({Need, _} when is_integer(Need), parse_chunks_until_done(Chunks))
+        end,
+        remaining_len_chunks(Bin)
     ).
 
 t_parse_malformed_utf8_string(_) ->
@@ -728,6 +843,41 @@ t_parse_connect_packet_too_large(_) ->
     Publish = ?PUBLISH_PACKET(?QOS_0, <<"t">>, undefined, binary:copy(<<"x">>, 2048)),
     PublishBin = iolist_to_binary(emqx_frame:serialize(Publish)),
     ?assertMatch({Publish, <<>>, _}, emqx_frame:parse(PublishBin, PState)).
+
+-doc """
+`max_connect_size' is a limit on the whole CONNECT packet, fixed header
+included, with a Remaining Length of 1 and of 2 bytes.
+""".
+t_parse_max_connect_size_counts_fixed_header(_) ->
+    Small = make_v5_connect_frame(user_properties(1)),
+    Large = make_v5_connect_frame(user_properties(20)),
+    ?assertMatch(<<_, 0:1, _:7, _/binary>>, Small),
+    ?assertMatch(<<_, 1:1, _:7, 0:1, _:7, _/binary>>, Large),
+    assert_packet_size_limit(max_connect_size, connect_packet_too_large, Small),
+    assert_packet_size_limit(max_connect_size, connect_packet_too_large, Large).
+
+t_parse_connect_uses_lower_packet_limit(_) ->
+    Frame = make_v5_connect_frame(user_properties(20)),
+    Size = byte_size(Frame),
+    <<Head:5/binary, Tail/binary>> = Frame,
+    Chunks = [<<B>> || <<B>> <= Head] ++ [Tail],
+    lists:foreach(
+        fun({Limit, ConnectLimit}) ->
+            Opts = #{max_size => Limit, max_connect_size => ConnectLimit, expect_connect => true},
+            State = emqx_frame:initial_parse_state(Opts),
+            Err = #{cause => connect_packet_too_large, limit => Limit, received => Size},
+            ?ASSERT_FRAME_THROW(Err, emqx_frame:parse(Frame, State)),
+            ?ASSERT_FRAME_THROW(Err, parse_chunks(Chunks, State)),
+            ?ASSERT_FRAME_THROW(Err, emqx_frame:parse_complete(Frame, State))
+        end,
+        %% CONNECT exceeds only max_size, then both limits.
+        [{Size - 1, Size + 1}, {Size - 2, Size - 1}]
+    ),
+    AtLimit = emqx_frame:initial_parse_state(#{max_size => Size, max_connect_size => Size + 1}),
+    {Packet, <<>>, _} = emqx_frame:parse(Frame, AtLimit),
+    ?assertMatch(?CONNECT_PACKET(_), Packet),
+    ?assertEqual(Packet, parse_chunks(Chunks, AtLimit)),
+    ?assertEqual(Packet, parse_complete_packet(Frame, AtLimit)).
 
 user_properties(N) ->
     iolist_to_binary([
@@ -1593,6 +1743,39 @@ parse_to_packet(Bin, Opts) ->
     PState = emqx_frame:initial_parse_state(Opts),
     {Packet, <<>>, _} = emqx_frame:parse(Bin, PState),
     Packet.
+
+%% Bin delivered whole, one byte at a time, and split after the third byte of
+%% the Remaining Length.
+remaining_len_chunks(Bin) ->
+    <<Head:4/binary, Tail/binary>> = Bin,
+    [
+        [Bin],
+        [<<B>> || <<B>> <= Bin],
+        [Head, Tail]
+    ].
+
+assert_remaining_len_too_long(Bin) ->
+    lists:foreach(
+        fun(Chunks) ->
+            ?ASSERT_FRAME_THROW(malformed_variable_byte_integer, parse_chunks_until_done(Chunks))
+        end,
+        remaining_len_chunks(Bin)
+    ).
+
+%% Feed Chunks to a fresh parser. Return the first result that does not ask
+%% for more bytes, or the last result.
+parse_chunks_until_done(Chunks) ->
+    parse_chunks_until_done(Chunks, emqx_frame:initial_parse_state()).
+
+parse_chunks_until_done([Chunk | Chunks], ParseState) ->
+    case emqx_frame:parse(Chunk, ParseState) of
+        {some_more, NParseState} when Chunks =/= [] ->
+            parse_chunks_until_done(Chunks, NParseState);
+        {Need, NParseState} when is_integer(Need), Chunks =/= [] ->
+            parse_chunks_until_done(Chunks, NParseState);
+        Result ->
+            Result
+    end.
 
 payload(Len) -> iolist_to_binary(lists:duplicate(Len, 1)).
 

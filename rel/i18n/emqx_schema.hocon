@@ -57,6 +57,8 @@ base_listener_max_connections.label:
 
 mqtt_peer_cert_as_username.desc:
 """Use the CN, DN field in the peer certificate or the entire certificate content as Username. Only works for the TLS connection.
+When this setting supplies a username, the client's SCRAM username or canonical Kerberos username must match it during authentication and re-authentication.
+For example, with <code>cn</code> and a certificate CN of <code>alice</code>, authenticate as <code>alice</code>. The MQTT CONNECT username can be omitted or different.
 Supported configurations are the following:
 - <code>cn</code>: CN field of the certificate
 - <code>dn</code>: DN field of the certificate
@@ -1353,6 +1355,24 @@ Hibernating and waking up too often can cause CPU utilization to increase, as th
 common_ssl_opts_schema_hibernate_after.label:
 """Hibernate After"""
 
+common_ssl_opts_schema_signature_algs.desc:
+"""The signature schemes that this side of the TLS connection accepts and offers, in order of preference.
+Give an array of names, or one string with names separated by commas, for example
+<code>["default", "rsa_pss_rsae_sha256"]</code> or <code>"default,rsa_pss_rsae_sha256"</code>.
+
+When this field is not set and TLS 1.3 is enabled, EMQX uses the default list of the Erlang/OTP <code>ssl</code> application,
+and adds the SLH-DSA schemes that the linked OpenSSL library supports.
+
+Set this field to <code>["default"]</code> to use only the default list of the <code>ssl</code> application, without the SLH-DSA schemes.
+
+Any other list replaces the default list. The name <code>default</code> in the list stands for the default list of the <code>ssl</code> application.
+A list without <code>default</code> can stop a peer from connecting.
+
+This option has an effect only with TLS 1.2 or TLS 1.3 (and DTLS 1.2)."""
+
+common_ssl_opts_schema_signature_algs.label:
+"""Signature Algorithms"""
+
 quic_ssl_opts_hibernate_after.desc:
 """Deprecated. This setting has no effect on a QUIC listener.
 A QUIC connection uses `mqtt.hibernate_after` of the listener's zone."""
@@ -1382,13 +1402,22 @@ server_ssl_opts_schema_ocsp_responder_url.label:
 """OCSP Responder URL"""
 
 mqtt_idle_timeout.desc:
-"""Configure the duration of time that a connection can remain idle (i.e., without any data transfer) before being:
-  - Automatically disconnected  if no CONNECT package is received from the client yet.
-  - Put into hibernation mode to save resources if some CONNECT packages are already received.
-Note: Please set the parameter with caution as long idle time will lead to resource waste."""
+"""The time that a new connection can stay without a CONNECT packet. When no CONNECT packet arrives in this time, the broker closes the connection.
+After the CONNECT packet, this option has no effect. `hibernate_after` controls hibernation, and `stats_emit_interval` controls the statistics timer.
+Note: A long time keeps the resources of a silent connection for longer."""
 
 mqtt_idle_timeout.label:
 """Idle Timeout"""
+
+mqtt_stats_emit_interval.desc:
+"""How often an active connection updates its socket byte counters, its send queue size and its session gauges (subscriptions, inflight messages, message queue) in the client statistics that the REST API and the Dashboard read.
+On the same timer, the connection checks its send queue for congestion, raises or clears the congestion alarm, and applies changes of the limiter configuration.
+The packet and message counters do not use this timer. They change when a packet arrives or leaves.
+An idle connection stops the timer until its next packet.
+A shorter period keeps these statistics fresher. It costs one socket query per connection in each period."""
+
+mqtt_stats_emit_interval.label:
+"""Statistics Emit Interval"""
 
 mqtt_hibernate_after.desc:
 """Put an established connection into hibernation after this period without any activity.
@@ -1401,10 +1430,30 @@ This setting does not affect how long a new connection may wait before it sends 
 mqtt_hibernate_after.label:
 """Hibernate After"""
 
+mqtt_min_heap_size.desc:
+"""Minimum heap size in words for each new MQTT connection process on TCP and TLS listeners.
+The runtime rounds this value up to a supported heap size.
+Changes apply to new connections only."""
+
+mqtt_min_heap_size.label:
+"""Minimum connection heap size"""
+
+mqtt_minor_gc_every.desc:
+"""Run a minor garbage collection each time an MQTT connection process has handled this number of internal messages. Set to `infinity` to disable it.
+One MQTT packet can take more than one internal message.
+When more messages are waiting, the connection handles them first and then runs the collection.
+A lower value usually reduces memory usage and increases CPU usage.
+This setting applies to TCP, TLS and QUIC connections, with both the `gen_tcp` and the `socket` backend. It does not affect WebSocket connections.
+Changes apply to new connections only."""
+
+mqtt_minor_gc_every.label:
+"""Minor GC Every N Messages"""
+
 mqtt_minor_gc_after.desc:
 """Run a minor garbage collection after this period of mailbox inactivity on TCP connections using the `socket` backend, or set to `infinity` to disable it.
 For finite values, the connection then starts waiting for the `hibernate_after` timeout.
 This option exposes a CPU-vs-memory tradeoff: setting this delay to lower values generally leads to smaller VM memory footprints under a range of synthetic workloads at the cost of minor increase in CPU usage.
+This collection is in addition to the one that `minor_gc_every` configures.
 It does not affect the `gen_tcp` backend."""
 
 mqtt_minor_gc_after.label:
@@ -1573,6 +1622,36 @@ For a detailed description of the PROXY protocol, please refer to: https://www.h
 mqtt_listener_proxy_protocol_timeout.label:
 """Proxy protocol timeout"""
 
+listener_tarpit.desc:
+"""Holds connections refused by the connection rate limit (<code>max_conn_rate</code>) open for a delay, then closes them with a TCP reset. EMQX does not read from a held connection and sends nothing to it.
+
+Without the tarpit, a refused connection is closed at once, and a client that reconnects in a loop comes back at once. A held client waits for the delay before it can reconnect.
+
+Each held connection uses one file descriptor. When the tarpit is full, a refused connection is closed at once."""
+
+listener_tarpit.label:
+"""Tarpit"""
+
+listener_tarpit_delay.desc:
+"""How long a connection refused by the connection rate limit is held before it is closed. <code>0s</code> turns the tarpit off.
+
+Keep the delay below the connect timeout of the clients, which is often about 30 seconds. A client that gives up first reconnects at its own pace, and its slot stays taken for the rest of the delay."""
+
+listener_tarpit_delay.label:
+"""Tarpit Delay"""
+
+listener_tarpit_size.desc:
+"""The maximum number of connections held at a time by this listener, on each node.
+
+<code>auto</code> derives the size from the listener's <code>max_conn_rate</code>: rate (connections per second) multiplied by the delay (seconds). The held clients then come back at about the rate the listener accepts. The size is at most 10% of the maximum number of file descriptors of the node.
+
+<code>auto</code> does not use the zone's <code>max_conn_rate</code>. A listener with no <code>max_conn_rate</code> of its own gets the size 0 from <code>auto</code>. To hold the connections that the zone's rate limit refuses on such a listener, set a number.
+
+<code>0</code> turns the tarpit off."""
+
+listener_tarpit_size.label:
+"""Tarpit Size"""
+
 fields_mqtt_quic_listener_idle_timeout.desc:
 """How long a connection can go idle before it is gracefully shut down. 0 to disable"""
 
@@ -1626,7 +1705,8 @@ mqtt_max_packet_size.label:
 mqtt_max_connect_packet_size.desc:
 """Maximum size of a CONNECT packet. Maximum: 256 MB.
 EMQX closes the connection when a CONNECT packet is larger than this.
-This limit applies in addition to `max_packet_size`, and the smaller of the two applies to CONNECT."""
+This limit applies in addition to `max_packet_size`, and the smaller of the two applies to CONNECT.
+A value above `max_packet_size` has no effect."""
 
 mqtt_max_connect_packet_size.label:
 """Max CONNECT Packet Size"""
@@ -2131,6 +2211,15 @@ authz_include_mountpoint {
     When enabled, the target topics and topic filters are prefixed by the topic mountpoint before being matched against ACL rules or by authorization backends.~"""
 }
 
+banned {
+  label: "Banned Clients"
+  desc: """~
+    Settings for banned clients: a file of bans to load at startup, and the tarpit that holds a banned client at its CONNECT.~"""
+}
+
+banned_bootstrap_file.label:
+"""Bootstrap File"""
+
 banned_bootstrap_file.desc:
 """The bootstrap file is a CSV file used to batch loading banned data when initializing a single node or cluster, in other words, the import operation is performed only if there is no data in the database.
 
@@ -2148,6 +2237,30 @@ See the documentation for details on each field.
 
 Each row in the rest of this file must contain the same number of columns as the header line,
 and column can be omitted then its value will be `undefined`."""
+
+banned_tarpit {
+  label: "Tarpit for Banned Clients"
+  desc: """~
+    Hold a banned client at its CONNECT, instead of a reply with CONNACK "Banned".
+    The tarpit applies to the tcp, ssl, ws and wss listeners. It does not apply to QUIC listeners or to gateways.~"""
+}
+
+banned_tarpit_delay {
+  label: "Tarpit Delay"
+  desc: """~
+    The time that EMQX holds a banned client before it closes the connection.
+    During this time, EMQX sends no CONNACK and no DISCONNECT, and does not read from the connection.
+    The value `0s` disables the tarpit. The maximum is `5m`.
+    A held client keeps its connection process and counts toward the listener connection limits until the connection closes.~"""
+}
+
+banned_tarpit_max {
+  label: "Max Tarpitted Clients"
+  desc: """~
+    The maximum number of banned clients that EMQX holds at the same time on each node.
+    When this number is reached, EMQX replies to the next banned client with CONNACK "Banned" at once.
+    The value `0` disables the tarpit.~"""
+}
 
 socket_tcp_keepalive.desc:
 """Enable TCP keepalive.

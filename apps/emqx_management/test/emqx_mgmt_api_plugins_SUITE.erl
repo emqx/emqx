@@ -84,6 +84,18 @@ init_per_testcase(t_cluster_rejects_invalid_local_config_on_start = TestCase, Co
         {cluster, Cluster}
         | Config
     ];
+init_per_testcase(TestCase, Config0) when
+    TestCase =:= t_cluster_install_rejected_by_peer;
+    TestCase =:= t_cluster_install_rejected_by_initiator
+->
+    Config = [{api_port, emqx_common_test_helpers:select_free_port(tcp)} | Config0],
+    Cluster = [Node1 | _] = cluster(TestCase, Config),
+    {ok, API} = init_api(Node1),
+    [
+        {api, API},
+        {cluster, Cluster}
+        | Config
+    ];
 init_per_testcase(t_cluster_rolls_back_partial_start_failure = TestCase, Config0) ->
     Config = [{api_port, emqx_common_test_helpers:select_free_port(tcp)} | Config0],
     Cluster = [Node1 | _] = cluster(TestCase, Config),
@@ -111,7 +123,9 @@ end_per_testcase(TestCase, Config) when
     TestCase =:= t_cluster_update_order;
     TestCase =:= t_cluster_rejects_invalid_local_config_on_start;
     TestCase =:= t_cluster_rolls_back_partial_start_failure;
-    TestCase =:= t_cluster_sync_reports_a_busy_peer
+    TestCase =:= t_cluster_sync_reports_a_busy_peer;
+    TestCase =:= t_cluster_install_rejected_by_peer;
+    TestCase =:= t_cluster_install_rejected_by_initiator
 ->
     Cluster = ?config(cluster, Config),
     emqx_cth_cluster:stop(Cluster),
@@ -402,9 +416,17 @@ t_pinned_plugin(_Config) ->
     ConfigPath = emqx_mgmt_api_test_util:api_path(["plugins", NameVsn, "config"]),
     {200, Config0} = emqx_mgmt_api_test_util:simple_request(get, ConfigPath, ""),
     ?assertMatch(#{<<"hostname">> := <<"localhost">>}, Config0),
+    %% The read API masks the password, and the update keeps the stored one.
+    ?assertMatch(
+        #{<<"auth">> := #{<<"password">> := #{<<"string">> := <<"******">>}}}, Config0
+    ),
     Config1 = Config0#{<<"port">> => 3308},
     ?assertMatch({204, _}, emqx_mgmt_api_test_util:simple_request(put, ConfigPath, Config1)),
     ?assertEqual({200, Config1}, emqx_mgmt_api_test_util:simple_request(get, ConfigPath, "")),
+    Stored1 = emqx_plugins:get_config(NameVsn),
+    ?assertMatch(
+        #{<<"port">> := 3308, <<"auth">> := #{<<"password">> := #{<<"string">> := _}}}, Stored1
+    ),
     ?assert(filelib:is_regular(emqx_plugins_fs:config_file_path(NameVsn))),
     %% A node whose plugin discovery call crashes is still asked to update, so
     %% that a failure on it is reported instead of skipped.
@@ -458,7 +480,7 @@ t_pinned_plugin(_Config) ->
         ok,
         emqx_mgmt_api_plugins:do_update_plugin_config_v4(OtherVsn, #{<<"hostname">> => <<"x">>})
     ),
-    ?assertEqual(Config1, emqx_plugins:get_config(NameVsn)),
+    ?assertEqual(Stored1, emqx_plugins:get_config(NameVsn)),
     ?assert(plugin_is_running(NameVsn)),
     ok.
 
@@ -779,6 +801,104 @@ t_upload_download_config(_Config) ->
     ),
     %% Clean up
     {ok, []} = uninstall_plugin(NameVsn).
+
+-doc """
+The config read API masks credentials, the config update API keeps the stored values for
+masked fields, and the download API returns the stored config. The test plugin has no code,
+so the masking does not depend on plugin code.
+""".
+t_config_redaction(Config) ->
+    %% A plain password, a string union credential, a header list, and a union
+    %% whose record holds a password.
+    Schema =
+        ~"""
+    {"type": "record", "name": "redact_plugin", "fields": [
+        {"name": "foo", "type": "string"},
+        {"name": "password", "type": "string"},
+        {"name": "token", "type": ["null", "string"]},
+        {"name": "headers", "type": {"type": "array", "items": {
+            "type": "record", "name": "NameValue", "fields": [
+                {"name": "name", "type": "string"},
+                {"name": "value", "type": "string"}
+            ]
+        }}},
+        {"name": "auth", "type": ["null", {
+            "type": "record", "name": "Auth", "fields": [
+                {"name": "user", "type": "string"},
+                {"name": "password", "type": "string"}
+            ]
+        }]}
+    ]}
+    """,
+    %% The plugin name is not used by other cases: the broker keeps the local
+    %% config of a plugin by its name, also after the plugin is uninstalled.
+    PackagePath = make_test_plugin_package(
+        Config,
+        "redact_plugin",
+        "1.0.0",
+        "redact_plugin",
+        "0.1.0",
+        Schema,
+        ~"""
+        foo = "bar"
+        password = "secret"
+        token {string = "token-secret"}
+        headers = [
+            {name = "Authorization", value = "Bearer token"},
+            {name = "X-Label", value = "visible"}
+        ]
+        auth {Auth {user = "u", password = "auth-secret"}}
+        """,
+        <<"{application, redact_plugin, [{vsn, \"0.1.0\"}]}.\n">>
+    ),
+    NameVsn = filename:basename(PackagePath, ?PACKAGE_SUFFIX),
+    on_exit(fun() ->
+        _ = emqx_plugins:ensure_stopped(NameVsn),
+        _ = emqx_plugins:ensure_disabled(NameVsn),
+        _ = emqx_plugins:ensure_uninstalled(NameVsn),
+        _ = emqx_plugins:delete_package(NameVsn),
+        _ = file:delete(emqx_plugins_fs:config_file_path(NameVsn))
+    end),
+    ok = allow_package(PackagePath),
+    ok = install_plugin(PackagePath),
+    %% The read API masks every credential and keeps other values.
+    ConfigPath = emqx_mgmt_api_test_util:api_path(["plugins", NameVsn, "config"]),
+    {ok, ReadBody} = emqx_mgmt_api_test_util:request_api(get, ConfigPath),
+    Redacted = emqx_utils_json:decode(ReadBody),
+    ?assertEqual(
+        #{
+            <<"foo">> => <<"bar">>,
+            <<"password">> => <<"******">>,
+            <<"token">> => #{<<"string">> => <<"******">>},
+            <<"headers">> => [
+                #{<<"name">> => <<"Authorization">>, <<"value">> => <<"******">>},
+                #{<<"name">> => <<"X-Label">>, <<"value">> => <<"visible">>}
+            ],
+            <<"auth">> => #{
+                <<"Auth">> => #{<<"user">> => <<"u">>, <<"password">> => <<"******">>}
+            }
+        },
+        Redacted
+    ),
+    %% The update with masked values keeps the stored credentials.
+    ?assertMatch({ok, 204, _}, update_plugin_config(NameVsn, Redacted#{<<"foo">> => <<"baz">>})),
+    Stored = #{
+        <<"foo">> => <<"baz">>,
+        <<"password">> => <<"secret">>,
+        <<"token">> => #{<<"string">> => <<"token-secret">>},
+        <<"headers">> => [
+            #{<<"name">> => <<"Authorization">>, <<"value">> => <<"Bearer token">>},
+            #{<<"name">> => <<"X-Label">>, <<"value">> => <<"visible">>}
+        ],
+        <<"auth">> => #{
+            <<"Auth">> => #{<<"user">> => <<"u">>, <<"password">> => <<"auth-secret">>}
+        }
+    },
+    ?assertEqual(Stored, emqx_plugins:get_config(NameVsn)),
+    %% The download returns the stored config with the credentials.
+    DownloadPath = emqx_mgmt_api_test_util:api_path(["plugins", NameVsn, "config", "download"]),
+    {ok, DownloadBody} = emqx_mgmt_api_test_util:request_api(get, DownloadPath),
+    ?assertEqual(Stored, emqx_utils_json:decode(DownloadBody)).
 
 -doc """
 A JSON body on the config upload endpoint returns 400 BAD_FORM_DATA, not 500.
@@ -1992,6 +2112,127 @@ t_cluster_rolls_back_partial_start_failure(Config) ->
         lists:sort([Status || #{<<"status">> := Status} <- RunningStatus])
     ).
 
+-doc """
+When a peer rejects an uploaded package, the upload returns 400 and names the
+nodes that installed it. A DELETE removes it from every node.
+""".
+t_cluster_install_rejected_by_peer(Config) ->
+    [_Initiator, Peer] = ?config(cluster, Config),
+    cluster_install_rejected_by(Peer, Config).
+
+-doc """
+When the node that serves the upload rejects the package, the upload returns
+400 and names the nodes that installed it. A DELETE through the same node, which
+does not hold the package, removes it from every node.
+""".
+t_cluster_install_rejected_by_initiator(Config) ->
+    [Initiator, _Peer] = ?config(cluster, Config),
+    cluster_install_rejected_by(Initiator, Config).
+
+cluster_install_rejected_by(RejectingNode, Config) ->
+    Nodes = ?config(cluster, Config),
+    [InstalledNode] = Nodes -- [RejectingNode],
+    PackagePath = make_test_plugin_package(
+        Config,
+        test_plugin_schema(),
+        <<"foo = \"bar\"\n">>
+    ),
+    NameVsn = filename:basename(PackagePath, ?PACKAGE_SUFFIX),
+    ?ON(hd(Nodes), ok = allow_installation(NameVsn)),
+    ok = load_app_outside_package(RejectingNode),
+    {400, Response} = upload_plugin_into_cluster(Config, PackagePath),
+    ?assertEqual(<<"BAD_PLUGIN_INFO">>, maps:get(<<"code">>, Response)),
+    Message = maps:get(<<"message">>, Response),
+    ?assertMatch(
+        {match, _},
+        re:run(
+            Message,
+            [
+                "^node ",
+                atom_to_binary(RejectingNode),
+                ": .*\\. The package was installed on node\\(s\\) ",
+                atom_to_binary(InstalledNode),
+                "\\. To remove it from the cluster, call DELETE /api/v5/plugins/",
+                NameVsn,
+                "$"
+            ]
+        ),
+        Message
+    ),
+    ?assertEqual(
+        [{N, N =:= InstalledNode} || N <- Nodes], nodes_holding_package(Nodes, NameVsn)
+    ),
+    ?assertMatch(
+        {ok, {{"HTTP/1.1", 204, _}, _, _}},
+        emqx_mgmt_api_test_util:request_api(
+            delete, plugin_path_in_cluster(Config, NameVsn), [], auth(Config), [], #{
+                return_all => true
+            }
+        )
+    ),
+    ?assertEqual([{N, false} || N <- Nodes], nodes_holding_package(Nodes, NameVsn)),
+    ?assertEqual([{N, false} || N <- Nodes], nodes_configuring_plugin(Nodes, NameVsn)).
+
+%% Load the application spec of the test plugin without an `ebin' directory in
+%% the code path, so that the node refuses to install the test plugin package.
+load_app_outside_package(Node) ->
+    ?ON(Node, application:load({application, invalid_plugin, [{vsn, "0.1.0"}]})).
+
+%% Whether each node holds the plugin package or its install directory.
+nodes_holding_package(Nodes, NameVsn) ->
+    [
+        {Node,
+            ?ON(
+                Node,
+                emqx_plugins:install_state(NameVsn) =/= absent orelse
+                    emqx_plugins:is_package_present(NameVsn) =/= false
+            )}
+     || Node <- Nodes
+    ].
+
+%% Whether each node has the plugin in `plugins.states'.
+nodes_configuring_plugin(Nodes, NameVsn) ->
+    [
+        {Node,
+            ?ON(
+                Node,
+                lists:any(
+                    fun(#{name_vsn := NV}) -> bin(NV) =:= bin(NameVsn) end,
+                    emqx:get_config([plugins, states], [])
+                )
+            )}
+     || Node <- Nodes
+    ].
+
+bin(X) -> iolist_to_binary(X).
+
+upload_plugin_into_cluster(Config, FilePath) ->
+    #{host := Host, auth := Auth} = get_host_and_auth(Config),
+    Path = emqx_mgmt_api_test_util:api_path(Host, ["plugins", "install"]),
+    case
+        emqx_mgmt_api_test_util:upload_request(
+            Path,
+            FilePath,
+            "plugin",
+            <<"application/gzip">>,
+            [],
+            Auth
+        )
+    of
+        {ok, {{"HTTP/1.1", 204, _}, _Headers, <<>>}} ->
+            {204, <<>>};
+        {ok, {{"HTTP/1.1", StatusCode, _}, _Headers, Body}} ->
+            {StatusCode, emqx_utils_json:decode(Body)}
+    end.
+
+plugin_path_in_cluster(Config, NameVsn) ->
+    #{host := Host} = get_host_and_auth(Config),
+    emqx_mgmt_api_test_util:api_path(Host, ["plugins", NameVsn]).
+
+auth(Config) ->
+    #{auth := Auth} = get_host_and_auth(Config),
+    Auth.
+
 list_plugins_from_cluster(Config) ->
     #{host := Host, auth := Auth} = get_host_and_auth(Config),
     Path = emqx_mgmt_api_test_util:api_path(Host, ["plugins"]),
@@ -2363,7 +2604,9 @@ cluster_cases() ->
         t_cluster_update_order,
         t_cluster_rejects_invalid_local_config_on_start,
         t_cluster_rolls_back_partial_start_failure,
-        t_cluster_sync_reports_a_busy_peer
+        t_cluster_sync_reports_a_busy_peer,
+        t_cluster_install_rejected_by_peer,
+        t_cluster_install_rejected_by_initiator
     ].
 
 app_specs(_Config) ->

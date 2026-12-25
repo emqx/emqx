@@ -6,6 +6,7 @@
 -define(EMQX_EXHOOK_HRL, true).
 
 -define(APP, emqx_exhook).
+%% Hookpoint owners: one `{{Hookpoint, ServerName}}` row per provider that declares the hookpoint.
 -define(HOOKS_REF_COUNTER, emqx_exhook_ref_counter).
 -define(HOOKS_METRICS, emqx_exhook_metrics).
 

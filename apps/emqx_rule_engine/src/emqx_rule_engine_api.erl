@@ -35,7 +35,7 @@
 ]).
 
 %% minirest filter callback
--export([filter/2]).
+-export([filter/2, rules_filter/2]).
 
 %% query callback
 -export([run_fuzzy_match/2, format_rule_info_resp/2]).
@@ -195,7 +195,7 @@ rule_metrics_schema() ->
 schema("/rules") ->
     #{
         'operationId' => '/rules',
-        filter => fun ?MODULE:filter/2,
+        filter => fun ?MODULE:rules_filter/2,
         get => #{
             tags => [<<"rules">>],
             description => ?DESC("api1"),
@@ -216,9 +216,13 @@ schema("/rules") ->
                 {match_from,
                     mk(binary(), #{desc => ?DESC("api1_match_from"), in => query, required => false})},
                 {action,
-                    mk(hoconsc:array(binary()), #{in => query, desc => ?DESC("api1_qs_action")})},
+                    mk(hoconsc:array(binary()), #{
+                        in => query, desc => ?DESC("api1_qs_action"), required => false
+                    })},
                 {source,
-                    mk(hoconsc:array(binary()), #{in => query, desc => ?DESC("api1_qs_source")})},
+                    mk(hoconsc:array(binary()), #{
+                        in => query, desc => ?DESC("api1_qs_source"), required => false
+                    })},
                 ref(emqx_dashboard_swagger, page),
                 ref(emqx_dashboard_swagger, limit)
             ],
@@ -905,7 +909,7 @@ wrap(Xs) when is_list(Xs) -> Xs;
 wrap(X) -> [X].
 
 generate_match_spec(Namespace, Qs) ->
-    {MatchHead, Conds} = generate_match_spec(Qs, 2, {#{}, []}),
+    {MatchHead, Conds} = match_enable(Qs, '$2'),
     NsSpec =
         case Namespace of
             all -> '_';
@@ -913,19 +917,12 @@ generate_match_spec(Namespace, Qs) ->
         end,
     [{{?KEY(NsSpec, '_'), MatchHead}, Conds, ['$_']}].
 
-generate_match_spec([], _, {MatchHead, Conds}) ->
-    {MatchHead, lists:reverse(Conds)};
-generate_match_spec([Qs | Rest], N, {MatchHead, Conds}) ->
-    Holder = list_to_atom([$$ | integer_to_list(N)]),
-    NMatchHead = emqx_mgmt_util:merge_maps(MatchHead, ms(element(1, Qs), Holder)),
-    NConds = put_conds(Qs, Holder, Conds),
-    generate_match_spec(Rest, N + 1, {NMatchHead, NConds}).
-
-put_conds({_, Op, V}, Holder, Conds) ->
-    [{Op, Holder, V} | Conds].
-
-ms(enable, X) ->
-    #{enable => X}.
+%% Only the enable filter is handled by ETS. The other filters run in run_fuzzy_match/2.
+match_enable([], _MatchVar) ->
+    {#{}, []};
+match_enable(Filters, MatchVar) ->
+    Conditions = lists:map(fun({enable, Op, Value}) -> {Op, MatchVar, Value} end, Filters),
+    {#{enable => MatchVar}, Conditions}.
 
 fuzzy_match_fun([]) ->
     undefined;
@@ -939,7 +936,7 @@ run_fuzzy_match(E = {?KEY(_, Id), _}, [{id, like, Pattern} | Fuzzy]) ->
 run_fuzzy_match(E = {_, #{description := Desc}}, [{description, like, Pattern} | Fuzzy]) ->
     binary:match(Desc, Pattern) /= nomatch andalso run_fuzzy_match(E, Fuzzy);
 run_fuzzy_match(E = {_, #{from := Topics}}, [{from, '=:=', Pattern} | Fuzzy]) ->
-    lists:member(Pattern, Topics) /= false andalso run_fuzzy_match(E, Fuzzy);
+    lists:member(Pattern, Topics) andalso run_fuzzy_match(E, Fuzzy);
 run_fuzzy_match(E = {_, #{from := Topics}}, [{from, match, Pattern} | Fuzzy]) ->
     lists:any(fun(For) -> emqx_topic:match(For, Pattern) end, Topics) andalso
         run_fuzzy_match(E, Fuzzy);
@@ -955,19 +952,22 @@ run_fuzzy_match(E = {_, #{from := Froms}}, [{source, in, SourceIds} | Fuzzy]) ->
 run_fuzzy_match(E, [_ | Fuzzy]) ->
     run_fuzzy_match(E, Fuzzy).
 
+rule_engine_update(Namespace, Params) when is_binary(Namespace), map_size(Params) =:= 0 ->
+    {ok, #{}};
 rule_engine_update(Namespace, Params0) ->
-    case emqx_rule_api_schema:check_params(Params0, rule_engine) of
-        {ok, _CheckedParams} ->
-            Rules = emqx_rule_engine_config:list_raw_rules(Namespace),
-            Params = Params0#{<<"rules">> => Rules},
-            {ok, #{config := Config}} = emqx_conf:update(
+    maybe
+        {ok, _} ?= emqx_rule_api_schema:check_params(Params0, rule_engine),
+        ok ?= emqx_config:check_config_scope(Namespace, #{?ROOT_KEY_BIN => Params0}),
+        ok ?= emqx_rule_engine_config:check_api_policy(Params0),
+        Params = emqx_rule_engine_config:with_current_policy(Namespace, Params0),
+        Rules = emqx_rule_engine_config:list_raw_rules(Namespace),
+        {ok, #{config := Config}} ?=
+            emqx_conf:update(
                 [?ROOT_KEY],
-                Params,
+                Params#{<<"rules">> => Rules},
                 with_namespace(#{override_to => cluster}, Namespace)
             ),
-            {ok, Config};
-        {error, Reason} ->
-            {error, Reason}
+        {ok, Config}
     end.
 
 ensure_last_modified_at(RawConfig) ->
@@ -1039,3 +1039,15 @@ filter(Req0, Meta) ->
         {ok, Req1} ?= resolve_namespace(Req0, Meta),
         validate_managed_namespace(Req1, Meta)
     end.
+
+%% This API checks only the content type, so the query string of `GET /rules' is checked
+%% here against the route schema. The check converts the values and keeps the first value
+%% of a repeated single-value parameter. The namespace is resolved after the check, so
+%% the namespace that is authorized is also the namespace that is queried.
+rules_filter(Req0, #{method := get} = Meta) ->
+    maybe
+        {ok, Req1} ?= emqx_dashboard_swagger:filter_check_request(Req0, Meta),
+        filter(Req1, Meta)
+    end;
+rules_filter(Req, Meta) ->
+    filter(Req, Meta).

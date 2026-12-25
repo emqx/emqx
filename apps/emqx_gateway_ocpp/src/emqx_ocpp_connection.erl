@@ -198,6 +198,20 @@ init(Req, Opts) ->
         max_frame_size => emqx_gateway_utils:ws_max_frame_size(Opts),
         idle_timeout => IdleTimeout
     },
+    case emqx_node_readiness:check_new_connection() of
+        ok ->
+            check_origin_and_init(Req, Opts, WsOpts);
+        {error, too_many_processes} ->
+            ok = emqx_node_readiness:log_process_limit_refusal(#{transport => ws, gateway => ocpp}),
+            {ok, cowboy_req:reply(503, Req), WsOpts};
+        {error, node_not_ready} ->
+            %% Refuse to serve before node boot completes: authn/authz
+            %% hooks (e.g. from plugins) may not be installed yet.
+            ?SLOG(info, #{msg => ws_connection_refused_before_boot_complete}),
+            {ok, cowboy_req:reply(503, Req), WsOpts}
+    end.
+
+check_origin_and_init(Req, Opts, WsOpts) ->
     case check_origin_header(Req, Opts) of
         {error, Message} ->
             ?SLOG(error, #{msg => "invaild_origin_header", reason => Message}),
@@ -219,7 +233,8 @@ do_init(Req, Opts, WsOpts) ->
         )
     of
         {error, Reason, _State} ->
-            {ok, cowboy_req:reply(400, #{}, to_bin(Reason), Req), WsOpts};
+            ErrorText = emqx_gateway_utils:reason_text(Reason),
+            {ok, cowboy_req:reply(400, #{}, ErrorText, Req), WsOpts};
         {ok, [Resp, Opts, WsOpts], NState} ->
             {cowboy_websocket_linger, Resp, [Req, Opts, NState], WsOpts}
     end.
@@ -313,13 +328,7 @@ parse_sec_websocket_protocol([Req, Opts, WsOpts], State) ->
                 true ->
                     {error, no_subprotocol};
                 false ->
-                    Picked = list_to_binary(lists:nth(1, SupportedSubprotocols)),
-                    Resp = cowboy_req:set_resp_header(
-                        <<"sec-websocket-protocol">>,
-                        Picked,
-                        Req
-                    ),
-                    {ok, [Resp, Opts, WsOpts], State}
+                    {ok, [Req, Opts, WsOpts], State}
             end;
         Subprotocols ->
             NSupportedSubprotocols = [
@@ -413,6 +422,9 @@ parse_clientid(Req, Opts) ->
             end
     end.
 
+parse_protocol_name(undefined) ->
+    %% A connection without a negotiated subprotocol uses OCPP 1.6 internally.
+    parse_protocol_name(<<"ocpp1.6">>);
 parse_protocol_name(<<"ocpp1.6">>) ->
     {<<"OCPP">>, <<"1.6">>}.
 
@@ -443,7 +455,7 @@ websocket_init([_Req, _Opts, State]) ->
 websocket_handle({text, Data}, State) when is_list(Data) ->
     websocket_handle({text, iolist_to_binary(Data)}, State);
 websocket_handle({text, Data}, State) ->
-    ?SLOG(debug, #{msg => "raw_bin_received", bin => Data}),
+    ?SLOG(debug, #{msg => "raw_bin_received", size => iolist_size(Data)}),
     ok = inc_recv_stats(1, iolist_size(Data)),
     NState = ensure_stats_timer(State),
     return(parse_incoming(Data, NState));
@@ -455,7 +467,7 @@ websocket_handle({Frame, _}, State) when Frame =:= ping; Frame =:= pong ->
     return(State);
 websocket_handle({Frame, _}, State) ->
     %% TODO: should not close the ws connection
-    ?SLOG(error, #{msg => "unexpected_frame", frame => Frame}),
+    ?SLOG(debug, #{msg => "unexpected_frame", frame => Frame}),
     shutdown(unexpected_ws_frame, State).
 
 websocket_info({call, From, Req}, State) ->
@@ -628,11 +640,8 @@ parse_incoming(Data, State = #state{parse_state = ParseState}) ->
         error:Reason:Stk ->
             ?SLOG(
                 error,
-                #{
-                    msg => "parse_failed",
-                    data => Data,
-                    reason => Reason,
-                    stacktrace => Stk
+                (emqx_gateway_utils:parse_failure_log_fields(Data, Reason, Stk))#{
+                    msg => "parse_failed"
                 }
             ),
             FrameError = {frame_error, Reason},
@@ -714,7 +723,7 @@ serialize_and_inc_stats_fun(#state{serialize = Serialize}) ->
                 ok = inc_outgoing_stats({error, message_too_large}),
                 <<>>;
             Data ->
-                ?SLOG(debug, #{msg => "raw_bin_sent", bin => Data}),
+                ?SLOG(debug, #{msg => "raw_bin_sent", size => iolist_size(Data)}),
                 ok = inc_outgoing_stats(Packet),
                 Data
         end
@@ -887,10 +896,6 @@ get_peer(Req, Opts) ->
 %% binaries. An empty name reads no header.
 forwarded_header(Name, Req) ->
     cowboy_req:header(iolist_to_binary(string:lowercase(Name)), Req, <<>>).
-
-to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8);
-to_bin(L) when is_list(L) -> list_to_binary(L);
-to_bin(B) when is_binary(B) -> B.
 
 %%--------------------------------------------------------------------
 %% For CT tests

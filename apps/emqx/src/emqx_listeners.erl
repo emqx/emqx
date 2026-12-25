@@ -25,6 +25,10 @@
     id_example/0,
     default_max_conn/0,
     shutdown_count/2,
+    start_monitor_access/3,
+    abort_monitor_access/1,
+    monitor_access_loop/3,
+    count_access_event/3,
     tcp_opts/1,
     ip_port/1,
     clamp_active_n/1
@@ -45,6 +49,7 @@
     listener_id/2,
     validate_listener_name/1,
     parse_listener_id/1,
+    parse_listener_id_safe/1,
     parse_listener_id_without_atom/1,
     esockd_access_rules/1
 ]).
@@ -81,6 +86,16 @@
 
 -type listener_id() :: atom() | binary().
 -type listener_type() :: tcp | ssl | ws | wss | quic | dtls.
+-type monitor_access_summary() :: #{
+    totals := #{atom() => pos_integer()},
+    peers := [{inet:ip_address() | undefined, #{atom() => pos_integer()}}],
+    aborted := boolean()
+}.
+%% `{F, Args}': called as `apply(F, [monitor_access_summary() | Args])'.
+%% Return `ok', `{ok, Term}' or `{error, Reason}': an abort returns it.
+-type monitor_access_done() :: {fun(), [term()]}.
+
+-export_type([monitor_access_summary/0, monitor_access_done/0]).
 
 %% MQTT SockOpts
 -define(MQTT_SOCKOPTS, [
@@ -263,6 +278,279 @@ shutdown_count(Type, _Name, _ListenOn) when Type =:= ws; Type =:= wss ->
 shutdown_count(_, _, _) ->
     {error, not_support}.
 
+-doc """
+Start counting the sockets a TCP or SSL listener accepts or refuses on this
+node, by client address and outcome, for `DurationMs`. Return at once.
+
+The counting runs in a process that is not linked to the caller. When the time
+is up, or when `abort_monitor_access/1` stops it first, the process calls
+`Done` with the counts so far. The abort returns what `Done` returns.
+
+One counting runs on a listener at a time. A listener update or restart
+removes the esockd event handler, and then asks the counting to set it again.
+When the counting ends, it removes the handler only when the handler is its
+own.
+
+The outcomes are the esockd stats names: `accepted`, `closed_rate_limited`,
+`closed_rate_limited_tarpit`, and so on. Behind a proxy, the address is the
+proxy's.
+
+Setting and removing the esockd event handler restarts the acceptors and the
+tarpit, so sockets held in the tarpit are reset.
+""".
+-spec start_monitor_access(listener_id() | string(), pos_integer(), monitor_access_done()) ->
+    ok | {error, term()}.
+start_monitor_access(Id, DurationMs, {F, Args} = Done) when
+    is_integer(DurationMs), DurationMs > 0, is_function(F, length(Args) + 1)
+->
+    case esockd_listener_ref(Id) of
+        {ok, ESockdRef} -> monitor_access_start(ESockdRef, DurationMs, Done);
+        {error, _} = Error -> Error
+    end.
+
+-doc """
+Stop the counting that `start_monitor_access/3` started on the listener.
+Return what its `Done` callback returns for the counts so far. Return
+`{error, not_monitoring}` when no counting runs, also when its time was up
+before the abort.
+""".
+-spec abort_monitor_access(listener_id() | string()) -> ok | {ok, term()} | {error, term()}.
+abort_monitor_access(Id) ->
+    maybe
+        {ok, ESockdRef} ?= esockd_listener_ref(Id),
+        {ok, Pid} ?= monitor_access_worker(ESockdRef),
+        monitor_access_abort(Pid)
+    end.
+
+esockd_listener_ref(Id) ->
+    maybe
+        {ok, #{type := Type, name := Name}} ?= parse_listener_id_safe(Id),
+        ok ?= check_esockd_listener_type(Type),
+        #{bind := Bind} ?= emqx_config:get([listeners, Type, Name], {error, not_found}),
+        {ok, {listener_id(Type, Name), emqx_default_address:listen_on(mqtt, Bind)}}
+    end.
+
+check_esockd_listener_type(tcp) -> ok;
+check_esockd_listener_type(ssl) -> ok;
+check_esockd_listener_type(_) -> {error, not_support}.
+
+%% A local gproc name, held by the counting process of the listener until it
+%% exits, also after a listener update removed its handler.
+monitor_access_name(ESockdRef) ->
+    {n, l, {?MODULE, monitor_access, ESockdRef}}.
+
+monitor_access_worker(ESockdRef) ->
+    case gproc:where(monitor_access_name(ESockdRef)) of
+        undefined -> {error, not_monitoring};
+        Pid -> {ok, Pid}
+    end.
+
+monitor_access_start(ESockdRef, DurationMs, Done) ->
+    Caller = self(),
+    {Pid, MRef} = spawn_monitor(fun() ->
+        monitor_access_init(Caller, ESockdRef, DurationMs, Done)
+    end),
+    receive
+        {Pid, Result} ->
+            erlang:demonitor(MRef, [flush]),
+            Result;
+        {'DOWN', MRef, process, Pid, Reason} ->
+            {error, Reason}
+    end.
+
+monitor_access_init(Caller, ESockdRef, DurationMs, Done) ->
+    %% The caller's group leader can be on another node, such as the node of
+    %% `emqx ctl', which goes away when the command returns.
+    true = group_leader(whereis(user), self()),
+    case monitor_access_claim(ESockdRef) of
+        ok ->
+            Tab = ets:new(?MODULE, [public, set, {write_concurrency, true}]),
+            ok = esockd:set_options(ESockdRef, [{access_event_handler, count_handler(Tab)}]),
+            Caller ! {self(), ok},
+            monitor_access_enter_loop(ESockdRef, Tab, DurationMs, Done);
+        {error, _} = Error ->
+            Caller ! {self(), Error}
+    end.
+
+%% The name makes the claim atomic. The process exits when the handler check
+%% fails, which releases the name.
+monitor_access_claim(ESockdRef) ->
+    case gproc:reg_or_locate(monitor_access_name(ESockdRef)) of
+        {Pid, _} when Pid =:= self() -> check_access_event_handler(ESockdRef);
+        {_Other, _} -> {error, already_monitoring}
+    end.
+
+check_access_event_handler(ESockdRef) ->
+    Count = fun ?MODULE:count_access_event/3,
+    case access_event_handler(ESockdRef) of
+        {ok, undefined} -> ok;
+        %% Left by a counting process that was killed.
+        {ok, {Count, [_]}} -> ok;
+        {ok, _Other} -> {error, already_monitoring};
+        {error, _} = Error -> Error
+    end.
+
+%% esockd raises an error when the listener is not running.
+access_event_handler(ESockdRef) ->
+    try esockd:get_options(ESockdRef) of
+        Opts -> {ok, proplists:get_value(access_event_handler, Opts)}
+    catch
+        _:_ -> {error, not_running}
+    end.
+
+count_handler(Tab) ->
+    {fun ?MODULE:count_access_event/3, [Tab]}.
+
+monitor_access_enter_loop(ESockdRef, Tab, DurationMs, Done) ->
+    Deadline = erlang:monotonic_time(millisecond) + DurationMs,
+    Outcome =
+        try
+            ?MODULE:monitor_access_loop(ESockdRef, Tab, Deadline)
+        after
+            remove_access_event_handler(ESockdRef, Tab)
+        end,
+    monitor_access_finish(Outcome, Tab, Done).
+
+%% `Done' gets the counts also on abort. Only `abort_monitor_access/1' waits
+%% for its result.
+monitor_access_finish(Outcome, Tab, Done) ->
+    Summary = summarize_access(Tab),
+    Result = monitor_access_done(Done, Summary#{aborted => Outcome =/= done}),
+    reply_abort(Outcome, Result).
+
+reply_abort(done, _Result) ->
+    ok;
+reply_abort({aborted, From, Ref}, Result) ->
+    From ! {Ref, Result},
+    ok.
+
+monitor_access_done({F, Args}, Result) ->
+    try apply(F, [Result | Args]) of
+        {ok, _} = Ok -> Ok;
+        {error, _} = Error -> Error;
+        _ -> ok
+    catch
+        Class:Reason:Stacktrace ->
+            log_monitor_access_done_error(Class, Reason, Stacktrace),
+            {error, done_callback_failed}
+    end.
+
+log_monitor_access_done_error(Class, Reason, Stacktrace) ->
+    ?SLOG(error, #{
+        msg => "listener_monitor_done_callback_failed",
+        exception => Class,
+        reason => Reason,
+        stacktrace => Stacktrace
+    }).
+
+%% A listener update or restart sets the options without the handler.
+restore_access_event_handler(ESockdRef, Tab) ->
+    case access_event_handler(ESockdRef) of
+        {ok, undefined} -> set_access_event_handler(ESockdRef, count_handler(Tab));
+        _ -> ok
+    end.
+
+%% Only the handler of this counting: after a listener update, the listener
+%% can have another handler, or none.
+remove_access_event_handler(ESockdRef, Tab) ->
+    Own = count_handler(Tab),
+    case access_event_handler(ESockdRef) of
+        {ok, Own} -> set_access_event_handler(ESockdRef, undefined);
+        _ -> ok
+    end.
+
+%% The listener can be stopped by now.
+set_access_event_handler(ESockdRef, Handler) ->
+    try
+        _ = esockd:set_options(ESockdRef, [{access_event_handler, Handler}]),
+        ok
+    catch
+        _:_ -> ok
+    end.
+
+%% The counting process replies when it takes the abort. When the time is up
+%% first, it exits without a reply.
+monitor_access_abort(Pid) ->
+    MRef = erlang:monitor(process, Pid),
+    Pid ! {?MODULE, abort_monitor_access, self(), MRef},
+    receive
+        {MRef, Result} ->
+            erlang:demonitor(MRef, [flush]),
+            Result;
+        {'DOWN', MRef, process, Pid, _} ->
+            {error, not_monitoring}
+    after 5000 ->
+        erlang:demonitor(MRef, [flush]),
+        {error, timeout}
+    end.
+
+-doc """
+Wait until `Deadline` (monotonic, ms), at most one second per call, so that a
+new version of this module is picked up. Set the handler again when
+`restore_monitor_access/1` asks. Return `{aborted, From, Ref}` early when
+`abort_monitor_access/1` asks.
+""".
+-spec monitor_access_loop(esockd:listener_ref(), ets:tid(), integer()) ->
+    done | {aborted, pid(), reference()}.
+monitor_access_loop(ESockdRef, Tab, Deadline) ->
+    Remaining = Deadline - erlang:monotonic_time(millisecond),
+    receive
+        {?MODULE, restore_access_event_handler} ->
+            ok = restore_access_event_handler(ESockdRef, Tab),
+            ?MODULE:monitor_access_loop(ESockdRef, Tab, Deadline);
+        {?MODULE, abort_monitor_access, From, Ref} ->
+            {aborted, From, Ref}
+    after max(0, min(Remaining, 1000)) ->
+        monitor_access_tick(ESockdRef, Tab, Deadline, Remaining)
+    end.
+
+monitor_access_tick(_ESockdRef, _Tab, _Deadline, Remaining) when Remaining =< 1000 ->
+    done;
+monitor_access_tick(ESockdRef, Tab, Deadline, _Remaining) ->
+    ?MODULE:monitor_access_loop(ESockdRef, Tab, Deadline).
+
+%% A listener update or restart sets the esockd options without the handler of
+%% the counting on the listener, if one runs. Ask it to set the handler again.
+%% The counting process sets and removes its handler, so a restore cannot come
+%% after the removal.
+restore_monitor_access(ESockdRef) ->
+    case monitor_access_worker(ESockdRef) of
+        {ok, Pid} ->
+            Pid ! {?MODULE, restore_access_event_handler},
+            ok;
+        {error, not_monitoring} ->
+            ok
+    end.
+
+-doc "The esockd access event handler of `start_monitor_access/3`.".
+count_access_event(Event, Meta, Tab) ->
+    Key = {access_event_peer_addr(Meta), Event},
+    try
+        _ = ets:update_counter(Tab, Key, 1, {Key, 0}),
+        ok
+    catch
+        %% The table is gone.
+        _:_ -> ok
+    end.
+
+access_event_peer_addr(#{peer := {Addr, _Port}}) -> Addr;
+access_event_peer_addr(#{}) -> undefined.
+
+summarize_access(Tab) ->
+    {Totals, Peers} = ets:foldl(fun summarize_access_row/2, {#{}, #{}}, Tab),
+    %% Most events first.
+    Ranked = lists:sort([
+        {-lists:sum(maps:values(Counts)), Addr, Counts}
+     || {Addr, Counts} <- maps:to_list(Peers)
+    ]),
+    #{totals => Totals, peers => [{Addr, Counts} || {_, Addr, Counts} <- Ranked]}.
+
+summarize_access_row({{Addr, Event}, N}, {Totals, Peers}) ->
+    {
+        maps:update_with(Event, fun(C) -> C + N end, N, Totals),
+        maps:update_with(Addr, fun(M) -> M#{Event => N} end, #{Event => N}, Peers)
+    }.
+
 %% @doc Start all listeners.
 -spec start() -> ok.
 start() ->
@@ -319,6 +607,7 @@ start_listener(Type, Name, #{bind := Bind0, enable := true} = Conf0) ->
             ok;
         {ok, _} ->
             ?tp(listener_started, #{type => Type, bind => Bind, conf => Conf}),
+            ok = restore_monitor_access({ListenerId, Bind}),
             console_print(
                 "Listener ~ts on ~ts started.~n",
                 [ListenerId, format_bind(Bind)]
@@ -564,10 +853,7 @@ do_update_listener(
                 gen_tcp -> ConnMod = emqx_connection;
                 socket -> ConnMod = emqx_socket_connection
             end,
-            esockd:reset_options(
-                {Id, ListenOn},
-                esockd_opts(Id, Type, Name, ConnMod, NewConf)
-            );
+            reset_esockd_options({Id, ListenOn}, esockd_opts(Id, Type, Name, ConnMod, NewConf));
         _Different ->
             %% TODO
             %% Again, we're not strictly required to drop live connections in this case.
@@ -579,9 +865,8 @@ do_update_listener(Type, Name, _OldConf, NewConf = #{bind := Bind}) when
     Id = listener_id(Type, Name),
     case {find_listen_on(Id), emqx_default_address:listen_on(mqtt, Bind)} of
         {{ok, ListenOn}, ListenOn} ->
-            esockd:reset_options(
-                {Id, ListenOn},
-                esockd_opts(Id, Type, Name, emqx_connection, NewConf)
+            reset_esockd_options(
+                {Id, ListenOn}, esockd_opts(Id, Type, Name, emqx_connection, NewConf)
             );
         _Different ->
             %% TODO
@@ -637,6 +922,12 @@ do_update_listener(quic = Type, Name, OldConf, NewConf) ->
     end;
 do_update_listener(_Type, _Name, _OldConf, _NewConf) ->
     {error, not_supported}.
+
+reset_esockd_options(ESockdRef, Opts) ->
+    case esockd:reset_options(ESockdRef, Opts) of
+        ok -> restore_monitor_access(ESockdRef);
+        Error -> Error
+    end.
 
 %% Resuming a ws/wss listener after a transport-options change rebinds the same
 %% port (`ranch:suspend_listener' closes the old listen socket, `resume' reopens
@@ -816,6 +1107,7 @@ esockd_opts(ListenerId, Type, Name, ConnMod, Opts0) ->
         limiter => Limiter,
         access_rules => esockd_access_rules(maps:get(access_rules, Opts0, [])),
         tune_fun => {emqx_olp, backoff_new_conn, [Zone]},
+        tarpit => tarpit_opts(Opts0),
         connection_mfargs =>
             {ConnMod, start_link, [
                 #{
@@ -846,6 +1138,22 @@ esockd_opts(ListenerId, Type, Name, ConnMod, Opts0) ->
                 }
         end
     ).
+
+%% Size 0 turns the tarpit off.
+tarpit_opts(#{tarpit := #{delay := Delay, size := Size}} = Opts) when Delay > 0 ->
+    #{size => tarpit_size(Size, Opts, Delay), delay => Delay};
+tarpit_opts(_Opts) ->
+    #{size => 0, delay => 1}.
+
+%% `auto' reads only the listener's own rate, so the size depends on nothing
+%% outside the listener config.
+tarpit_size(Size, _Opts, _Delay) when is_integer(Size) ->
+    Size;
+tarpit_size(auto, #{max_conn_rate := {Capacity, IntervalMs}}, Delay) ->
+    %% Connections per second.
+    esockd_tarpit:auto_size(Capacity * 1000 / IntervalMs, Delay);
+tarpit_size(auto, _Opts, _Delay) ->
+    0.
 
 socket_tcp_opts(#{tcp_options := #{buffer_retention_strategy := packet}} = Opts) ->
     TcpOpts = tcp_opts(Opts),
@@ -927,7 +1235,11 @@ choose_packet_opts(Opts) ->
                 emqx_config:get_zone_conf(Zone, [mqtt, max_packet_size]),
                 emqx_config:get_zone_conf(Zone, [mqtt, max_connect_packet_size])
             ),
-            [{packet, mqtt}, {packet_size, PacketSize}, {mode, binary}];
+            [
+                {packet, mqtt},
+                {packet_size, emqx_frame:transport_packet_size(PacketSize)},
+                {mode, binary}
+            ];
         frame ->
             %% NOTE: Silently ignoring the setting if BEAM does not provide `mqtt` parser.
             [{packet, raw}];
@@ -1106,6 +1418,27 @@ parse_listener_id(Id) ->
             {ok, #{type => binary_to_existing_atom(Type), name => binary_to_atom(Name)}};
         {error, _} = Error ->
             Error
+    end.
+
+-doc """
+Same as `parse_listener_id/1`, but creates no atom, so it is safe for input
+from outside, such as a CLI argument. A configured listener's name is an
+existing atom, so a name that is not one returns `{error, not_found}`.
+""".
+-spec parse_listener_id_safe(listener_id() | unicode:chardata()) ->
+    {ok, #{type => atom(), name => atom()}}
+    | {error, not_found | {invalid_listener_id, binary()}}.
+parse_listener_id_safe(Id) ->
+    maybe
+        {ok, #{type := Type, name := Name}} ?= parse_listener_id_without_atom(Id),
+        {ok, NameAtom} ?= existing_listener_name(Name),
+        {ok, #{type => binary_to_existing_atom(Type), name => NameAtom}}
+    end.
+
+existing_listener_name(Name) ->
+    case emqx_utils:safe_to_existing_atom(Name) of
+        {ok, Atom} -> {ok, Atom};
+        {error, _} -> {error, not_found}
     end.
 
 -spec parse_listener_id_without_atom(listener_id() | unicode:chardata()) ->

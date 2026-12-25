@@ -7,7 +7,9 @@
 -compile(export_all).
 -compile(nowarn_export_all).
 
--include_lib("stdlib/include/assert.hrl").
+-include_lib("eunit/include/eunit.hrl").
+-include_lib("emqx/include/emqx_hooks.hrl").
+-include_lib("emqx/include/emqx_mqtt.hrl").
 
 assert_confs(Expected0, Effected) ->
     Expected = maybe_unconvert_listeners(Expected0),
@@ -103,7 +105,8 @@ all_gateway_apps() ->
         emqx_gateway_lwm2m,
         emqx_gateway_jt808,
         emqx_gateway_gbt32960,
-        emqx_gateway_ocpp
+        emqx_gateway_ocpp,
+        emqx_gateway_nats
     ].
 
 %%--------------------------------------------------------------------
@@ -352,3 +355,18 @@ delete_gateway_client_subscription(Gateway, ClientId, Topic0) ->
         {400, _} = Err ->
             Err
     end.
+
+with_quota_exceeded(Fun) ->
+    with_connect_rejection(?RC_QUOTA_EXCEEDED, Fun).
+
+with_connect_rejection(Reason, Fun) ->
+    Action = {?MODULE, reject_connect, [Reason]},
+    ok = emqx_hooks:put('client.connect', Action, ?HP_HIGHEST),
+    try
+        Fun()
+    after
+        emqx_hooks:del('client.connect', Action)
+    end.
+
+reject_connect(_ConnInfo, _ConnProps, Reason) ->
+    {stop, {error, Reason}}.

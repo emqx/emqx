@@ -62,6 +62,9 @@ app_specs() ->
 init_per_testcase(t_custom_shard_transports, Config) ->
     OldConfig = application:get_env(emqx_machine, custom_shard_transports),
     [{old_config, OldConfig} | Config];
+init_per_testcase(t_crash_report_filter, Config) ->
+    _ = logger:remove_primary_filter(emqx_crash_report),
+    Config;
 init_per_testcase(t_open_ports_check = TestCase, Config) ->
     AppSpecs = [emqx],
     Cluster = [
@@ -81,12 +84,17 @@ init_per_testcase(_TestCase, Config) ->
 end_per_testcase(t_custom_shard_transports, Config) ->
     OldConfig0 = ?config(old_config, Config),
     application:stop(ekka),
+    _ = logger:remove_primary_filter(emqx_crash_report),
     case OldConfig0 of
         {ok, OldConfig} ->
             application:set_env(emqx_machine, custom_shard_transports, OldConfig);
         undefined ->
             application:unset_env(emqx_machine, custom_shard_transports)
     end,
+    ok;
+end_per_testcase(t_crash_report_filter, _Config) ->
+    application:stop(ekka),
+    _ = logger:remove_primary_filter(emqx_crash_report),
     ok;
 end_per_testcase(t_open_ports_check, Config) ->
     Nodes = ?config(nodes, Config),
@@ -167,6 +175,33 @@ t_stop_apps_stops_listeners_first(Config) ->
         catch emqx_cth_cluster:stop([Node])
     end.
 
+-doc """
+`post_boot/0` unsets `EMQX_BOOT_CONFIGS` in the environment of the VM. An OS process that the node
+starts after this point does not inherit the variable, and `emqx ctl conf load` still works. That
+command runs a config check, which reads the environment again.
+""".
+t_post_boot_unsets_boot_configs(Config) ->
+    [Node] = emqx_cth_cluster:start(
+        [{machine_post_boot_SUITE1, #{role => core, apps => app_specs()}}],
+        #{work_dir => emqx_cth_suite:work_dir(?FUNCTION_NAME, Config)}
+    ),
+    Var = "EMQX_BOOT_CONFIGS",
+    PrintVar = "printenv " ++ Var ++ " || echo ABSENT",
+    ConfFile = filename:join(?config(priv_dir, Config), "post_boot_unset.conf"),
+    ok = file:write_file(ConfFile, <<"mqtt.max_topic_levels = 99\n">>),
+    try
+        true = erpc:call(Node, os, putenv, [Var, "node.name=x"]),
+        ?assertEqual("node.name=x\n", erpc:call(Node, os, cmd, [PrintVar])),
+        ok = erpc:call(Node, emqx_app, set_config_loader, [emqx_cth_suite]),
+        ?assertEqual(ignore, erpc:call(Node, emqx_machine_boot, post_boot, [])),
+        ?assertEqual(false, erpc:call(Node, os, getenv, [Var])),
+        ?assertEqual("ABSENT\n", erpc:call(Node, os, cmd, [PrintVar])),
+        ?assertEqual(ok, erpc:call(Node, emqx_conf_cli, conf, [["load", "--merge", ConfFile]])),
+        ?assertEqual(99, erpc:call(Node, emqx_config, get, [[mqtt, max_topic_levels]]))
+    after
+        catch emqx_cth_cluster:stop([Node])
+    end.
+
 t_sorted_reboot_apps(_Config) ->
     Apps = emqx_machine_boot:sorted_reboot_apps(),
     SortApps = [App || App <- Apps, (App =:= emqx_dashboard orelse App =:= emqx_license)],
@@ -192,6 +227,21 @@ t_custom_shard_transports(_Config) ->
     emqx_machine:start(),
     ?assertEqual(distr, mria_config:shard_transport(Shard)),
     ok.
+
+-doc """
+`emqx_machine:start/0` adds the primary logger filter that reduces the pending
+messages and the process dictionary in a crash report. A second call keeps it.
+""".
+t_crash_report_filter(_Config) ->
+    Filters = fun() ->
+        #{filters := All} = logger:get_primary_config(),
+        [Filter || {emqx_crash_report, Filter} <- All]
+    end,
+    ?assertEqual([], Filters()),
+    ok = emqx_machine:start(),
+    ?assertEqual([{fun emqx_utils_scrub:crash_report_filter/2, []}], Filters()),
+    ok = emqx_machine:start(),
+    ?assertEqual([{fun emqx_utils_scrub:crash_report_filter/2, []}], Filters()).
 
 t_node_status(_Config) ->
     JSON = emqx_machine:node_status(),

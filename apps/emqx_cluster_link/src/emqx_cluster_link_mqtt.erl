@@ -15,6 +15,9 @@
 -include_lib("snabbkaffe/include/trace.hrl").
 -include_lib("emqx_resource/include/emqx_resource.hrl").
 
+%% `zlib' function names are in camel case.
+-elvis([{elvis_style, atom_naming_convention, disable}]).
+
 -behaviour(ecpool_worker).
 
 %% ecpool
@@ -44,6 +47,9 @@
     decode_forwarded_msg/1,
     decode_resp/1
 ]).
+
+%% For unit tests, to decode with a small size limit.
+-export([decode_payload/2]).
 
 %% Route replication protocol
 -export([
@@ -82,6 +88,17 @@
 -define(PROTO_VER, 1).
 
 -define(F_OPERATION, '$op').
+-define(MAX_LOGGED_OPERATION_BYTES, 128).
+
+%% Twice the MQTT maximum packet size. A forwarded message whose payload fills an MQTT
+%% packet encodes to a little more than one packet, and still decodes.
+-define(MAX_PAYLOAD_BYTES, (2 * ?MAX_PACKET_SIZE)).
+%% Above this declared size, check the inflated size of a compressed payload in chunks
+%% before `binary_to_term/2' decodes it.
+-define(CHECK_INFLATED_SIZE_ABOVE, (32 * 1024 * 1024)).
+%% External term format: version byte, and the tag of a compressed term.
+-define(ETF_VERSION, 131).
+-define(ETF_COMPRESSED, 80).
 -define(OP_ROUTE, <<"route">>).
 -define(OP_HEARTBEAT, <<"heartbeat">>).
 -define(OP_ACTOR_INIT, <<"actor_init">>).
@@ -176,21 +193,25 @@ resource_type() ->
     cluster_link_mqtt.
 
 on_start(ResourceId, #{name := ClusterName, pool_size := PoolSize} = ClusterConf) ->
-    PoolName = ResourceId,
+    maybe
+        {ok, ClientOpts} ?= emqx_cluster_link_config:mk_emqtt_options(ClusterConf),
+        start_pool(ResourceId, ClusterName, PoolSize, ClientOpts)
+    end.
+
+start_pool(PoolName, ClusterName, PoolSize, ClientOpts) ->
     %% The health check probes these clients, so they are not configured with
     %% `emqtt''s own keepalive, which would be a second liveness mechanism with its
     %% own timing.  A keepalive imposed by the peer's `Server-Keep-Alive' still
     %% applies.
-    ClientOpts = (emqx_cluster_link_config:mk_emqtt_options(ClusterConf))#{keepalive => 0},
     Options = [
         {name, PoolName},
         {pool_size, PoolSize},
         {pool_type, hash},
         {auto_reconnect, ?AUTO_RECONNECT_INTERVAL_S},
         {target_cluster, ClusterName},
-        {client_opts, ClientOpts}
+        {client_opts, ClientOpts#{keepalive => 0}}
     ],
-    ok = emqx_resource:allocate_resource(ResourceId, ?MODULE, pool_name, PoolName),
+    ok = emqx_resource:allocate_resource(PoolName, ?MODULE, pool_name, PoolName),
     case emqx_resource_pool:start(PoolName, ?MODULE, Options) of
         ok ->
             LocalCluster = emqx_cluster_link_config:cluster(),
@@ -200,8 +221,10 @@ on_start(ResourceId, #{name := ClusterName, pool_size := PoolSize} = ClusterConf
     end.
 
 on_stop(ResourceId, _State) ->
-    #{pool_name := PoolName} = emqx_resource:get_allocated_resources(ResourceId),
-    emqx_resource_pool:stop(PoolName).
+    case emqx_resource:get_allocated_resources(ResourceId) of
+        #{pool_name := PoolName} -> emqx_resource_pool:stop(PoolName);
+        #{} -> ok
+    end.
 
 on_query(
     _ResourceId,
@@ -645,7 +668,12 @@ mk_response(QoS, Payload, MsgIn) ->
     ).
 
 decode_route_op(Payload) ->
-    decode_route_op1(decode_payload(Payload)).
+    case decode_payload(Payload) of
+        {ok, RouteOp} ->
+            decode_route_op1(RouteOp);
+        {error, Reason} ->
+            {error, {invalid_payload, Reason}}
+    end.
 
 decode_route_op1(#{
     ?F_OPERATION := ?OP_ACTOR_INIT,
@@ -653,7 +681,7 @@ decode_route_op1(#{
     ?F_TARGET_CLUSTER := TargetCluster,
     ?F_ACTOR := Actor,
     ?F_INCARNATION := Incr
-}) ->
+}) when is_integer(ProtoVer), is_binary(TargetCluster), is_binary(Actor), is_integer(Incr) ->
     Info = #{
         target_cluster => TargetCluster,
         proto_ver => ProtoVer
@@ -664,20 +692,43 @@ decode_route_op1(#{
     ?F_ACTOR := Actor,
     ?F_INCARNATION := Incr,
     ?F_ROUTES := RouteOps
-}) ->
-    RouteOps1 = lists:map(fun(Op) -> decode_field(route, Op) end, RouteOps),
-    {route_updates, #{actor => Actor, incarnation => Incr}, RouteOps1};
+}) when is_binary(Actor), is_integer(Incr) ->
+    decode_routes(RouteOps, #{actor => Actor, incarnation => Incr}, []);
 decode_route_op1(#{
     ?F_OPERATION := ?OP_HEARTBEAT,
     ?F_ACTOR := Actor,
     ?F_INCARNATION := Incr
-}) ->
+}) when is_binary(Actor), is_integer(Incr) ->
     {heartbeat, #{actor => Actor, incarnation => Incr}};
-decode_route_op1(Payload) ->
-    {error, {unknown_payload, Payload}}.
+decode_route_op1(#{?F_OPERATION := Op}) when
+    Op =:= ?OP_ACTOR_INIT; Op =:= ?OP_ROUTE; Op =:= ?OP_HEARTBEAT
+->
+    {error, invalid_route_op};
+decode_route_op1(#{?F_OPERATION := Operation}) when
+    is_binary(Operation), byte_size(Operation) =< ?MAX_LOGGED_OPERATION_BYTES
+->
+    {error, {unknown_operation, Operation}};
+decode_route_op1(_Payload) ->
+    {error, {unknown_payload, redacted}}.
+
+decode_routes([{Topic, ID} = Route | Rest], ActorInfo, Acc) when is_binary(Topic), is_binary(ID) ->
+    decode_routes(Rest, ActorInfo, [{add, Route} | Acc]);
+decode_routes([{?ROUTE_DELETE, Topic, ID} | Rest], ActorInfo, Acc) when
+    is_binary(Topic), is_binary(ID)
+->
+    decode_routes(Rest, ActorInfo, [{delete, {Topic, ID}} | Acc]);
+decode_routes([], ActorInfo, Acc) ->
+    {route_updates, ActorInfo, lists:reverse(Acc)};
+decode_routes(_, _ActorInfo, _Acc) ->
+    {error, invalid_route_op}.
 
 decode_resp(Payload) ->
-    decode_resp1(decode_payload(Payload)).
+    case decode_payload(Payload) of
+        {ok, Response} ->
+            decode_resp1(Response);
+        {error, _} ->
+            {error, invalid_actor_init_ack}
+    end.
 
 decode_resp1(#{
     ?F_OPERATION := ?OP_ACTOR_INIT_ACK,
@@ -685,32 +736,52 @@ decode_resp1(#{
     ?F_PROTO_VER := ProtoVer,
     ?F_RESULT := InitResult,
     ?F_NEED_BOOTSTRAP := NeedBootstrap
-}) ->
-    {actor_init_ack, #{
-        actor => Actor, result => InitResult, proto_ver => ProtoVer, need_bootstrap => NeedBootstrap
-    }}.
+}) when is_binary(Actor), is_integer(ProtoVer) ->
+    case valid_init_result(InitResult, NeedBootstrap) of
+        true ->
+            {actor_init_ack, #{
+                actor => Actor,
+                result => InitResult,
+                proto_ver => ProtoVer,
+                need_bootstrap => NeedBootstrap
+            }};
+        false ->
+            {error, invalid_actor_init_ack}
+    end;
+decode_resp1(_) ->
+    {error, invalid_actor_init_ack}.
+
+valid_init_result(ok, NeedBootstrap) ->
+    is_boolean(NeedBootstrap);
+valid_init_result({error, _}, undefined) ->
+    true;
+valid_init_result({error, _}, false) ->
+    true;
+valid_init_result(_, _) ->
+    false.
 
 decode_forwarded_msg(Payload) ->
     case decode_payload(Payload) of
-        #message{} = Msg ->
+        {ok, #message{} = Msg} ->
             Msg;
-        _ ->
-            ?SLOG(warning, #{
-                msg => "unexpected_cluster_link_forwarded_msg_payload",
-                payload => Payload
-            }),
-            {error, Payload}
+        {ok, _} ->
+            forwarded_msg_error(not_a_message, Payload);
+        {error, Reason} ->
+            forwarded_msg_error(Reason, Payload)
     end.
+
+forwarded_msg_error(Reason, Payload) ->
+    ?SLOG(warning, #{
+        msg => "unexpected_cluster_link_forwarded_msg_payload",
+        reason => Reason,
+        payload_bytes => byte_size(Payload)
+    }),
+    {error, Reason}.
 
 encode_field(route, {add, Route = {_Topic, _ID}}) ->
     Route;
 encode_field(route, {delete, {Topic, ID}}) ->
     {?ROUTE_DELETE, Topic, ID}.
-
-decode_field(route, {?ROUTE_DELETE, Topic, ID}) ->
-    {delete, {Topic, ID}};
-decode_field(route, Route = {_Topic, _ID}) ->
-    {add, Route}.
 
 encode_payload(Payload) ->
     %% NOTE
@@ -719,7 +790,78 @@ encode_payload(Payload) ->
     erlang:term_to_binary(Payload, [compressed]).
 
 decode_payload(Payload) ->
-    erlang:binary_to_term(Payload, [safe]).
+    decode_payload(Payload, ?MAX_PAYLOAD_BYTES).
+
+-doc """
+Decode a payload in external term format, compressed or not.
+Return `{error, {payload_too_large, Bytes}}` when the payload, or the declared size of a
+compressed payload, is larger than `MaxBytes`.
+For a compressed payload that declares more than 32 MB, the zlib stream is inflated in
+chunks before `binary_to_term/2` runs. Return `{error, declared_size_mismatch}` when it
+inflates to a different size, and `{error, malformed_zlib_stream}` when zlib cannot inflate
+it or it needs a preset dictionary.
+Return `{error, invalid_payload}` when `binary_to_term/2` cannot decode the payload.
+""".
+-spec decode_payload(binary(), pos_integer()) ->
+    {ok, term()}
+    | {error,
+        invalid_payload
+        | declared_size_mismatch
+        | malformed_zlib_stream
+        | {payload_too_large, non_neg_integer()}}.
+decode_payload(Payload, MaxBytes) when byte_size(Payload) > MaxBytes ->
+    {error, {payload_too_large, byte_size(Payload)}};
+decode_payload(<<?ETF_VERSION, ?ETF_COMPRESSED, Size:32, Zlib/binary>> = Payload, MaxBytes) ->
+    case check_inflated_size(Size, Zlib, MaxBytes) of
+        ok ->
+            binary_to_term_safe(Payload);
+        {error, _} = Error ->
+            Error
+    end;
+decode_payload(Payload, _MaxBytes) ->
+    binary_to_term_safe(Payload).
+
+binary_to_term_safe(Payload) ->
+    try
+        {ok, erlang:binary_to_term(Payload, [safe])}
+    catch
+        error:badarg ->
+            {error, invalid_payload}
+    end.
+
+check_inflated_size(Size, _Zlib, MaxBytes) when Size > MaxBytes ->
+    {error, {payload_too_large, Size}};
+check_inflated_size(Size, _Zlib, _MaxBytes) when Size =< ?CHECK_INFLATED_SIZE_ABOVE ->
+    ok;
+check_inflated_size(Size, Zlib, _MaxBytes) ->
+    %% Inflate in chunks, drop the output, and stop after the declared size.
+    Z = zlib:open(),
+    try
+        ok = zlib:inflateInit(Z),
+        check_inflated_size_loop(Z, zlib:safeInflate(Z, Zlib), Size, 0)
+    catch
+        error:data_error ->
+            {error, malformed_zlib_stream};
+        error:_ ->
+            {error, invalid_payload}
+    after
+        zlib:close(Z)
+    end.
+
+check_inflated_size_loop(Z, {continue, Output}, Size, Inflated0) ->
+    case Inflated0 + iolist_size(Output) of
+        Inflated when Inflated > Size ->
+            {error, declared_size_mismatch};
+        Inflated ->
+            check_inflated_size_loop(Z, zlib:safeInflate(Z, []), Size, Inflated)
+    end;
+check_inflated_size_loop(_Z, {finished, Output}, Size, Inflated) ->
+    case Inflated + iolist_size(Output) of
+        Size -> ok;
+        _ -> {error, declared_size_mismatch}
+    end;
+check_inflated_size_loop(_Z, _Result, _Size, _Inflated) ->
+    {error, malformed_zlib_stream}.
 
 %%--------------------------------------------------------------------
 %% emqx_external_broker
@@ -730,9 +872,9 @@ forward(ClusterName, #delivery{message = Msg}) ->
     %% Attaching pick key to the message to pick forwarding connection accordingly.
     #{query_opts := QueryOpts} = emqx_cluster_link_config:link(ClusterName),
     Key = choose_pick_key(QueryOpts),
-    %% Publish outcome headers describe this cluster: the remote cluster counts
-    %% its own deliveries, and an older remote cannot decode them.
-    FwdMsg0 = emqx_message:remove_header(message_persisted, Msg),
+    %% Other headers describe how this cluster handled the message,
+    %% and an older remote cannot decode an atom it does not know.
+    FwdMsg0 = emqx_message:keep_portable_headers(Msg),
     FwdMsg = FwdMsg0#message{extra = Key},
     emqx_resource:query(?MSG_RES_ID(ClusterName), FwdMsg, QueryOpts#{pick_key => Key}).
 

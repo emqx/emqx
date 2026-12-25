@@ -21,6 +21,8 @@ For cases where a single connector has both actions and sources, see
 -include_lib("emqx_resource/include/emqx_resource.hrl").
 -include_lib("emqx/include/emqx_mqtt.hrl").
 -include_lib("emqx_utils/include/emqx_message.hrl").
+-include_lib("emqx/include/emqx_config.hrl").
+-include_lib("emqx/include/emqx_managed_certs.hrl").
 
 %%------------------------------------------------------------------------------
 %% Defs
@@ -276,6 +278,9 @@ create_connector_api(TCConfig, Overrides) ->
     emqx_bridge_v2_testlib:simplify_result(
         emqx_bridge_v2_testlib:create_connector_api(TCConfig, Overrides)
     ).
+
+delete_connector_api(TCConfig) ->
+    emqx_bridge_v2_testlib:delete_connector_api(TCConfig).
 
 update_connector_api(TCConfig, Overrides) ->
     #{
@@ -866,6 +871,73 @@ t_static_clientids(TCConfig) ->
     ),
 
     ok.
+
+%% The guard is unreachable through the delivery path (the status gates return first), so
+%% assert the callback contract directly against the connector's real resource state.
+-doc """
+A node without an assigned static clientid fails egress queries as unrecoverable.
+""".
+t_no_assigned_clientid_is_unrecoverable(TCConfig) ->
+    NodeBin = atom_to_binary(node()),
+    {201, _} = create_connector_api(TCConfig, #{
+        <<"static_clientids">> => [
+            %% This node is listed without any clientid, while another listed node owns
+            %% the one clientid the schema requires to accept the configuration.
+            #{<<"node">> => NodeBin, <<"ids">> => []},
+            #{<<"node">> => <<"remote@127.0.0.1">>, <<"ids">> => [<<"1">>]}
+        ]
+    }),
+    ?retry(
+        200,
+        50,
+        ?assertMatch(
+            {200, #{<<"status">> := <<"disconnected">>}}, get_connector_api(TCConfig)
+        )
+    ),
+    {201, _} = create_action_api(TCConfig, #{}),
+    {ConnResId, ChanResId, State} = wait_for_installed_channel(TCConfig),
+    Msg = emqx_message:make(<<"t/static-clientid-guard">>, <<"payload">>),
+    ExpectedError =
+        {error, {unrecoverable_error, <<"This node has no assigned static clientid.">>}},
+    ?assertEqual(
+        ExpectedError,
+        emqx_bridge_mqtt_connector:on_query(ConnResId, {ChanResId, Msg}, State)
+    ),
+    ?assertEqual(
+        ExpectedError,
+        emqx_bridge_mqtt_connector:on_query_async(
+            ConnResId, {ChanResId, Msg}, {fun(_) -> ok end, []}, State
+        )
+    ),
+    %% The resource manager restarts this disconnected resource every second, so
+    %% `on_get_status/2' can race with the pool being re-registered.
+    ?retry(
+        200,
+        50,
+        ?assertEqual(
+            {?status_disconnected,
+                {unhealthy_target, <<"Connector has no assigned static clientids">>}},
+            emqx_bridge_mqtt_connector:on_get_status(ConnResId, State)
+        )
+    ),
+    ?assertEqual(
+        {?status_disconnected, {unhealthy_target, <<"No clientids assigned to this node">>}},
+        emqx_bridge_mqtt_connector:on_get_channel_status(ConnResId, ChanResId, State)
+    ),
+    ok.
+
+%% A disconnected connector installs its configured channels when it is retried, which
+%% the resource manager does every `health_check_interval'; wait for that incarnation.
+wait_for_installed_channel(TCConfig) ->
+    ActionName = get_config(action_name, TCConfig),
+    ?retry(200, 50, begin
+        {ok, {ConnResId, ChanResId}} =
+            emqx_bridge_v2:get_resource_ids(global, actions, ?ACTION_TYPE, ActionName),
+        {ok, _, #{state := State}} = emqx_resource:get_instance(ConnResId),
+        {?status_disconnected, _} =
+            emqx_bridge_mqtt_connector:on_get_channel_status(ConnResId, ChanResId, State),
+        {ConnResId, ChanResId, State}
+    end).
 
 t_static_clientids_inherit_credentials() ->
     [{matrix, true}].
@@ -2227,7 +2299,7 @@ t_connector_server_scheme(TCConfig) ->
                 create_connector_api(TCConfig, #{<<"server">> => Server}),
                 #{server => Server}
             ),
-            {204, _} = emqx_bridge_v2_testlib:delete_connector_api(TCConfig)
+            {204, _} = delete_connector_api(TCConfig)
         end,
         [
             <<"mqtt://[::1]:1883">>,
@@ -2341,6 +2413,224 @@ t_scheme_ssl_consistent_connects(TCConfig) ->
         ?assertMatch({200, #{<<"status">> := <<"connected">>}}, get_connector_api(TCConfig))
     ),
     ok.
+
+-doc """
+Checks that a connector with `verify_peer` uses the CA of a referenced managed
+certificate bundle: it connects to a TLS listener signed by that CA and forwards a
+message.
+""".
+t_managed_certs(TCConfig) ->
+    BundleName = <<"listener_ca">>,
+    #{cacertfile := CAFile, certfile := CertFile, keyfile := KeyFile} =
+        emqx_config:get([listeners, ssl, default, ssl_options]),
+    Files = maps:map(
+        fun(_Kind, Path) -> read_file(Path) end,
+        #{?FILE_KIND_CA => CAFile, ?FILE_KIND_CHAIN => CertFile, ?FILE_KIND_KEY => KeyFile}
+    ),
+    ok = emqx_managed_certs:add_managed_files(?global_ns, BundleName, Files),
+    on_exit(fun emqx_managed_certs:clean_certs_dir/0),
+    SslPort = integer_to_binary(get_ssl_mqtt_port()),
+    {201, _} = create_connector_api(TCConfig, #{
+        <<"server">> => <<"mqtts://127.0.0.1:", SslPort/binary>>,
+        <<"ssl">> => #{
+            <<"enable">> => true,
+            <<"verify">> => <<"verify_peer">>,
+            <<"managed_certs">> => #{<<"bundle_name">> => BundleName}
+        }
+    }),
+    ?retry(
+        500,
+        20,
+        ?assertMatch({200, #{<<"status">> := <<"connected">>}}, get_connector_api(TCConfig))
+    ),
+    RemotePrefix = <<"remote">>,
+    {201, _} = create_action_api(TCConfig, #{
+        <<"parameters">> => #{
+            <<"topic">> => <<RemotePrefix/binary, "/${topic}">>,
+            <<"payload">> => <<"${payload}">>
+        }
+    }),
+    #{topic := LocalTopic} = simple_create_rule_api(TCConfig),
+    RemoteTopic = emqx_topic:join([RemotePrefix, LocalTopic]),
+    emqx:subscribe(RemoteTopic),
+    emqx:publish(emqx_message:make(LocalTopic, <<"hello">>)),
+    ?assertReceive({deliver, RemoteTopic, #message{payload = <<"hello">>}}, 5_000),
+    ok.
+
+-doc """
+Checks that a connector with `verify_peer` rejects the remote certificate when the
+referenced managed certificate bundle holds a CA that did not sign it.
+""".
+t_managed_certs_wrong_ca(TCConfig) ->
+    BundleName = <<"other_ca">>,
+    {ok, _} = emqx_bridge_v2_testlib:generate_and_upload_managed_certs(
+        ?global_ns, BundleName, #{}
+    ),
+    SslPort = integer_to_binary(get_ssl_mqtt_port()),
+    {201, _} = create_connector_api(TCConfig, #{
+        <<"server">> => <<"mqtts://127.0.0.1:", SslPort/binary>>,
+        <<"ssl">> => #{
+            <<"enable">> => true,
+            <<"verify">> => <<"verify_peer">>,
+            <<"managed_certs">> => #{<<"bundle_name">> => BundleName}
+        }
+    }),
+    ?retry(500, 20, begin
+        {200, #{<<"status">> := Status, <<"status_reason">> := Reason}} =
+            get_connector_api(TCConfig),
+        ?assertEqual(<<"disconnected">>, Status),
+        ?assertEqual(
+            match,
+            re:run(Reason, <<"unknown_ca">>, [{capture, none}]),
+            #{status_reason => Reason}
+        )
+    end),
+    ok.
+
+-doc """
+Checks that a connector restricted to TLS 1.2 connects with the default values of the
+other TLS options.
+""".
+t_tls12_only(TCConfig) ->
+    SslPort = integer_to_binary(get_ssl_mqtt_port()),
+    {201, _} = create_connector_api(TCConfig, #{
+        <<"server">> => <<"mqtts://127.0.0.1:", SslPort/binary>>,
+        <<"ssl">> => #{
+            <<"enable">> => true,
+            <<"verify">> => <<"verify_none">>,
+            <<"versions">> => [<<"tlsv1.2">>]
+        }
+    }),
+    ?retry(
+        500,
+        20,
+        ?assertMatch({200, #{<<"status">> := <<"connected">>}}, get_connector_api(TCConfig))
+    ),
+    ok.
+
+-doc "Checks that the connector offers the default emqtt ciphers to a TLS 1.2 ChaCha20-only peer.".
+t_default_ciphers_chacha20(TCConfig) ->
+    emqx_cth_listener:with_tls12_chacha20_listener(?FUNCTION_NAME, fun(Port) ->
+        {201, _} = create_connector_api(TCConfig, #{
+            <<"server">> => <<"mqtts://127.0.0.1:", (integer_to_binary(Port))/binary>>,
+            <<"ssl">> => #{<<"enable">> => true}
+        }),
+        assert_connector_status(TCConfig, connected, #{})
+    end).
+
+read_file(Path) ->
+    {ok, Bin} = file:read_file(emqx_schema:naive_env_interpolation(Path)),
+    Bin.
+
+-doc """
+Checks that a connector whose managed certificate bundle does not exist fails to start,
+and leaves no allocated resources.
+""".
+t_managed_certs_missing_bundle(TCConfig) ->
+    SslPort = integer_to_binary(get_ssl_mqtt_port()),
+    {201, _} = create_connector_api(TCConfig, #{
+        <<"server">> => <<"mqtts://127.0.0.1:", SslPort/binary>>,
+        <<"ssl">> => #{
+            <<"enable">> => true,
+            <<"verify">> => <<"verify_peer">>,
+            <<"managed_certs">> => #{<<"bundle_name">> => <<"no_such_bundle">>}
+        }
+    }),
+    assert_connector_status(TCConfig, <<"failed_to_resolve_managed_certs">>, #{}),
+    ConnResId = connector_resource_id(TCConfig),
+    ?assertEqual(#{}, emqx_resource:get_allocated_resources(ConnResId)),
+    {204, _} = emqx_bridge_v2_testlib:delete_connector_api(TCConfig),
+    ok.
+
+-doc """
+Checks that a managed certificate bundle reference must hold a valid bundle name.
+""".
+t_managed_certs_invalid_bundle_name(TCConfig) ->
+    ?assertMatch(
+        {400, _},
+        create_connector_api(TCConfig, #{
+            <<"ssl">> => #{
+                <<"enable">> => true,
+                <<"managed_certs">> => #{<<"bundle_name">> => <<"../bundle">>}
+            }
+        })
+    ),
+    ok.
+
+-doc """
+Checks that a connector in a namespace, and a probe of one, can use only the managed
+certificate bundles of that namespace.
+""".
+t_managed_certs_namespace() ->
+    [{matrix, true}].
+t_managed_certs_namespace(matrix) ->
+    [[?local, ?namespaced]];
+t_managed_certs_namespace(TCConfig) when is_list(TCConfig) ->
+    Namespace = get_config(resource_namespace, TCConfig),
+    AuthHeader = get_config(auth_header, TCConfig),
+    emqx_bridge_v2_testlib:set_auth_header_getter(fun() -> AuthHeader end),
+    #{cacertfile := CAFile, certfile := CertFile, keyfile := KeyFile} =
+        emqx_config:get([listeners, ssl, default, ssl_options]),
+    Files = maps:map(
+        fun(_Kind, Path) -> read_file(Path) end,
+        #{?FILE_KIND_CA => CAFile, ?FILE_KIND_CHAIN => CertFile, ?FILE_KIND_KEY => KeyFile}
+    ),
+    Bundle = <<"listener_ca">>,
+    ok = emqx_managed_certs:add_managed_files(Namespace, Bundle, Files),
+    ok = emqx_managed_certs:add_managed_files(?global_ns, Bundle, Files),
+    ok = emqx_managed_certs:add_managed_files(<<"other_namespace">>, Bundle, Files),
+    on_exit(fun emqx_managed_certs:clean_certs_dir/0),
+    SslPort = integer_to_binary(get_ssl_mqtt_port()),
+    MkOverrides = fun(Ref) ->
+        #{
+            <<"server">> => <<"mqtts://127.0.0.1:", SslPort/binary>>,
+            <<"ssl">> => #{
+                <<"enable">> => true,
+                <<"verify">> => <<"verify_peer">>,
+                <<"managed_certs">> => Ref
+            }
+        }
+    end,
+    Own = #{<<"namespace">> => Namespace, <<"bundle_name">> => Bundle},
+    Global = #{<<"bundle_name">> => Bundle},
+    Other = #{<<"namespace">> => <<"other_namespace">>, <<"bundle_name">> => Bundle},
+    ?assertMatch({204, _}, probe_connector_api(TCConfig, MkOverrides(Own))),
+    ?assertMatch({400, _}, probe_connector_api(TCConfig, MkOverrides(Global))),
+    ?assertMatch({400, _}, probe_connector_api(TCConfig, MkOverrides(Other))),
+    lists:foreach(
+        fun(Ref) ->
+            {201, _} = create_connector_api(TCConfig, MkOverrides(Ref)),
+            assert_connector_status(TCConfig, <<"managed_certs_bundle_not_allowed">>, #{}),
+            {204, _} = emqx_mgmt_api_test_util:simple_request(#{
+                method => delete,
+                url => emqx_mgmt_api_test_util:api_path([
+                    "connectors", <<"mqtt:", (get_config(connector_name, TCConfig))/binary>>
+                ]),
+                auth_header => AuthHeader
+            })
+        end,
+        [Global, Other]
+    ),
+    {201, _} = create_connector_api(TCConfig, MkOverrides(Own)),
+    assert_connector_status(TCConfig, connected, #{}),
+    ok.
+
+assert_connector_status(TCConfig, connected, Context) ->
+    ?retry(500, 20, begin
+        {200, #{<<"status">> := Status} = Res} = get_connector_api(TCConfig),
+        ?assertEqual(<<"connected">>, Status, Context#{response => Res})
+    end);
+assert_connector_status(TCConfig, ReasonPattern, Context) ->
+    ?retry(500, 20, begin
+        {200, #{<<"status">> := Status} = Res} = get_connector_api(TCConfig),
+        Reason = maps:get(<<"status_reason">>, Res, <<>>),
+        ?assertEqual(<<"disconnected">>, Status, Context#{status_reason => Reason}),
+        ?assertEqual(
+            match,
+            re:run(Reason, ReasonPattern, [{capture, none}]),
+            Context#{status_reason => Reason}
+        )
+    end).
 
 -doc """
 A connection the peer closed without an MQTT-level reason must not be explained as
@@ -2490,4 +2780,70 @@ t_retry_interval_seconds(TCConfig) ->
     %% duration_s uses ceiling to round up
     Props = maps:from_list(emqtt:info(ClientPid)),
     ?assertMatch(#{retry_interval := 2_000}, maps:with([retry_interval], Props), #{props => Props}),
+    ok.
+
+-doc """
+Checks that we return a clean 4xx error without stacktraces when attempting to create a
+connector while the configured secret password is a file reference to an inexistent file.
+""".
+t_missing_secret_file(TCConfig) ->
+    ExpectedMsg = emqx_utils:format(#{
+        msg => failed_to_read_secret_file,
+        path => "/tmp/i/dont/exist",
+        reason => "No such file or directory"
+    }),
+    ?assertMatch(
+        {201, #{
+            ~"status" := ~"disconnected",
+            ~"status_reason" := ExpectedMsg
+        }},
+        create_connector_api(TCConfig, #{
+            ~"password" => ~"file:///tmp/i/dont/exist"
+        }),
+        #{expected => ExpectedMsg}
+    ),
+    {204, _} = delete_connector_api(TCConfig),
+    %% static clientid overrides set custom passwords
+    NodeBin = atom_to_binary(node()),
+    ?assertMatch(
+        {201, #{
+            ~"status" := ~"disconnected",
+            ~"status_reason" := ExpectedMsg
+        }},
+        create_connector_api(TCConfig, #{
+            ~"static_clientids" => [
+                #{
+                    ~"node" => NodeBin,
+                    ~"ids" => [
+                        #{
+                            ~"clientid" => "someid",
+                            ~"password" => ~"file:///tmp/i/dont/exist"
+                        }
+                    ]
+                }
+            ]
+        }),
+        #{expected => ExpectedMsg}
+    ),
+    {204, _} = delete_connector_api(TCConfig),
+    %% If the root password is missing, but we customize it for a clientid, it should
+    %% work.
+    ?assertMatch(
+        {201, #{~"status" := ~"connected"}},
+        create_connector_api(TCConfig, #{
+            ~"password" => ~"file:///tmp/i/dont/exist",
+            ~"static_clientids" => [
+                #{
+                    ~"node" => NodeBin,
+                    ~"ids" => [
+                        #{
+                            ~"clientid" => "someid",
+                            ~"password" => ~"i_am_a_custom_secret"
+                        }
+                    ]
+                }
+            ]
+        }),
+        #{expected => ExpectedMsg}
+    ),
     ok.

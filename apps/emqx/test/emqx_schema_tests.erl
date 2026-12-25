@@ -96,6 +96,59 @@ ssl_opts_cipher_comma_separated_string_test() ->
         Checked
     ).
 
+ssl_opts_signature_algs_unset_test() ->
+    Sc = emqx_schema:server_ssl_opts_schema(#{}, false),
+    Checked = validate(Sc, #{<<"versions">> => [<<"tlsv1.3">>]}),
+    ?assertNot(maps:is_key(signature_algs, Checked)).
+
+ssl_opts_signature_algs_array_test() ->
+    Sc = emqx_schema:client_ssl_opts_schema(#{}),
+    Checked = validate(Sc, #{
+        <<"signature_algs">> => [<<"default">>, <<"slh_dsa_sha2_128f">>, <<"mldsa65">>]
+    }),
+    ?assertMatch(#{signature_algs := [default, slh_dsa_sha2_128f, mldsa65]}, Checked).
+
+ssl_opts_signature_algs_comma_separated_string_test() ->
+    Sc = emqx_schema:server_ssl_opts_schema(#{}, false),
+    Checked = validate(Sc, #{<<"signature_algs">> => <<"default, slh_dsa_sha2_128f">>}),
+    ?assertMatch(#{signature_algs := [default, slh_dsa_sha2_128f]}, Checked).
+
+ssl_opts_signature_algs_empty_string_test() ->
+    Sc = emqx_schema:server_ssl_opts_schema(#{}, false),
+    Checked = validate(Sc, #{<<"signature_algs">> => <<"">>}),
+    ?assertNot(maps:is_key(signature_algs, Checked)).
+
+ssl_opts_signature_algs_unknown_name_test() ->
+    Sc = emqx_schema:server_ssl_opts_schema(#{}, false),
+    Name = <<"no_such_signature_scheme_8b1e2f">>,
+    ?assertThrow(
+        {_Sc, [#{kind := validation_error, path := "ssl_opts.signature_algs.1"}]},
+        validate(Sc, #{<<"signature_algs">> => [Name]})
+    ),
+    ?assertError(badarg, binary_to_existing_atom(Name)).
+
+ssl_opts_signature_algs_tls12_pair_rejected_test() ->
+    %% A TLS 1.2 `{Hash, Sign}' pair has no name, so it cannot be configured.
+    Sc = emqx_schema:server_ssl_opts_schema(#{}, false),
+    ?assertThrow(
+        {_Sc, [#{kind := validation_error}]},
+        validate(Sc, #{<<"signature_algs">> => [<<"sha256">>]})
+    ).
+
+quic_ssl_opts_reject_signature_algs_test() ->
+    Sc = #{
+        roots => [ssl_opts],
+        fields => #{ssl_opts => emqx_schema:fields("listener_quic_ssl_opts")}
+    },
+    ?assertThrow(
+        {_Sc, [#{kind := validation_error, reason := unknown_fields}]},
+        hocon_tconf:check_plain(
+            Sc,
+            #{<<"ssl_opts">> => #{<<"signature_algs">> => [<<"slh_dsa_sha2_128f">>]}},
+            #{atom_key => true, required => false}
+        )
+    ).
+
 ssl_opts_tls_psk_test() ->
     Sc = emqx_schema:server_ssl_opts_schema(#{}, false),
     Checked = validate(Sc, #{<<"versions">> => [<<"tlsv1.2">>]}),
@@ -120,6 +173,22 @@ ssl_opts_cert_depth_test() ->
         {_Sc, [#{kind := validation_error, reason := Reason}]},
         validate(Sc, #{<<"depth">> => -1})
     ).
+
+ssl_client_opts_sni_test_() ->
+    Check = fun(SNI) ->
+        Sc = #{roots => [{ssl, hoconsc:ref(emqx_schema, "ssl_client_opts")}]},
+        Conf = #{<<"ssl">> => #{<<"enable">> => true, <<"server_name_indication">> => SNI}},
+        #{ssl := Opts} = hocon_tconf:check_plain(Sc, Conf, #{atom_key => true}),
+        {
+            maps:get(server_name_indication, Opts),
+            proplists:get_value(server_name_indication, emqx_tls_lib:to_client_opts(Opts))
+        }
+    end,
+    [
+        ?_assertEqual({disable, disable}, Check(<<"disable">>)),
+        ?_assertEqual({"example.com", "example.com"}, Check(<<"example.com">>)),
+        ?_assertThrow(_, Check(<<>>))
+    ].
 
 bad_cipher_test() ->
     Sc = emqx_schema:server_ssl_opts_schema(#{}, false),
@@ -158,6 +227,58 @@ validate_ciphers_accepts_both_formats_test_() ->
             Check([<<"TLS_AES_256_GCM_SHA384">>])
         )
     ].
+
+-doc "MQTT connection heap sizes default to 233 words and accept integers of at least 200.".
+mqtt_min_heap_size_test() ->
+    Schema = #{
+        roots => [mqtt],
+        fields => #{mqtt => emqx_schema:fields("mqtt")}
+    },
+    Check = fun(Conf) ->
+        hocon_tconf:check_plain(Schema, #{<<"mqtt">> => Conf}, #{required => false})
+    end,
+    ?assertMatch(#{<<"mqtt">> := #{<<"min_heap_size">> := 233}}, Check(#{})),
+    ?assertMatch(
+        #{<<"mqtt">> := #{<<"min_heap_size">> := 1598}},
+        Check(#{<<"min_heap_size">> => 1598})
+    ),
+    lists:foreach(
+        fun(Value) ->
+            ?assertThrow(_, Check(#{<<"min_heap_size">> => Value}))
+        end,
+        [0, -1, 199, 200.5]
+    ).
+
+-doc """
+The minor garbage collection runs every 4 messages by default, and its idle
+timer is off. The count accepts a positive integer or `infinity`.
+""".
+mqtt_minor_gc_test() ->
+    Schema = #{
+        roots => [mqtt],
+        fields => #{mqtt => emqx_schema:fields("mqtt")}
+    },
+    Check = fun(Conf) ->
+        #{<<"mqtt">> := Mqtt} =
+            hocon_tconf:check_plain(Schema, #{<<"mqtt">> => Conf}, #{required => false}),
+        maps:with([<<"minor_gc_every">>, <<"minor_gc_after">>], Mqtt)
+    end,
+    ?assertEqual(
+        #{<<"minor_gc_every">> => 4, <<"minor_gc_after">> => infinity},
+        Check(#{})
+    ),
+    ?assertMatch(#{<<"minor_gc_every">> := 1}, Check(#{<<"minor_gc_every">> => 1})),
+    ?assertMatch(
+        #{<<"minor_gc_every">> := infinity},
+        Check(#{<<"minor_gc_every">> => <<"infinity">>})
+    ),
+    ?assertMatch(#{<<"minor_gc_after">> := 50}, Check(#{<<"minor_gc_after">> => <<"50ms">>})),
+    lists:foreach(
+        fun(Value) ->
+            ?assertThrow(_, Check(#{<<"minor_gc_every">> => Value}))
+        end,
+        [0, -1, 1.5, <<"50ms">>]
+    ).
 
 mqtt_tcp_listener_backend_default_test() ->
     Opts = #{atom_key => true, required => false},
