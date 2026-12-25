@@ -12,6 +12,8 @@
 -export([
     check_rbac/3,
     check_login_user_scopes/3,
+    is_granted_by_unrestricted_admin_rule/2,
+    unrestricted_admin_handlers/0,
     parse_dashboard_role/1,
     parse_api_role/1,
     serialize_role/1,
@@ -28,6 +30,9 @@
     ?actor := username() | api_key(),
     ?role := role(),
     ?namespace := ?global_ns | namespace(),
+    %% The explicit scope list of the login user or the API key. `undefined`
+    %% means that the caller has no explicit list.
+    ?scopes := undefined | [binary()],
     ?backend => atom()
 }.
 
@@ -59,15 +64,80 @@
 -define(PLUGINS_API(METHOD, FN), ?API(emqx_mgmt_api_plugins, METHOD, FN)).
 -define(CONFIGS_API(METHOD, FN), ?API(emqx_mgmt_api_configs, METHOD, FN)).
 
+-define(UNRESTRICTED_ADMIN_REQUIRED,
+    <<"This operation requires a global administrator with no scope list or with the 'system' scope">>
+).
+
 %%=====================================================================
 %% API
 -spec check_rbac(emqx_dashboard:request(), emqx_dashboard:handler_info(), actor_context()) ->
     {ok, actor_context()} | {error, binary()}.
 check_rbac(Req, HandlerInfo, ActorContext) ->
     maybe
+        true ?= check_unrestricted_global_admin(ActorContext, Req, HandlerInfo),
         true ?= do_check_rbac(ActorContext, Req, HandlerInfo),
         {ok, ActorContext}
     end.
+
+-doc """
+Return `true` when the handler is in `unrestricted_admin_handlers/0` and the
+caller is an unrestricted global administrator.
+
+`check_rbac/3` has then already checked the scope list of the caller. The path
+of such a handler declares a feature scope, for example `connections`, and a
+`system` scope list cannot contain it. Callers must skip the check of the
+declared scope when this function returns `true`.
+""".
+-spec is_granted_by_unrestricted_admin_rule(emqx_dashboard:handler_info(), actor_context()) ->
+    boolean().
+is_granted_by_unrestricted_admin_rule(HandlerInfo, ActorContext) ->
+    is_unrestricted_admin_handler(HandlerInfo) andalso is_unrestricted_global_admin(ActorContext).
+
+-doc """
+List the handlers that a global caller may use only as an unrestricted global
+administrator. They change the configuration of a whole feature, or they read or
+write a complete configuration in cleartext.
+
+`GET /configs` is not in this list, because the rule applies only to its
+`text/plain` variant.
+
+The third element is the `operationId` of the path. A path and its alias have
+different `operationId`s, so both are listed.
+""".
+-spec unrestricted_admin_handlers() -> [{module(), atom(), atom()}].
+unrestricted_admin_handlers() ->
+    [
+        {emqx_authn_api, put, authentication_settings},
+        {emqx_authz_api_cache, put, node_cache},
+        {emqx_authz_api_settings, put, settings},
+        {emqx_auto_subscribe_api, put, auto_subscribe},
+        {emqx_cluster_link_api, post, '/cluster/links'},
+        {emqx_cluster_link_api, put, '/cluster/links/link/:name'},
+        {emqx_cluster_link_api, delete, '/cluster/links/link/:name'},
+        {emqx_delayed_api, put, status},
+        {emqx_exhook_api, post, exhooks},
+        {emqx_exhook_api, put, action_with_name},
+        {emqx_exhook_api, delete, action_with_name},
+        {emqx_exhook_api, post, move},
+        {emqx_ft_api, put, '/file_transfer'},
+        {emqx_mgmt_api_cluster, put, cluster_info},
+        {emqx_mgmt_api_configs, put, configs},
+        {emqx_mgmt_api_configs, put, config},
+        {emqx_mgmt_api_configs, put, global_zone_configs},
+        {emqx_mgmt_api_configs, post, config_reset},
+        {emqx_mgmt_api_trace, put, config},
+        {emqx_mq_api, put, '/queues/config'},
+        {emqx_mq_api, put, '/message_queues/config'},
+        {emqx_mt_api, post, '/mt/bulk_export_ns_configs'},
+        {emqx_mt_api, post, '/mt/bulk_import_ns_configs'},
+        {emqx_retainer_api, put, config},
+        {emqx_rewrite_api, put, topic_rewrite},
+        {emqx_rule_engine_api, put, '/rule_engine'},
+        {emqx_slow_subs_api, put, settings},
+        {emqx_streams_api, put, '/streams/config'},
+        {emqx_streams_api, put, '/message_streams/config'},
+        {emqx_telemetry_api, put, status}
+    ].
 
 parse_dashboard_role(Role) ->
     parse_role(dashboard, Role).
@@ -247,10 +317,43 @@ parse_namespace_tag(NsTag) ->
     end.
 
 %% ===================================================================
+%% Namespaced callers are not checked here: the clauses of `do_check_rbac/3'
+%% decide which of these handlers they may use.
+check_unrestricted_global_admin(#{?namespace := ?global_ns} = ActorContext, Req, HandlerInfo) ->
+    case
+        is_unrestricted_global_admin(ActorContext) orelse
+            not requires_unrestricted_global_admin(Req, HandlerInfo)
+    of
+        true -> true;
+        false -> {error, ?UNRESTRICTED_ADMIN_REQUIRED}
+    end;
+check_unrestricted_global_admin(_ActorContext, _Req, _HandlerInfo) ->
+    true.
+
+requires_unrestricted_global_admin(Req, ?CONFIGS_API(get, configs)) ->
+    %% The `text/plain' variant is the HOCON export that pairs with
+    %% `PUT /configs'. It is not fully redacted.
+    wants_plaintext_config_dump(Req);
+requires_unrestricted_global_admin(_Req, HandlerInfo) ->
+    is_unrestricted_admin_handler(HandlerInfo).
+
+is_unrestricted_admin_handler(?API(Module, Method, Function)) ->
+    lists:member({Module, Method, Function}, unrestricted_admin_handlers()).
+
+%% An administrator in the global namespace whose scope list is unset or
+%% contains `system'. A context without the scope list does not qualify.
+is_unrestricted_global_admin(#{
+    ?role := ?ROLE_SUPERUSER, ?namespace := ?global_ns, ?scopes := Scopes
+}) ->
+    Scopes =:= undefined orelse lists:member(?SCOPE_SYSTEM, Scopes);
+is_unrestricted_global_admin(_ActorContext) ->
+    false.
+
 -spec do_check_rbac(actor_context(), emqx_dashboard:request(), emqx_dashboard:handler_info()) ->
     true | {error, binary()}.
 do_check_rbac(#{?role := ?ROLE_SUPERUSER, ?namespace := ?global_ns}, _, _) ->
-    %% Global administrator
+    %% Global administrator. `check_unrestricted_global_admin/3' has already
+    %% rejected the handlers that its scope list does not permit.
     true;
 do_check_rbac(#{?namespace := Namespace}, _, ?CLIENTS_API(get, Fn)) when
     is_binary(Namespace), Fn == mqueue_msgs;
@@ -310,13 +413,11 @@ do_check_rbac(ActorContext, _, ?PLUGINS_API(get, Fn)) when
 do_check_rbac(#{?role := Role}, Req, ?CONFIGS_API(get, configs)) when
     Role == ?ROLE_SUPERUSER; Role == ?ROLE_VIEWER
 ->
-    %% `GET /configs' negotiated to `text/plain' is the HOCON export that pairs with
-    %% `PUT /configs'. It is not fully redacted, so only the global administrator
-    %% (allowed by the first clause) may read it. The `application/json' variant stays
-    %% readable by every role that may `GET'.
+    %% Namespaced callers may not read the `text/plain' export either. The
+    %% `application/json' variant stays readable by every role that may `GET'.
     case wants_plaintext_config_dump(Req) of
         true ->
-            {error, <<"The configuration export is only available to the global administrator">>};
+            {error, ?UNRESTRICTED_ADMIN_REQUIRED};
         false ->
             true
     end;
