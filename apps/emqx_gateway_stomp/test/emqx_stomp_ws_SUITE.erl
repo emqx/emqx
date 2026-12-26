@@ -95,16 +95,30 @@ t_traffic_keepalive(_) ->
         )
     end).
 
+-doc "The connection info keeps the cookies of the upgrade request, except `emqx_auth`.".
+t_cookies(_) ->
+    Headers = [{<<"cookie">>, <<"a=1; emqx_auth=v; b=2">>}],
+    with_connection(Headers, fun(_ConnPid, _StreamRef) ->
+        [WsPid] = ranch:procs(?MODULE, connections),
+        #{conninfo := ConnInfo} = emqx_gateway_conn_ws:info(WsPid),
+        ?assertMatch(#{ws_cookie := [{<<"a">>, <<"1">>}, {<<"b">>, <<"2">>}]}, ConnInfo)
+    end).
+
 with_connection(Fun) ->
+    with_connection([], Fun).
+
+with_connection(Headers, Fun) ->
     {ok, ConnPid} = gun:open("127.0.0.1", 61614, #{retry => 0, protocols => [http]}),
     try
         {ok, http} = gun:await_up(ConnPid),
-        StreamRef = gun:ws_upgrade(ConnPid, "/stomp", [], #{protocols => [{<<"stomp">>, gun_ws_h}]}),
+        StreamRef = gun:ws_upgrade(ConnPid, "/stomp", Headers, #{
+            protocols => [{<<"stomp">>, gun_ws_h}]
+        }),
         receive
             {gun_upgrade, ConnPid, StreamRef, [<<"websocket">>], _} ->
                 ok;
-            {gun_response, ConnPid, StreamRef, _, Status, Headers} ->
-                ct:fail({websocket_upgrade_failed, Status, Headers})
+            {gun_response, ConnPid, StreamRef, _, Status, RespHeaders} ->
+                ct:fail({websocket_upgrade_failed, Status, RespHeaders})
         after 5000 ->
             ct:fail(websocket_upgrade_timeout)
         end,
