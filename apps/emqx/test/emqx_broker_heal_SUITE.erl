@@ -12,6 +12,7 @@
 -include_lib("common_test/include/ct.hrl").
 -include("emqx_cm.hrl").
 -include("emqx_shared_sub.hrl").
+-include_lib("emqx_bpapi/include/emqx_bpapi.hrl").
 
 -define(GROUP, <<"heal_group">>).
 -define(TOPIC, <<"t/heal">>).
@@ -197,6 +198,118 @@ t_heal_shared_sub_on_core_partition(Config) ->
     ?assertMatch([_], receive_publishes(2_000)),
     [emqtt:stop(Conn) || Conn <- Clients],
     Config.
+
+%% Only one core and its downstream replicant retain the old PID.
+%% Either node can discover the dead member during dispatch.
+t_stale_member_from_core(Config) ->
+    check_stale_member(core, 1, Config).
+
+t_stale_member_from_replicant(Config) ->
+    check_stale_member(replicant, 0, Config).
+
+check_stale_member(Role, QoS, Config) ->
+    [C1, C2, R1, R2] = Nodes = emqx_cth_cluster:start(?config(cluster, Config)),
+    {ok, Core} = erpc:call(R2, mria_status, upstream_node, [?SHARED_SUB_SHARD]),
+    [Owner] = [C1, C2] -- [Core],
+    Sender =
+        case Role of
+            core -> Core;
+            replicant -> R2
+        end,
+    Old = connect(Owner),
+    {ok, _, [0]} = emqtt:subscribe(Old, ?SHARE, 0),
+    [Dead] = wait_shared_members(1, Nodes),
+    ok = emqtt:stop(Old),
+    [] = wait_shared_members(0, Nodes),
+    ?retry(100, 10, ?assertNot(erpc:call(Owner, erlang, is_process_alive, [Dead]))),
+    Clients = [connect(N) || N <- [Owner, R1]],
+    [{ok, _, [0]} = emqtt:subscribe(Conn, ?SHARE, 0) || Conn <- Clients],
+    Live = wait_shared_members(2, Nodes),
+    Affected = [Core, R2],
+    insert_local_member(Dead, Affected),
+    ?assertEqual(lists:sort([Dead | Live]), wait_shared_members(3, Affected)),
+    ok = erpc:call(Sender, emqx_config, put, [[broker, shared_dispatch_ack_enabled], false]),
+    %% Force the first dispatch to select the stale member.
+    ?assertEqual({ok, 1}, dispatch_except(Sender, QoS, Live)),
+    ?assertEqual(Live, wait_shared_members(2, Nodes)),
+    lists:foreach(fun check_round_robin_delivery/1, Affected),
+    [emqtt:stop(Conn) || Conn <- Clients],
+    ok.
+
+dispatch_except(Sender, QoS, Exclude) ->
+    Msg = emqx_message:make(<<"heal">>, QoS, ?TOPIC, <<"probe">>),
+    Delivery = #delivery{sender = self(), message = Msg},
+    erpc:call(Sender, emqx_shared_sub, dispatch, [
+        ?GROUP, ?TOPIC, Delivery, maps:from_keys(Exclude, dropped)
+    ]).
+
+insert_local_member(Pid, Nodes) ->
+    Record = {?SHARED_SUBSCRIPTION, ?GROUP, ?TOPIC, Pid},
+    [true = erpc:call(Node, ets, insert, [?SHARED_SUBSCRIPTION, Record]) || Node <- Nodes].
+
+check_round_robin_delivery(Node) ->
+    %% Routes and shared members replicate on different shards.
+    ?retry(100, 100, ?assertMatch([_, _], erpc:call(Node, emqx_router, match_routes, [?TOPIC]))),
+    Payloads = [<<I>> || I <- lists:seq(1, 30)],
+    erpc:call(Node, fun() ->
+        ok = emqx_config:put([mqtt, shared_subscription_strategy], round_robin),
+        ok = emqx_config:put([broker, shared_dispatch_ack_enabled], false),
+        lists:foreach(
+            fun(P) ->
+                Msg = emqx_message:make(<<"heal">>, 1, ?TOPIC, P),
+                ?assertMatch([{share, ?TOPIC, {ok, 1}}], emqx:publish(Msg))
+            end,
+            Payloads
+        )
+    end),
+    Received = [P || #{payload := P} <- receive_publishes(2_000)],
+    ?assertEqual(Payloads, lists:sort(Received)).
+
+t_stale_local_member(Config) ->
+    [Owner | _] = emqx_cth_cluster:start(?config(cluster, Config)),
+    insert_local_member(dead_pid(Owner), [Owner]),
+    ?assertEqual({error, no_subscribers}, dispatch_except(Owner, 0, [])),
+    ?assertEqual([], wait_shared_members(0, [Owner])).
+
+t_stale_member_with_ack(Config) ->
+    [Sender, Owner | _] = emqx_cth_cluster:start(?config(cluster, Config)),
+    ok = erpc:call(Sender, emqx_config, put, [[broker, shared_dispatch_ack_enabled], true]),
+    insert_local_member(dead_pid(Owner), [Sender]),
+    ?assertEqual({error, no_subscribers}, dispatch_except(Sender, 1, [])),
+    ?assertEqual([], wait_shared_members(0, [Sender])).
+
+t_shared_sub_mixed_versions(Config) ->
+    [Sender, Owner | _] = Nodes = emqx_cth_cluster:start(?config(cluster, Config)),
+    Conn = connect(Owner),
+    {ok, _, [0]} = emqtt:subscribe(Conn, ?SHARE, 0),
+    [_] = wait_shared_members(1, Nodes),
+    Key = {Owner, emqx_shared_sub},
+    [V2 = #bpapi{version = 2}] = erpc:call(Sender, ets, lookup, [bpapi, Key]),
+    %% Both v1 and unannounced peers still receive deliveries via v1.
+    true = erpc:call(Sender, ets, insert, [bpapi, V2#bpapi{version = 1}]),
+    check_delivery(Sender),
+    true = erpc:call(Sender, ets, delete, [bpapi, Key]),
+    check_delivery(Sender),
+    true = erpc:call(Sender, ets, insert, [bpapi, V2]),
+    check_delivery(Sender),
+    [Live] = wait_shared_members(1, Nodes),
+    insert_local_member(dead_pid(Owner), [Sender]),
+    ?assertEqual({ok, 1}, dispatch_except(Sender, 0, [Live])),
+    ?assertEqual([Live], wait_shared_members(1, Nodes)),
+    ok = emqtt:stop(Conn).
+
+check_delivery(Sender) ->
+    ?assertEqual({ok, 1}, dispatch_except(Sender, 0, [])),
+    receive
+        {publish, #{payload := <<"probe">>}} -> ok
+    after 2_000 -> error(delivery_timeout)
+    end.
+
+dead_pid(Node) ->
+    {Pid, Ref} = spawn_monitor(Node, fun() -> ok end),
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> Pid
+    end.
 
 %% This testcase verifies that the clients of a replicant write their
 %% shared subscriptions to the cluster again after mria re-bootstrap.
