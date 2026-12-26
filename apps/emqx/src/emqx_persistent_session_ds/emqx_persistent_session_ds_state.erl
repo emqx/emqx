@@ -48,6 +48,13 @@
 -export([new_id/1]).
 -export([get_stream/2, put_stream/3, del_stream/2, fold_streams/3, fold_streams/4, n_streams/1]).
 -export([get_seqno/2, put_seqno/3]).
+-export([
+    get_qos2_rejected/2,
+    put_qos2_rejected/2,
+    del_qos2_rejected/2,
+    fold_qos2_rejected/3,
+    n_qos2_rejected/1
+]).
 -export([get_rank/2, put_rank/3, del_rank/2, fold_ranks/3, fold_ranks/4]).
 -export([
     get_subscription_state/2,
@@ -152,6 +159,7 @@ Bitfield that signifies which side effects should be performed to dispose of the
         emqx_persistent_session_ds_subs:subscription_state()
     ),
     ?seqnos := emqx_ds_pmap:pmap(seqno_type(), emqx_persistent_session_ds:seqno()),
+    ?qos2_rejected => emqx_ds_pmap:pmap(emqx_persistent_session_ds:seqno(), true),
     %% Fixme: key is actualy `{StreamId :: non_neg_integer(), emqx_ds:stream()}', from
     %% stream scheduler module.
     ?streams := emqx_ds_pmap:pmap(emqx_ds:stream(), emqx_persistent_session_ds:stream_state()),
@@ -212,7 +220,8 @@ print_channel(SessionId) ->
     get_offline_info(Session).
 
 -spec format(t()) -> map().
-format(Rec) ->
+format(Rec0) ->
+    Rec = ensure_qos2_rejected(Rec0),
     lists:foldl(
         fun(K, Acc) ->
             #{K := Pmap} = Rec,
@@ -247,14 +256,14 @@ commit(Rec, Opts = #{lifetime := _, sync := _}) ->
     %% If `?err_rec' is returned it means retry failed.
     %%
     %% For async commits retry is done implicitly, by resetting dirty flag.
-    emqx_persistent_session_ds_state_v2:commit(generation(), Rec, Opts).
+    emqx_persistent_session_ds_state_v2:commit(generation(), ensure_qos2_rejected(Rec), Opts).
 
 -spec on_commit_reply(term(), t()) -> {ok, t()} | ignore | {error, _Reason, t()}.
 on_commit_reply(
     ?ds_tx_commit_reply(Ref, Reply),
     #{?checkpoint_ref := Ref} = S
 ) ->
-    emqx_persistent_session_ds_state_v2:on_commit_reply(Ref, Reply, S);
+    emqx_persistent_session_ds_state_v2:on_commit_reply(Ref, Reply, ensure_qos2_rejected(S));
 on_commit_reply(_, _) ->
     ignore.
 
@@ -271,6 +280,7 @@ create_new(SessionId) ->
         ?subscriptions => emqx_persistent_session_ds_state_v2:new_pmap(?subscriptions),
         ?subscription_states => emqx_persistent_session_ds_state_v2:new_pmap(?subscription_states),
         ?seqnos => emqx_persistent_session_ds_state_v2:new_pmap(?seqnos),
+        ?qos2_rejected => emqx_persistent_session_ds_state_v2:new_pmap(?qos2_rejected),
         ?streams => emqx_persistent_session_ds_state_v2:new_pmap(?streams),
         ?ranks => emqx_persistent_session_ds_state_v2:new_pmap(?ranks),
         ?awaiting_rel => emqx_persistent_session_ds_state_v2:new_pmap(?awaiting_rel)
@@ -518,6 +528,36 @@ get_seqno(Key, Rec) ->
 -spec put_seqno(seqno_type(), emqx_persistent_session_ds:seqno(), t()) -> t().
 put_seqno(Key, Val, Rec) ->
     emqx_ds_pmap:collection_put(?seqnos, Key, Val, Rec).
+
+%% Rejections beyond the QoS 2 completion position are keyed by the full
+%% sequence number so that packet ID reuse cannot suppress a later delivery.
+-spec get_qos2_rejected(emqx_persistent_session_ds:seqno(), t()) -> true | undefined.
+get_qos2_rejected(SeqNo, Rec) ->
+    emqx_ds_pmap:collection_get(?qos2_rejected, SeqNo, ensure_qos2_rejected(Rec)).
+
+-spec put_qos2_rejected(emqx_persistent_session_ds:seqno(), t()) -> t().
+put_qos2_rejected(SeqNo, Rec) ->
+    emqx_ds_pmap:collection_put(?qos2_rejected, SeqNo, true, ensure_qos2_rejected(Rec)).
+
+-spec del_qos2_rejected(emqx_persistent_session_ds:seqno(), t()) -> t().
+del_qos2_rejected(SeqNo, Rec) ->
+    emqx_ds_pmap:collection_del(?qos2_rejected, SeqNo, ensure_qos2_rejected(Rec)).
+
+-spec fold_qos2_rejected(fun((emqx_persistent_session_ds:seqno(), true, Acc) -> Acc), Acc, t()) ->
+    Acc.
+fold_qos2_rejected(Fun, Acc, Rec) ->
+    emqx_ds_pmap:collection_fold(?qos2_rejected, Fun, Acc, ensure_qos2_rejected(Rec)).
+
+-spec n_qos2_rejected(t()) -> non_neg_integer().
+n_qos2_rejected(Rec) ->
+    emqx_ds_pmap:collection_size(?qos2_rejected, ensure_qos2_rejected(Rec)).
+
+%% Sessions that were already running at upgrade time bypass open/1.
+ensure_qos2_rejected(#{?qos2_rejected := _} = Rec) ->
+    Rec;
+ensure_qos2_rejected(Rec) ->
+    Set = emqx_persistent_session_ds_state_v2:new_pmap(?qos2_rejected),
+    emqx_persistent_session_ds_state_v2:migrate_qos2_rejected(Rec#{?qos2_rejected => Set}).
 
 %%
 

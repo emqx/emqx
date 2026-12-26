@@ -34,6 +34,7 @@
     subscriptions = #{},
     subscription_states = #{},
     seqnos = #{},
+    qos2_rejected = #{},
     streams = #{},
     ranks = #{},
     awaiting_rel = #{},
@@ -113,7 +114,8 @@ get_metadata() ->
     ]).
 
 seqno() ->
-    range(1, 100).
+    %% Sequence numbers one epoch apart use the same QoS 2 packet ID.
+    oneof([range(1, 100), 1, 16#7FFF, 16#8000, 16#8001, 16#10001]).
 
 stream_id() ->
     {range(1, 10), oneof([#{}, {}])}.
@@ -232,6 +234,8 @@ put_req() ->
             {seqno_track_gen(), non_neg_integer()},
             {#s.seqnos, put_seqno, SeqNoType, SeqNo}
         ),
+        %% Rejected QoS 2 deliveries
+        {#s.qos2_rejected, put_qos2_rejected, seqno(), true},
         %% Stream
         ?LET(
             {Id, Stream},
@@ -258,7 +262,13 @@ put_req() ->
 %% key.
 pmap_type_and_key(#gs{sessions = S}) ->
     Recs = [
-        #s.subscriptions, #s.subscription_states, #s.seqnos, #s.streams, #s.ranks, #s.awaiting_rel
+        #s.subscriptions,
+        #s.subscription_states,
+        #s.seqnos,
+        #s.qos2_rejected,
+        #s.streams,
+        #s.ranks,
+        #s.awaiting_rel
     ],
     ?LET(
         {SessId, Idx},
@@ -266,13 +276,14 @@ pmap_type_and_key(#gs{sessions = S}) ->
         begin
             #{SessId := Rec} = S,
             Keys = maps:keys(element(Idx, Rec)),
-            ?LET(
-                Key,
-                oneof([one_that_does_not_exist | Keys]),
-                {Idx, SessId, Key}
-            )
+            ?LET(Key, pmap_key(Idx, Keys), {Idx, SessId, Key})
         end
     ).
+
+pmap_key(#s.qos2_rejected, Keys) ->
+    oneof([seqno() | Keys]);
+pmap_key(_, Keys) ->
+    oneof([one_that_does_not_exist | Keys]).
 
 %% @doc Proper generator that returns random pmap get requests
 get_req(S) ->
@@ -286,6 +297,7 @@ get_req(S) ->
                     #s.subscriptions -> get_subscription;
                     #s.subscription_states -> get_subscription_state;
                     #s.seqnos -> get_seqno;
+                    #s.qos2_rejected -> get_qos2_rejected;
                     #s.streams -> get_stream;
                     #s.ranks -> get_rank;
                     #s.awaiting_rel -> get_awaiting_rel
@@ -293,7 +305,7 @@ get_req(S) ->
         ]
     ).
 
-%% @doc Proper generator that returns random pmap get requests
+-doc "Generate a random pmap delete request.".
 del_req(S) ->
     ?LET(
         {Idx, SessId, Key},
@@ -304,6 +316,7 @@ del_req(S) ->
                 case Idx of
                     #s.subscriptions -> del_subscription;
                     #s.subscription_states -> del_subscription_state;
+                    #s.qos2_rejected -> del_qos2_rejected;
                     #s.streams -> del_stream;
                     #s.ranks -> del_rank;
                     #s.awaiting_rel -> del_awaiting_rel
@@ -411,17 +424,22 @@ postcondition(S, {call, ?MODULE, gen_get, [SessionId, {Idx, Fun, Key}]}, Result)
         #{session_id => SessionId, key => Key, 'fun' => Fun}
     ),
     true;
-postcondition(_S, {call, ?MODULE, graceful_takeover, Args}, Result) ->
+postcondition(S, {call, ?MODULE, end_checkpoint, [SessionId]}, _Result) ->
+    assert_qos2_rejected(S, SessionId, get_state(SessionId)),
+    true;
+postcondition(S, {call, ?MODULE, graceful_takeover, [SessionId]}, Result) ->
     {Saved, Restored} = Result,
+    assert_qos2_rejected(S, SessionId, Restored),
     assert_state_eq(
         format_state(Saved),
         format_state(Restored),
-        #{msg => inconsistent_state_after_restore, args => Args}
+        #{msg => inconsistent_state_after_restore, args => [SessionId]}
     ),
     true;
-postcondition(#gs{ds_broken = false}, {call, ?MODULE, commit, [SessionId | _]}, _Result) ->
+postcondition(S = #gs{ds_broken = false}, {call, ?MODULE, commit, [SessionId | _]}, _Result) ->
     Saved = emqx_persistent_session_ds:print_session(SessionId),
     Memory = get_state(SessionId),
+    assert_qos2_rejected(S, SessionId, Memory),
     assert_state_eq(
         format_state(Memory),
         maps:get(s, Saved, undefined),
@@ -572,7 +590,12 @@ get_metadata(SessionId, {MetaKey, Fun}) ->
 
 gen_put(SessionId, {Idx, Fun, Key, Value}) ->
     print_cmd("*** ~p(~p, ~w, ~w, ~w)", [?FUNCTION_NAME, SessionId, pmap_name(Idx), Key, Value]),
-    S = apply(emqx_persistent_session_ds_state, Fun, [Key, Value, get_state(SessionId)]),
+    S0 = get_state(SessionId),
+    S =
+        case Fun of
+            put_qos2_rejected -> emqx_persistent_session_ds_state:put_qos2_rejected(Key, S0);
+            _ -> apply(emqx_persistent_session_ds_state, Fun, [Key, Value, S0])
+        end,
     put_state(SessionId, S).
 
 gen_del(SessionId, {Idx, Fun, Key}) ->
@@ -622,6 +645,14 @@ do_takeover(SessionId) ->
             {ok, S} ?= emqx_persistent_session_ds_state:open(SessionId),
             emqx_persistent_session_ds_state:commit(S, #{lifetime => takeover, sync => true})
         end
+    ).
+
+assert_qos2_rejected(#gs{sessions = Sessions}, SessionId, State) ->
+    #{SessionId := #s{qos2_rejected = Expected}} = Sessions,
+    ?assertEqual(map_size(Expected), emqx_persistent_session_ds_state:n_qos2_rejected(State)),
+    ?assertEqual(
+        Expected,
+        emqx_persistent_session_ds_state:fold_qos2_rejected(fun maps:put/3, #{}, State)
     ).
 
 assert_state_eq(Expected, Got, Comment) ->
