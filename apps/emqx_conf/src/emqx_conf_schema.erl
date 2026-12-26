@@ -142,6 +142,7 @@
     data_bridge_buffer_overflow,
     dropped_qos0_msg,
     dropped_msg_due_to_mqueue_is_full,
+    duplicate_rendered_tag_key,
     external_broker_crashed,
     failed_to_connect_server,
     failed_to_fetch_crl,

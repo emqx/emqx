@@ -169,6 +169,33 @@ example_write_syntax() ->
         "float_value=${payload.float_key},", "undef_value=${payload.undef},",
         "${undef_key}=\"hard-coded-value\",", "bool=${payload.bool}">>.
 
+structured_write_point(TimestampValue, Temperature, Count) ->
+    #{
+        <<"measurement">> => <<"mqtt">>,
+        <<"tags">> => [
+            #{
+                <<"key">> => <<"clientid">>,
+                <<"value">> => <<"${clientid}">>
+            }
+        ],
+        <<"fields">> => [
+            #{
+                <<"key">> => <<"temperature">>,
+                <<"type">> => <<"float">>,
+                <<"value">> => Temperature
+            },
+            #{
+                <<"key">> => <<"count">>,
+                <<"type">> => <<"integer">>,
+                <<"value">> => Count
+            }
+        ],
+        <<"timestamp">> => #{
+            <<"value">> => TimestampValue,
+            <<"source_precision">> => <<"ms">>
+        }
+    }.
+
 get_config(K, TCConfig) -> emqx_bridge_v2_testlib:get_value(K, TCConfig).
 get_config(K, TCConfig, Default) -> proplists:get_value(K, TCConfig, Default).
 
@@ -232,6 +259,9 @@ query_by_clientid_and_int_key(ClientId, IntKey, TCConfig) ->
         <<"select * from \"mqtt\" where clientid='", ClientId/binary, "' and \"", IntCol/binary,
             "\"=", IntKeyBin/binary>>,
     query_by_sql(SQL, TCConfig).
+
+with_insert_mock(Function, Insert, Test) ->
+    emqx_common_test_helpers:with_mock(greptimedb_rs, Function, Insert, Test).
 
 async_connector_state(WriteSyntax) ->
     WriteSyntaxLines = emqx_bridge_greptimedb_utils:parse_write_syntax(
@@ -632,6 +662,131 @@ t_start_ok_no_subject_tags_write_syntax(TCConfig) ->
     ),
     ok.
 
+-doc "Write structured points through the action API.".
+t_structured_write() ->
+    [{matrix, true}].
+t_structured_write(matrix) ->
+    [
+        [?tcp, Sync, Batch]
+     || Sync <- [?sync, ?async],
+        Batch <- [?without_batch, ?with_batch]
+    ];
+t_structured_write(TCConfig) when is_list(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    ActionConfig0 = ?config(action_config, TCConfig),
+    Parameters0 = maps:get(<<"parameters">>, ActionConfig0),
+    ActionConfig = ActionConfig0#{
+        <<"parameters">> => maps:remove(<<"write_syntax">>, Parameters0)
+    },
+    StructuredTCConfig = lists:keystore(
+        action_config, 1, TCConfig, {action_config, ActionConfig}
+    ),
+    Write = [
+        structured_write_point(
+            <<"${payload.first_ts}">>,
+            <<"${payload.first_temperature}">>,
+            <<"${payload.first_count}">>
+        ),
+        structured_write_point(
+            <<"${payload.second_ts}">>,
+            <<"${payload.second_temperature}">>,
+            <<"${payload.second_count}">>
+        )
+    ],
+    {201, #{<<"status">> := <<"connected">>}} = create_action_api(StructuredTCConfig, #{
+        <<"parameters">> => #{
+            <<"precision">> => <<"ns">>,
+            <<"write">> => Write
+        }
+    }),
+    #{topic := RuleTopic} = simple_create_rule_api(TCConfig),
+    ClientId = emqx_guid:to_hexstr(emqx_guid:gen()),
+    C = start_client(#{clientid => ClientId}),
+    Now = erlang:system_time(millisecond),
+    Payload = json_encode(#{
+        <<"first_ts">> => Now,
+        <<"first_temperature">> => 21.5,
+        <<"first_count">> => 7,
+        <<"second_ts">> => Now + 1,
+        <<"second_temperature">> => 22.5,
+        <<"second_count">> => 8
+    }),
+    emqtt:publish(C, RuleTopic, Payload, [{qos, 1}]),
+    ?retry(
+        200,
+        10,
+        begin
+            Rows = query_by_clientid(ClientId, TCConfig),
+            ?assertMatch(
+                [
+                    #{<<"temperature">> := 21.5, <<"count">> := 7},
+                    #{<<"temperature">> := 22.5, <<"count">> := 8}
+                ],
+                lists:sort(
+                    fun(Left, Right) ->
+                        maps:get(<<"count">>, Left) =< maps:get(<<"count">>, Right)
+                    end,
+                    Rows
+                )
+            )
+        end
+    ),
+    ok.
+
+-doc "Write a structured point without rendering a timestamp.".
+t_structured_write_timestamp_false() ->
+    [{matrix, true}].
+t_structured_write_timestamp_false(matrix) ->
+    [[?tcp, ?sync, ?without_batch]];
+t_structured_write_timestamp_false(TCConfig) when is_list(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    ActionConfig0 = ?config(action_config, TCConfig),
+    Parameters0 = maps:get(<<"parameters">>, ActionConfig0),
+    ActionConfig = ActionConfig0#{
+        <<"parameters">> => maps:remove(<<"write_syntax">>, Parameters0)
+    },
+    StructuredTCConfig = lists:keystore(
+        action_config, 1, TCConfig, {action_config, ActionConfig}
+    ),
+    Write = [
+        #{
+            <<"measurement">> => <<"mqtt">>,
+            <<"tags">> => [
+                #{
+                    <<"key">> => <<"clientid">>,
+                    <<"value">> => <<"${clientid}">>
+                }
+            ],
+            <<"fields">> => [
+                #{
+                    <<"key">> => <<"value">>,
+                    <<"type">> => <<"integer">>,
+                    <<"value">> => <<"${payload.value}">>
+                }
+            ],
+            <<"timestamp">> => false
+        }
+    ],
+    {201, #{<<"status">> := <<"connected">>}} = create_action_api(StructuredTCConfig, #{
+        <<"parameters">> => #{
+            <<"precision">> => <<"ns">>,
+            <<"write">> => Write
+        }
+    }),
+    #{topic := RuleTopic} = simple_create_rule_api(TCConfig),
+    ClientId = emqx_guid:to_hexstr(emqx_guid:gen()),
+    C = start_client(#{clientid => ClientId}),
+    emqtt:publish(C, RuleTopic, json_encode(#{<<"value">> => 7}), [{qos, 1}]),
+    ?retry(
+        200,
+        10,
+        ?assertMatch(
+            #{<<"value">> := 7},
+            query_by_clientid(ClientId, TCConfig)
+        )
+    ),
+    ok.
+
 t_const_timestamp(TCConfig) ->
     Const = erlang:system_time(nanosecond),
     ConstBin = integer_to_binary(Const),
@@ -754,15 +909,15 @@ A tag value is written as the text it renders: numeric and mixed-template tags b
 strings, a literal boolean text tag stays a string, and only a value that is one
 placeholder followed by a literal `i`/`u` token, or a payload boolean, keeps its type.
 """.
-t_tag_values_as_string() ->
+t_tag_value_typing() ->
     [{matrix, true}].
-t_tag_values_as_string(matrix) ->
+t_tag_value_typing(matrix) ->
     [
         [?tcp, Mode, Batch]
      || Mode <- [?sync, ?async],
         Batch <- [?without_batch, ?with_batch]
     ];
-t_tag_values_as_string(TCConfig) ->
+t_tag_value_typing(TCConfig) ->
     BatchSize = tag_value_batch_size(TCConfig),
     {201, _} = create_connector_api(TCConfig, #{}),
     {201, _} = create_action_api(TCConfig, tag_value_action_overrides(BatchSize)),
@@ -1149,10 +1304,9 @@ t_async_insert_submission_pool_errors(_TCConfig) ->
     Self = self(),
     SingleReply = {fun(Result) -> Self ! {single_reply, Result} end, []},
     BatchReply = {fun(Result) -> Self ! {batch_reply, Result} end, []},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert_async,
-        fun(_Client, _Table, _Points, _ReplyFnAndArgs) -> {error, ecpool_empty} end,
+        fun(_Client, _Table, _Points, ms, _ReplyFnAndArgs) -> {error, ecpool_empty} end,
         fun() ->
             ?assertEqual(
                 ok,
@@ -1189,10 +1343,9 @@ t_async_insert_continuation_pool_error(_TCConfig) ->
     Query = {channel, async_connector_data(1)},
     Self = self(),
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert_async,
-        fun(_Client, _Table, _Points, ReplyFnAndArgs0) ->
+        fun(_Client, _Table, _Points, ms, ReplyFnAndArgs0) ->
             Self ! {async_insert_started, ReplyFnAndArgs0},
             {ok, self()}
         end,
@@ -1212,7 +1365,7 @@ t_async_insert_continuation_pool_error(_TCConfig) ->
             ok = meck:expect(
                 greptimedb_rs,
                 insert_async,
-                fun(_Client, _Table, _Points, _ReplyFnAndArgs0) ->
+                fun(_Client, _Table, _Points, ms, _ReplyFnAndArgs0) ->
                     {error, ecpool_empty}
                 end
             ),
@@ -1246,10 +1399,9 @@ t_async_insert_failure_accounts_for_remaining_tables(_TCConfig) ->
     ],
     Self = self(),
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert_async,
-        fun(_Client, _Table, _Points, ReplyFnAndArgs0) ->
+        fun(_Client, _Table, _Points, ms, ReplyFnAndArgs0) ->
             Self ! {async_insert_started, ReplyFnAndArgs0},
             {ok, self()}
         end,
@@ -1269,7 +1421,7 @@ t_async_insert_failure_accounts_for_remaining_tables(_TCConfig) ->
             ok = meck:expect(
                 greptimedb_rs,
                 insert_async,
-                fun(_Client, _Table, _Points, _ReplyFnAndArgs0) ->
+                fun(_Client, _Table, _Points, ms, _ReplyFnAndArgs0) ->
                     {error, ecpool_empty}
                 end
             ),
@@ -1304,10 +1456,9 @@ t_sync_insert_coalesces_mixed_batch_results(_TCConfig) ->
         {channel, async_table_data(3, <<"table_c">>)}
     ],
     InsertCounter = counters:new(1, []),
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert,
-        fun(_Client, _Table, _Points) ->
+        fun(_Client, _Table, _Points, ms) ->
             Count = counters:get(InsertCounter, 1),
             ok = counters:add(InsertCounter, 1, 1),
             case Count of
@@ -1353,10 +1504,9 @@ t_sync_insert_preserves_retryability_without_success(_TCConfig) ->
         {channel, async_table_data(1, <<"table_a">>)},
         {channel, InvalidData}
     ],
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert,
-        fun(_Client, _Table, _Points) -> {error, ecpool_empty} end,
+        fun(_Client, _Table, _Points, ms) -> {error, ecpool_empty} end,
         fun() ->
             Results = emqx_bridge_greptimedb_rs_impl:on_batch_query(
                 <<"connector:test">>, Batch, State
@@ -1376,10 +1526,9 @@ t_async_insert_preserves_retryability_without_success(_TCConfig) ->
     ],
     Self = self(),
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert_async,
-        fun(_Client, _Table, _Points, _ReplyFnAndArgs0) -> {error, ecpool_empty} end,
+        fun(_Client, _Table, _Points, ms, _ReplyFnAndArgs0) -> {error, ecpool_empty} end,
         fun() ->
             ?assertEqual(
                 ok,
@@ -1402,10 +1551,9 @@ t_sync_insert_treats_multiline_partial_as_success(_TCConfig) ->
         {channel, async_multi_table_data(2, <<"table_c">>, <<"table_d">>)}
     ],
     InsertCounter = counters:new(1, []),
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert,
-        fun(_Client, _Table, _Points) ->
+        fun(_Client, _Table, _Points, ms) ->
             Count = counters:get(InsertCounter, 1),
             ok = counters:add(InsertCounter, 1, 1),
             case Count of
@@ -1433,10 +1581,9 @@ t_async_insert_treats_multiline_partial_as_success(_TCConfig) ->
     ],
     Self = self(),
     ReplyFnAndArgs = {fun(Result) -> Self ! {final_reply, Result} end, []},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert_async,
-        fun(_Client, _Table, _Points, ReplyFnAndArgs0) ->
+        fun(_Client, _Table, _Points, ms, ReplyFnAndArgs0) ->
             Self ! {async_insert_started, ReplyFnAndArgs0},
             {ok, self()}
         end,
@@ -1456,7 +1603,7 @@ t_async_insert_treats_multiline_partial_as_success(_TCConfig) ->
             ok = meck:expect(
                 greptimedb_rs,
                 insert_async,
-                fun(_Client, _Table, _Points, _ReplyFnAndArgs0) ->
+                fun(_Client, _Table, _Points, ms, _ReplyFnAndArgs0) ->
                     {error, ecpool_empty}
                 end
             ),
@@ -1476,10 +1623,9 @@ t_legacy_channel_state_without_field_types(_TCConfig) ->
     #{installed_channels := InstalledChannels0} = State0,
     ActionState = maps:remove(field_types, maps:get(channel, InstalledChannels0)),
     State = State0#{installed_channels => #{channel => ActionState}},
-    emqx_common_test_helpers:with_mock(
-        greptimedb_rs,
+    with_insert_mock(
         insert,
-        fun(_Client, _Table, _Points) -> {ok, 1} end,
+        fun(_Client, _Table, _Points, ms) -> {ok, 1} end,
         fun() ->
             ?assertEqual(
                 {ok, 1},

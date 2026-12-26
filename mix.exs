@@ -282,7 +282,7 @@ defmodule EMQXUmbrella.MixProject do
     do: {:recon, github: "ferd/recon", tag: "2.5.6", override: true}
 
   def common_dep(:influxdb),
-    do: {:influxdb, github: "emqx/influxdb-client-erl", tag: "1.1.18", override: true}
+    do: {:influxdb, github: "emqx/influxdb-client-erl", tag: "1.1.20", override: true}
 
   def common_dep(:wolff), do: {:wolff, "4.2.3", override: true}
 
@@ -324,7 +324,7 @@ defmodule EMQXUmbrella.MixProject do
     do: {:greptimedb, github: "emqx/greptimedb-ingester-erl", tag: "v0.2.5-emqx.3"}
 
   def common_dep(:greptimedb_rs),
-    do: {:greptimedb_rs, github: "emqx/greptimedb-ingester-erlnif", tag: "0.2.0"}
+    do: {:greptimedb_rs, github: "emqx/greptimedb-ingester-erlnif", tag: "0.2.2"}
 
   def common_dep(:sbom), do: {:sbom, "~> 0.8", runtime: false}
 

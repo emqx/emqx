@@ -75,14 +75,19 @@ on_add_channel(
     ChannelId,
     #{parameters := Parameters} = ChannelConfig0
 ) ->
-    #{write_syntax := WriteSyntaxTmpl} = Parameters,
+    %% Keep the default for channel state created before precision was mandatory.
     Precision = maps:get(precision, Parameters, ms),
+    Syntax = emqx_bridge_greptimedb_utils:parse_action_parameters(Parameters, Precision),
+    WriteSyntax =
+        case OldState of
+            #{ts_column := Column} -> [Point#{ts_column => Column} || Point <- Syntax];
+            _ -> Syntax
+        end,
     ChannelConfig = maps:merge(
         Parameters,
         ChannelConfig0#{
             precision => Precision,
-            write_syntax =>
-                emqx_bridge_greptimedb_utils:parse_write_syntax(WriteSyntaxTmpl, Precision)
+            write_syntax => WriteSyntax
         }
     ),
     {ok, OldState#{
@@ -355,7 +360,7 @@ do_start_client(
         {ok, Client} ->
             case greptimedb:is_alive(Client, true) of
                 true ->
-                    State = #{
+                    State = (maps:with([ts_column], Config))#{
                         client => Client,
                         dbname => proplists:get_value(dbname, ClientConfig, ?DEFAULT_DB),
                         channels => #{}

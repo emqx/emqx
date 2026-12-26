@@ -25,17 +25,93 @@ desc_type.label:
 """Bridge Type"""
 
 write_syntax.desc:
-"""Conf of InfluxDB line protocol to write data points. It is a text-based format that provides the measurement, tag set, field set, and timestamp of a data point, and placeholder supported.
+"""Legacy and advanced InfluxDB line protocol configuration. It is mutually exclusive with `write`. Use `write` for structured point definitions and `write_syntax` for raw or already formatted line protocol.
+
+It is a text-based format that provides the measurement, tag set, field set, and timestamp of a data point, and placeholder supported.
 See also [InfluxDB 2.3 Line Protocol](https://docs.influxdata.com/influxdb/v2.3/reference/syntax/line-protocol/) and
 [InfluxDB 1.8 Line Protocol](https://docs.influxdata.com/influxdb/v1.8/write_protocols/line_protocol_tutorial/) <br/>
 TLDR:<br/>
 ```
 <measurement>[,<tag_key>=<tag_value>[,<tag_key>=<tag_value>]] <field_key>=<field_value>[,<field_key>=<field_value>] [<timestamp>]
 ```
-Please note that a placeholder for an integer value must be annotated with a suffix `i`. For example `${payload.int_value}i`."""
+Use a literal `i` or `u` after a placeholder for a signed or unsigned integer, for example `${payload.int_value}i`. A letter supplied by a placeholder is part of the text.
+
+A custom timestamp placeholder such as `${payload.ts}` must resolve to an integer. If the rule result has no message timestamp, omitting the timestamp or using `${timestamp}` falls back to the current time.
+
+A standalone placeholder must produce a complete line of text. Use a binary string or a printable Unicode character list. A number such as `${timestamp}` cannot form a line on its own. Reference preformatted line protocol with a text placeholder, for example `write_syntax = "${payload.line}"`."""
 
 write_syntax.label:
 """Write Syntax"""
+
+write.desc:
+"""Structured data points to write. Each item defines one InfluxDB line protocol point. If a point fails to convert, EMQX rejects all points from that message and continues with other messages in the batch. Line breaks are invalid. Measurement names, tag keys, tag values, and field keys cannot end in a backslash. This field is mutually exclusive with `write_syntax`, which remains available for legacy and raw line protocol configurations."""
+
+write.label:
+"""Write Points"""
+
+influxdb_write_point.label:
+"""InfluxDB Write Point"""
+
+influxdb_write_point.desc:
+"""A template-based InfluxDB point definition."""
+
+influxdb_write_tag.label:
+"""InfluxDB Write Tag"""
+
+influxdb_write_tag.desc:
+"""A tag key and value. Both support placeholders."""
+
+influxdb_write_field.label:
+"""InfluxDB Write Field"""
+
+influxdb_write_field.desc:
+"""A field key, its InfluxDB value type, and a template-based value."""
+
+influxdb_write_timestamp.label:
+"""InfluxDB Write Timestamp"""
+
+influxdb_write_timestamp.desc:
+"""A template-based point timestamp and the precision of its rendered value."""
+
+write_measurement.desc:
+"""Measurement name. Placeholders are supported. The rendered name cannot start with `#` because InfluxDB treats the line as a comment."""
+
+write_tags.desc:
+"""Tag set for this point. Tag keys and values support placeholders. If keys render to the same name, EMQX logs a warning and keeps the last non-empty value in configuration order."""
+
+write_fields.desc:
+"""Non-empty field set for this point. Field keys and values support placeholders. Field names must be unique. Equivalent keys such as `${v}` and `${.v}` count as duplicates."""
+
+write_field_key.desc:
+"""Field key. Placeholders are supported."""
+
+write_field_type.desc:
+"""InfluxDB field value type: `string`, `integer`, `uint`, `float`, `boolean`, or `auto`. Use `auto` only when the rendered value type is intentionally dynamic."""
+
+write_field_value.desc:
+"""Field value template. The rendered value must match the configured field type. EMQX escapes literal backslashes and quotes in string fields."""
+
+write_tag_key.desc:
+"""Tag key. Placeholders are supported."""
+
+write_tag_value.desc:
+"""Tag value template. EMQX omits the tag if the value is missing or empty."""
+
+write_timestamp.desc:
+"""EMQX uses the message timestamp by default. Only an explicit `false` lets InfluxDB assign the server time. Points in a batch can then share one timestamp.
+InfluxDB merges points with the same measurement, tag set, and timestamp. Later values overwrite matching fields. To keep events distinct, supply unique client timestamps and set both `source_precision` and the action’s `precision` high enough to preserve them."""
+
+write_timestamp_value.desc:
+"""Timestamp template. The rendered value must be an integer Unix timestamp."""
+
+write_timestamp_source_precision.desc:
+"""Precision of the timestamp value produced by the template. Supported values are `s`, `ms`, `us`, and `ns`. EMQX converts this value to the action-level target `precision` before writing."""
+
+bucket.desc:
+"""Bucket name to write data points to. It overrides the bucket (v2) or database (v1/v3) configured in the connector for this action. Placeholders are supported, so the bucket can be selected dynamically from the rule SQL result, e.g. `${payload.bucket_name}`. If the rendered value is empty or the referenced field is missing, the bucket configured in the connector is used."""
+
+bucket.label:
+"""Bucket"""
 
 action_parameters.label:
 """Action Parameters"""
