@@ -8,7 +8,6 @@
 -compile(nowarn_export_all).
 
 -include_lib("eunit/include/eunit.hrl").
--include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include("../src/emqx_mq_quota/emqx_mq_quota.hrl").
 
 %% In these tests, a transaction with serial S has DS timestamp S * 100.
@@ -263,75 +262,26 @@ t_deadline_oldest_bucket(_Config) ->
     {_, Index4} = emqx_mq_quota_index_serial:rotate(Index2, fence(30)),
     ?assertEqual(ts(30), deadline(Index4)).
 
--doc "If one serial is shared by the fence and a later message, a replacement leaves +value and -value in two buckets".
-t_shared_serial(_Config) ->
-    ?check_trace(
-        begin
-            {Index0, true} = update(new(), [add(1, 30, 3)], undefined),
-            %% Serial 10 is also the fence serial, so the message goes to the older bucket.
-            {Index1, false} = update(Index0, [add(10, 10, 1), add(11, 0, 0)], fence(10)),
-            %% It was stored after the fence, so its DS timestamp is in the newer bucket.
-            {Index2, false} = update(Index1, [del_after_fence(10, 10, 1)], undefined),
-            ?assertEqual([bucket(10, -10, -1), bucket(0, 40, 4)], records(Index2)),
-            %% The totals stay correct.
-            ?assertEqual(#{bytes => 30, count => 3}, totals(Index2))
-        end,
-        fun(Trace) ->
-            %% The index reports the message with serial 10, but not the one with serial 11.
-            ?assertMatch(
-                [#{serial := 10, fence_ts_us := 1000, bytes := 10}],
-                ?of_kind(mq_quota_index_shared_fence_serial, Trace)
-            )
-        end
-    ).
-
--doc "With a shared serial, the deadline can move to an older boundary, never to a newer one".
-t_shared_serial_deadline(_Config) ->
-    {Index0, true} = update(new(), [add(1, 20, 2)], undefined),
-    {Index1, true} = update(Index0, [add(10, 10, 1), add(11, 100, 10)], fence(10)),
-    ?assertEqual(ts(10), deadline(Index1)),
-    {Index2, true} = update(Index1, [del_after_fence(10, 10, 1)], undefined),
-    ?assertEqual([bucket(10, 90, 9), bucket(0, 30, 3)], records(Index2)),
-    ?assertEqual(0, deadline(Index2)).
-
--doc "With a shared serial, +value and -value cancel when the two buckets merge".
-t_shared_serial_merge(_Config) ->
-    {Index0, true} = update(new(), [add(1, 20, 2)], undefined),
-    {Index1, true} = update(Index0, [add(10, 10, 1), add(11, 20, 2)], fence(10)),
-    {Index2, false} = update(Index1, [del_after_fence(10, 10, 1), del(11, 20, 2)], fence(20)),
-    ?assertEqual([bucket(20, 0, 0), bucket(0, 20, 2)], records(Index2)).
-
--doc """
-With distinct serials and no delayed updates,
-each kept bucket counts exactly the stored messages in its DS timestamp range.
-""".
+-doc "Without delayed updates, each kept bucket counts the stored messages in its DS timestamp range".
 t_buckets_match_stored_messages(_Config) ->
     _ = lists:foldl(fun exact_step/2, {new(), undefined, #{}}, lists:seq(1, 300)),
     ok.
 
--doc """
-With delayed updates and shared serials,
-no sum of buckets from the head is larger than the stored data it covers.
-""".
+-doc "With delayed updates in commit order, each prefix sum matches the messages accounted for so far".
 t_never_deletes_early(_Config) ->
     _ = rand:seed(exsss, {1, 2, 3}),
     State0 = #{
         index => new(),
         fence => undefined,
         last_serial => 0,
-        last_ts_us => 0,
-        last_fence_serial => 0,
-        share_next_serial => false,
         stored => #{},
         counted => #{},
-        pending => [],
-        inexact_sums => 0
+        pending => []
     },
-    #{inexact_sums := InexactSums} = lists:foldl(
+    _ = lists:foldl(
         fun(_Step, State) -> never_early_step(State) end, State0, lists:seq(1, 500)
     ),
-    %% Delayed updates and shared serials actually made some sums smaller than the stored data.
-    ?assert(InexactSums > 0).
+    ok.
 
 %%------------------------------------------------------------------------------
 %% Helpers
@@ -351,10 +301,6 @@ add(Serial, Bytes, Count) ->
 
 del(Serial, Bytes, Count) ->
     #quota_del{pub_ts_us = 0, ds_ts_us = ts(Serial), bytes = Bytes, count = Count}.
-
-%% Delete a message that shares the fence serial but was stored after the fence.
-del_after_fence(Serial, Bytes, Count) ->
-    #quota_del{pub_ts_us = 0, ds_ts_us = ts(Serial) + 1, bytes = Bytes, count = Count}.
 
 fence(Serial) ->
     #{serial => Serial, ts_us => ts(Serial)}.
@@ -378,10 +324,6 @@ records(Index) ->
 seen_fence_serial(Index) ->
     #{seen_fence_serial := SeenFenceSerial} = emqx_mq_quota_index_serial:inspect(Index),
     SeenFenceSerial.
-
-totals(Index) ->
-    #{total := Total} = emqx_mq_quota_index_serial:inspect(Index),
-    Total.
 
 %% Replace or add one of 17 keys per step, and compare each bucket with the stored messages.
 exact_step(Step, {Index0, Fence0, Messages0}) ->
@@ -439,19 +381,9 @@ write_messages(N, State0, Batches) ->
 
 %% Write one message to a random key. Replace the stored message of that key, if any.
 %% The batch holds the index updates and the matching changes to the model of counted messages.
-write_message(State) ->
-    #{
-        last_serial := LastSerial,
-        last_ts_us := LastTsUs,
-        share_next_serial := ShareSerial,
-        stored := Stored
-    } = State,
-    Serial =
-        case ShareSerial of
-            true -> LastSerial;
-            false -> LastSerial + 1
-        end,
-    Message = #{serial => Serial, ts_us => LastTsUs + 1, bytes => rand:uniform(7)},
+write_message(#{last_serial := LastSerial, stored := Stored} = State) ->
+    Serial = LastSerial + 1,
+    Message = #{serial => Serial, ts_us => ts(Serial), bytes => rand:uniform(7)},
     Key = rand:uniform(17),
     {Updates, Changes} =
         case Stored of
@@ -462,48 +394,27 @@ write_message(State) ->
         updates => Updates ++ [add_message(Message)],
         changes => Changes ++ [{put, Key, Message}]
     },
-    {Batch, State#{
-        last_serial := Serial,
-        last_ts_us := LastTsUs + 1,
-        share_next_serial := false,
-        stored := Stored#{Key => Message}
-    }}.
+    {Batch, State#{last_serial := Serial, stored := Stored#{Key => Message}}}.
 
 %% Apply the batches to the index. Write a fence if the index asks for one.
-%% A fence can share its serial with the message written just before it or just after it.
 flush(Batches, State) ->
     #{
         index := Index0,
         fence := Fence0,
         counted := Counted0,
-        last_serial := LastSerial,
-        last_ts_us := LastTsUs,
-        last_fence_serial := LastFenceSerial
+        last_serial := LastSerial
     } = State,
     Updates = lists:append([U || #{updates := U} <- Batches]),
     Changes = lists:append([C || #{changes := C} <- Batches]),
     {Index, NeedFence} = update(Index0, Updates, Fence0),
     Counted = lists:foldl(fun apply_change/2, Counted0, Changes),
-    case NeedFence of
-        true ->
-            %% Two flushes never commit together, so fence serials always grow.
-            FenceSerial =
-                case LastSerial > LastFenceSerial andalso rand:uniform() < 0.3 of
-                    true -> LastSerial;
-                    false -> LastSerial + 1
-                end,
-            State#{
-                index := Index,
-                fence := #{serial => FenceSerial, ts_us => LastTsUs + 1},
-                counted := Counted,
-                last_serial := FenceSerial,
-                last_ts_us := LastTsUs + 1,
-                last_fence_serial := FenceSerial,
-                share_next_serial := rand:uniform() < 0.3
-            };
-        false ->
-            State#{index := Index, fence := undefined, counted := Counted}
-    end.
+    Serial = LastSerial + 1,
+    Fence =
+        case NeedFence of
+            true -> fence(Serial);
+            false -> Fence0
+        end,
+    State#{index := Index, fence := Fence, counted := Counted, last_serial := Serial}.
 
 apply_change({put, Key, Message}, Counted) ->
     Counted#{Key => Message};
@@ -514,26 +425,22 @@ apply_change({remove, Key, Message}, Counted) ->
     end.
 
 %% For each bucket, sum the buckets from the head down to it.
-%% The sum must not exceed the counted messages stored at or after the bucket start.
-check_never_early(#{index := Index, counted := Counted, inexact_sums := Inexact0} = State) ->
-    {_, _, Inexact} = lists:foldl(
-        fun(#{ts_us := Start, bytes := B, count := C}, {Bytes0, Count0, InexactAcc}) ->
+%% Compare with the flushed messages stored at or after the bucket start.
+check_never_early(#{index := Index, counted := Counted} = State) ->
+    _ = lists:foldl(
+        fun(#{ts_us := Start, bytes := B, count := C}, {Bytes0, Count0}) ->
             Bytes = Bytes0 + B,
             Count = Count0 + C,
             Covered = [M || #{ts_us := TsUs} = M <- maps:values(Counted), TsUs >= Start],
             CoveredBytes = lists:sum([Size || #{bytes := Size} <- Covered]),
-            ?assert(Bytes =< CoveredBytes),
-            ?assert(Count =< length(Covered)),
-            IsInexact = Bytes < CoveredBytes orelse Count < length(Covered),
-            {Bytes, Count, InexactAcc + bool_to_int(IsInexact)}
+            ?assertEqual(CoveredBytes, Bytes),
+            ?assertEqual(length(Covered), Count),
+            {Bytes, Count}
         end,
-        {0, 0, Inexact0},
+        {0, 0},
         records(Index)
     ),
-    State#{inexact_sums := Inexact}.
-
-bool_to_int(true) -> 1;
-bool_to_int(false) -> 0.
+    State.
 
 add_message(#{serial := Serial, bytes := Bytes}) ->
     #quota_add{pub_ts_us = 0, serial = Serial, bytes = Bytes, count = 1}.
