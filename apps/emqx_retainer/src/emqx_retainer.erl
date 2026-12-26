@@ -474,7 +474,7 @@ enabled_backend_config(#{backend := Backend, external_backends := ExternalBacken
 -spec config_backend_module(hocon:config()) -> module().
 config_backend_module(Config) ->
     case Config of
-        #{type := built_in_database} -> emqx_retainer_mnesia;
+        #{type := built_in_database} -> emqx_retainer_mnesia_v2;
         #{module := Module} -> Module
     end.
 
@@ -517,7 +517,7 @@ size_cache() ->
 refresh_size_cache() ->
     case context() of
         #{module := Mod, state := #{max_retained_messages := Max} = BackendState} when
-            Mod =:= emqx_retainer_mnesia, Max > 0
+            Mod =:= emqx_retainer_mnesia_v2, Max > 0
         ->
             ok = put_cached_retained_count(Mod:size(BackendState)),
             start_timer(?SIZE_REFRESH_INTERVAL, refresh_size);

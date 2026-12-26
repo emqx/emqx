@@ -97,7 +97,7 @@ delete_message(Topic) ->
 %% progress. So check the limit here, and give the backend a limit of 0, which makes it
 %% skip its own check.
 store_retained(
-    emqx_retainer_mnesia = Mod, #{max_retained_messages := MaxRetainedMessages} = State, Msg
+    emqx_retainer_mnesia_v2 = Mod, #{max_retained_messages := MaxRetainedMessages} = State, Msg
 ) when MaxRetainedMessages > 0 ->
     case is_table_full(Mod, State, MaxRetainedMessages, Msg) of
         true ->
@@ -129,7 +129,7 @@ is_table_full_now(Mod, State, MaxRetainedMessages) ->
     ok = emqx_retainer:put_cached_retained_count(Size),
     Size >= MaxRetainedMessages.
 
-%% Same read as `emqx_retainer_mnesia:is_new_topic/1'.
+%% Same read as `emqx_retainer_mnesia_v2:is_new_topic/1'.
 is_new_topic(#message{topic = Topic}) ->
     mnesia:dirty_read(?TAB_MESSAGE, emqx_topic:words(Topic)) =:= [].
 
