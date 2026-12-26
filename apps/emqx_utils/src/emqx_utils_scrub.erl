@@ -22,7 +22,7 @@ here keep what is needed to find the failing clause and drop the data:
 A map key is treated like a value. Keys that become equal are merged.
 """.
 
--export([term/1, stacktrace/1, crash_report_filter/2]).
+-export([term/1, stacktrace/1, raise/3, crash_report_filter/2]).
 
 -define(DEPTH, 4).
 -define(WIDTH, 16).
@@ -50,6 +50,15 @@ stacktrace([]) ->
     [];
 stacktrace(NotStacktrace) ->
     term(NotStacktrace).
+
+-doc """
+Raise an exception again, keeping only the shape of its reason and of the
+arguments in its stacktrace. For code that lets an exception end a process when
+the exception can hold client data.
+""".
+-spec raise(error | exit | throw, term(), list()) -> no_return().
+raise(Class, Reason, Stacktrace) ->
+    erlang:raise(Class, term(Reason), stacktrace(Stacktrace)).
 
 -doc """
 A primary `logger` filter for the crash report that `proc_lib` writes when a

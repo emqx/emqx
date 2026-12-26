@@ -482,7 +482,7 @@ process_msg([Msg | More], State) ->
             {stop,
                 #{
                     exception => Exception,
-                    context => Context,
+                    context => emqx_utils_scrub:term(Context),
                     stacktrace => emqx_utils_scrub:stacktrace(Stack)
                 },
                 State}
@@ -791,7 +791,12 @@ terminate(
         channel = Channel
     }
 ) ->
-    _ = ChannMod:terminate(Reason, Channel),
+    try
+        _ = ChannMod:terminate(Reason, Channel)
+    catch
+        Class:Error:Stacktrace ->
+            emqx_utils_scrub:raise(Class, Error, Stacktrace)
+    end,
     _ = close_socket(State),
     ClientId =
         try ChannMod:info(clientid, Channel) of
