@@ -94,9 +94,10 @@ t_02_smoke_iterate(Config) ->
 %% were written in order.
 t_03_dirty_append_ordering(Config) ->
     DB = ?FUNCTION_NAME,
-    DBOpts = emqx_utils_maps:deep_merge(opts(Config), #{
-        transaction => #{idle_flush_interval => 1000, flush_interval => 1000}
-    }),
+    DBOpts = emqx_utils_maps:deep_merge(
+        opts(Config),
+        #{transactions => #{idle_flush_interval => 1000, flush_interval => 1000}}
+    ),
     ?assertMatch(ok, emqx_ds_open_db(DB, DBOpts)),
     %% Add a few batches async-ly:
     Topic = [<<"t">>],
@@ -2404,6 +2405,166 @@ t_30_quotas(Config) ->
         []
     ).
 
+%% This testcase verifies the semantics of the explicit dirty marks
+%% (`emqx_ds:tx_mark_dirty/4`). The mark doesn't modify the data and
+%% doesn't conflict-check its own transaction: it only collapses the
+%% conflict tracking of the region into a single wildcard entry, so
+%% the individual keys that the transaction wrote or deleted don't
+%% appear in the conflict trees, while the transactions that read the
+%% region are still aborted.
+t_31_tx_mark_dirty(Config) ->
+    DB = ?FUNCTION_NAME,
+    ConflictWindow = 1_000,
+    Opts = emqx_utils_maps:deep_merge(
+        opts(Config),
+        #{transactions => #{conflict_window => ConflictWindow}}
+    ),
+    TXOpts = #{
+        shard => {auto, <<"me">>},
+        generation => 1,
+        timeout => infinity
+    },
+    %% Record that should not be present in the DB:
+    Canary = [{[<<"canary">>], 0, <<>>}],
+    CheckCanary = fun() ->
+        ?assertMatch([], emqx_ds:dirty_read(DB, [<<"canary">>]))
+    end,
+    %% Helper function that create a pair of transactions
+    %% (simultaneously), commits the first one, and then tries to
+    %% commit the second one.
+    Par = fun(Ops1, Ops2) ->
+        %% 1. Create context for two transactions:
+        {ok, Tx1} = emqx_ds:new_tx(DB, TXOpts),
+        {ok, Tx2} = emqx_ds:new_tx(DB, TXOpts),
+        %% 2. Commit the first one:
+        ?assertMatch(
+            {ok, _},
+            do_commit_tx(DB, Tx1, Ops1)
+        ),
+        %% 3. Try to commit the second one and return the result:
+        do_commit_tx(DB, Tx2, Ops2)
+    end,
+    %% Wrappers:
+    Ok = fun(Ops1, Ops2) ->
+        ?assertMatch({ok, _}, Par(Ops1, Ops2))
+    end,
+    Conflict = fun(Ops1, Ops2) ->
+        ?assertMatch(
+            ?err_rec({read_conflict, _}),
+            Par(
+                Ops1,
+                Ops2#{?ds_tx_write => Canary}
+            )
+        ),
+        CheckCanary()
+    end,
+    %% Dirty marks of both kinds over an entire pmap-like topic filter:
+    MarkTF = [<<"l">>, <<"t">>, '+'],
+    WMark = fun() -> #{?ds_tx_wmark => [{MarkTF, 0, infinity}]} end,
+    DMark = fun() -> #{?ds_tx_dmark => [{MarkTF, 0, infinity}]} end,
+    %% Dump the conflict tree of the shard and return its entries:
+    Entries = fun(Kind) ->
+        Shard = emqx_ds:shard_of(DB, <<"me">>),
+        case emqx_ds_optimistic_tx:dump_conflicts(DB, Shard, 1, Kind) of
+            #{old := Old, current := Current} -> maps:from_list(Old ++ Current);
+            undefined -> #{}
+        end
+    end,
+    DummyTrans = fun() ->
+        ?assertMatch(
+            {atomic, _, _},
+            emqx_ds:trans(
+                TXOpts#{db => DB},
+                fun() ->
+                    emqx_ds:tx_read([])
+                end
+            )
+        )
+    end,
+    ?check_trace(
+        begin
+            ?assertMatch(ok, emqx_ds_open_db(DB, Opts)),
+            %% 1. Commit a transaction that writes and deletes several
+            %% keys under a common topic filter, and marks the filter
+            %% dirty:
+            {ok, Tx1} = emqx_ds:new_tx(DB, TXOpts),
+            ?assertMatch(
+                {ok, _},
+                do_commit_tx(
+                    DB,
+                    Tx1,
+                    #{
+                        ?ds_tx_write => [
+                            {[<<"l">>, <<"t">>, <<1>>], 0, <<1>>},
+                            {[<<"l">>, <<"t">>, <<2>>], 0, <<2>>},
+                            %% Control: a key outside of the marked filter:
+                            {[<<"x">>, <<1>>], 0, <<1>>}
+                        ],
+                        ?ds_tx_delete_topic => [
+                            {[<<"l">>, <<"t">>, <<3>>], 0, infinity}
+                        ],
+                        ?ds_tx_wmark => [{MarkTF, 0, infinity}],
+                        ?ds_tx_dmark => [{MarkTF, 0, infinity}]
+                    }
+                )
+            ),
+            %% The written and the deleted keys must not appear in the
+            %% conflict trees: the marks collapsed the entire region
+            %% into a single wildcard entry covering the whole time
+            %% range:
+            W = Entries(w),
+            ?assertEqual(
+                [[<<"l">>, <<"t">>, '#']],
+                [K || K <- maps:keys(W), lists:prefix([<<"l">>, <<"t">>], K)]
+            ),
+            ?assertMatch({0, infinity, _}, maps:get([<<"l">>, <<"t">>, '#'], W)),
+            D = Entries(d),
+            ?assertEqual(
+                [[<<"l">>, <<"t">>, '#']],
+                [K || K <- maps:keys(D), lists:prefix([<<"l">>, <<"t">>], K)]
+            ),
+            ?assertMatch({0, infinity, _}, maps:get([<<"l">>, <<"t">>, '#'], D)),
+            %% The keys outside of the marked filter are still tracked
+            %% individually:
+            ?assert(maps:is_key([<<"x">>, <<1>>], W)),
+            %% 2. The marked region still conflicts with the
+            %% concurrent reads, which is what protects the
+            %% read-modify-write cycles of the pmap collections:
+            Conflict(WMark(), #{?ds_tx_read => [{MarkTF, 0, infinity}]}),
+            Conflict(DMark(), #{?ds_tx_read => [{MarkTF, 0, infinity}]}),
+            %% 3. The mark doesn't conflict-check its own transaction:
+            %% a concurrent write into the marked range doesn't abort
+            %% the marking transaction:
+            Ok(
+                #{?ds_tx_write => [{[<<"l">>, <<"t">>, <<9>>], 0, <<>>}]},
+                WMark()
+            ),
+            %% 4. The mark doesn't abort the writers either: a
+            %% transaction that only writes into the marked range
+            %% succeeds and wins by its commit serial:
+            Ok(
+                WMark(),
+                #{?ds_tx_write => [{[<<"l">>, <<"t">>, <<42>>], 0, <<42>>}]}
+            ),
+            ?assertMatch(
+                [{[<<"l">>, <<"t">>, <<42>>], 0, <<42>>}],
+                emqx_ds:dirty_read(DB, [<<"l">>, <<"t">>, <<42>>])
+            ),
+            %% 5. Verify that periodic rotation eventually removes the
+            %% added conflicts. Note: currently rotation is triggered
+            %% during flushing of the OTX buffers, and it doesn't
+            %% occur if the OTX worker is idle. As a workaround, we
+            %% trigger rotation by some dummy transactions.
+            ct:sleep(ConflictWindow + 10),
+            DummyTrans(),
+            ct:sleep(ConflictWindow + 10),
+            DummyTrans(),
+            ?assertEqual(#{}, Entries(w)),
+            ?assertEqual(#{}, Entries(d))
+        end,
+        []
+    ).
+
 t_db_group_crud(Config) ->
     %% This testcase uses the default implicit group created by DS:
     DB = ?FUNCTION_NAME,
@@ -3278,6 +3439,218 @@ t_del_batch_timeouts(Config) ->
             after 500 ->
                 error(timeout)
             end
+        end,
+        []
+    ).
+
+%% This testcase verifies crash behavior of OTX server. It should not
+%% dump all pending requests to the logs.
+%%
+%% NOTE: This testcase just creates the conditions for the crash and
+%% verifies that the system recovers. Logs should be checked manually.
+t_otx_crash_long_mql(Config) ->
+    DB = ?FUNCTION_NAME,
+    ?check_trace(
+        #{timetrap => 15_000},
+        begin
+            %% 0. Prepare
+            Opts = maps:merge(opts(Config), #{transactions => #{max_items => 1}}),
+            ?assertMatch(ok, emqx_ds_open_db(DB, Opts)),
+            ?inject_crash(
+                #{?snk_kind := emqx_ds_optimistic_tx_unknown_cast},
+                snabbkaffe_nemesis:always_crash()
+            ),
+            Shard = emqx_ds:shard_of(DB, <<"me">>),
+            MkTrans = fun() ->
+                {async, Ref, _} = emqx_ds:trans(
+                    #{db => DB, shard => Shard, generation => 1, timeout => 100, sync => false},
+                    fun() ->
+                        emqx_ds:tx_write({[~"foo"], ?ds_tx_ts_monotonic, ?ds_tx_serial})
+                    end
+                ),
+                Ref
+            end,
+            %% Resume process (assuming message that'll crash it is
+            %% already in the mailbox), wait for it terminate and then
+            %% wait until its replacement steps up.
+            UnblockExit = fun(Pid) ->
+                ?wait_async_action(
+                    begin
+                        MRef = monitor(process, Pid),
+                        erlang:resume_process(Pid),
+                        receive
+                            {'DOWN', MRef, process, _, _} -> ok
+                        end
+                    end,
+                    #{?snk_kind := ds_otx_up}
+                )
+            end,
+            %% Insert some data to obtain a stream:
+            Ref0 = MkTrans(),
+            receive
+                ?ds_tx_commit_reply(Ref0, Reply0) ->
+                    ?assertMatch({ok, _}, emqx_ds:del_batch_outcome(DB, Ref0, Reply0))
+            end,
+            {[{_, Stream}], []} = emqx_ds:get_streams(DB, ['#'], 0, #{}),
+            MkDelBatch = fun() ->
+                {async, Ref} = emqx_ds:del_batch(DB, Stream, ['#'], 0, 1, #{sync => false}),
+                Ref
+            end,
+            MkAppBatch = fun() ->
+                Data = [{[~"bar"], ?ds_tx_ts_monotonic, ~""}],
+                emqx_ds:dirty_append(#{db => DB, shard => Shard}, Data)
+            end,
+            ExpectTimeouts = fun(Pending) ->
+                lists:foreach(
+                    fun(Ref) ->
+                        receive
+                            ?ds_tx_commit_reply(Ref, Reply) ->
+                                ?assertMatch(
+                                    {error, _, commit_timeout},
+                                    emqx_ds:del_batch_outcome(DB, Ref, Reply)
+                                )
+                        end
+                    end,
+                    Pending
+                )
+            end,
+            %% 1. Verify recovery with a small message queue:
+            OtxLeader1 = emqx_ds_optimistic_tx:where(DB, Shard),
+            erlang:suspend_process(OtxLeader1),
+            OtxLeader1 ! {'$gen_cast', notmyday},
+            [MkAppBatch() || _ <- lists:seq(1, 10)],
+            Pending1 =
+                [MkTrans() || _ <- lists:seq(1, 10)] ++
+                    [MkDelBatch() || _ <- lists:seq(1, 10)],
+            ExpectTimeouts(Pending1),
+            ?assertMatch(
+                [{message_queue_len, N}] when N > 30,
+                erlang:process_info(OtxLeader1, [message_queue_len])
+            ),
+            UnblockExit(OtxLeader1),
+            %% 2. Verify recovery with a long message queue:
+            OtxLeader2 = emqx_ds_optimistic_tx:where(DB, Shard),
+            erlang:suspend_process(OtxLeader2),
+            OtxLeader2 ! {'$gen_cast', notmyday},
+            [MkAppBatch() || _ <- lists:seq(1, 1000)],
+            Pending2 =
+                [MkTrans() || _ <- lists:seq(1, 1000)] ++
+                    [MkDelBatch() || _ <- lists:seq(1, 1000)],
+            ExpectTimeouts(Pending2),
+            UnblockExit(OtxLeader2)
+        end,
+        fun(Trace) ->
+            ?assertMatch(
+                [
+                    #{n_tx := 10, n_app := 10, n_del := 10},
+                    #{n_tx := NT, n_app := NA, n_del := ND}
+                ] when NT + NA + ND =:= 1000,
+                ?of_kind(ds_otx_terminate, Trace)
+            )
+        end
+    ).
+
+%% This testcase verifies hot code change for OTX leader process
+t_otx_hot_code_change(Config) ->
+    DB = ?FUNCTION_NAME,
+    ?check_trace(
+        #{timetrap => 15_000},
+        begin
+            %% 0. Prepare:
+            ?assertMatch(ok, emqx_ds_open_db(DB, opts(Config))),
+            Shard = emqx_ds:shard_of(DB, <<"me">>),
+            Topic = [~"foo"],
+            %% 1. Suspend the leaders
+            Leaders = [
+                begin
+                    OtxLeader = emqx_ds_optimistic_tx:where(DB, S),
+                    link(OtxLeader),
+                    ?assertMatch(ok, sys:suspend(OtxLeader)),
+                    OtxLeader
+                end
+             || S <- emqx_ds:list_shards(DB)
+            ],
+            %% Schedule a transaction which should succeed after the
+            %% code change:
+            {async, Ref, _} = emqx_ds:trans(
+                #{db => DB, shard => Shard, generation => 1, sync => false},
+                fun() ->
+                    emqx_ds:tx_write({Topic, 0, ~"hello"})
+                end
+            ),
+            %% 2. Purge the leader code. Processes should survive that.
+            code:delete(emqx_ds_optimistic_tx),
+            code:purge(emqx_ds_optimistic_tx),
+            %% 3. Update the leaders:
+            [
+                begin
+                    ?assertMatch(
+                        ok,
+                        sys:change_code(OtxLeader, emqx_ds_optimistic_tx, 0, extra, 5_000)
+                    ),
+                    ?assertMatch(ok, sys:resume(OtxLeader)),
+                    unlink(OtxLeader)
+                end
+             || OtxLeader <- Leaders
+            ],
+            %% 3. Transaction should still succeed:
+            receive
+                ?ds_tx_commit_reply(Ref, Reply) ->
+                    ?assertMatch({ok, _}, emqx_ds:del_batch_outcome(DB, Ref, Reply))
+            end,
+            ?assertMatch(
+                [{Topic, 0, ~"hello"}],
+                emqx_ds:dirty_read(DB, ['#'])
+            )
+        end,
+        []
+    ).
+
+%% This testcase verifies various scenarios of OTX server termination:
+t_otx_terminate(Config) ->
+    DB = ?FUNCTION_NAME,
+    ?check_trace(
+        #{timetrap => 15_000},
+        begin
+            %% 0. Prepare:
+            ?assertMatch(ok, emqx_ds_open_db(DB, opts(Config))),
+            Shard = emqx_ds:shard_of(DB, <<"me">>),
+            Exit0 = fun(Reason, MaxDelay) ->
+                Pid = emqx_ds_optimistic_tx:where(DB, Shard),
+                MRef = monitor(process, Pid),
+                exit(Pid, Reason),
+                T0 = erlang:system_time(millisecond),
+                receive
+                    {'DOWN', MRef, process, _, ExitReason} ->
+                        T1 = erlang:system_time(millisecond),
+                        {ExitReason, T1 - T0}
+                after MaxDelay ->
+                    error({timeout_waiting_for, Pid, Reason})
+                end
+            end,
+            %% Also wait for the resurrection:
+            Exit = fun(Reason, MaxDelay) ->
+                {Ret, _} = ?wait_async_action(
+                    Exit0(Reason, MaxDelay),
+                    #{?snk_kind := ds_otx_up}
+                ),
+                Ret
+            end,
+            %% 1. `shutdown' (note: exit signals with `normal' reason
+            %% are ignored and hence aren't tested here):
+            ?assertMatch(
+                {shutdown, _},
+                Exit(shutdown, 10)
+            ),
+            ?assertMatch(
+                {{shutdown, foo}, _},
+                Exit({shutdown, foo}, 10)
+            ),
+            %% 2. non-normal reason:
+            ?assertMatch(
+                {{exit, foo, Stack}, T} when T >= 500 andalso is_list(Stack),
+                Exit(foo, 600)
+            )
         end,
         []
     ).

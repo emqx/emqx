@@ -128,9 +128,6 @@
     {?CHAN_REG_TAB, 'cluster_sessions.count', 'cluster_sessions.max'}
 ]).
 
-%% Batch drain
--define(BATCH_SIZE, 1000).
-
 -define(CHAN_INFO_SELECT_LIMIT, 100).
 
 %% Server name
@@ -185,18 +182,19 @@ register_channel(ClientId, ChanPid, #{conn_mod := ConnMod}) when
 ->
     Chan = {ClientId, ChanPid},
     true = ets:insert(?CHAN_CONN_TAB, #chan_conn{pid = ChanPid, mod = ConnMod, clientid = ClientId}),
-    %% cast (for process monitor) after inserting the conn table
-    ok = cast({registered, ChanPid}),
+    %% Ask for the process monitor after the insert into the conn table: a worker
+    %% that starts again finds the channels to monitor in that table.
+    ok = emqx_cm_worker:monitor_channel(ChanPid),
     true = ets:insert(?CHAN_TAB, Chan),
     ok = emqx_cm_registry:register_channel(Chan),
     ok = mark_channel_connected(ChanPid),
     ok.
 
-%% @doc Return 'true' if the process is monitored by emqx_cm.
+%% @doc Return 'true' if the process is monitored by an `emqx_cm_worker`.
 %% @end
 %% This implementation depends on the fact that
 %% the insertion to ?CHAN_CONN_TAB is always followed by
-%% a {registered, ChannPid} cast.
+%% a call to emqx_cm_worker:monitor_channel/1.
 is_monitored(ChanPid) ->
     try
         ets:member(?CHAN_CONN_TAB, ChanPid)
@@ -215,8 +213,11 @@ unregister_channel(ClientId, ChanPid) when ?IS_CLIENTID(ClientId) ->
     do_unregister_channel({ClientId, ChanPid}).
 
 %% @private
-do_unregister_channel({_ClientId, ChanPid} = Chan) ->
+do_unregister_channel(Chan) ->
     ok = emqx_cm_registry:unregister_channel(Chan),
+    unregister_channel_local(Chan).
+
+unregister_channel_local({_ClientId, ChanPid} = Chan) ->
     true = ets:delete(?CHAN_CONN_TAB, ChanPid),
     true = ets:delete(?CHAN_INFO_TAB, Chan),
     ets:delete_object(?CHAN_TAB, Chan),
@@ -348,13 +349,17 @@ do_open_session(_CleanStart = false, ClientInfo = #{clientid := ClientId}, ConnI
             {true, Session, ReplayContext} ->
                 {ok, #{session => Session, present => true, replay => ReplayContext}};
             {false, Session} ->
-                {ok, #{session => Session, present => false}}
+                {ok, #{session => Session, present => false}};
+            {error, session_resuming} = Error ->
+                Error
         end
     end).
 
 %% @doc Try to takeover a session from existing channel.
 -spec takeover_session_begin(emqx_types:clientid()) ->
-    {ok, emqx_cm_takeover:channelref(), emqx_cm_takeover:state()} | none.
+    {ok, emqx_cm_takeover:channelref(), emqx_cm_takeover:state()}
+    | none
+    | {error, session_resuming}.
 takeover_session_begin(ClientId) ->
     case pick_channel(ClientId) of
         ChanPid when is_pid(ChanPid) ->
@@ -449,6 +454,11 @@ discard_session(ClientId) when is_binary(ClientId) ->
 %% If failed to kick (e.g. timeout) force a kill.
 %% Keeping the stale pid around, or returning error or raise an exception
 %% benefits nobody.
+%%
+%% The exception is `{takeover, 'begin'}': a channel that has not finished
+%% resuming its session refuses to hand it over and keeps running. Its reply
+%% comes back as `{ok, {error, session_resuming}}', and
+%% `emqx_cm_takeover:begin_local/2' handles it.
 -spec request_stepdown(Action, module(), pid(), timeout()) ->
     ok
     | {ok, emqx_session:t() | _ReplayContext}
@@ -820,18 +830,13 @@ wrap_rpc(Result) ->
             Res
     end.
 
-%% @private
-cast(Msg) ->
-    _ = erlang:send(?CM, Msg),
-    ok.
-
 %%--------------------------------------------------------------------
 %% gen_server callbacks
 %%--------------------------------------------------------------------
 
+%% This process owns the channel tables and runs the stats timer. The
+%% `emqx_cm_worker` processes monitor the channels.
 init([]) ->
-    process_flag(priority, high),
-    process_flag(message_queue_data, off_heap),
     TabOpts = [public, {write_concurrency, true}],
     ok = emqx_utils_ets:new(?CHAN_TAB, [bag, {read_concurrency, true} | TabOpts]),
     ok = emqx_utils_ets:new(?CHAN_CONN_TAB, [ordered_set, {keypos, #chan_conn.pid} | TabOpts]),
@@ -848,12 +853,6 @@ handle_cast(Msg, State) ->
     ?SLOG(error, #{msg => "emqx_cm_unexpected_cast", cast => Msg}),
     {noreply, State}.
 
-handle_info({registered, Pid}, State) ->
-    ok = collect_and_handle([Pid], []),
-    {noreply, State};
-handle_info({'DOWN', _MRef, process, Pid, _Reason}, State) ->
-    ok = collect_and_handle([], [Pid]),
-    {noreply, State};
 handle_info(Info, State) ->
     ?SLOG(error, #{msg => "emqx_cm_unexpected_info", info => Info}),
     {noreply, State}.
@@ -868,56 +867,75 @@ code_change(_OldVsn, State, _Extra) ->
 %% Internal functions
 %%--------------------------------------------------------------------
 
-handle_reg_pids(Pids) ->
-    lists:foreach(fun(Pid) -> _ = erlang:monitor(process, Pid) end, Pids).
+-doc """
+Clean up after channels that are down. An `emqx_cm_worker` calls it with the
+channels of one batch. It removes all of them from the global registry with one
+call. On a replicant, that call is a round trip to a core node.
+""".
+-spec clean_down([pid()]) -> ok.
+clean_down(Pids) ->
+    ok = clean_down_subscribers(Pids),
+    %% A channel marks itself when its client disconnects. This is for the
+    %% channels that exited without it.
+    ok = lists:foreach(fun mark_channel_disconnected/1, Pids),
+    Chans = lists:filtermap(fun find_local_channel/1, Pids),
+    ok = unregister_channels_global(Chans),
+    %% Delete the local rows after the registry rows. While a dead channel has
+    %% its registry row, `open_session/4` needs the `?CHAN_CONN_TAB` row to tell
+    %% that this clean-down is on its way. Without that row it takes the
+    %% registry row for a stale one, and removes it with its own registry call.
+    lists:foreach(fun unregister_channel_down/1, Chans).
 
-handle_down_pids([]) ->
-    %% do not submit a no-op async task
-    ok;
-handle_down_pids(Pids) ->
-    lists:foreach(fun mark_channel_disconnected/1, Pids),
-    ok = emqx_pool:async_submit_to_pool(?CM_POOL, fun ?MODULE:clean_down/1, [Pids]).
-
-collect_and_handle(Regs0, Down0) ->
-    BatchSize = emqx:get_config([node, channel_cleanup_batch_size], ?BATCH_SIZE),
-    {Regs, Down} = collect_msgs(Regs0, Down0, BatchSize),
-    ok = handle_reg_pids(Regs),
-    ok = handle_down_pids(Down).
-
-collect_msgs(Regs, Down, 0) ->
-    {Regs, Down};
-collect_msgs(Regs, Down, N) ->
-    receive
-        {registered, Pid} ->
-            collect_msgs([Pid | Regs], Down, N - 1);
-        {'DOWN', _MRef, process, Pid, _Reason} ->
-            collect_msgs(Regs, [Pid | Down], N - 1)
-    after 0 ->
-        {Regs, Down}
+%% The subscriber clean-up of the broker can raise, for example from the
+%% transaction that removes an exclusive subscription. A failure for one channel
+%% must not stop the batch: the other channels would keep their rows, and
+%% `open_session/4` would then reject their client IDs on this node.
+clean_down_subscribers(Pids) ->
+    case lists:filtermap(fun clean_down_subscriber/1, Pids) of
+        [] ->
+            ok;
+        [Example | _] = Errors ->
+            ?SLOG(error, #{
+                msg => "failed_to_clean_down_subscribers",
+                count => length(Errors),
+                example => Example
+            })
     end.
 
-clean_down([]) ->
-    ok;
-clean_down([Pid | Pids]) ->
-    ok = clean_down2(Pid),
-    clean_down(Pids).
+clean_down_subscriber(Pid) ->
+    try emqx_broker_helper:clean_down(Pid) of
+        ok -> false
+    catch
+        Class:Reason:Stacktrace -> {true, {Class, Reason, Stacktrace}}
+    end.
 
-clean_down2(Pid) when is_pid(Pid) ->
-    ok = emqx_broker_helper:clean_down(Pid),
-    try ets:lookup_element(?CHAN_CONN_TAB, Pid, #chan_conn.clientid) of
+find_local_channel(Pid) ->
+    case ets:lookup_element(?CHAN_CONN_TAB, Pid, #chan_conn.clientid, undefined) of
+        undefined ->
+            %% The channel unregistered itself before it exited.
+            false;
         ClientId ->
-            do_clean_down(ClientId, Pid)
-    catch
-        error:badarg ->
-            ok
+            {true, {ClientId, Pid}}
     end.
 
-do_clean_down(ClientId, ChanPid) ->
+unregister_channels_global(Chans) ->
     try
-        do_unregister_channel({ClientId, ChanPid})
+        ok = emqx_cm_registry:unregister_channels(Chans)
     catch
-        error:badarg -> ok
-    end,
+        Class:Reason:Stacktrace ->
+            %% Go on and delete the local rows. The registry keeper removes
+            %% the registry rows of local pids that are dead.
+            ?SLOG(error, #{
+                msg => "failed_to_unregister_channels",
+                count => length(Chans),
+                exception => Class,
+                reason => Reason,
+                stacktrace => Stacktrace
+            })
+    end.
+
+unregister_channel_down({ClientId, _ChanPid} = Chan) ->
+    ok = unregister_channel_local(Chan),
     ok = ?tp(debug, emqx_cm_clean_down, #{client_id => ClientId}).
 
 stats_fun() ->

@@ -24,10 +24,10 @@
 ]).
 
 -export([
-    handle_request/2,
+    handle_request/3,
     handle_response/2,
     handle_out/2,
-    set_reply/2,
+    set_reply/3,
     deliver/3,
     deliver/5,
     drain_pending_observe_notifications/2,
@@ -99,8 +99,18 @@ update_subscription(SubData, #session{observe_manager = OM} = Session) ->
         observe_manager = emqx_coap_observe_res:update_subscription(SubData, OM)
     }.
 
+%% The broker subscriptions of a session belong to the channel process that
+%% made them, and they end with that process. The channel that resumes the
+%% session subscribes again to each topic of the session. A topic in the
+%% session already has the mountpoint.
 -spec resume(emqx_types:clientinfo(), session()) -> session().
-resume(_ClientInfo, Session = #session{}) ->
+resume(#{clientid := ClientId}, Session = #session{observe_manager = OM}) ->
+    maps:foreach(
+        fun(Topic, SubOpts) ->
+            ok = emqx_broker:subscribe(Topic, ClientId, SubOpts)
+        end,
+        emqx_coap_observe_res:subscriptions(OM)
+    ),
     Session.
 
 %%--------------------------------------------------------------------
@@ -158,12 +168,10 @@ stats(Session) -> info(?STATS_KEYS, Session).
 %%%-------------------------------------------------------------------
 %%% Process Message
 %%%-------------------------------------------------------------------
-handle_request(Msg, Session) ->
-    call_transport_manager(
-        fun emqx_coap_tm:handle_request/2,
-        Msg,
-        Session
-    ).
+%% `Source' identifies the endpoint that sent the request. A retransmission is
+%% answered from the cache only when it comes from the same source.
+handle_request(Source, Msg, #session{transport_manager = TM} = Session) ->
+    process_tm_result(emqx_coap_tm:handle_request(Source, Msg, TM), Session).
 
 handle_response(Msg, Session) ->
     call_transport_manager(fun emqx_coap_tm:handle_response/2, Msg, Session).
@@ -171,8 +179,8 @@ handle_response(Msg, Session) ->
 handle_out(Msg, Session) ->
     call_transport_manager(fun emqx_coap_tm:handle_out/2, Msg, Session).
 
-set_reply(Msg, #session{transport_manager = TM} = Session) ->
-    TM2 = emqx_coap_tm:set_reply(Msg, TM),
+set_reply(Source, Msg, #session{transport_manager = TM} = Session) ->
+    TM2 = emqx_coap_tm:set_reply(Source, Msg, TM),
     Session#session{transport_manager = TM2}.
 
 deliver(
@@ -250,7 +258,9 @@ call_transport_manager(
     Msg,
     #session{transport_manager = TM} = Session
 ) ->
-    Result = Fun(Msg, TM),
+    process_tm_result(Fun(Msg, TM), Session).
+
+process_tm_result(Result, Session) ->
     iter(
         [tm, fun process_tm/4, fun process_session/3],
         Result,

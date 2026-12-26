@@ -9,9 +9,6 @@ REST API for the agent subsystem.
 
 Resources:
   /agent/ui                       — serve the main agent UI
-  /agent/apple-box/ui             — serve the apple-box demo UI
-  /agent/apple-box/img/:file      — serve apple-box demo images
-  /agent/builder/ui               — serve the builder UI
   /agent/assets/:file             — serve bundled UI assets
   /agent/ui/assets/:file          — serve bundled UI assets
   /agent/providers                — list configured AI providers
@@ -67,12 +64,6 @@ handle(Method, Path0, Request) ->
 
 dispatch(get, [<<"ui">>], Params) ->
     '/agent/ui'(get, Params);
-dispatch(get, [<<"apple-box">>, <<"ui">>], Params) ->
-    '/agent/apple-box/ui'(get, Params);
-dispatch(get, [<<"apple-box">>, <<"img">>, File], Params) ->
-    '/agent/apple-box/img/:file'(get, Params#{bindings => #{file => File}});
-dispatch(get, [<<"builder">>, <<"ui">>], Params) ->
-    '/agent/builder/ui'(get, Params);
 dispatch(get, [<<"assets">>, File], _Params) ->
     serve_ui_asset(File);
 dispatch(get, [<<"ui">>, <<"assets">>, File], _Params) ->
@@ -139,7 +130,9 @@ normalize_plugin_response(Status) when is_integer(Status) ->
 %%--------------------------------------------------------------------
 
 '/agent/providers'(get, _Params) ->
-    Providers = [emqx_utils:redact(P) || P <- emqx_ai_completion_config:get_providers_raw()],
+    Providers = lists:map(
+        fun emqx_agent_redact:redact/1, emqx_ai_completion_config:get_providers_raw()
+    ),
     ?OK(Providers).
 
 %%--------------------------------------------------------------------
@@ -148,29 +141,6 @@ normalize_plugin_response(Status) when is_integer(Status) ->
 
 '/agent/ui'(get, _Params) ->
     serve_html("index.html").
-
-'/agent/apple-box/ui'(get, _Params) ->
-    serve_html("apple-box.html").
-
-'/agent/builder/ui'(get, _Params) ->
-    serve_html("builder.html").
-
-'/agent/apple-box/img/:file'(get, #{bindings := #{file := File}}) ->
-    PrivDir = code:priv_dir(emqx_agent),
-    ImgFile = filename:join([PrivDir, "img", File]),
-    case file:read_file(ImgFile) of
-        {ok, Data} ->
-            CT =
-                case filename:extension(File) of
-                    <<".png">> -> <<"image/png">>;
-                    <<".jpg">> -> <<"image/jpeg">>;
-                    <<".jpeg">> -> <<"image/jpeg">>;
-                    _ -> <<"application/octet-stream">>
-                end,
-            {200, no_cache_headers(CT), Data};
-        {error, _} ->
-            {404, #{}, <<"not found">>}
-    end.
 
 serve_html(Filename) ->
     PrivDir = code:priv_dir(emqx_agent),
@@ -225,7 +195,7 @@ no_cache_headers(ContentType) ->
 %%--------------------------------------------------------------------
 
 '/agent/tools'(get, _Params) ->
-    ?OK(emqx_agent_service:tool_list());
+    ?OK(lists:map(fun emqx_agent_redact:redact/1, emqx_agent_service:tool_list()));
 '/agent/tools'(post, #{body := Body}) ->
     case emqx_agent_service:tool_create(Body) of
         ok ->
@@ -247,13 +217,13 @@ no_cache_headers(ContentType) ->
 
 '/agent/tools/:type/:id'(get, #{bindings := #{type := Type, id := Id}}) ->
     case emqx_agent_service:tool_get(Type, Id) of
-        {ok, Tool} -> ?OK(Tool);
+        {ok, Tool} -> ?OK(emqx_agent_redact:redact(Tool));
         {error, not_found} -> ?NOT_FOUND(<<"Tool not found">>)
     end;
 '/agent/tools/:type/:id'(put, #{bindings := #{type := Type, id := Id}, body := Body}) ->
     case emqx_agent_service:tool_update(Type, Id, Body) of
         {ok, Tool} ->
-            ?OK(Tool);
+            ?OK(emqx_agent_redact:redact(Tool));
         {error, {missing_field, Field}} ->
             ?BAD_REQUEST(iolist_to_binary(["Missing required field: ", field_to_str(Field)]));
         {error, not_found} ->
@@ -277,7 +247,7 @@ no_cache_headers(ContentType) ->
 %%--------------------------------------------------------------------
 
 '/agent/connections'(get, _Params) ->
-    ?OK(emqx_agent_service:connection_list());
+    ?OK(lists:map(fun emqx_agent_redact:redact/1, emqx_agent_service:connection_list()));
 '/agent/connections'(post, #{body := Body}) ->
     case emqx_agent_service:connection_create(Body) of
         ok ->
@@ -295,13 +265,13 @@ no_cache_headers(ContentType) ->
 
 '/agent/connections/:id'(get, #{bindings := #{id := Id}}) ->
     case emqx_agent_service:connection_get(Id) of
-        {ok, Connection} -> ?OK(Connection);
+        {ok, Connection} -> ?OK(emqx_agent_redact:redact(Connection));
         {error, not_found} -> ?NOT_FOUND(<<"Connection not found">>)
     end;
 '/agent/connections/:id'(put, #{bindings := #{id := Id}, body := Body}) ->
     case emqx_agent_service:connection_update(Id, Body) of
         {ok, Connection} ->
-            ?OK(Connection);
+            ?OK(emqx_agent_redact:redact(Connection));
         {error, not_found} ->
             ?NOT_FOUND(<<"Connection not found">>);
         {error, Reason} ->
@@ -322,14 +292,14 @@ no_cache_headers(ContentType) ->
 
 '/agent/connections/:id/start'(post, #{bindings := #{id := Id}}) ->
     case emqx_agent_service:connection_start(Id) of
-        {ok, Connection} -> ?OK(Connection);
+        {ok, Connection} -> ?OK(emqx_agent_redact:redact(Connection));
         {error, not_found} -> ?NOT_FOUND(<<"Connection not found">>);
         {error, Reason} -> ?BAD_REQUEST(iolist_to_binary(io_lib:format("~p", [Reason])))
     end.
 
 '/agent/connections/:id/stop'(post, #{bindings := #{id := Id}}) ->
     case emqx_agent_service:connection_stop(Id) of
-        {ok, Connection} -> ?OK(Connection);
+        {ok, Connection} -> ?OK(emqx_agent_redact:redact(Connection));
         {error, not_found} -> ?NOT_FOUND(<<"Connection not found">>);
         {error, Reason} -> ?BAD_REQUEST(iolist_to_binary(io_lib:format("~p", [Reason])))
     end.

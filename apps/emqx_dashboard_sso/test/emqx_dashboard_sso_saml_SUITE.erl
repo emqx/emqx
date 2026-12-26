@@ -24,6 +24,7 @@
 -define(SP_CERT_DIR, ".ci/docker-compose-file/keycloak/sp_certs").
 
 -define(BASE_URL, "http://127.0.0.1:18083").
+-define(ASSERTION_FAILED, <<"Access denied, assertion failed validation">>).
 -define(SAML_HTTP_REDIRECT_BINDING,
     <<"urn:oasis:names:tc:SAML:2.0:bindings:URL-Encoding:DEFLATE">>
 ).
@@ -50,6 +51,9 @@ groups() ->
             t_maybe_load_cert_or_key,
             t_callback_rejects_xxe_response,
             t_callback_rejects_deflate_xxe_response,
+            t_callback_rejects_malformed_saml_response,
+            t_callback_rejects_unsigned_response_when_signature_required,
+            t_callback_handles_validate_assertion_exception,
             t_callback_rejects_unsigned_response_by_default,
             t_callback_accepts_unsigned_response_with_explicit_escape_hatch,
             t_callback_requires_matching_browser_cookie,
@@ -394,6 +398,70 @@ assert_callback_rejects_xxe_response(Config, SAMLEncoding) ->
     after
         _ = emqx_dashboard_admin:remove_user({saml, Secret}),
         _ = file:delete(SecretPath)
+    end.
+
+%% Malformed input must be rejected, not crash the ACS handler (#19837).
+t_callback_rejects_malformed_saml_response(_Config) ->
+    State = xxe_callback_state(),
+    Cases = [
+        %% Not a valid form body
+        <<"SAMLResponse=%zz">>,
+        %% Not Base64
+        [{<<"SAMLResponse">>, <<"not-base64">>}],
+        [{<<"SAMLEncoding">>, ?SAML_HTTP_REDIRECT_BINDING}, {<<"SAMLResponse">>, <<"not-base64">>}],
+        %% Base64, but not DEFLATE data
+        [
+            {<<"SAMLEncoding">>, ?SAML_HTTP_REDIRECT_BINDING},
+            {<<"SAMLResponse">>, base64:encode(<<"not deflate">>)}
+        ],
+        %% No SAMLResponse
+        <<>>
+    ],
+    Callback = fun(Case) ->
+        Body =
+            case is_binary(Case) of
+                true -> Case;
+                false -> iolist_to_binary(uri_string:compose_query(Case))
+            end,
+        {Case, (catch emqx_dashboard_sso_saml:callback(bound_callback_req(Body), State))}
+    end,
+    ?assertEqual(
+        [{Case, {error, ?ASSERTION_FAILED}} || Case <- Cases],
+        lists:map(Callback, Cases)
+    ).
+
+%% A response without a signature element is rejected when the IdP is
+%% required to sign the envelope or the assertion.
+t_callback_rejects_unsigned_response_when_signature_required(_Config) ->
+    #{sp := SP0} = State0 = xxe_callback_state(),
+    lists:foreach(
+        fun(SP) ->
+            State = State0#{sp := SP},
+            Body = unsigned_response_body(SP, <<"saml_unsigned">>),
+            Result = emqx_dashboard_sso_saml:callback(bound_callback_req(Body), State),
+            ?assertEqual({SP, {error, ?ASSERTION_FAILED}}, {SP, Result}),
+            ?assertEqual([], emqx_dashboard_admin:lookup_user(saml, <<"saml_unsigned">>))
+        end,
+        [
+            SP0#esaml_sp{idp_signs_envelopes = true},
+            SP0#esaml_sp{idp_signs_assertions = true}
+        ]
+    ).
+
+%% An exception from esaml_sp:validate_assertion/3 is reported as a failed
+%% assertion (#19837).
+t_callback_handles_validate_assertion_exception(_Config) ->
+    #{sp := SP} = State = xxe_callback_state(),
+    Body = unsigned_response_body(SP, <<"saml_raise">>),
+    ok = meck:new(esaml_sp, [passthrough, no_history, no_link]),
+    try
+        ok = meck:expect(esaml_sp, validate_assertion, fun(_, _, _) ->
+            meck:exception(error, badarg)
+        end),
+        Result = emqx_dashboard_sso_saml:callback(bound_callback_req(Body), State),
+        ?assertEqual({error, ?ASSERTION_FAILED}, Result)
+    after
+        meck:unload(esaml_sp)
     end.
 
 %%------------------------------------------------------------------------------
@@ -762,8 +830,16 @@ signature_test_state(IdpSignsEnvelopes, IdpSignsAssertions) ->
 %% @doc Build a well-formed but unsigned SAMLResponse body (HTTP-POST
 %% binding), for tests that exercise signature verification.
 unsigned_response_body(SP, Username) ->
-    Xml = iolist_to_binary([
+    callback_body(undefined, saml_response_xml(<<>>, Username, SP)).
+
+xxe_callback_body(SecretPath, SAMLEncoding, #{sp := SP}) ->
+    Prolog = [<<"<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file://">>, SecretPath, <<"\">]>\n">>],
+    callback_body(SAMLEncoding, saml_response_xml(Prolog, <<"&xxe;">>, SP)).
+
+saml_response_xml(Prolog, NameID, SP) ->
+    iolist_to_binary([
         <<"<?xml version=\"1.0\"?>">>,
+        Prolog,
         <<"<samlp:Response ">>,
         <<"xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ">>,
         <<"xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ">>,
@@ -775,7 +851,7 @@ unsigned_response_body(SP, Username) ->
         <<"<saml:Issuer>emqx-test-idp</saml:Issuer>">>,
         <<"<saml:Subject>">>,
         <<"<saml:NameID>">>,
-        Username,
+        NameID,
         <<"</saml:NameID>">>,
         <<"<saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\">">>,
         <<"<saml:SubjectConfirmationData Recipient=\"">>,
@@ -790,41 +866,9 @@ unsigned_response_body(SP, Username) ->
         <<"</saml:Conditions>">>,
         <<"</saml:Assertion>">>,
         <<"</samlp:Response>">>
-    ]),
-    Payload = base64:encode(Xml),
-    iolist_to_binary(uri_string:compose_query([{<<"SAMLResponse">>, Payload}])).
+    ]).
 
-xxe_callback_body(SecretPath, SAMLEncoding, #{sp := SP}) ->
-    Xml = iolist_to_binary([
-        <<"<?xml version=\"1.0\"?>">>,
-        <<"<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file://">>,
-        SecretPath,
-        <<"\">]>\n">>,
-        <<"<samlp:Response ">>,
-        <<"xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ">>,
-        <<"xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ">>,
-        <<"Version=\"2.0\" IssueInstant=\"2026-01-01T00:00:00Z\">">>,
-        <<"<samlp:Status><samlp:StatusCode ">>,
-        <<"Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/>">>,
-        <<"</samlp:Status>">>,
-        <<"<saml:Assertion Version=\"2.0\" IssueInstant=\"2026-01-01T00:00:00Z\">">>,
-        <<"<saml:Issuer>emqx-test-idp</saml:Issuer>">>,
-        <<"<saml:Subject>">>,
-        <<"<saml:NameID>&xxe;</saml:NameID>">>,
-        <<"<saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\">">>,
-        <<"<saml:SubjectConfirmationData Recipient=\"">>,
-        SP#esaml_sp.consume_uri,
-        <<"\" NotOnOrAfter=\"2099-01-01T00:00:00Z\"/>">>,
-        <<"</saml:SubjectConfirmation>">>,
-        <<"</saml:Subject>">>,
-        <<"<saml:Conditions NotOnOrAfter=\"2099-01-01T00:00:00Z\">">>,
-        <<"<saml:AudienceRestriction><saml:Audience>">>,
-        SP#esaml_sp.metadata_uri,
-        <<"</saml:Audience></saml:AudienceRestriction>">>,
-        <<"</saml:Conditions>">>,
-        <<"</saml:Assertion>">>,
-        <<"</samlp:Response>">>
-    ]),
+callback_body(SAMLEncoding, Xml) ->
     Payload =
         case SAMLEncoding of
             undefined -> base64:encode(Xml);

@@ -25,6 +25,7 @@
 -define(MAX_INT_TIMEOUT_MS, 4294967295).
 %% floor(?MAX_INT_TIMEOUT_MS / 1000).
 -define(MAX_INT_TIMEOUT_S, 4294967).
+-define(BANNED_TARPIT_MAX_DELAY, 300_000).
 -define(DEFAULT_WINDOW_TIME, <<"1m">>).
 
 -type duration() :: integer().
@@ -87,6 +88,7 @@
     validate_heap_size/1,
     validate_max_packet_size/1,
     validate_ws_max_frame_size/1,
+    validate_banned_tarpit_delay/1,
     validate_non_negative_bytesize/1,
     convert_max_packet_size/2,
     user_lookup_fun_tr/2,
@@ -341,7 +343,7 @@ roots(low) ->
         {banned,
             sc(
                 ref("banned"),
-                #{importance => ?IMPORTANCE_HIDDEN}
+                #{importance => ?IMPORTANCE_MEDIUM}
             )},
         {config_backup_interval,
             sc(
@@ -722,7 +724,8 @@ fields("mqtt_tcp_listener") ->
                 sc(
                     ref("tcp_opts"),
                     #{}
-                )}
+                )},
+            listener_tarpit_field()
         ];
 fields("mqtt_ssl_listener") ->
     mqtt_listener(8883) ++
@@ -737,7 +740,8 @@ fields("mqtt_ssl_listener") ->
                 sc(
                     ref("listener_ssl_opts"),
                     #{validator => fun mqtt_ssl_listener_ssl_options_validator/1}
-                )}
+                )},
+            listener_tarpit_field()
         ];
 fields("mqtt_ws_listener") ->
     mqtt_listener(8083) ++
@@ -1129,6 +1133,25 @@ fields("ws_opts") ->
                 }
             )}
     ];
+fields("listener_tarpit") ->
+    [
+        {"delay",
+            sc(
+                duration(),
+                #{
+                    default => <<"0s">>,
+                    desc => ?DESC(listener_tarpit_delay)
+                }
+            )},
+        {"size",
+            sc(
+                hoconsc:union([auto, non_neg_integer()]),
+                #{
+                    default => auto,
+                    desc => ?DESC(listener_tarpit_size)
+                }
+            )}
+    ];
 fields("tcp_opts") ->
     [
         {"active_n",
@@ -1336,7 +1359,8 @@ fields("listener_wss_opts") ->
 fields("listener_quic_ssl_opts") ->
     %% Mark unsupported TLS options deprecated.
     Schema0 = server_ssl_opts_schema(#{}, false),
-    Schema1 = lists:keydelete("ocsp", 1, Schema0),
+    %% msquic does not take `signature_algs': reject it instead of ignoring it.
+    Schema1 = lists:keydelete("signature_algs", 1, lists:keydelete("ocsp", 1, Schema0)),
     lists:map(
         fun({Name, Schema}) ->
             case is_quic_ssl_opts(Name) of
@@ -2162,12 +2186,42 @@ fields("banned") ->
                     desc => ?DESC("banned_bootstrap_file"),
                     require => false
                 }
+            )},
+        {tarpit,
+            sc(
+                ref("banned_tarpit"),
+                #{desc => ?DESC("banned_tarpit")}
+            )}
+    ];
+fields("banned_tarpit") ->
+    [
+        {delay,
+            sc(
+                timeout_duration_ms(),
+                #{
+                    default => <<"0s">>,
+                    desc => ?DESC("banned_tarpit_delay"),
+                    validator => fun ?MODULE:validate_banned_tarpit_delay/1
+                }
+            )},
+        {max,
+            sc(
+                non_neg_integer(),
+                #{
+                    default => 1000,
+                    desc => ?DESC("banned_tarpit_max")
+                }
             )}
     ];
 fields("managed_certs") ->
     [
         {namespace, sc(binary(), #{required => false, desc => ?DESC("managed_certs_ns")})},
-        {bundle_name, sc(binary(), #{required => true, desc => ?DESC("managed_certs_bundle_name")})}
+        {bundle_name,
+            sc(binary(), #{
+                required => true,
+                validator => fun emqx_managed_certs:validate_bundle_name/1,
+                desc => ?DESC("managed_certs_bundle_name")
+            })}
     ];
 fields("managed_certs_server") ->
     [
@@ -2228,6 +2282,16 @@ mqtt_listener(Bind) ->
                     }
                 )}
         ] ++ emqx_schema_hooks:list_injection_point('mqtt.listener').
+
+listener_tarpit_field() ->
+    {"tarpit",
+        sc(
+            ref("listener_tarpit"),
+            #{
+                desc => ?DESC(listener_tarpit),
+                importance => ?IMPORTANCE_LOW
+            }
+        )}.
 
 mqtt_parse_options() ->
     [
@@ -2489,6 +2553,8 @@ desc("ws_opts") ->
     "WebSocket listener options.";
 desc("tcp_opts") ->
     "TCP listener options.";
+desc("listener_tarpit") ->
+    ?DESC(listener_tarpit);
 desc("client_tcp_opts") ->
     ?DESC("client_tcp_opts");
 desc("listener_ssl_opts") ->
@@ -2550,7 +2616,9 @@ desc(durable_storage) ->
 desc("client_attrs_init") ->
     ?DESC(client_attrs_init);
 desc("banned") ->
-    "Banned .";
+    ?DESC("banned");
+desc("banned_tarpit") ->
+    ?DESC("banned_tarpit");
 desc(durable_shared_subs) ->
     ?DESC(durable_shared_subs);
 desc("managed_certs") ->
@@ -2660,6 +2728,7 @@ common_ssl_opts_schema(Defaults, Type) ->
             )},
         {"versions", tls_versions_schema(Collection)},
         {"ciphers", ciphers_schema(D(ciphers))},
+        {"signature_algs", signature_algs_schema()},
         {"secure_renegotiate",
             sc(
                 boolean(),
@@ -2950,7 +3019,8 @@ client_ssl_opts_schema(Defaults) ->
                     #{
                         required => false,
                         example => disable,
-                        validator => fun emqx_schema:non_empty_string/1,
+                        converter => fun sni_converter/2,
+                        validator => fun sni_validator/1,
                         desc => ?DESC(client_ssl_opts_schema_server_name_indication)
                     }
                 )},
@@ -3016,6 +3086,29 @@ ciphers_schema(Default) ->
             desc => Desc
         }
     ).
+
+-spec signature_algs_schema() -> hocon_schema:field_schema().
+signature_algs_schema() ->
+    sc(
+        hoconsc:array(hoconsc:enum([default | emqx_tls_lib:all_signature_schemes()])),
+        #{
+            required => false,
+            converter => fun converter_signature_algs/2,
+            importance => ?IMPORTANCE_HIDDEN,
+            desc => ?DESC(common_ssl_opts_schema_signature_algs)
+        }
+    ).
+
+%% An empty value means unset. See `emqx_tls_lib:to_server_opts/2'.
+converter_signature_algs(<<>>, _Opts) ->
+    undefined;
+converter_signature_algs([], _Opts) ->
+    undefined;
+converter_signature_algs(Schemes, Opts) when is_binary(Schemes) ->
+    {ok, List} = to_comma_separated_binary(binary_to_list(Schemes)),
+    converter_signature_algs(List, Opts);
+converter_signature_algs(Schemes, _Opts) ->
+    Schemes.
 
 converter_ciphers(undefined, _Opts) ->
     [];
@@ -3384,6 +3477,12 @@ validate_max_packet_size(Siz) when is_integer(Siz) ->
 validate_max_packet_size(_SizStr) ->
     {error, invalid_packet_size}.
 
+-doc "Limit `banned.tarpit.delay`, which holds a connection process for its whole length.".
+validate_banned_tarpit_delay(Delay) when Delay =< ?BANNED_TARPIT_MAX_DELAY ->
+    ok;
+validate_banned_tarpit_delay(_Delay) ->
+    {error, #{cause => banned_tarpit_delay_too_long, maximum => <<"5m">>}}.
+
 -doc """
 Validate a WebSocket `max_frame_size`. An explicit value must not exceed the
 largest MQTT packet size. `infinity` selects the listener's default limit.
@@ -3610,6 +3709,15 @@ non_empty_string(<<>>) -> {error, empty_string_not_allowed};
 non_empty_string("") -> {error, empty_string_not_allowed};
 non_empty_string(S) when is_binary(S); is_list(S) -> ok;
 non_empty_string(_) -> {error, invalid_string}.
+
+%% The raw value of `disable` is the string "disable", which the union would
+%% otherwise keep as a server name.
+sni_converter(<<"disable">>, _Opts) -> disable;
+sni_converter("disable", _Opts) -> disable;
+sni_converter(SNI, _Opts) -> SNI.
+
+sni_validator(disable) -> ok;
+sni_validator(SNI) -> non_empty_string(SNI).
 
 non_empty_array([]) ->
     {error, empty_array_not_allowed};
@@ -4254,6 +4362,15 @@ mqtt_general() ->
                     desc => ?DESC(mqtt_idle_timeout)
                 }
             )},
+        {"stats_emit_interval",
+            sc(
+                timeout_duration(),
+                #{
+                    default => <<"15s">>,
+                    importance => ?IMPORTANCE_LOW,
+                    desc => ?DESC(mqtt_stats_emit_interval)
+                }
+            )},
         {"hibernate_after",
             sc(
                 hoconsc:union([duration(), infinity]),
@@ -4262,11 +4379,29 @@ mqtt_general() ->
                     desc => ?DESC(mqtt_hibernate_after)
                 }
             )},
+        {"min_heap_size",
+            sc(
+                range(200, inf),
+                #{
+                    default => 233,
+                    importance => ?IMPORTANCE_LOW,
+                    desc => ?DESC(mqtt_min_heap_size)
+                }
+            )},
+        {"minor_gc_every",
+            sc(
+                hoconsc:union([infinity, pos_integer()]),
+                #{
+                    default => 4,
+                    importance => ?IMPORTANCE_LOW,
+                    desc => ?DESC(mqtt_minor_gc_every)
+                }
+            )},
         {"minor_gc_after",
             sc(
                 hoconsc:union([infinity, timeout_duration_ms()]),
                 #{
-                    default => <<"10ms">>,
+                    default => infinity,
                     importance => ?IMPORTANCE_LOW,
                     desc => ?DESC(mqtt_minor_gc_after)
                 }

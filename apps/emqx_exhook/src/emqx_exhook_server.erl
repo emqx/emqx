@@ -31,7 +31,7 @@
 ]).
 
 -ifdef(TEST).
--export([hk2func/1]).
+-export([hk2func/1, channel_opts/1]).
 -endif.
 
 -type service() :: #{
@@ -90,7 +90,7 @@ load(Name, #{request_timeout := Timeout, failed_action := FailedAction} = Opts) 
                     case do_init(Name, ReqOpts) of
                         {ok, HookSpecs} ->
                             %% Ensure hooks
-                            ensure_hooks(HookSpecs),
+                            ensure_hooks(Name, HookSpecs),
                             {ok, #{
                                 name => Name,
                                 options => ReqOpts,
@@ -129,9 +129,10 @@ channel_opts(Opts = #{url := URL, socket_options := SockOpts}) ->
             SslOpts =
                 case maps:get(ssl, Opts, undefined) of
                     undefined ->
-                        [];
-                    #{enable := false} ->
-                        [];
+                        emqx_tls_lib:to_disabled_client_signature_opts(undefined);
+                    #{enable := false} = MapOpts ->
+                        %% `gun' verifies the server with the CA certificates of the OS.
+                        emqx_tls_lib:to_disabled_client_signature_opts(MapOpts);
                     MapOpts ->
                         emqx_tls_lib:to_client_opts(MapOpts)
                 end,
@@ -223,46 +224,61 @@ resolve_hookspec(HookSpecs) when is_list(HookSpecs) ->
     ).
 
 %% @private
-ensure_hooks(HookSpecs) ->
+%% Each provider owns its hookpoints: one `{{Hookpoint, Name}}` row per owner.
+%% A hookpoint stays registered while it has at least one owner.
+%% A reload of the same provider does not add a second owner,
+%% and it releases the hookpoints that the provider no longer declares.
+ensure_hooks(Name, HookSpecs) ->
+    Hookpoints = maps:keys(HookSpecs),
+    release_hooks(Name, owned_hookpoints(Name) -- Hookpoints),
     lists:foreach(
         fun(Hookpoint) ->
             case lists:keyfind(Hookpoint, 1, ?ENABLED_HOOKS) of
                 false ->
                     ?SLOG(error, #{msg => "skipped_unknown_hookpoint", hookpoint => Hookpoint});
                 {Hookpoint, {M, F, A}} ->
-                    emqx_hooks:put(Hookpoint, {M, F, A}, ?HP_EXHOOK),
-                    ets:update_counter(?HOOKS_REF_COUNTER, Hookpoint, {2, 1}, {Hookpoint, 0})
+                    true = ets:insert(?HOOKS_REF_COUNTER, {{Hookpoint, Name}}),
+                    case emqx_hooks:add(Hookpoint, {M, F, A}, ?HP_EXHOOK) of
+                        ok -> ok;
+                        {error, already_exists} -> ok
+                    end
             end
         end,
-        maps:keys(HookSpecs)
+        Hookpoints
     ).
 
 -spec unload(service()) -> ok.
-unload(#{name := Name, options := ReqOpts, hookspec := HookSpecs}) ->
-    _ = may_unload_hooks(HookSpecs),
+unload(#{name := Name, options := ReqOpts}) ->
+    _ = release_hooks(Name, owned_hookpoints(Name)),
     _ = do_deinit(Name, ReqOpts),
     _ = emqx_exhook_sup:stop_grpc_client_channel(Name),
     ok.
 
 %% @private
-may_unload_hooks(HookSpecs) ->
+owned_hookpoints(Name) ->
+    [Hookpoint || [Hookpoint] <- ets:match(?HOOKS_REF_COUNTER, {{'$1', Name}})].
+
+%% @private
+release_hooks(Name, Hookpoints) ->
     lists:foreach(
         fun(Hookpoint) ->
-            case ets:update_counter(?HOOKS_REF_COUNTER, Hookpoint, {2, -1}, {Hookpoint, 0}) of
-                Cnt when Cnt =< 0 ->
-                    case lists:keyfind(Hookpoint, 1, ?ENABLED_HOOKS) of
-                        {Hookpoint, {M, F, _A}} ->
-                            emqx_hooks:del(Hookpoint, {M, F});
-                        _ ->
-                            ok
-                    end,
-                    ets:delete(?HOOKS_REF_COUNTER, Hookpoint);
-                _ ->
-                    ok
+            true = ets:delete(?HOOKS_REF_COUNTER, {Hookpoint, Name}),
+            case ets:match(?HOOKS_REF_COUNTER, {{Hookpoint, '_'}}) of
+                [] -> unregister_hook(Hookpoint);
+                _ -> ok
             end
         end,
-        maps:keys(HookSpecs)
+        Hookpoints
     ).
+
+%% @private
+unregister_hook(Hookpoint) ->
+    case lists:keyfind(Hookpoint, 1, ?ENABLED_HOOKS) of
+        {Hookpoint, {M, F, _A}} ->
+            emqx_hooks:del(Hookpoint, {M, F});
+        false ->
+            ok
+    end.
 
 %% @private
 do_deinit(Name, ReqOpts) ->

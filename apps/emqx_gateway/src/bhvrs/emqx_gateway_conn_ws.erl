@@ -197,6 +197,20 @@ init(Req, Opts) ->
         max_frame_size => emqx_gateway_utils:ws_max_frame_size(Opts),
         idle_timeout => IdleTimeout
     },
+    case emqx_node_readiness:check_new_connection() of
+        ok ->
+            check_origin_and_init(Req, Opts, WsOpts);
+        {error, too_many_processes} ->
+            ok = emqx_node_readiness:log_process_limit_refusal(#{transport => ws, tag => ?TAG}),
+            {ok, cowboy_req:reply(503, Req), WsOpts};
+        {error, node_not_ready} ->
+            %% Refuse to serve before node boot completes: authn/authz
+            %% hooks (e.g. from plugins) may not be installed yet.
+            ?SLOG(info, #{tag => ?TAG, msg => ws_connection_refused_before_boot_complete}),
+            {ok, cowboy_req:reply(503, Req), WsOpts}
+    end.
+
+check_origin_and_init(Req, Opts, WsOpts) ->
     case check_origin_header(Req, Opts) of
         {error, Message} ->
             ?SLOG(error, #{tag => ?TAG, msg => "invaild_origin_header", reason => Message}),
@@ -315,13 +329,8 @@ parse_sec_websocket_protocol([Req, Opts, WsOpts], State) ->
                 true ->
                     {error, no_subprotocol};
                 false ->
-                    Picked = list_to_binary(lists:nth(1, SupportedSubprotocols)),
-                    Resp = cowboy_req:set_resp_header(
-                        <<"sec-websocket-protocol">>,
-                        Picked,
-                        Req
-                    ),
-                    {ok, [Resp, Opts, WsOpts], State}
+                    %% The response must not select a subprotocol when the request has none.
+                    {ok, [Req, Opts, WsOpts], State}
             end;
         Subprotocols ->
             NSupportedSubprotocols = [
@@ -401,7 +410,7 @@ websocket_handle({binary, Data}, State) when is_binary(Data) ->
 websocket_handle({text, Data}, State) when is_list(Data) ->
     websocket_handle({text, iolist_to_binary(Data)}, State);
 websocket_handle({text, Data}, State) ->
-    ?SLOG(debug, #{tag => ?TAG, msg => "raw_bin_received", bin => Data}),
+    ?SLOG(debug, #{tag => ?TAG, msg => "raw_bin_received", size => iolist_size(Data)}),
     ok = inc_recv_stats(1, iolist_size(Data)),
     NState = ensure_stats_timer(State),
     return(parse_incoming(Data, NState));
@@ -413,7 +422,7 @@ websocket_handle({Frame, _}, State) when Frame =:= ping; Frame =:= pong ->
     return(State);
 websocket_handle({Frame, _}, State) ->
     %% TODO: should not close the ws connection
-    ?SLOG(error, #{tag => ?TAG, msg => "unexpected_frame", frame => Frame}),
+    ?SLOG(debug, #{tag => ?TAG, msg => "unexpected_frame", frame => Frame}),
     shutdown(unexpected_ws_frame, State).
 
 websocket_info({call, From, Req}, State) ->
@@ -590,6 +599,8 @@ parse_incoming(<<>>, State) ->
     State;
 parse_incoming(Data, State = #state{frame_mod = FrameMod, parse_state = ParseState}) ->
     try FrameMod:parse(Data, ParseState) of
+        {more, NParseState} ->
+            State#state{parse_state = NParseState};
         {ok, Packet, Rest, NParseState} ->
             NState = State#state{parse_state = NParseState},
             parse_incoming(Rest, postpone({incoming, Packet}, NState))
@@ -597,12 +608,10 @@ parse_incoming(Data, State = #state{frame_mod = FrameMod, parse_state = ParseSta
         error:Reason:Stk ->
             ?SLOG(
                 error,
-                #{
+                (emqx_gateway_utils:parse_failure_log_fields(Data, Reason, Stk))#{
                     tag => ?TAG,
                     msg => "parse_failed",
-                    data => Data,
-                    reason => Reason,
-                    stacktrace => Stk
+                    frame_mod => FrameMod
                 }
             ),
             FrameError = {frame_error, Reason},
@@ -696,7 +705,7 @@ serialize_and_inc_stats_fun(#state{
                 ok = inc_outgoing_stats(Ctx, FrameMod, {error, message_too_large}),
                 <<>>;
             Data ->
-                ?SLOG(debug, #{tag => ?TAG, msg => "raw_bin_sent", bin => Data}),
+                ?SLOG(debug, #{tag => ?TAG, msg => "raw_bin_sent", size => iolist_size(Data)}),
                 ok = inc_outgoing_stats(Ctx, FrameMod, Packet),
                 Data
         end

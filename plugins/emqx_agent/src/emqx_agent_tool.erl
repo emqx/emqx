@@ -6,6 +6,7 @@
 
 -include_lib("emqx/include/emqx_hooks.hrl").
 -include_lib("emqx/include/emqx.hrl").
+-include_lib("snabbkaffe/include/snabbkaffe.hrl").
 
 %% Behaviour definition
 -callback init() -> ok.
@@ -20,7 +21,7 @@
 -optional_callbacks([validate/1]).
 
 -export([init/0, deinit/0, on_message_publish/1]).
--export([discover_tool_modules/0]).
+-export([discover_tool_modules/0, is_enabled/1]).
 
 -define(DEFAULT_INVOKE_TIMEOUT_MS, 30_000).
 
@@ -41,6 +42,22 @@ deinit() ->
 discover_tool_modules() ->
     AllModules = lists:usort(app_modules() ++ [M || {M, _} <- code:all_loaded()]),
     [M || M <- AllModules, is_tool_module(M)].
+
+%% Builder tool types stay registered, so that stored builder tool
+%% definitions pass config validation. The registry creates their runtime
+%% instances only when the plugin configuration enables builder tools.
+-spec is_enabled(binary()) -> boolean().
+is_enabled(Type) ->
+    not is_builder_type(Type) orelse builder_tools_enabled().
+
+%% Builder tools read and modify the Agent configuration. Their types use
+%% the `agent__` prefix.
+-spec is_builder_type(binary()) -> boolean().
+is_builder_type(<<"agent__", _/binary>>) -> true;
+is_builder_type(_) -> false.
+
+builder_tools_enabled() ->
+    emqx_agent_config:parsed_config([enable_builder_tools], false) =:= true.
 
 app_modules() ->
     case application:get_key(emqx_agent, modules) of
@@ -63,22 +80,19 @@ is_tool_module(Module) ->
             false
     end.
 
-on_message_publish(#message{topic = <<"$cap/", Rest/binary>>, payload = Payload} = Msg) ->
-    case binary:split(Rest, <<"/request/">>) of
-        [TypeTool, ReqId] ->
-            dispatch_type_tool(TypeTool, ReqId, Payload);
-        _ ->
-            ok
+%% Replies to message__request share the $cap/ root but never carry tool requests.
+on_message_publish(#message{topic = <<"$cap/mqtt_response/", _/binary>>} = Msg) ->
+    {ok, Msg};
+on_message_publish(#message{topic = <<"$cap/", _/binary>> = Topic, payload = Payload} = Msg) ->
+    case emqx_agent_topics:parse_cap_request_topic(Topic) of
+        {ok, Type, ToolId, ReqId} ->
+            dispatch(Type, ToolId, ReqId, Payload);
+        error ->
+            ?tp(debug, agent_tool_request_topic_ignored, #{topic => Topic})
     end,
     {ok, Msg};
 on_message_publish(Msg) ->
     {ok, Msg}.
-
-dispatch_type_tool(TypeTool, ReqId, Payload) ->
-    case binary:split(TypeTool, <<"/">>, [global]) of
-        [Type, ToolId] -> dispatch(Type, ToolId, ReqId, Payload);
-        _ -> ok
-    end.
 
 dispatch(Type, ToolId, ReqId, Payload) ->
     DispatchResult =

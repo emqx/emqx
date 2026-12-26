@@ -47,12 +47,21 @@ Wrapper for `emqx_tls_lib:to_client_opts/1` when construction options for `hackn
 `hackney` is a bit clunky and has weird options.  In particular, even if one sets
 `verify_none` in their TLS options, if `{insecure, true}` is not also specified, `hackney`
 will ignore the former and force `verify_peer`...
+
+When SSL is disabled, the URL scheme can still select HTTPS. `hackney` then
+applies its own defaults. Only the signature schemes are set in that case, as for
+enabled SSL options. `hackney` merges them with its defaults, so it keeps its
+existing CA and hostname verification settings.
 """.
 to_hackney_tls_client_opts(#{} = SSLOpts0) ->
-    SSLOpts1 = emqx_tls_lib:to_client_opts(SSLOpts0),
-    case proplists:get_value(verify, SSLOpts1, undefined) of
-        verify_none ->
-            [{insecure, true} | SSLOpts1];
-        _ ->
-            SSLOpts1
+    case emqx_tls_lib:to_client_opts(SSLOpts0) of
+        [] ->
+            emqx_tls_lib:to_disabled_client_signature_opts(SSLOpts0);
+        SSLOpts1 ->
+            case proplists:get_value(verify, SSLOpts1, undefined) of
+                verify_none ->
+                    [{insecure, true} | SSLOpts1];
+                _ ->
+                    SSLOpts1
+            end
     end.

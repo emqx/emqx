@@ -95,7 +95,9 @@
     %% TCP/TLS Socket
     socket :: socket:socket(),
     %% Sock State
-    sockstate :: idle | closed | congested(),
+    %% `tarpit` denotes a banned client that is held until the tarpit timer
+    %% fires; the socket is not read any more.
+    sockstate :: idle | closed | congested() | tarpit,
     %% Packet parser / serializer (undefined before initialization)
     parser :: undefined | parser(),
     serialize :: undefined | emqx_frame:serialize_opts(),
@@ -103,11 +105,8 @@
     channel :: emqx_channel:channel(),
     %% GC and OOM thresholds
     thresholds :: #thresholds{},
-    %% Stats Timer
-    %% When `disabled` stats are never reported.
-    %% Until complete CONNECT packet received acts as idle timer, which shuts
-    %% the connection down once triggered.
-    stats_timer :: disabled | option(reference()) | {idle, reference()},
+    %% The idle timer ends at CONNECT. Keep stats paused until the connected event.
+    stats_timer :: {idle, option(reference())} | paused | disabled | option(reference()),
 
     %% Conf tuple, rarely changes:
     conf :: #conf{},
@@ -155,7 +154,9 @@
 -spec start_link(esockd_socket, socket:socket(), emqx_channel:opts()) -> {ok, pid()}.
 start_link(Transport, Socket, Options) ->
     Args = [self(), Transport, Socket, Options],
-    CPid = proc_lib:spawn_link(?MODULE, init, Args),
+    #{listener := Listener, zone := Zone} = Options,
+    SpawnOpts = [link | emqx_connection_conf:spawn_opts(Listener, Zone)],
+    CPid = proc_lib:spawn_opt(?MODULE, init, Args, SpawnOpts),
     {ok, CPid}.
 
 %%--------------------------------------------------------------------
@@ -293,15 +294,20 @@ init(Parent, esockd_socket, RawSocket, Options) ->
     end.
 
 %% Refuse to serve before node boot completes: authn/authz hooks
-%% (e.g. from plugins) may not be installed yet. The exit reason feeds
+%% (e.g. from plugins) may not be installed yet. Refuse to serve also
+%% when the node is close to its process limit. The exit reason feeds
 %% the listener's shutdown counter. Same gate as `emqx_connection:init/4'.
 %% The socket has not completed wait/1 yet, so the peername lookup must
 %% not crash the refusal path, hence the catch-all.
 assert_node_ready(RawSocket) ->
-    case emqx_node_readiness:is_ready() of
-        true ->
+    case emqx_node_readiness:check_new_connection() of
+        ok ->
             ok;
-        false ->
+        {error, too_many_processes} ->
+            ok = emqx_node_readiness:log_process_limit_refusal(#{transport => esockd_socket}),
+            _ = esockd_socket:fast_close(RawSocket),
+            erlang:exit({shutdown, too_many_processes});
+        {error, node_not_ready} ->
             Peername =
                 try esockd_socket:peername(RawSocket) of
                     {ok, Peer} -> esockd:format(Peer);
@@ -386,14 +392,14 @@ run_loop(
                 ?BROKER_INSTR_OBSERVE_BS(socket_packets, recv_requested_bytes, 0)
             end),
             NState = start_idle_timer(State),
-            handle_recv({recv_more, Data}, Parent, NState);
+            handle_recv({recv_more, Data}, Parent, NState, 1);
         {select_read, {_SelectInfo, Data}} ->
             ?BROKER_INSTR_SOCKPACKET(begin
                 ?BROKER_INSTR_OBSERVE_BS(socket_packets, recv_bytes, byte_size(Data)),
                 ?BROKER_INSTR_OBSERVE_BS(socket_packets, recv_requested_bytes, 0)
             end),
             NState = start_idle_timer(State),
-            handle_recv({recv_armed, Data}, Parent, NState);
+            handle_recv({recv_armed, Data}, Parent, NState, 1);
         {select, _SelectInfo} ->
             ?BROKER_INSTR_SOCKPACKET(
                 ?BROKER_INSTR_OBSERVE_BS(socket_packets, recv_requested_bytes, 0)
@@ -423,40 +429,61 @@ exit_on_sock_error(Reason) ->
 %%--------------------------------------------------------------------
 %% Recv Loop
 
-recvloop(Parent, State = #state{conf = Conf}) ->
+recvloop(Parent, State) ->
+    recvloop(Parent, State, 0).
+
+%% `Handled' is the number of messages handled since the last GC. A minor GC runs
+%% every `N' messages, so that garbage does not grow the heap while the connection
+%% waits for more messages. When `N' is `infinity' the guard is always false,
+%% because a number compares less than an atom.
+recvloop(Parent, State = #state{conf = #conf{minor_gc_every = N}}, Handled) when Handled >= N ->
+    %% Each GC scans the whole mailbox, so wait until the mailbox is empty.
+    receive
+        Msg ->
+            handle_recv(Msg, Parent, State, Handled)
+    after 0 ->
+        run_minor_gc(),
+        ?MODULE:recvloop(Parent, State)
+    end;
+recvloop(Parent, State = #state{conf = Conf}, Handled) ->
     #conf{
         zone = Zone, hibernate_after = HibernateTimeout
     } = Conf,
     receive
         Msg ->
-            handle_recv(Msg, Parent, State)
+            handle_recv(Msg, Parent, State, Handled + 1)
     after HibernateTimeout ->
         case emqx_olp:backoff_hibernation(Zone) of
             true ->
-                recvloop(Parent, State);
+                recvloop(Parent, State, Handled);
             false ->
                 _ = try_set_chan_stats(State),
                 hibernate(Parent, cancel_stats_timer(State))
         end
     end.
 
-handle_recv({system, From, Request}, Parent, State) ->
+handle_recv({system, From, Request}, Parent, State, _Handled) ->
     sys:handle_system_msg(Request, From, Parent, ?MODULE, [], State);
-handle_recv(Msg, Parent, State) ->
+handle_recv(Msg, Parent, State, Handled) ->
     case process_msg(Msg, ensure_stats_timer(State)) of
+        {ok, NewState = #state{sockstate = tarpit}} ->
+            hibernate(Parent, NewState);
         {ok, NewState} ->
-            #state{conf = #conf{minor_gc_after = Timeout}} = NewState,
-            drain_loop(Parent, NewState, Timeout);
+            ?MODULE:drain_loop(Parent, NewState, Handled);
         {stop, Reason, NewSate} ->
             terminate(Reason, NewSate)
     end.
 
-drain_loop(Parent, State, infinity) ->
-    ?MODULE:recvloop(Parent, State);
-drain_loop(Parent, State, Timeout) ->
+drain_loop(
+    Parent,
+    State = #state{conf = #conf{minor_gc_every = N, minor_gc_after = Timeout}},
+    Handled
+) when Timeout =:= infinity; Handled >= N ->
+    recvloop(Parent, State, Handled);
+drain_loop(Parent, State = #state{conf = #conf{minor_gc_after = Timeout}}, Handled) ->
     receive
         Msg ->
-            handle_recv_drain(Msg, Parent, State, Timeout)
+            handle_recv(Msg, Parent, State, Handled + 1)
     after Timeout ->
         %% NOTE
         %% Run a minor GC after a minimal period of inactivity.
@@ -465,16 +492,6 @@ drain_loop(Parent, State, Timeout) ->
         %% be promoted to the old heap.
         run_minor_gc(),
         ?MODULE:recvloop(Parent, State)
-    end.
-
-handle_recv_drain({system, From, Request}, Parent, State, _Timeout) ->
-    sys:handle_system_msg(Request, From, Parent, ?MODULE, [], State);
-handle_recv_drain(Msg, Parent, State, Timeout) ->
-    case process_msg(Msg, ensure_stats_timer(State)) of
-        {ok, NewState} ->
-            ?MODULE:drain_loop(Parent, NewState, Timeout);
-        {stop, Reason, NewSate} ->
-            terminate(Reason, NewSate)
     end.
 
 hibernate(Parent, State = #state{channel = Channel}) ->
@@ -502,18 +519,11 @@ sock_setopts(_Sock, []) ->
 %%--------------------------------------------------------------------
 %% Ensure/cancel stats timer
 
-init_stats_timer(#state{conf = #conf{zone = Zone}}) ->
-    case emqx_config:get_zone_conf(Zone, [stats, enable]) of
-        true -> undefined;
-        false -> disabled
-    end.
-
 -compile({inline, [ensure_stats_timer/1]}).
 ensure_stats_timer(
     State = #state{stats_timer = undefined, conf = #conf{zone = Zone}}
 ) ->
-    Timeout = get_zone_idle_timeout(Zone),
-    State#state{stats_timer = start_timer(Timeout, emit_stats)};
+    State#state{stats_timer = emqx_connection_util:start_stats_timer(Zone)};
 ensure_stats_timer(State) ->
     %% Either already active, disabled, or paused.
     State.
@@ -625,6 +635,8 @@ handle_msg({'$gen_call', From, Req}, State) ->
             gen_server:reply(From, Reply),
             stop(Reason, NState)
     end;
+handle_msg(Msg, State = #state{sockstate = tarpit}) ->
+    handle_tarpit_msg(Msg, State);
 handle_msg({'$gen_cast', Req}, State) ->
     NewState = handle_cast(Req, State),
     {ok, NewState};
@@ -681,7 +693,7 @@ handle_msg({incoming, Packet = ?PACKET(?CONNECT)}, State) ->
     NState = State#state{
         parser = Parser,
         serialize = Serialize,
-        stats_timer = init_stats_timer(State)
+        stats_timer = paused
     },
     with_channel_result(handle_incoming(Packet, NState), NState);
 handle_msg({incoming, Packet}, State) ->
@@ -716,7 +728,8 @@ handle_msg({event, connected}, State = #state{channel = Channel}) ->
     ClientId = emqx_channel:info(clientid, Channel),
     ok = set_chan_stats(State),
     emqx_cm:insert_channel_info(ClientId, info(State), emqx_chan_stats:ref()),
-    {ok, ensure_stats_timer(State)};
+    Timer = emqx_connection_util:init_stats_timer(info(zone, State)),
+    {ok, State#state{stats_timer = Timer}};
 handle_msg({event, disconnected}, State = #state{channel = Channel}) ->
     ClientId = emqx_channel:info(clientid, Channel),
     emqx_cm:set_chan_info(ClientId, info(State)),
@@ -737,14 +750,26 @@ handle_msg(Shutdown = {shutdown, _Reason}, State) ->
 handle_msg(Msg, State) ->
     handle_info(Msg, State).
 
+%% A banned client in the tarpit. A select notification is dropped without a
+%% recv, so no further select is armed. Data and packets left over from the
+%% CONNECT batch are dropped too: the client gets nothing before the close.
+%% A peer close is seen only when the tarpit timer fires.
+handle_tarpit_msg({timeout, _TRef, {tarpit, Reason}}, State) ->
+    shutdown(Reason, State);
+handle_tarpit_msg(Shutdown = {shutdown, _Reason}, State) ->
+    stop(Shutdown, State);
+handle_tarpit_msg(_Msg, _State) ->
+    ok.
+
 %%--------------------------------------------------------------------
 %% Terminate
 
 -spec terminate(any(), state()) -> no_return().
 terminate(
-    Reason,
+    Reason0,
     State = #state{channel = Channel}
 ) ->
+    Reason = scrub_exception(Reason0),
     try
         Channel1 = emqx_channel:set_conn_state(disconnected, Channel),
         emqx_congestion:cancel_alarms(?MODULE, State),
@@ -753,7 +778,8 @@ terminate(
         ?TRACE("SOCKET", "emqx_connection_terminated", #{reason => Reason})
     catch
         E:C:S ->
-            ?tp(warning, unclean_terminate, #{exception => E, context => C, stacktrace => S})
+            Exception = scrub_exception(#{exception => E, context => C, stacktrace => S}),
+            ?tp(warning, unclean_terminate, Exception)
     end,
     ?tp(info, terminate, #{reason => Reason}),
     maybe_raise_exception(Reason).
@@ -779,6 +805,17 @@ maybe_raise_exception(shutdown) ->
     ok;
 maybe_raise_exception(Reason) ->
     exit(Reason).
+
+%% The reason and the stacktrace arguments of an exception can hold the
+%% connection state, and with it client data. Keep their shape only, so that
+%% the data reaches neither the logs nor the `session.terminated` hook.
+scrub_exception(#{context := Context, stacktrace := Stacktrace} = Reason) ->
+    Reason#{
+        context := emqx_utils_scrub:term(Context),
+        stacktrace := emqx_utils_scrub:stacktrace(Stacktrace)
+    };
+scrub_exception(Reason) ->
+    Reason.
 
 %%--------------------------------------------------------------------
 %% Sys callbacks
@@ -917,6 +954,8 @@ handle_data(
 %%   knows how many bytes it still needs, read them now, up to MAX_RECV_SIZE.
 %%   Otherwise wait for the select.
 -compile({inline, [request_more_data_msgs/2]}).
+request_more_data_msgs(_RequestMore, disconnect) ->
+    [];
 request_more_data_msgs(armed, More) when is_integer(More), More > 0 ->
     [{request_more_data, min(More, ?MAX_RECV_SIZE)}];
 request_more_data_msgs(true, More) when is_integer(More) ->
@@ -1119,6 +1158,10 @@ run_stream_parser(<<>>, Acc, N, NParseState, State) ->
     {0, N, Acc, State#state{parser = NParseState}};
 run_stream_parser(Data, Acc, N, ParseState, State) ->
     case emqx_frame:parse(Data, ParseState) of
+        {?PACKET(?DISCONNECT) = Packet, _Rest, NParseState} ->
+            %% A client must not send more packets after DISCONNECT.
+            %% Do not parse the rest of the data, and do not read more.
+            {disconnect, N + 1, [Packet | Acc], State#state{parser = NParseState}};
         {Packet, Rest, NParseState} ->
             run_stream_parser(Rest, [Packet | Acc], N + 1, NParseState, State);
         {More, NParseState} ->
@@ -1185,7 +1228,11 @@ handle_incoming_packets([Packet | Rest], State, Channel, Outgoing) ->
                 _ ->
                     Batch = mk_batch(Outgoing, ensure_list(OutPacket)),
                     with_channel_result({shutdown, Reason, Batch, NChannel}, State)
-            end
+            end;
+        {tarpit, _Reason, _Delay, _NChannel} = Tarpit ->
+            %% Only a CONNECT enters the tarpit, and CONNECT is handled on
+            %% its own (see `handle_msg/2'), so `Outgoing' is empty here.
+            with_channel_result(Tarpit, State)
     end.
 
 handle_unbatchable(Replies, Rest, State, Channel, Outgoing) ->
@@ -1247,8 +1294,18 @@ with_channel_result(Result, State) ->
                 {ok, {sock_error, _}, NState2} ->
                     %% Ignore send errors during shutdown to avoid crashing.
                     shutdown(Reason, NState2)
-            end
+            end;
+        {tarpit, Reason, Delay, NChannel} ->
+            enter_tarpit(Reason, Delay, State#state{channel = NChannel})
     end.
+
+%% Keep only the tarpit timer and send nothing. Reads stop because the
+%% tarpit state drops select notifications. The process hibernates in
+%% `handle_recv/4'.
+enter_tarpit(Reason, Delay, State) ->
+    _ = start_timer(Delay, {tarpit, Reason}),
+    NState = cancel_stats_timer(State),
+    {ok, NState#state{sockstate = tarpit, stats_timer = disabled}}.
 
 %%--------------------------------------------------------------------
 %% Handle outgoing packets
@@ -1313,6 +1370,7 @@ serialize_and_inc_stats(#state{serialize = Serialize} = State, Packet) ->
             emqx_metrics:inc_global('delivery.dropped.too_large'),
             emqx_metrics:inc_global('delivery.dropped'),
             inc_dropped_stats(),
+            ok = emqx_channel:notify_discarded(Packet),
             [];
         IoVec ->
             ?TRACE("MQTT", "mqtt_packet_sent", #{packet => Packet}),

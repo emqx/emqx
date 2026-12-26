@@ -130,7 +130,7 @@ end_per_testcase(Case, Config) ->
 %% PubSub Test
 %%--------------------------------------------------------------------
 
-%% Verify that a publish hook can report persistence through `message_persisted` message header
+%% Verify that a publish hook can report persistence with `emqx_message:mark_persisted/1`
 t_message_persisted({init, Config}) ->
     Config;
 t_message_persisted({'end', _Config}) ->
@@ -169,7 +169,7 @@ t_message_persisted(_Config) ->
     ?assertEqual(disconnect, emqx_broker:publish(Disconnect)).
 
 mark_message_persisted(Message) ->
-    {ok, emqx_message:set_header(message_persisted, true, Message)}.
+    {ok, emqx_message:mark_persisted(Message)}.
 
 t_stats_fun({init, Config}) ->
     ok = emqx_stats:reset(),
@@ -517,18 +517,10 @@ t_connected_client_count_persistent(Config) when is_list(Config) ->
             {ok, _} = block_until(emqx_cm_connected_client_count_dec, since(T2)),
             ?retry(10, 3, ?assertEqual(1, emqx_cm:get_connected_client_count())),
             %% Abnormal exit of channel process
-            T3 = timestep(),
             true = erlang:unlink(ConnPid2),
             ChanPids = emqx_cm:all_channels(),
             ok = lists:foreach(fun(ChanPid) -> exit(ChanPid, kill) end, ChanPids),
-            {ok, _} = block_until(
-                {
-                    ?match_event(#{?snk_kind := emqx_cm_connected_client_count_dec}),
-                    length(ChanPids)
-                },
-                since(T3)
-            ),
-            ?retry(10, 5, ?assertEqual(0, emqx_cm:get_connected_client_count()))
+            ?retry(100, 20, ?assertEqual(0, emqx_cm:get_connected_client_count()))
         end,
         fun(_) ->
             ok
@@ -594,18 +586,8 @@ t_connected_client_count_anonymous(Config) when is_list(Config) ->
     ?assertEqual(1, emqx_cm:get_connected_client_count()),
     %% abnormal exit of channel process
     Chans = emqx_cm:all_channels(),
-    {ok, {ok, [_]}} = wait_for_events(
-        fun() ->
-            lists:foreach(
-                fun(ChanPid) -> exit(ChanPid, kill) end,
-                Chans
-            )
-        end,
-        [
-            emqx_cm_connected_client_count_dec
-        ]
-    ),
-    ?assertEqual(0, emqx_cm:get_connected_client_count()),
+    lists:foreach(fun(ChanPid) -> exit(ChanPid, kill) end, Chans),
+    ?retry(100, 20, ?assertEqual(0, emqx_cm:get_connected_client_count())),
     ok;
 t_connected_client_count_anonymous({'end', _Config}) ->
     snabbkaffe:stop(),
@@ -673,19 +655,7 @@ t_connected_client_count_transient_takeover(Config) when is_list(Config) ->
     ),
     ConnectSuccessCnt = counters:get(ConnectSuccessCntr, 1),
     ?assert(ConnectSuccessCnt > 0),
-    EventsThatShouldHaveHappened = lists:flatten(
-        lists:duplicate(
-            ConnectSuccessCnt,
-            [
-                emqx_cm_connected_client_count_inc,
-                emqx_cm_connected_client_count_dec
-            ]
-        )
-    ),
-    wait_for_events(fun() -> ok end, EventsThatShouldHaveHappened, 10000, infinity),
-    %% It must be 0 again because we got enough
-    %% emqx_cm_connected_client_count_dec events
-    ?assertEqual(0, emqx_cm:get_connected_client_count()),
+    ?retry(100, 20, ?assertEqual(0, emqx_cm:get_connected_client_count())),
     %% connecting again, this time, retry until server is not busy
     %% BackInTime must stay 0 here: this clientid was just reused by the
     %% takeover storm, so a look-back window can match a stale inc event from
@@ -700,15 +670,8 @@ t_connected_client_count_transient_takeover(Config) when is_list(Config) ->
     ?assertEqual(1, emqx_cm:get_connected_client_count()),
     %% abnormal exit of channel process
     [ChanPid] = emqx_cm:all_channels(),
-    {ok, {ok, [_]}} =
-        wait_for_events(
-            fun() ->
-                exit(ChanPid, kill),
-                ok
-            end,
-            [emqx_cm_connected_client_count_dec]
-        ),
-    ?assertEqual(0, emqx_cm:get_connected_client_count()),
+    exit(ChanPid, kill),
+    ?retry(100, 20, ?assertEqual(0, emqx_cm:get_connected_client_count())),
     ok;
 t_connected_client_count_transient_takeover({'end', _Config}) ->
     snabbkaffe:stop(),

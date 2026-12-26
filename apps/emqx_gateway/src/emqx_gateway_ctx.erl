@@ -58,6 +58,7 @@
 %% Authentication circle
 
 %% @doc Authenticate whether the client has access to the Broker.
+%% The returned client info does not contain the password.
 -spec authenticate(context(), emqx_types:clientinfo()) ->
     {ok, emqx_types:clientinfo()}
     | {error, any()}.
@@ -204,8 +205,21 @@ eval_mountpoint(ClientInfo = #{mountpoint := MountPoint}) ->
 
 handle_auth_result(GwName, ClientInfo, AuthResult0) ->
     AuthResult = maybe_drop_clientid_override(GwName, ClientInfo, AuthResult0),
-    ClientInfo1 = merge_auth_result(ClientInfo, AuthResult),
-    {ok, eval_mountpoint(ClientInfo1)}.
+    ClientInfo1 = merge_auth_result(maps:remove(password, ClientInfo), AuthResult),
+    ClientInfo2 = #{mountpoint := MountPoint} = eval_mountpoint(ClientInfo1),
+    case emqx_mountpoint:check(MountPoint) of
+        ok ->
+            {ok, ClientInfo2};
+        {error, Reason} ->
+            ?SLOG(warning, #{
+                msg => "connection_refused_due_to_invalid_mountpoint",
+                reason => Reason,
+                gateway => GwName,
+                clientid => maps:get(clientid, ClientInfo2, undefined),
+                mountpoint => MountPoint
+            }),
+            {error, not_authorized}
+    end.
 
 maybe_drop_clientid_override(GwName, ClientInfo, AuthResult) ->
     case maps:take(clientid_override, AuthResult) of

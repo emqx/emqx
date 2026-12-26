@@ -46,8 +46,16 @@ backend can reject flush request.
 %% Internal exports
 -export([
     init/4,
+    is_normal_exit/1,
+    terminate/1,
     code_change/2,
     loop/1
+]).
+
+%% Debugging (dangerous!)
+-export([
+    conflict_stats/2,
+    dump_conflicts/4
 ]).
 
 %% System exports
@@ -237,6 +245,8 @@ backend can reject flush request.
 -type del_batch() :: #ds_del_batch{}.
 
 -record(call_add_generation, {}).
+-record(call_conflict_stats, {}).
+-record(call_dump_conflicts, {gen :: emqx_ds:generation(), kind :: w | d}).
 
 %%================================================================================
 %% API functions
@@ -439,6 +449,42 @@ get_monotonic_timestamp() ->
     put(?ds_tx_monotonic_ts, TS),
     TS.
 
+-doc """
+Get the number of tracked conflicts per generation.
+
+This is an operator helper for interactive debugging: the call blocks
+until the shard's transaction manager replies, and the business code
+must never call it.
+""".
+-spec conflict_stats(emqx_ds:db(), emqx_ds:shard()) ->
+    #{emqx_ds:generation() => #{w := non_neg_integer(), d := non_neg_integer()}}.
+conflict_stats(DB, Shard) ->
+    call(
+        ?via(DB, Shard),
+        #call_conflict_stats{},
+        infinity
+    ).
+
+-doc """
+Dump conflict statistics for all generations.
+
+WARNING: This function may be extremely expensive if the conflict tree is large.
+
+This is an operator helper for interactive debugging: the call blocks
+until the shard's transaction manager replies, and the business code
+must never call it.
+""".
+-spec dump_conflicts(emqx_ds:db(), emqx_ds:shard(), emqx_ds:generation(), w | d) ->
+    list() | undefined.
+dump_conflicts(DB, Shard, Generation, Kind) when
+    is_integer(Generation) andalso (Kind =:= d orelse Kind =:= w)
+->
+    call(
+        ?via(DB, Shard),
+        #call_dump_conflicts{gen = Generation, kind = Kind},
+        infinity
+    ).
+
 %%================================================================================
 %% Internal exports
 %%================================================================================
@@ -488,8 +534,8 @@ init(Parent, DB, Shard, CBM) ->
             })
         )
     else
-        Err ->
-            terminate({init_failed, Err}, D)
+        InitErr ->
+            exit({init_failure, InitErr})
     end.
 
 -spec loop(d()) -> no_return().
@@ -506,25 +552,10 @@ loop(D0) ->
             _ -> IdleFlushInterval
         end,
     receive
-        {'$gen_cast', Tx = #ds_tx{}} ->
-            case handle_tx(check_soft_quota(D0), Tx) of
-                {ok, _PresumedCommitSerial, D} ->
-                    loop(finalize_add_pending(D));
-                aborted ->
-                    loop(D0)
-            end;
-        {'$gen_cast', #cast_dirty_append{} = Tx} ->
-            D = handle_dirty_append(Tx, check_soft_quota(D0)),
-            loop(finalize_add_pending(D));
-        {'$gen_call', From, #call_add_generation{}} ->
-            {Reply, D} = handle_add_generation(D0),
-            gen:reply(From, Reply),
-            loop(D);
-        {'$gen_cast', #ds_del_batch{} = DelBatch} ->
-            D = handle_del_batch(D0, DelBatch),
-            loop(D);
-        {'$gen_cast', config_change} ->
-            loop(do_update_config(D0));
+        {'$gen_cast', Cast} ->
+            loop(handle_cast(Cast, D0));
+        {'$gen_call', From, Call} ->
+            loop(handle_call(From, Call, D0));
         ?timeout_flush ->
             loop(flush(D0));
         ?timeout_quota_check ->
@@ -533,20 +564,11 @@ loop(D0) ->
         {'EXIT', _From, Reason} ->
             case Reason of
                 normal -> loop(D0);
-                _ -> terminate(Reason, D0)
+                _ -> exit(Reason)
             end;
         {system, From, SysReq} ->
             Debug = [],
             sys:handle_system_msg(SysReq, From, D0#d.parent, ?MODULE, Debug, D0);
-        {'$gen_call', From, Other} ->
-            ?tp(warning, emqx_ds_optimistic_tx_unknown_call, #{
-                call => Other,
-                db => DB,
-                shard => Shard,
-                from => From
-            }),
-            gen:reply(From, ?err_unrec({unknown_call, Other})),
-            loop(D0);
         Other ->
             ?tp(warning, emqx_ds_optimistic_tx_unknown_event, #{
                 event => Other,
@@ -558,8 +580,67 @@ loop(D0) ->
         loop(flush(D0))
     end.
 
+handle_call(From, #call_add_generation{}, D0) ->
+    {Reply, D} = handle_add_generation(D0),
+    gen:reply(From, Reply),
+    D;
+handle_call(From, #call_dump_conflicts{gen = Gen, kind = Kind}, D) ->
+    gen:reply(From, do_dump_conflicts(Gen, Kind, D)),
+    D;
+handle_call(From, #call_conflict_stats{}, D) ->
+    gen:reply(From, do_conflict_stats(D)),
+    D;
+handle_call(From, Unknown, D) ->
+    ?tp(warning, emqx_ds_optimistic_tx_unknown_call, #{
+        call => Unknown,
+        db => D#d.db,
+        shard => D#d.shard,
+        from => From
+    }),
+    gen:reply(From, ?err_unrec({unknown_call, Unknown})),
+    D.
+
+handle_cast(#ds_tx{} = Tx, D0) ->
+    case handle_tx(check_soft_quota(D0), Tx) of
+        {ok, _PresumedCommitSerial, D} ->
+            finalize_add_pending(D);
+        aborted ->
+            D0
+    end;
+handle_cast(#cast_dirty_append{} = Tx, D0) ->
+    D = handle_dirty_append(Tx, check_soft_quota(D0)),
+    finalize_add_pending(D);
+handle_cast(#ds_del_batch{} = DelBatch, D) ->
+    handle_del_batch(D, DelBatch);
+handle_cast(config_change, D) ->
+    do_update_config(D);
+handle_cast(Other, D) ->
+    ?tp(warning, emqx_ds_optimistic_tx_unknown_cast, #{
+        cast => Other,
+        db => D#d.db,
+        shard => D#d.shard
+    }),
+    D.
+
 code_change(D, _Extra) ->
     D#d{version = version()}.
+
+-spec terminate(term()) -> no_return().
+terminate(Reason) ->
+    %% If process terminates due to an error, wait a little to avoid
+    %% hot restart loop:
+    is_normal_exit(Reason) orelse timer:sleep(500),
+    clean_mailbox(Reason).
+
+-spec is_normal_exit(term()) -> boolean().
+is_normal_exit(normal) ->
+    true;
+is_normal_exit(shutdown) ->
+    true;
+is_normal_exit({shutdown, _}) ->
+    true;
+is_normal_exit(_) ->
+    false.
 
 %%================================================================================
 %% System functions
@@ -569,8 +650,8 @@ system_continue(Parent, _Debug, D0) ->
     ?MODULE:loop(D0#d{parent = Parent}).
 
 -spec system_terminate(_, _, _, _) -> no_return().
-system_terminate(Reason, _Parent, _Debug, D) ->
-    terminate(Reason, D).
+system_terminate(Reason, _Parent, _Debug, _D) ->
+    exit(Reason).
 
 system_code_change(D, _Module, _OldVsn, Extra) ->
     {ok, ?MODULE:code_change(D, Extra)}.
@@ -578,20 +659,6 @@ system_code_change(D, _Module, _OldVsn, Extra) ->
 %%================================================================================
 %% Internal functions
 %%================================================================================
-
--spec terminate(term(), term()) -> no_return().
-terminate(Reason, _Data) ->
-    Level =
-        case Reason =:= normal orelse Reason =:= shutdown of
-            true ->
-                info;
-            false ->
-                %% Sleep some to prevent a hot restart loop
-                timer:sleep(500),
-                error
-        end,
-    ?tp(Level, ds_otx_terminate, #{reason => Reason}),
-    exit(Reason).
 
 -spec flush(d()) -> d().
 flush(D0) ->
@@ -655,7 +722,7 @@ handle_del_batch(
         true ?= is_integer(BatchSize) orelse ?err_unrec(bad_batch_size),
         true ?= is_boolean(DoItDirty) orelse ?err_unrec(bad_dirty),
         ok ?= check_olp(OLPMaxMQL),
-        TopicRange = preprocess_delete(MonotonicTS, TopicRange0),
+        TopicRange = preprocess_topic_range(MonotonicTS, TopicRange0),
         {ok, _PresumedCommitSerial, D} = with_time_and_generation(
             Gen,
             D0,
@@ -1090,9 +1157,9 @@ check_quota(false, Ops) ->
 
 -spec update_dirty_d(serial(), emqx_ds:tx_ops(), emqx_ds_tx_conflict_trie:t()) ->
     emqx_ds_tx_conflict_trie:t().
-update_dirty_d(Serial, Ops, Dirty) ->
+update_dirty_d(Serial, Ops, Dirty0) ->
     %% Mark all deleted topics as dirty:
-    lists:foldl(
+    Dirty = lists:foldl(
         fun({TF, FromTime, ToTime}, Acc) ->
             emqx_ds_tx_conflict_trie:push_topic(
                 emqx_ds_tx_conflict_trie:topic_filter_to_conflict_domain(TF),
@@ -1102,20 +1169,47 @@ update_dirty_d(Serial, Ops, Dirty) ->
                 Acc
             )
         end,
-        Dirty,
+        Dirty0,
         maps:get(?ds_tx_delete_topic, Ops, [])
+    ),
+    %% Add d-marks:
+    mark_tf_ranges_dirty(
+        Serial,
+        Dirty,
+        maps:get(?ds_tx_dmark, Ops, [])
     ).
 
 -spec update_dirty_w(serial(), emqx_ds:tx_ops(), emqx_ds_tx_conflict_trie:t()) ->
     emqx_ds_tx_conflict_trie:t().
-update_dirty_w(Serial, Ops, Dirty) ->
+update_dirty_w(Serial, Ops, Dirty0) ->
     %% Mark written topics as dirty:
-    lists:foldl(
+    Dirty = lists:foldl(
         fun({TF, TS, _Val}, Acc) ->
             emqx_ds_tx_conflict_trie:push_topic(TF, TS, TS, Serial, Acc)
         end,
-        Dirty,
+        Dirty0,
         maps:get(?ds_tx_write, Ops, [])
+    ),
+    %% Add w-marks:
+    mark_tf_ranges_dirty(
+        Serial,
+        Dirty,
+        maps:get(?ds_tx_wmark, Ops, [])
+    ).
+
+mark_tf_ranges_dirty(Serial, Dirty, TopicRanges) ->
+    lists:foldl(
+        fun({TF, From, To}, Acc) ->
+            emqx_ds_tx_conflict_trie:push_topic(
+                emqx_ds_tx_conflict_trie:topic_filter_to_conflict_domain(TF),
+                From,
+                To,
+                Serial,
+                Acc
+            )
+        end,
+        Dirty,
+        TopicRanges
     ).
 
 -spec do_flush(d()) -> d().
@@ -1247,9 +1341,10 @@ maybe_rotate(D = #d{rotate_interval = RI, last_rotate_ts = LastRotTS}) ->
 -spec rotate(d()) -> d().
 rotate(D = #d{gens = Gens0}) ->
     Gens = maps:map(
-        fun(_, GS = #gen_data{dirty_w = Dirty}) ->
+        fun(_, GS = #gen_data{dirty_w = DirtyW, dirty_d = DirtyD}) ->
             GS#gen_data{
-                dirty_w = emqx_ds_tx_conflict_trie:rotate(Dirty)
+                dirty_w = emqx_ds_tx_conflict_trie:rotate(DirtyW),
+                dirty_d = emqx_ds_tx_conflict_trie:rotate(DirtyD)
             }
         end,
         Gens0
@@ -1264,19 +1359,23 @@ preprocess_ops(_PresumedCommitSerial, Tx) ->
     MonotonicTS = get_monotonic_timestamp(),
     maps:map(
         fun
-            (?ds_tx_delete_topic, Ops) ->
-                [preprocess_delete(MonotonicTS, I) || I <- Ops];
-            (_Key, Ops) ->
+            (K, Ops) when
+                K =:= ?ds_tx_delete_topic;
+                K =:= ?ds_tx_wmark;
+                K =:= ?ds_tx_dmark
+            ->
+                [preprocess_topic_range(MonotonicTS, I) || I <- Ops];
+            (_K, Ops) ->
                 Ops
         end,
         Tx
     ).
 
--spec preprocess_delete(emqx_ds:time(), emqx_ds:topic_range()) ->
+-spec preprocess_topic_range(emqx_ds:time(), emqx_ds:topic_range()) ->
     {emqx_ds:topic(), emqx_ds:time(), emqx_ds:time() | infinity}.
-preprocess_delete(MonotonicTS, {TopicFilter, From, ?ds_tx_ts_monotonic}) ->
+preprocess_topic_range(MonotonicTS, {TopicFilter, From, ?ds_tx_ts_monotonic}) ->
     {TopicFilter, From, MonotonicTS};
-preprocess_delete(_MonotonicTS, A) ->
+preprocess_topic_range(_MonotonicTS, A) ->
     A.
 
 -spec check_conflicts(
@@ -1468,6 +1567,30 @@ prepare_del_batch(CBM, DB, Stream, TopicRange, CookOpts) ->
             {error, recoverable, otx_backend_error}
     end.
 
+-spec do_dump_conflicts(emqx_ds:generation(), w | d, d()) -> list() | undefined.
+do_dump_conflicts(Gen, Kind, #d{gens = Gens}) ->
+    maybe
+        #{Gen := #gen_data{dirty_w = DirtyW, dirty_d = DirtyD}} ?= Gens,
+        case Kind of
+            w -> emqx_ds_tx_conflict_trie:print(DirtyW);
+            d -> emqx_ds_tx_conflict_trie:print(DirtyD)
+        end
+    else
+        _ -> undefined
+    end.
+
+-spec do_conflict_stats(d()) -> map().
+do_conflict_stats(#d{gens = Gens}) ->
+    maps:map(
+        fun(_, #gen_data{dirty_w = DirtyW, dirty_d = DirtyD}) ->
+            #{
+                w => emqx_ds_tx_conflict_trie:get_size(DirtyW),
+                d => emqx_ds_tx_conflict_trie:get_size(DirtyD)
+            }
+        end,
+        Gens
+    ).
+
 cast(Server, Message) ->
     try erlang:send(Server, {'$gen_cast', Message}) of
         _ -> ok
@@ -1539,6 +1662,61 @@ maybe_start_quota_check_timer(true) ->
 maybe_start_quota_check_timer(false) ->
     Interval = 1000,
     erlang:send_after(Interval, self(), ?timeout_quota_check).
+
+%% This process is created via `proc_lib', which is rather inflexible
+%% when it comes to exit report formatting. It'll always dump all
+%% messages. To avoid flooding the logs, we'll try to flush and count
+%% all *expected* payload-like requests.
+-spec clean_mailbox(term()) -> no_return().
+clean_mailbox(Reason) ->
+    clean_mailbox(Reason, 0, 0, 0, 0).
+
+-spec clean_mailbox(
+    term(),
+    non_neg_integer(),
+    non_neg_integer(),
+    non_neg_integer(),
+    non_neg_integer()
+) -> no_return().
+clean_mailbox(Reason, Total, NTrans, NApp, NDel) ->
+    %% Theoretically, the system can be under such pressure that
+    %% messages arrive faster than we can dump it here:
+    Continue = Total < 1000,
+    receive
+        {'$gen_cast', #ds_tx{}} when Continue ->
+            clean_mailbox(Reason, Total + 1, NTrans + 1, NApp, NDel);
+        {'$gen_cast', #cast_dirty_append{}} when Continue ->
+            clean_mailbox(Reason, Total + 1, NTrans, NApp + 1, NDel);
+        {'$gen_cast', #ds_del_batch{}} when Continue ->
+            clean_mailbox(Reason, Total + 1, NTrans, NApp, NDel + 1)
+    after 0 ->
+        case is_normal_exit(Reason) of
+            true ->
+                LogLevel = info,
+                LogInfo = #{};
+            false ->
+                LogLevel = error,
+                case Continue of
+                    true -> LogInfo = #{};
+                    false -> LogInfo = #{reason => Reason}
+                end
+        end,
+        ?tp(
+            LogLevel,
+            ds_otx_terminate,
+            LogInfo#{
+                n_tx => NTrans,
+                n_app => NApp,
+                n_del => NDel
+            }
+        ),
+        case Continue of
+            true ->
+                exit(Reason);
+            false ->
+                exit(self(), kill)
+        end
+    end.
 
 %%================================================================================
 %% Tests

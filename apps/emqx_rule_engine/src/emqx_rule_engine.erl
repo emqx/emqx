@@ -4,6 +4,12 @@
 
 -module(emqx_rule_engine).
 
+-elvis([
+    {elvis_style, no_common_caveats_call, #{
+        ignore => [{emqx_rule_engine, external_functions_specs, 2}]
+    }}
+]).
+
 -behaviour(gen_server).
 
 -include("rule_engine.hrl").
@@ -95,20 +101,18 @@
 %% NOTE: This order cannot be changed! This is to make the metric working during relup.
 %% Append elements to this list to add new metrics.
 -define(METRICS, [
-    'matched',
-    'passed',
-    'failed',
-    'failed.exception',
-    'failed.no_result',
-    'actions.total',
-    'actions.success',
-    'actions.failed',
-    'actions.failed.out_of_service',
-    'actions.failed.unknown',
-    'actions.discarded'
+    {counter, 'matched', [rate]},
+    {counter, 'passed'},
+    {counter, 'failed'},
+    {counter, 'failed.exception'},
+    {counter, 'failed.no_result'},
+    {counter, 'actions.total'},
+    {counter, 'actions.success'},
+    {counter, 'actions.failed'},
+    {counter, 'actions.failed.out_of_service'},
+    {counter, 'actions.failed.unknown'},
+    {counter, 'actions.discarded'}
 ]).
-
--define(RATE_METRICS, ['matched']).
 
 -define(DEFAULT_EXTERNAL_FUNCTION_PREFIX, 'rsf_').
 -define(EXTERNAL_FUNCTION_PT_KEY(NAME), {?MODULE, external_function, NAME}).
@@ -430,7 +434,7 @@ maybe_add_metrics_for_rule(Id) ->
         true ->
             ok = reset_metrics_for_rule(Id);
         false ->
-            ok = emqx_metrics_worker:create_metrics(rule_metrics, Id, ?METRICS, ?RATE_METRICS)
+            ok = emqx_metrics_worker:create_metrics(rule_metrics, Id, ?METRICS)
     end.
 
 clear_metrics_for_rule(Id) ->

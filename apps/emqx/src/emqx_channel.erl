@@ -49,6 +49,11 @@
     terminate/2
 ]).
 
+%% Export for connection modules
+-export([
+    notify_discarded/1
+]).
+
 %% Export for emqx_sn
 -export([
     do_deliver/2,
@@ -58,7 +63,7 @@
 
 %% Export for emqx_channel implementations
 -export([
-    maybe_nack/1
+    maybe_nack/3
 ]).
 
 %% Export for connection modules
@@ -534,12 +539,16 @@ take_conn_info_fields(Fields, ClientInfo, ConnInfo) ->
 %% Handle incoming packet
 %%--------------------------------------------------------------------
 
+%% `{tarpit, ...}' is returned only for the CONNECT of a banned client: the
+%% connection sends nothing, stops reading, and shuts down with `Reason'
+%% after `Delay' milliseconds.
 -spec handle_in(emqx_types:packet(), channel()) ->
     {ok, channel()}
     | {ok, replies(), channel()}
     | {continue, replies(), channel()}
     | {shutdown, Reason :: term(), channel()}
-    | {shutdown, Reason :: term(), replies(), channel()}.
+    | {shutdown, Reason :: term(), replies(), channel()}
+    | {tarpit, Reason :: atom(), Delay :: pos_integer(), channel()}.
 %% The socket is closed. Drop packets that were read before the close,
 %% for example packets that follow a DISCONNECT in the same read.
 %% The process stays alive to keep the session until it expires or
@@ -737,8 +746,8 @@ process_connect(?CONNECT_PACKET(ConnPkt) = Packet, Channel0) ->
             [
                 fun overload_protection/2,
                 fun enrich_conninfo/2,
-                fun run_conn_hooks/2,
                 fun check_connect/2,
+                fun run_conn_hooks/2,
                 fun enrich_client/2,
                 %% `set_log_meta' should happen after `enrich_client'
                 %% because client ID assign and override.
@@ -770,6 +779,8 @@ process_connect(?CONNECT_PACKET(ConnPkt) = Packet, Channel0) ->
                 {error, ReasonCode, Channel} ->
                     handle_out(connack, ReasonCode, Channel)
             end;
+        {error, {tarpit, Delay}, NChannel} ->
+            handle_out(tarpit, Delay, NChannel);
         {error, ReasonCode, NChannel} ->
             handle_out(connack, ReasonCode, NChannel)
     end.
@@ -799,6 +810,9 @@ post_process_connect(
             handle_out(connack, {?RC_SUCCESS, sp(true), AckProps}, ensure_connected(NChannel));
         {error, client_id_unavailable} ->
             ReasonString = <<"THROTTLED">>,
+            handle_out(connack, {?RC_SERVER_BUSY, ReasonString}, Channel);
+        {error, session_resuming} ->
+            ReasonString = <<"SESSION_RESUMING">>,
             handle_out(connack, {?RC_SERVER_BUSY, ReasonString}, Channel);
         {error, Reason} ->
             ?SLOG(error, #{msg => "failed_to_open_session", reason => Reason}),
@@ -1065,10 +1079,10 @@ process_pubrec(
             handle_out(pubrel, {PacketId, ?RC_SUCCESS}, NChannel);
         {error, RC = ?RC_PROTOCOL_ERROR} ->
             handle_out(disconnect, RC, Channel);
-        {error, RC = ?RC_PACKET_IDENTIFIER_IN_USE} ->
+        {error, ?RC_PACKET_IDENTIFIER_IN_USE} ->
             ?SLOG(warning, #{msg => "pubrec_packetId_inuse", packetId => PacketId}),
             ok = inc_metrics('packets.pubrec.inuse', Channel),
-            handle_out(pubrel, {PacketId, RC}, Channel);
+            handle_out(pubrel, {PacketId, ?RC_SUCCESS}, Channel);
         {error, RC = ?RC_PACKET_IDENTIFIER_NOT_FOUND} ->
             ?TRACE("MQTT", "pubrec_packetId_not_found", #{packetId => PacketId}),
             ok = inc_metrics('packets.pubrec.missed', Channel),
@@ -1423,13 +1437,15 @@ process_maybe_shutdown(
 handle_deliver(
     Delivers,
     Channel = #channel{
-        takeover = Takeover = #takeover{pendings = Pendings}
+        takeover = Takeover = #takeover{pendings = Pendings},
+        session = Session,
+        clientinfo = ClientInfo
     }
 ) ->
     %% NOTE: Order is important here. While the takeover is in
     %% progress, the session cannot enqueue messages, since it already
     %% passed on the queue to the new connection in the session state.
-    NPendings = lists:append(Pendings, maybe_nack(Delivers)),
+    NPendings = lists:append(Pendings, maybe_nack(Delivers, ClientInfo, Session)),
     NTakeover = Takeover#takeover{pendings = NPendings},
     {ok, Channel#channel{takeover = NTakeover}};
 handle_deliver(
@@ -1443,7 +1459,7 @@ handle_deliver(
 ) ->
     %% NOTE
     %% This is essentially part of `emqx_session_mem` logic, thus call it directly.
-    Delivers1 = maybe_nack(Delivers),
+    Delivers1 = maybe_nack(Delivers, ClientInfo, Session),
     Messages = emqx_session:enrich_delivers(ClientInfo, Delivers1, Session),
     NSession = emqx_session_mem:enqueue(ClientInfo, Messages, Session),
     %% we need to update stats here, as the stats_timer is canceled after disconnected
@@ -1474,10 +1490,17 @@ do_handle_deliver(
             handle_out(publish, Publishes, NChannel)
     end.
 
-%% Nack delivers from shared subscription
-maybe_nack(Delivers0) ->
+%% Nack delivers from shared subscription, then run the `message.nack` hook for the rest.
+%% The hook context is stashed once for all delivers.
+maybe_nack(Delivers0, ClientInfo, Session) ->
     Delivers = lists:filter(fun not_nacked_by_shared_sub/1, Delivers0),
-    lists:filter(fun not_nacked_by_hook/1, Delivers).
+    ok = emqx_hooks:stash_context('message.nack', #{
+        clientinfo => ClientInfo,
+        session_info_fn => fun(Prop) -> emqx_session:info(Prop, Session) end
+    }),
+    NotNacked = lists:filter(fun not_nacked_by_hook/1, Delivers),
+    ok = emqx_hooks:unstash_context('message.nack'),
+    NotNacked.
 
 not_nacked_by_shared_sub({deliver, _Topic, Msg}) ->
     case emqx_shared_sub:is_ack_required(Msg) of
@@ -1498,19 +1521,14 @@ not_nacked_by_hook({deliver, _Topic, Msg}) ->
 %%--------------------------------------------------------------------
 
 %% Packet too large on an already-established connection.
+%% Close the connection only. The session stays until it expires.
 handle_frame_error(
-    Reason = #{cause := frame_too_large},
-    Channel = #channel{conn_state = ConnState, conninfo = ConnInfo}
+    #{cause := frame_too_large},
+    Channel = #channel{conn_state = ConnState}
 ) when
     ?IS_CONNECTED_OR_REAUTHENTICATING(ConnState)
 ->
-    ShutdownCount = shutdown_count(frame_error_kind(Reason, frame_error), Reason, Channel),
-    case proto_ver(Reason, ConnInfo) of
-        ?MQTT_PROTO_V5 ->
-            handle_out(disconnect, {?RC_PACKET_TOO_LARGE, frame_too_large}, Channel);
-        _ ->
-            shutdown(ShutdownCount, Channel)
-    end;
+    handle_out(disconnect, {?RC_PACKET_TOO_LARGE, frame_too_large}, Channel);
 %% A CONNECT larger than `max_connect_packet_size'. Counted on its own, so an
 %% operator can tell clients hitting a configured limit from clients sending
 %% garbage.
@@ -1582,8 +1600,8 @@ A counter name must come from a bounded set. Errors reported as an atom are
 already such a set, fixed by the parser, so the atom names its own counter.
 Errors reported as a map carry detail derived from the offending packet, so they
 share `Default'; the specific cause remains in the shutdown reason and in the
-trace. Oversized frames keep their own counter in every connection state, being
-a distinct operational signal rather than a malformed packet.
+trace. Oversized frames keep their own counter before a connection is established,
+being a distinct operational signal rather than a malformed packet.
 """.
 frame_error_kind(Reason, _Default) when is_atom(Reason) -> Reason;
 frame_error_kind(#{cause := frame_too_large}, _Default) -> frame_too_large;
@@ -1597,7 +1615,8 @@ frame_error_kind(_Reason, Default) -> Default.
     {ok, channel()}
     | {ok, replies(), channel()}
     | {shutdown, Reason :: term(), channel()}
-    | {shutdown, Reason :: term(), replies(), channel()}.
+    | {shutdown, Reason :: term(), replies(), channel()}
+    | {tarpit, Reason :: atom(), Delay :: pos_integer(), channel()}.
 handle_out(connack, {?RC_SUCCESS, SP, Props}, Channel = #channel{conninfo = ConnInfo}) ->
     AckProps = emqx_utils:run_fold(
         [
@@ -1646,6 +1665,13 @@ handle_out(connack, {ReasonCode, ReasonString}, Channel = #channel{conninfo = Co
     %% Per MQTT v3: If the Will Flag is set to 1 this indicates that,
     %% if the Connect request is accepted, a Will Message MUST be stored…
     shutdown(Reason, AckPacket, Channel#channel{will_msg = undefined});
+%% A banned client in the tarpit gets no CONNACK. The `client.connack' hook
+%% still runs, so that rules and audit see the rejection.
+handle_out(tarpit, Delay, Channel = #channel{conninfo = ConnInfo}) ->
+    Reason = emqx_reason_codes:name(?RC_BANNED),
+    _ = run_client_connack_hooks(Channel, ConnInfo, Reason, emqx_mqtt_props:new()),
+    ?TRACE("MQTT", "banned_client_tarpitted", #{delay => Delay}),
+    {tarpit, Reason, Delay, Channel#channel{will_msg = undefined}};
 %% Optimize?
 handle_out(publish, [], Channel) ->
     {ok, Channel};
@@ -1819,6 +1845,12 @@ handle_call(discard, Channel = #channel{conninfo = ConnInfo}) ->
         []
     );
 %% Session Takeover
+handle_call({takeover, 'begin'}, Channel = #channel{takeover = #resumption{}}) ->
+    %% This channel resumed the session, and the takeover of the previous
+    %% channel is not finished until `continue' is handled. Refuse to hand the
+    %% session over now: its pending messages would be lost. The new
+    %% connection gets CONNACK `server_busy' and can retry.
+    reply({error, session_resuming}, Channel);
 handle_call(
     {takeover, 'begin'},
     Channel = #channel{conninfo = #{expiry_interval := 0}}
@@ -1869,7 +1901,7 @@ handle_call(
     Channel = #channel{
         session = Session,
         takeover = #takeover{pendings = Pendings},
-        clientinfo = #{clientid := ClientId}
+        clientinfo = #{clientid := ClientId} = ClientInfo
     }
 ) ->
     ?EXT_TRACE_BROKER_DISCONNECT(
@@ -1882,7 +1914,7 @@ handle_call(
             ok = emqx_session_mem:takeover(Session),
             %% TODO: Should not drain deliver here (side effect)
             Delivers = emqx_utils:drain_deliver(),
-            AllPendings = lists:append(Pendings, maybe_nack(Delivers)),
+            AllPendings = lists:append(Pendings, maybe_nack(Delivers, ClientInfo, Session)),
             ?tp(
                 debug,
                 emqx_channel_takeover_end,
@@ -2094,6 +2126,8 @@ handle_info({disconnect, ReasonCode, ReasonName, Props}, Channel) ->
     handle_out(disconnect, {ReasonCode, ReasonName, Props}, Channel);
 handle_info({puback, PacketId, PubRes, RC}, Channel) ->
     do_finish_publish(PacketId, PubRes, RC, Channel);
+handle_info({?MODULE, publish_discarded, QoS, PacketId}, Channel) ->
+    complete_discarded_publish(QoS, PacketId, Channel);
 handle_info(heal_cluster_partition, Channel) ->
     handle_heal_partition(Channel),
     {ok, Channel};
@@ -2113,13 +2147,7 @@ handle_info(Info, Channel0 = #channel{session = Session0, clientinfo = ClientInf
         Acc = run_fold_with_context('client.handle_info', [ClientInfo, Info], Acc0, Channel1),
         HookDelivers = maps:get(deliver, Acc, []),
         HookReplies = maps:get(replies, Acc, []),
-        {AllReplies, Channel} =
-            case handle_deliver(HookDelivers, Channel1) of
-                {ok, Channel2} ->
-                    {HookReplies, Channel2};
-                {ok, DeliverReplies, Channel2} ->
-                    {append_replies(DeliverReplies, HookReplies), Channel2}
-            end,
+        {AllReplies, Channel} = handle_info_deliver(HookDelivers, HookReplies, Channel1),
         case AllReplies of
             [] ->
                 {ok, Channel};
@@ -2140,6 +2168,72 @@ shutdown_on_session_request(Reason, Session, Channel) ->
             {shutdown, ExitReason, Packet, SChannel};
         {shutdown, ExitReason, _Reply, SChannel} ->
             {shutdown, ExitReason, SChannel}
+    end.
+
+%% Hook callbacks often handle an info message without delivering anything.
+handle_info_deliver([], Replies, Channel) ->
+    {Replies, Channel};
+handle_info_deliver(Delivers, Replies, Channel0) ->
+    case handle_deliver(Delivers, Channel0) of
+        {ok, Channel} ->
+            {Replies, Channel};
+        {ok, DeliverReplies, Channel} ->
+            {append_replies(DeliverReplies, Replies), Channel}
+    end.
+
+%%--------------------------------------------------------------------
+%% Discarded outgoing packet
+%%--------------------------------------------------------------------
+
+-doc """
+Called by the connection process when it discards an outgoing packet because
+it exceeds the client's Maximum Packet Size.
+
+The channel is not reachable at the drop site, so a QoS 1 or QoS 2 PUBLISH is
+completed later, when the message sent here reaches `handle_info/2`.
+
+The client cannot continue without a CONNACK or AUTH packet. For these, the
+connection process exits at once, so that no other packet is sent.
+""".
+-spec notify_discarded(emqx_types:packet()) -> ok.
+notify_discarded(?PUBLISH_PACKET(QoS, PacketId)) when QoS =:= ?QOS_1; QoS =:= ?QOS_2 ->
+    _ = erlang:send(self(), {?MODULE, publish_discarded, QoS, PacketId}),
+    ok;
+notify_discarded(?PACKET(?CONNACK)) ->
+    exit({shutdown, connack_too_large});
+notify_discarded(?PACKET(?AUTH)) ->
+    exit({shutdown, auth_too_large});
+notify_discarded(_Packet) ->
+    ok.
+
+%% MQTT-3.1.2-25: behave as if the delivery of the discarded PUBLISH is
+%% complete, so it leaves the inflight window.
+complete_discarded_publish(
+    ?QOS_1,
+    PacketId,
+    Channel = #channel{clientinfo = ClientInfo, session = Session, conn_flags = Flags}
+) ->
+    case emqx_session:puback(ClientInfo, PacketId, ?RC_SUCCESS, Flags, Session) of
+        {OkEffects, _Msg, Publishes, NSession} ->
+            NChannel = apply_session_effects(OkEffects, Channel#channel{session = NSession}),
+            handle_out(publish, Publishes, NChannel);
+        {error, _} ->
+            {ok, Channel}
+    end;
+complete_discarded_publish(
+    ?QOS_2,
+    PacketId,
+    Channel = #channel{clientinfo = ClientInfo, session = Session0, conn_flags = Flags}
+) ->
+    maybe
+        {ok, _Msg, Session1} ?= emqx_session:pubrec(ClientInfo, PacketId, Session0),
+        {OkEffects, Publishes, Session} ?=
+            emqx_session:pubcomp(ClientInfo, PacketId, ?RC_SUCCESS, Flags, Session1),
+        NChannel = apply_session_effects(OkEffects, Channel#channel{session = Session}),
+        handle_out(publish, Publishes, NChannel)
+    else
+        {error, _} ->
+            {ok, Channel}
     end.
 
 append_replies(Replies1, Replies2) ->
@@ -2767,9 +2861,20 @@ fix_mountpoint(#{mountpoint := MountPoint} = ClientInfo) ->
     ClientInfo#{mountpoint := MountPoint1}.
 
 fix_mountpoint(_PipelineOutput, #channel{clientinfo = ClientInfo0} = Channel0) ->
-    ClientInfo = fix_mountpoint(ClientInfo0),
+    ClientInfo = #{mountpoint := MountPoint} = fix_mountpoint(ClientInfo0),
     Channel = Channel0#channel{clientinfo = ClientInfo},
-    {ok, Channel}.
+    case emqx_mountpoint:check(MountPoint) of
+        ok ->
+            {ok, Channel};
+        {error, Reason} ->
+            ?SLOG(warning, #{
+                msg => "connection_refused_due_to_invalid_mountpoint",
+                reason => Reason,
+                clientid => maps:get(clientid, ClientInfo, undefined),
+                mountpoint => MountPoint
+            }),
+            {error, ?RC_NOT_AUTHORIZED, Channel0}
+    end.
 
 %%--------------------------------------------------------------------
 %% Set log metadata
@@ -2787,14 +2892,25 @@ get_tenant_namespace(ClientInfo) ->
 %%--------------------------------------------------------------------
 %% Check banned
 
-check_banned(_ConnPkt, #channel{clientinfo = ClientInfo}) ->
+check_banned(_ConnPkt, #channel{clientinfo = ClientInfo, conninfo = ConnInfo}) ->
     case emqx_banned:check(ClientInfo) of
         true ->
             ok = emqx_metrics:inc_global('client.banned'),
-            {error, ?RC_BANNED};
+            case is_tarpit_supported(ConnInfo) andalso emqx_banned_tarpit:admit() of
+                {ok, Delay} ->
+                    {error, {tarpit, Delay}};
+                false ->
+                    {error, ?RC_BANNED}
+            end;
         false ->
             ok
     end.
+
+%% QUIC keeps the CONNACK. Its control stream runs in `emqx_connection'.
+is_tarpit_supported(#{socktype := quic}) ->
+    false;
+is_tarpit_supported(_ConnInfo) ->
+    true.
 
 %%--------------------------------------------------------------------
 %% Flapping
@@ -2947,7 +3063,7 @@ do_authenticate(
                 auth_cache = AuthCache
             }};
         {error, Reason} ->
-            log_auth_failure(Reason),
+            log_auth_failure(Reason, #{auth_method => AuthMethod}),
             {error, emqx_reason_codes:connack_error(Reason)}
     end;
 do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
@@ -2977,12 +3093,12 @@ with_post_authn(#channel{clientinfo = ClientInfo} = Channel, Properties) ->
     end.
 
 log_auth_failure(Reason) ->
+    log_auth_failure(Reason, #{}).
+
+log_auth_failure(Reason, Details) ->
     ?SLOG_THROTTLE(
         warning,
-        #{
-            msg => authentication_failure,
-            reason => Reason
-        },
+        Details#{msg => authentication_failure, reason => Reason},
         #{tag => "AUTHN"}
     ).
 
@@ -4220,7 +4336,8 @@ handle_heal_partition(
         undefined ->
             ok;
         _ ->
-            emqx_cm_registry:register_channel(ClientId)
+            emqx_cm_registry:register_channel(ClientId),
+            emqx_broker:heal_subscriptions()
     end.
 
 connect_attrs(Packet, Channel) ->

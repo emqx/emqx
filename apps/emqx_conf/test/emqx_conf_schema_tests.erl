@@ -23,6 +23,27 @@
              }
     ").
 
+static_seeds_serialization_test() ->
+    Make = fun(Static) ->
+        #{<<"cluster">> => #{<<"static">> => Static}}
+    end,
+    Seeds = fun(Static, Opts) ->
+        #{<<"cluster">> := #{<<"static">> := #{<<"seeds">> := Value}}} =
+            hocon_tconf:check_plain(emqx_conf_schema, Make(Static), Opts, [cluster]),
+        Value
+    end,
+    Serialize = #{make_serializable => true, required => false},
+    Check = #{required => false},
+    ?assertEqual([], Seeds(#{}, Serialize)),
+    ?assertEqual([], Seeds(#{<<"seeds">> => []}, Serialize)),
+    ?assertEqual([], Seeds(#{<<"seeds">> => []}, Serialize#{partial => true})),
+    Node = 'emqx@127.0.0.1',
+    Bin = <<"emqx@127.0.0.1">>,
+    ?assertEqual([Bin], Seeds(#{<<"seeds">> => [Node]}, Serialize)),
+    ?assertEqual(Bin, Seeds(#{<<"seeds">> => Bin}, Serialize)),
+    ?assertEqual([Node], Seeds(#{<<"seeds">> => [Bin]}, Check)),
+    ?assertEqual([Node], Seeds(#{<<"seeds">> => Bin}, Check)).
+
 array_nodes_test() ->
     ensure_acl_conf(),
     ExpectNodes = ['emqx1@127.0.0.1', 'emqx2@127.0.0.1'],
@@ -50,6 +71,40 @@ array_nodes_test() ->
             )
         end,
         [["emqx1@127.0.0.1", "emqx2@127.0.0.1"], "emqx1@127.0.0.1, emqx2@127.0.0.1"]
+    ),
+    ok.
+
+%% The etcd client passes the SSL options on to `ssl' as they are, so
+%% `default' in `signature_algs' must be replaced with the default list.
+etcd_ssl_signature_algs_test() ->
+    ensure_acl_conf(),
+    ConfFile =
+        """
+        node {
+           name = "emqx1@127.0.0.1"
+           cookie = "emqxsecretcookie"
+           data_dir = "data"
+        }
+        cluster {
+           name = emqxcl
+           discovery_strategy = etcd
+           etcd {
+             server = "https://127.0.0.1:2379"
+             ssl_options {
+               enable = true
+               versions = [tlsv1.3, tlsv1.2]
+               signature_algs = "default,slh_dsa_sha2_128f"
+             }
+           }
+        }
+        """,
+    {ok, Conf} = hocon:binary(ConfFile, #{format => richmap}),
+    ConfList = hocon_tconf:generate(emqx_conf_schema, Conf),
+    {etcd, Etcd} = proplists:get_value(cluster_discovery, proplists:get_value(ekka, ConfList)),
+    SSLOpts = proplists:get_value(ssl_options, Etcd),
+    ?assertEqual(
+        ssl:signature_algs(default, 'tlsv1.3') ++ [slh_dsa_sha2_128f],
+        proplists:get_value(signature_algs, SSLOpts)
     ),
     ok.
 
@@ -202,6 +257,20 @@ log.file_handlers {
         }
     end)
 ).
+
+-doc "`node.secret_file_max_size` maps to the `emqx_utils` application environment.".
+secret_file_max_size_test_() ->
+    Generate = fun(Extra) ->
+        ensure_acl_conf(),
+        BaseConf = to_bin(?BASE_CONF, ["emqx1@127.0.0.1"]),
+        {ok, Conf} = hocon:binary(<<BaseConf/binary, Extra/binary>>, #{format => richmap}),
+        ConfList = hocon_tconf:generate(emqx_conf_schema, Conf),
+        proplists:get_value(secret_file_max_size, proplists:get_value(emqx_utils, ConfList))
+    end,
+    [
+        ?_assertEqual(1048576, Generate(<<>>)),
+        ?_assertEqual(2048, Generate(<<"\nnode.secret_file_max_size = 2KB\n">>))
+    ].
 
 outdated_log_test() ->
     validate_log(?OUTDATED_LOG_CONF).
@@ -888,6 +957,28 @@ rpc_insecure_fallback_is_ignored_test() ->
         proplists:get_value(insecure_auth_fallback_allowed, GenRpcEnv)
     ).
 
+tls_connection_tree_owner_test_() ->
+    ensure_acl_conf(),
+    BaseConf = to_bin(?BASE_CONF, ["emqx1@127.0.0.1"]),
+    Gen = fun(Extra) ->
+        {ok, ConfMap} = hocon:binary(<<BaseConf/binary, Extra/binary>>, #{format => richmap}),
+        ConfList = hocon_tconf:generate(emqx_conf_schema, ConfMap),
+        proplists:get_value(connection_tree_owner, proplists:get_value(ssl, ConfList))
+    end,
+    [
+        {"default is caller", ?_assertEqual(caller, Gen(<<>>))},
+        {"caller", ?_assertEqual(caller, Gen(<<"\nnode.tls_connection_tree_owner = caller\n">>))},
+        {"supervisor",
+            ?_assertEqual(
+                supervisor, Gen(<<"\nnode.tls_connection_tree_owner = supervisor\n">>)
+            )},
+        {"other values are rejected",
+            ?_assertThrow(
+                {emqx_conf_schema, [#{kind := validation_error}]},
+                Gen(<<"\nnode.tls_connection_tree_owner = foo\n">>)
+            )}
+    ].
+
 rpc_compress_defaults_test() ->
     GenRpcEnv = gen_rpc_env(""),
     ?assertEqual(0, proplists:get_value(compress, GenRpcEnv)),
@@ -911,12 +1002,126 @@ rpc_compress_level_range_test() ->
         gen_rpc_env("rpc.compress_level = -1\n")
     ).
 
+rpc_compress_threshold_test_() ->
+    Threshold = fun(Extra) ->
+        proplists:get_value(compression_threshold, gen_rpc_env(Extra))
+    end,
+    WithEnv = fun(Level, Val, Fun) ->
+        OldPrefix = os:getenv("HOCON_ENV_OVERRIDE_PREFIX"),
+        os:putenv("HOCON_ENV_OVERRIDE_PREFIX", "EMQX_"),
+        os:putenv("EMQX_RPC__COMPRESS_LEVEL", Level),
+        os:putenv("EMQX_RPC__COMPRESS_THRESHOLD", Val),
+        try
+            Fun()
+        after
+            os:unsetenv("EMQX_RPC__COMPRESS_LEVEL"),
+            os:unsetenv("EMQX_RPC__COMPRESS_THRESHOLD"),
+            case OldPrefix of
+                false -> os:unsetenv("HOCON_ENV_OVERRIDE_PREFIX");
+                Prefix -> os:putenv("HOCON_ENV_OVERRIDE_PREFIX", Prefix)
+            end
+        end
+    end,
+    [
+        {"zero integer is accepted", ?_assertEqual(0, Threshold("rpc.compress_threshold = 0"))},
+        {"zero string is accepted",
+            ?_assertEqual(
+                0,
+                Threshold("""
+                rpc.compress_threshold = "0"
+                """)
+            )},
+        {"zero with byte unit is accepted",
+            ?_assertEqual(0, Threshold("rpc.compress_threshold = 0B"))},
+        {"zero with KB unit is accepted",
+            ?_assertEqual(0, Threshold("rpc.compress_threshold = 0KB"))},
+        {"positive integer byte count is accepted",
+            ?_assertEqual(512, Threshold("rpc.compress_threshold = 512"))},
+        {"supported byte-size units are accepted", fun() ->
+            ?assertEqual(512, Threshold("rpc.compress_threshold = 512B")),
+            ?assertEqual(2048, Threshold("rpc.compress_threshold = 2KB")),
+            ?assertEqual(1048576, Threshold("rpc.compress_threshold = 1MB")),
+            ?assertEqual(1073741824, Threshold("rpc.compress_threshold = 1GB"))
+        end},
+        {"negative integer is rejected",
+            ?_assertThrow(
+                {emqx_conf_schema, [
+                    #{
+                        kind := validation_error,
+                        path := "rpc.compress_threshold",
+                        reason := #{minimum := 0}
+                    }
+                ]},
+                gen_rpc_env("rpc.compress_threshold = -1")
+            )},
+        {"large negative integer is rejected",
+            ?_assertThrow(
+                {emqx_conf_schema, [
+                    #{
+                        kind := validation_error,
+                        path := "rpc.compress_threshold",
+                        reason := #{minimum := 0}
+                    }
+                ]},
+                gen_rpc_env("rpc.compress_threshold = -1024")
+            )},
+        {"quoted negative integer string is rejected",
+            ?_assertThrow(
+                {emqx_conf_schema, [
+                    #{
+                        kind := validation_error,
+                        path := "rpc.compress_threshold",
+                        reason := #{minimum := 0}
+                    }
+                ]},
+                gen_rpc_env("""
+                rpc.compress_threshold = "-1"
+                """)
+            )},
+        {"negative bytesize unit is rejected",
+            ?_assertThrow(
+                {emqx_conf_schema, [#{kind := validation_error, path := "rpc.compress_threshold"}]},
+                gen_rpc_env("""
+                rpc.compress_threshold = "-1KB"
+                """)
+            )},
+        {"env override rejects negative integer", fun() ->
+            WithEnv("1", "-1", fun() ->
+                ?assertThrow(
+                    {emqx_conf_schema, [
+                        #{
+                            kind := validation_error,
+                            path := "rpc.compress_threshold",
+                            reason := #{minimum := 0}
+                        }
+                    ]},
+                    gen_rpc_env("", #{apply_override_envs => true})
+                )
+            end)
+        end},
+        {"env override accepts zero and unit values", fun() ->
+            WithEnv("1", "0", fun() ->
+                GenRpcEnv = gen_rpc_env("", #{apply_override_envs => true}),
+                ?assertEqual(1, proplists:get_value(compress, GenRpcEnv)),
+                ?assertEqual(0, proplists:get_value(compression_threshold, GenRpcEnv))
+            end),
+            WithEnv("1", "2KB", fun() ->
+                GenRpcEnv = gen_rpc_env("", #{apply_override_envs => true}),
+                ?assertEqual(1, proplists:get_value(compress, GenRpcEnv)),
+                ?assertEqual(2048, proplists:get_value(compression_threshold, GenRpcEnv))
+            end)
+        end}
+    ].
+
 gen_rpc_env(Extra) ->
+    gen_rpc_env(Extra, #{}).
+
+gen_rpc_env(Extra, Opts) ->
     ensure_acl_conf(),
     BaseConf = to_bin(?BASE_CONF, ["emqx1@127.0.0.1"]),
     Conf = <<BaseConf/binary, "\n", (list_to_binary(Extra))/binary>>,
     {ok, ConfMap} = hocon:binary(Conf, #{format => richmap}),
-    ConfList = hocon_tconf:generate(emqx_conf_schema, ConfMap),
+    ConfList = hocon_tconf:generate(emqx_conf_schema, ConfMap, Opts),
     proplists:get_value(gen_rpc, ConfList).
 
 node_role_conf(Role0) ->

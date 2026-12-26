@@ -167,14 +167,14 @@ resume_clientinfo(NewClientInfo, OldClientInfo) ->
     %% association.
     PreservedKeys = [
         username,
-        password,
         auth_result,
         auth_expire_at,
         is_superuser,
         mountpoint,
         dn,
         cn,
-        client_attrs
+        client_attrs,
+        acl
     ],
     maps:merge(NewClientInfo, maps:with(PreservedKeys, OldClientInfo)).
 

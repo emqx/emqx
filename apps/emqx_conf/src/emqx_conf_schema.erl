@@ -121,6 +121,7 @@
 %% Don't forget to update `emqx_log_throttler:new_throttler/1` when adding a message that
 %% is throttled on a per-resource basis.
 -define(LOG_THROTTLING_MSGS, [
+    async_reply_to_expired_request,
     async_send_error,
     authentication_failure,
     authenticator_rejection,
@@ -133,6 +134,7 @@
     connection_rejected_due_to_license_limit_reached,
     connection_rejected_due_to_trial_license_uptime_limit,
     connection_rejected_due_to_license_expired,
+    connection_refused_due_to_process_limit,
     listener_accept_throttled_due_to_quota_exceeded,
     listener_accept_refused_reached_max_connections,
     failed_to_consume_from_limiter,
@@ -151,10 +153,12 @@
     gcp_pubsub_consumer_worker_pull_error,
     handle_resource_metrics_failed,
     mq_message_db_key_expression_error,
+    mq_sub_auto_create_error,
     resource_exception,
     retain_failed_for_payload_size_exceeded_limit,
     retain_failed_for_rate_exceeded_limit,
     retained_fetch_rate_limit_exceeded,
+    retained_read_dropped,
     retained_delete_failed_for_rate_exceeded_limit,
     session_buffer_high_watermark,
     socket_receive_paused_by_rate_limit,
@@ -702,7 +706,6 @@ fields("node") ->
                 pos_integer(),
                 #{
                     mapping => "vm_args.+e",
-                    desc => ?DESC(max_ets_tables),
                     default => 262144,
                     importance => ?IMPORTANCE_HIDDEN,
                     'readOnly' => true
@@ -751,6 +754,17 @@ fields("node") ->
                     mapping => "emqx_machine.global_gc_interval",
                     default => <<"15m">>,
                     desc => ?DESC(node_global_gc_interval),
+                    importance => ?IMPORTANCE_LOW,
+                    'readOnly' => true
+                }
+            )},
+        {"secret_file_max_size",
+            sc(
+                emqx_schema:bytesize(),
+                #{
+                    mapping => "emqx_utils.secret_file_max_size",
+                    default => <<"1MB">>,
+                    desc => ?DESC(node_secret_file_max_size),
                     importance => ?IMPORTANCE_LOW,
                     'readOnly' => true
                 }
@@ -963,7 +977,7 @@ fields("node") ->
                 pos_integer(),
                 #{
                     importance => ?IMPORTANCE_HIDDEN,
-                    default => 100_000,
+                    default => 1000,
                     desc => ?DESC(node_channel_cleanup_batch_size)
                 }
             )},
@@ -983,6 +997,15 @@ fields("node") ->
                     mapping => "ssl.server_session_ticket_lifetime",
                     default => 7200,
                     desc => ?DESC("node_tls_server_session_ticket_lifetime")
+                }
+            )},
+        {"tls_connection_tree_owner",
+            sc(
+                hoconsc:enum([caller, supervisor]),
+                #{
+                    mapping => "ssl.connection_tree_owner",
+                    default => caller,
+                    importance => ?IMPORTANCE_HIDDEN
                 }
             )},
         {"tls_stateless_tickets_seed",
@@ -1069,6 +1092,7 @@ fields("rpc") ->
                 #{
                     mapping => "gen_rpc.compression_threshold",
                     default => <<"1KB">>,
+                    validator => fun emqx_schema:validate_non_negative_bytesize/1,
                     desc => ?DESC(rpc_compress_threshold),
                     importance => ?IMPORTANCE_LOW
                 }
@@ -2058,7 +2082,10 @@ cluster_options(etcd, Conf) ->
     Namespace = "cluster.etcd.ssl_options",
     SslOpts = fun(C) ->
         Options = keys(Namespace, C),
-        lists:map(fun(Key) -> {to_atom(Key), conf_get([Namespace, Key], Conf)} end, Options)
+        Opts = maps:from_list(
+            lists:map(fun(Key) -> {to_atom(Key), conf_get([Namespace, Key], Conf)} end, Options)
+        ),
+        maps:to_list(emqx_tls_lib:resolve_signature_algs(Opts))
     end,
     [
         {server, conf_get("cluster.etcd.server", Conf)},
@@ -2120,7 +2147,7 @@ validator_string_re(Val, RE, Error) ->
     end.
 
 node_array() ->
-    hoconsc:union([emqx_schema:comma_separated_atoms(), hoconsc:array(atom())]).
+    hoconsc:union([hoconsc:array(atom()), emqx_schema:comma_separated_atoms()]).
 
 -doc """
 Normalize `node.pinned_plugins` to a list of name-vsn binaries.

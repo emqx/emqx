@@ -48,7 +48,9 @@ transformation(Name, Operations0, Overrides) ->
     emqx_utils_maps:deep_merge(Default, Overrides).
 
 normalize_operation({K, V}) ->
-    #{<<"key">> => bin(K), <<"value">> => bin(V)}.
+    #{<<"key">> => bin(K), <<"value">> => bin(V)};
+normalize_operation(#{} = Operation) ->
+    Operation.
 
 dummy_operation() ->
     topic_operation(<<"concat([topic, '/', payload.t])">>).
@@ -62,6 +64,49 @@ operation(Key, VariformExpr) ->
 %%------------------------------------------------------------------------------
 %% Test cases
 %%------------------------------------------------------------------------------
+
+%% Config import serializes the raw fields before validating them.
+topics_after_serialization_test() ->
+    Root = <<"message_transformation">>,
+    Inner = <<"transformations">>,
+    Topics = <<"topics">>,
+    Normalize = fun(Input, Opts) ->
+        Field = transformation(<<"foo">>, [dummy_operation()], #{Topics => Input}),
+        Raw = #{Root => #{Inner => [Field]}},
+        #{Root := #{Inner := [Normalized]}} = hocon_tconf:check_plain(
+            emqx_message_transformation_schema, Raw, Opts, [Root]
+        ),
+        Normalized
+    end,
+    Modes = [
+        #{partial => true, make_serializable => true},
+        #{required => false, make_serializable => true}
+    ],
+    lists:foreach(
+        fun(Opts) ->
+            Empty = Normalize([], Opts),
+            ?assertEqual([], maps:get(Topics, Empty)),
+            ?assertThrow(
+                {_Schema, [
+                    #{
+                        reason := <<"at least one topic filter must be defined">>,
+                        value := [],
+                        kind := validation_error
+                    }
+                ]},
+                parse_and_check([Empty])
+            ),
+            ?assertMatch(
+                [#{Topics := [<<"t/+">>]}],
+                parse_and_check([Normalize(<<"t/+">>, Opts)])
+            ),
+            ?assertMatch(
+                [#{Topics := [<<"t/+">>, <<"x/#">>]}],
+                parse_and_check([Normalize([<<"t/+">>, <<"x/#">>], Opts)])
+            )
+        end,
+        Modes
+    ).
 
 schema_test_() ->
     [
@@ -123,6 +168,44 @@ schema_test_() ->
                         []
                     )
                 ])
+            )},
+        {"operation key is required",
+            ?_assertThrow(
+                {_Schema, [
+                    #{
+                        reason := required_field,
+                        path := ?TRANSFORMATIONS_PATH ".1.operations.1.key",
+                        kind := validation_error
+                    }
+                ]},
+                parse_and_check([transformation(<<"foo">>, [#{<<"value">> => <<"1">>}])])
+            )},
+        {"operation value is required",
+            ?_assertThrow(
+                {_Schema, [
+                    #{
+                        reason := required_field,
+                        path := ?TRANSFORMATIONS_PATH ".1.operations.1.value",
+                        kind := validation_error
+                    }
+                ]},
+                parse_and_check([transformation(<<"foo">>, [#{<<"key">> => <<"payload.x">>}])])
+            )},
+        {"operation key must be non-empty",
+            ?_assertThrow(
+                {_Schema, [
+                    #{
+                        reason := #{reason := <<"key must be non-empty">>},
+                        path := ?TRANSFORMATIONS_PATH ".1.operations.1.key",
+                        kind := validation_error
+                    }
+                ]},
+                parse_and_check([transformation(<<"foo">>, [operation(<<"">>, <<"1">>)])])
+            )},
+        {"operation key path is parsed",
+            ?_assertMatch(
+                [#{<<"operations">> := [#{<<"key">> := [<<"payload">>, <<"x">>]}]}],
+                parse_and_check([transformation(<<"foo">>, [operation(<<"payload.x">>, <<"1">>)])])
             )},
         {"bogus check type: decoder",
             ?_assertThrow(

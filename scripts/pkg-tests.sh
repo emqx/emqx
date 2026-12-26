@@ -70,9 +70,9 @@ emqx_prepare(){
     if [ ! -d "${PAHO_MQTT_TESTING_PATH}" ]; then
         git clone -b develop-4.0 https://github.com/emqx/paho.mqtt.testing.git "${PAHO_MQTT_TESTING_PATH}"
     fi
-    # Debian 12/13 and Ubuntu 24.04 complain if we don't use venv
+    # Debian 12/13 and Ubuntu 24.04/26.04 complain if we don't use venv
     case "${SYSTEM:-}" in
-        debian12|debian13|ubuntu24.04)
+        debian12|debian13|ubuntu24.04|ubuntu26.04)
             apt-get update -y && apt-get install -y virtualenv
             virtualenv venv
             # https://www.shellcheck.net/wiki/SC1091
@@ -211,6 +211,19 @@ EOF
         echo "Error: cannot locate emqx_vars"
         exit 1
     fi
+    ## The install-info commands print paths of the installation without
+    ## a running node, and without variables from the caller's environment.
+    local root_dir erts_dir
+    root_dir="$(cd "$(dirname "$emqx_env_vars")/.." && pwd -P)"
+    if [ "$(env -u ERTS_DIR "${bin_dir}/emqx" 'root_dir')" != "$root_dir" ]; then
+        echo "ERROR: unexpected_root_dir"
+        exit 1
+    fi
+    erts_dir="$(env -u ERTS_DIR "${bin_dir}/emqx" 'ertspath')"
+    if [ "$(dirname "$erts_dir")" != "$root_dir" ] || [ ! -x "$erts_dir/bin/erl" ]; then
+        echo "ERROR: unexpected_ertspath: ${erts_dir}"
+        exit 1
+    fi
     if ! "${bin_dir}/emqx" 'start' 'help'; then
         echo "ERROR: failed_to_call_help_command"
         exit 1
@@ -229,6 +242,11 @@ EOF
     "$SCRIPTS/test/emqx-smoke-test.sh" 127.0.0.1 18083
     pytest -v "${PAHO_MQTT_TESTING_PATH}"/interoperability/test_client/V5/test_connect.py::test_basic
     "${bin_dir}/emqx" ping
+    echo "running ${packagename} start again, it must be refused"
+    if "${bin_dir}/emqx" 'start'; then
+        echo "ERROR: second_start_not_refused"
+        exit 1
+    fi
     echo "running ${packagename} stop"
     if ! "${bin_dir}/emqx" 'stop'; then
         echo "ERROR: failed_to_stop_emqx_with_the_stop_command"

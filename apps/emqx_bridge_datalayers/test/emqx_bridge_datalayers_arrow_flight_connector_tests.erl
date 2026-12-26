@@ -4,6 +4,13 @@
 
 -module(emqx_bridge_datalayers_arrow_flight_connector_tests).
 
+-moduledoc """
+DO NOT COPY AND PASTE THIS MODULE WHEN IMPLEMENTING A NEW BRIDGE.
+
+This kind of test not only makes it harder to fix/refactor thing, but also relies on
+heavily mocked/unreal states, which tend to severely diminish the value of the tests.
+""".
+
 -include_lib("eunit/include/eunit.hrl").
 
 ssl_opts_test_() ->
@@ -134,6 +141,32 @@ ssl_opts_test_() ->
                     verify => verify_peer,
                     cacertfile => CacertFile,
                     managed_certs => [#{bundle_name => <<"client">>}]
+                }
+            )
+        ),
+        ?_assertEqual(
+            {error, tls_signature_algs_not_supported},
+            emqx_bridge_datalayers_arrow_flight_connector:ssl_opts(
+                <<"test:ssl_opts">>,
+                <<"datalayers.example.com">>,
+                #{
+                    enable => true,
+                    verify => verify_peer,
+                    cacertfile => CacertFile,
+                    signature_algs => [default, slh_dsa_sha2_128f]
+                }
+            )
+        ),
+        ?_assertMatch(
+            #{tls_enable := true},
+            emqx_bridge_datalayers_arrow_flight_connector:ssl_opts(
+                <<"test:ssl_opts">>,
+                <<"datalayers.example.com">>,
+                #{
+                    enable => true,
+                    verify => verify_peer,
+                    cacertfile => CacertFile,
+                    signature_algs => [default]
                 }
             )
         ),
@@ -323,18 +356,93 @@ connect_propagates_database_error_test() ->
         meck:unload(datalayers)
     end.
 
+async_call_returns_client_for_monitoring_test() ->
+    meck:new(datalayers, [passthrough, no_link]),
+    try
+        Client = self(),
+        Sql = <<"insert into t values (1)">>,
+        Callback = {fun(_) -> ok end, []},
+        meck:expect(
+            datalayers,
+            async_execute,
+            fun(ActualClient, ActualSql, ActualCallback) ->
+                ?assertEqual(Client, ActualClient),
+                ?assertEqual(Sql, ActualSql),
+                ?assertEqual(Callback, ActualCallback),
+                ok
+            end
+        ),
+        ?assertEqual(
+            {ok, Client},
+            emqx_bridge_datalayers_arrow_flight_connector:call_driver(
+                Client, <<"channel">>, {async, false}, [Sql, Callback]
+            )
+        ),
+        ?assert(meck:validate(datalayers))
+    after
+        meck:unload(datalayers)
+    end.
+
+async_prepared_call_returns_client_for_monitoring_test() ->
+    meck:new(datalayers, [passthrough]),
+    meck:new(emqx_resource, [passthrough]),
+    Tid = ets:new(client_state_tab, [public, ordered_set]),
+    try
+        Client = self(),
+        PreparedRef = make_ref(),
+        Rows = [[erlang:system_time(millisecond)]],
+        Callback = {fun(_) -> ok end, []},
+        ChanResId = <<"channel">>,
+        ets:insert(Tid, {{prepared_refs, ChanResId, Client}, PreparedRef}),
+        meck:expect(
+            datalayers,
+            async_execute_prepare,
+            fun(ActualClient, ActualPreparedRef, ActualRows, ActualCallback) ->
+                ?assertEqual(Client, ActualClient),
+                ?assertEqual(PreparedRef, ActualPreparedRef),
+                ?assertEqual(Rows, ActualRows),
+                ?assertEqual(Callback, ActualCallback),
+                ok
+            end
+        ),
+        meck:expect(
+            emqx_resource,
+            allocate_resource,
+            fun(_, _, _, _) -> ok end
+        ),
+        ?assertEqual(
+            {ok, Client},
+            emqx_bridge_datalayers_arrow_flight_connector:call_driver(
+                Client,
+                ChanResId,
+                {async, true},
+                [Tid, {<<"sql">>, []}, Rows, Callback]
+            )
+        ),
+        ?assert(meck:validate(datalayers))
+    after
+        ets:delete(Tid),
+        meck:unload()
+    end.
+
 blank_credentials_test_() ->
     {setup,
         fun() ->
-            meck:new(emqx_resource_pool, [passthrough, no_link]),
+            meck:new(emqx_resource_pool, [passthrough]),
+            meck:new(emqx_resource, [passthrough]),
             meck:expect(
                 emqx_resource_pool,
                 start,
                 fun(_, _, _) -> {error, {start_pool_failed, noproc, mocked}} end
             ),
+            meck:expect(
+                emqx_resource,
+                allocate_resource,
+                fun(_, _, _, _) -> ok end
+            ),
             ok
         end,
-        fun(_) -> meck:unload(emqx_resource_pool) end, fun(_) ->
+        fun(_) -> meck:unload() end, fun(_) ->
             Base = #{
                 server => <<"127.0.0.1:8360">>,
                 pool_size => 8,

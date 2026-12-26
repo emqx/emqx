@@ -29,6 +29,7 @@
 
 -export([
     subscriber_down/1,
+    heal_subscriptions/0,
     purge_node/1
 ]).
 
@@ -314,22 +315,23 @@ do_publish(#message{topic = Topic} = Msg) ->
 
 -doc """
 Return `[persisted]` when built-in persistence accepts the message, or when
-a publish hook sets the internal `message_persisted` header
-to `true` after storing it. Return `[]` otherwise.
+a publish hook marks the message with `emqx_message:mark_persisted/1`
+after storing it. Return `[]` otherwise.
 
 The broker includes `persisted` in the publish result alongside any subscriber
 delivery results. The primary purpose of this result is to help `publish` callers
 detect that the message was not completely dropped.
 """.
 persist_publish(Msg) ->
-    case {emqx_persistent_message:persist(Msg, #{sync => noreply}), Msg} of
-        {noreply, _} ->
+    case emqx_persistent_message:persist(Msg, #{sync => noreply}) of
+        noreply ->
             [persisted];
-        %% Persisted by some subsystem via hook
-        {{skipped, _}, #message{headers = #{message_persisted := true}}} ->
-            [persisted];
-        {{skipped, _}, _} ->
-            []
+        {skipped, _} ->
+            %% Persisted by some subsystem via hook
+            case emqx_message:is_persisted(Msg) of
+                true -> [persisted];
+                false -> []
+            end
     end.
 
 %% Called internally
@@ -573,6 +575,35 @@ do_unsubscribe_down(Topic, SubPid, SubOpts) ->
         #share{group = Group, topic = RealTopic} ->
             emqx_shared_sub:unsubscribe_down(Group, RealTopic, SubPid)
     end.
+
+%%--------------------------------------------------------------------
+%% Heal after a network partition
+%%--------------------------------------------------------------------
+
+-doc """
+Write the shared subscriptions of the calling process to the cluster again.
+
+The cluster can lose them while the subscriber stays connected. When a network
+partition between core nodes heals, the core node that rejoins takes the tables of
+the other side. The shared subscriptions that were made through this core node
+during the partition are then gone from the cluster.
+
+Routes need no such repair with routing schema v3: each node owns its routes, and
+Mria publishes them again.
+""".
+-spec heal_subscriptions() -> ok.
+heal_subscriptions() ->
+    SubPid = self(),
+    lists:foreach(
+        fun
+            (#share{group = Group, topic = RealTopic}) ->
+                %% Writes the same record again, so it is safe when nothing is lost.
+                ok = emqx_shared_sub:subscribe(Group, RealTopic, SubPid);
+            (_Topic) ->
+                ok
+        end,
+        lookup_value(?SUBSCRIPTION, SubPid, [])
+    ).
 
 %%--------------------------------------------------------------------
 %% Node Cleanup APIs

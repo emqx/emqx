@@ -34,7 +34,8 @@ groups() ->
     ListenerGroups = [
         {group, gen_tcp_listener},
         {group, ssl_listener},
-        {group, socket_listener}
+        {group, socket_listener},
+        {group, gen_tcp_chunk_listener}
     ],
     [
         {legacy, [], ListenerGroups},
@@ -46,13 +47,15 @@ groups() ->
             {group, others},
             {group, socket},
             {group, misbehaving},
-            {group, connect_packet_limit}
+            {group, connect_packet_limit},
+            {group, after_disconnect}
         ]},
         {ssl_listener, [], [
             {group, socket},
             {group, misbehaving},
             {group, connect_packet_limit},
-            {group, tls_alert}
+            {group, tls_alert},
+            {group, after_disconnect}
         ]},
         {socket_listener, [], [
             {group, mqttv3},
@@ -62,6 +65,12 @@ groups() ->
             {group, socket},
             {group, misbehaving},
             {group, connect_packet_limit}
+        ]},
+        {gen_tcp_chunk_listener, [], [
+            {group, after_disconnect}
+        ]},
+        {after_disconnect, [], [
+            t_disconnect_then_oversized_publish_keeps_session
         ]},
         {mqttv3, [], [
             t_basic,
@@ -149,8 +158,13 @@ groups() ->
         ]},
         {connect_packet_limit, [], [
             t_transport_refuses_oversized_connect,
+            t_oversized_connect_shutdown_cause,
+            t_publish_larger_than_max_packet_size_keeps_session,
             t_packet_size_raised_after_connect,
-            t_pipelined_publish_larger_than_connect_limit
+            t_pipelined_publish_larger_than_connect_limit,
+            t_publish_larger_than_max_packet_size,
+            t_publish_at_max_packet_size,
+            t_publish_one_byte_over_max_packet_size
         ]}
     ].
 
@@ -207,6 +221,17 @@ init_per_group(socket_listener, Config) ->
     %% The socket backend runs the stream parser, which refuses it from the
     %% fixed header.
     [{group_apps, Apps}, {listener_type, tcp}, {connect_refusal, parser} | Config];
+init_per_group(gen_tcp_chunk_listener, Config) ->
+    Apps = emqx_cth_suite:start(
+        [
+            {emqx, emqx_config() ++ "\n" ++ """
+                listeners.tcp.default.tcp_backend = gen_tcp
+                listeners.tcp.default.parse_unit = chunk
+            """}
+        ],
+        #{work_dir => emqx_cth_suite:work_dir(Config)}
+    ),
+    [{group_apps, Apps}, {listener_type, tcp} | Config];
 init_per_group(mqttv3, Config) ->
     [{proto_ver, v3} | Config];
 init_per_group(mqttv4, Config) ->
@@ -246,6 +271,7 @@ emqx_config() ->
 
 end_per_group(GroupName, Config) when
     GroupName == gen_tcp_listener;
+    GroupName == gen_tcp_chunk_listener;
     GroupName == ssl_listener;
     GroupName == socket_listener
 ->
@@ -270,7 +296,7 @@ end_per_testcase(_Case, Config) ->
 %%--------------------------------------------------------------------
 
 t_cm(init, Config) ->
-    override_conf([mqtt, idle_timeout], 1000, Config).
+    override_conf([mqtt, stats_emit_interval], 1000, Config).
 
 t_cm(_) ->
     ClientId = atom_to_binary(?FUNCTION_NAME),
@@ -359,7 +385,7 @@ t_offline_message_queueing(_) ->
     %%
     %% Read live stats straight from the channel process. emqx_cm:get_chan_stats/1
     %% returns a cached snapshot from ?CHAN_INFO_TAB that is only refreshed by the
-    %% channel's emit_stats timer (default mqtt.idle_timeout = 15s). Once c1
+    %% channel's emit_stats timer (default mqtt.stats_emit_interval = 15s). Once c1
     %% disconnects the channel hibernates and stops emitting stats, so the cached
     %% mqueue_len can lag reality for the whole retry budget.
     ?WAIT(?assertEqual(3, emqx_cth_broker:connection_stat(mqueue_len, <<"c1">>)), 30),
@@ -1438,8 +1464,8 @@ t_congestion_send_timeout(init, Config) ->
         #{
             [conn_congestion, enable_alarm] => true,
             [conn_congestion, min_alarm_sustain_duration] => 0,
-            %% This timeout drives congestion alarms, decrease to receive alarms sooner:
-            [mqtt, idle_timeout] => 500,
+            %% This period drives congestion alarms, decrease to receive alarms sooner:
+            [mqtt, stats_emit_interval] => 500,
             %% Congestion is exercised through QoS1 publishing, increase to avoid queueing:
             [mqtt, max_inflight] => 1000
         },
@@ -1511,8 +1537,8 @@ t_congestion_qos0_no_send_timeout(init, Config) ->
         #{
             [conn_congestion, enable_alarm] => true,
             [conn_congestion, min_alarm_sustain_duration] => 0,
-            %% This timeout drives congestion alarms, decrease to receive alarms sooner:
-            [mqtt, idle_timeout] => 500,
+            %% This period drives congestion alarms, decrease to receive alarms sooner:
+            [mqtt, stats_emit_interval] => 500,
             %% Once the connection is marked congested, QoS0 must not keep pushing
             %% the transport toward send_timeout through the session queue.
             %% Keep the mqueue severely constrained to make sure connection survives
@@ -1602,8 +1628,8 @@ t_congestion_decongested(init, Config) ->
         #{
             [conn_congestion, enable_alarm] => true,
             [conn_congestion, min_alarm_sustain_duration] => 0,
-            %% This timeout drives congestion alarms, decrease to receive alarms sooner:
-            [mqtt, idle_timeout] => 500,
+            %% This period drives congestion alarms, decrease to receive alarms sooner:
+            [mqtt, stats_emit_interval] => 500,
             %% Congestion is exercised through QoS1 publishing, increase to avoid queueing:
             [mqtt, max_inflight] => 1000
         },
@@ -2244,6 +2270,71 @@ t_disconnect_keeps_session(_) ->
     ok = gen_tcp:close(Sock),
     ok = emqx_cm:kick_session(ClientId).
 
+-doc """
+A PUBLISH larger than `mqtt.max_packet_size` from an MQTT 3.1.1 client with
+Clean Session = 0 closes the connection and keeps the session. The next
+connection gets Session Present = 1, and a message published to the subscribed
+topic is delivered without a new SUBSCRIBE.
+""".
+t_publish_larger_than_max_packet_size_keeps_session(Config) ->
+    {_Limit, MaxSize} = connect_packet_size_limits(),
+    ClientId = Topic = atom_to_binary(?FUNCTION_NAME),
+    Oversized = emqx_frame:serialize(
+        ?PUBLISH_PACKET(?QOS_0, Topic, undefined, binary:copy(<<"x">>, MaxSize + 1))
+    ),
+    Socket0 = raw_connect(Config),
+    ok = raw_send(Socket0, raw_connect_packet_v4(ClientId, _CleanStart0 = false)),
+    ?assertMatch([?CONNACK_PACKET(?RC_SUCCESS, 0)], recv_packets(Socket0, 1)),
+    ok = raw_send(Socket0, raw_subscribe_frame(Topic)),
+    ?assertMatch([?SUBACK_PACKET(1, [?QOS_1])], recv_packets(Socket0, 1)),
+    ok = raw_send(Socket0, Oversized),
+    ok = wait_socket_closed(Socket0),
+    Socket = raw_connect(Config),
+    try
+        ok = raw_send(Socket, raw_connect_packet_v4(ClientId, _CleanStart = false)),
+        ?assertMatch([?CONNACK_PACKET(?RC_SUCCESS, 1)], recv_packets(Socket, 1)),
+        _ = emqx_broker:publish(emqx_message:make(<<"publisher">>, ?QOS_1, Topic, <<"hello">>)),
+        ?assertMatch(
+            [
+                #mqtt_packet{
+                    variable = #mqtt_packet_publish{topic_name = Topic}, payload = <<"hello">>
+                }
+            ],
+            recv_packets(Socket, 1)
+        )
+    after
+        raw_close(Socket),
+        emqx_cm:kick_session(ClientId)
+    end.
+
+-doc """
+DISCONNECT and the fixed header of a PUBLISH larger than `mqtt.max_packet_size`
+in one TCP send. The broker handles the DISCONNECT as a normal disconnect and
+does not read the PUBLISH. The next connection with Clean Session = 0 finds the
+session.
+""".
+t_disconnect_then_oversized_publish_keeps_session(_) ->
+    ClientId = atom_to_binary(?FUNCTION_NAME),
+    Sock0 = raw_connect_v4(ClientId, _CleanStart0 = false),
+    ?assertEqual(<<32, 2, 0, 0>>, recv_raw_connack(Sock0)),
+    Disconnect = emqx_frame:serialize(?DISCONNECT_PACKET()),
+    %% A PUBLISH fixed header that announces a 268435455 byte body.
+    Oversized = <<(?PUBLISH bsl 4), 16#FF, 16#FF, 16#FF, 16#7F>>,
+    ?assertMatch(
+        {_, {ok, #{clientid := ClientId}}},
+        ?wait_async_action(
+            gen_tcp:send(Sock0, [Disconnect, Oversized]),
+            #{?snk_kind := sock_closed_normal, clientid := ClientId},
+            5000
+        )
+    ),
+    ok = recv_raw_closed(Sock0),
+    Sock = raw_connect_v4(ClientId, _CleanStart = false),
+    %% Session present
+    ?assertEqual(<<32, 2, 1, 0>>, recv_raw_connack(Sock)),
+    ok = gen_tcp:close(Sock),
+    ok = emqx_cm:kick_session(ClientId).
+
 disconnect_then_connect_in_one_send(ClientId) ->
     Sock = raw_connect_v4(ClientId, _CleanStart = false),
     ?assertEqual(<<32, 2, 0, 0>>, recv_raw_connack(Sock)),
@@ -2495,6 +2586,84 @@ t_transport_refuses_oversized_connect(Config) ->
     ),
     ?assertMatch({ok, _}, connect_with_username(transport(Config), <<"u">>)).
 
+t_oversized_connect_shutdown_cause(Config) ->
+    ConnectPath = [mqtt, max_connect_packet_size],
+    PacketPath = [mqtt, max_packet_size],
+    OldConnectLimit = emqx_config:get_zone_conf(default, ConnectPath),
+    OldPacketLimit = emqx_config:get_zone_conf(default, PacketPath),
+    try
+        lists:foreach(
+            fun({ConnectLimit, PacketLimit}) ->
+                Limit = min(ConnectLimit, PacketLimit),
+                ok = emqx_config:put_zone_conf(default, ConnectPath, ConnectLimit),
+                ok = emqx_config:put_zone_conf(default, PacketPath, PacketLimit),
+                assert_connect_at_packet_limit(Config, Limit),
+                %% With a three-byte fixed header, Limit + 1 reaches the parser
+                %% even on a frame listener. Larger packets hit the transport fence.
+                lists:foreach(
+                    fun(Size) ->
+                        assert_oversized_connect_shutdown(
+                            Config, connect_frame_of_size(Size), Limit
+                        )
+                    end,
+                    lists:usort([Limit + 1, Limit + 2, max(ConnectLimit, PacketLimit) + 2])
+                )
+            end,
+            [{1024, 4096}, {1024, 1024}, {4096, 1024}]
+        )
+    after
+        emqx_config:put_zone_conf(default, ConnectPath, OldConnectLimit),
+        emqx_config:put_zone_conf(default, PacketPath, OldPacketLimit)
+    end.
+
+assert_connect_at_packet_limit(Config, Limit) ->
+    Socket = raw_connect(Config),
+    try
+        ok = raw_send(Socket, connect_frame_of_size(Limit)),
+        ?assertMatch([?CONNACK_PACKET(?RC_SUCCESS)], recv_packets(Socket, 1))
+    after
+        raw_close(Socket)
+    end.
+
+assert_oversized_connect_shutdown(Config, Connect, Limit) ->
+    CountBefore = listener_shutdown_count(Config, connect_packet_too_large),
+    OtherBefore = listener_shutdown_count(Config, frame_too_large),
+    {ok, {ok, #{reason := {shutdown, Reason}}}} = ?wait_async_action(
+        begin
+            Socket = raw_connect(Config),
+            try
+                ok = raw_send(Socket, Connect),
+                ok = wait_socket_closed(Socket)
+            after
+                raw_close(Socket)
+            end
+        end,
+        #{?snk_kind := terminate, reason := {shutdown, #{limit := _}}},
+        5000
+    ),
+    ?assertMatch(#{cause := connect_packet_too_large, limit := Limit}, Reason),
+    case {?config(connect_refusal, Config), iolist_size(Connect) > Limit + 1} of
+        {{transport, TransportError}, true} ->
+            ?assertMatch(#{transport_error := TransportError}, Reason);
+        _ ->
+            ?assertNot(is_map_key(transport_error, Reason), Reason)
+    end,
+    ?WAIT(
+        ?assertEqual(CountBefore + 1, listener_shutdown_count(Config, connect_packet_too_large)), 5
+    ),
+    ?assertEqual(OtherBefore, listener_shutdown_count(Config, frame_too_large)).
+
+%% Use a sample with a two-byte Remaining Length, as in all sizes tested here.
+connect_frame_of_size(Size) when Size >= 1024, Size =< 4098 ->
+    Connect = #mqtt_packet_connect{clientid = <<"packet-size-limit">>},
+    Sample = emqx_frame:serialize(
+        ?CONNECT_PACKET(Connect#mqtt_packet_connect{username = binary:copy(<<"u">>, 128)})
+    ),
+    Username = binary:copy(<<"u">>, Size - iolist_size(Sample) + 128),
+    Frame = emqx_frame:serialize(?CONNECT_PACKET(Connect#mqtt_packet_connect{username = Username})),
+    ?assertEqual(Size, iolist_size(Frame)),
+    Frame.
+
 -doc """
 Once the client is connected the limit goes back to `mqtt.max_packet_size`: a
 PUBLISH larger than `mqtt.max_connect_packet_size` still round-trips.
@@ -2541,6 +2710,95 @@ t_pipelined_publish_larger_than_connect_limit(Config) ->
         [P || #mqtt_packet{header = #mqtt_packet_header{type = ?PUBLISH}} = P <- Packets]
     ),
     ok = raw_close(Socket).
+
+-doc """
+A PUBLISH larger than `mqtt.max_packet_size` after CONNECT closes the
+connection with `frame_too_large`, whichever refuses it: the transport (gen_tcp
+reports `emsgsize`, ssl `{invalid_packet, _}`) or the socket backend's stream
+parser. With Clean Session = 1 the connection process exits.
+""".
+t_publish_larger_than_max_packet_size(Config) ->
+    {_Limit, MaxSize} = connect_packet_size_limits(),
+    Topic = atom_to_binary(?FUNCTION_NAME),
+    Connect = emqx_frame:serialize(?CONNECT_PACKET(#mqtt_packet_connect{clientid = Topic})),
+    Publish = emqx_frame:serialize(
+        ?PUBLISH_PACKET(?QOS_0, Topic, undefined, binary:copy(<<"x">>, MaxSize + 1))
+    ),
+    CountBefore = listener_shutdown_count(Config, frame_too_large),
+    Socket = raw_connect(Config),
+    ok = raw_send(Socket, Connect),
+    [#mqtt_packet{header = #mqtt_packet_header{type = ?CONNACK}}] = recv_packets(Socket, 1),
+    {ok, {ok, _}} = ?wait_async_action(
+        begin
+            ok = raw_send(Socket, Publish),
+            ?assertEqual(ok, wait_socket_closed(Socket))
+        end,
+        #{?snk_kind := terminate, reason := {shutdown, frame_too_large}},
+        5000
+    ),
+    ?WAIT(
+        ?assertEqual(CountBefore + 1, listener_shutdown_count(Config, frame_too_large)), 5
+    ).
+
+-doc """
+`mqtt.max_packet_size` is a limit on the whole packet, fixed header included. A
+PUBLISH of exactly that size is accepted.
+""".
+t_publish_at_max_packet_size(Config) ->
+    {_Limit, MaxSize} = connect_packet_size_limits(),
+    Topic = atom_to_binary(?FUNCTION_NAME),
+    Connect = emqx_frame:serialize(?CONNECT_PACKET(#mqtt_packet_connect{clientid = Topic})),
+    Publish = publish_frame_of_size(Topic, MaxSize),
+    Socket = raw_connect(Config),
+    ok = raw_send(Socket, Connect),
+    [#mqtt_packet{header = #mqtt_packet_header{type = ?CONNACK}}] = recv_packets(Socket, 1),
+    ok = raw_send(Socket, Publish),
+    ?assertMatch(
+        [#mqtt_packet{header = #mqtt_packet_header{type = ?PUBACK}}], recv_packets(Socket, 1)
+    ),
+    ok = raw_close(Socket).
+
+-doc """
+A PUBLISH one byte larger than `mqtt.max_packet_size`, fixed header included,
+closes the connection with `frame_too_large`.
+""".
+t_publish_one_byte_over_max_packet_size(Config) ->
+    {_Limit, MaxSize} = connect_packet_size_limits(),
+    Topic = atom_to_binary(?FUNCTION_NAME),
+    Connect = emqx_frame:serialize(?CONNECT_PACKET(#mqtt_packet_connect{clientid = Topic})),
+    Publish = publish_frame_of_size(Topic, MaxSize + 1),
+    CountBefore = listener_shutdown_count(Config, frame_too_large),
+    Socket = raw_connect(Config),
+    ok = raw_send(Socket, Connect),
+    [#mqtt_packet{header = #mqtt_packet_header{type = ?CONNACK}}] = recv_packets(Socket, 1),
+    {ok, {ok, _}} = ?wait_async_action(
+        begin
+            ok = raw_send(Socket, Publish),
+            ?assertEqual(ok, wait_socket_closed(Socket))
+        end,
+        #{?snk_kind := terminate, reason := {shutdown, frame_too_large}},
+        5000
+    ),
+    ?WAIT(
+        ?assertEqual(CountBefore + 1, listener_shutdown_count(Config, frame_too_large)), 5
+    ).
+
+%% A QoS 1 PUBLISH whose whole size, fixed header included, is `Size' bytes.
+publish_frame_of_size(Topic, Size) ->
+    %% Topic length, topic and packet identifier.
+    VarHeaderSize = 2 + byte_size(Topic) + 2,
+    Frames = [
+        iolist_to_binary(
+            emqx_frame:serialize(
+                ?PUBLISH_PACKET(?QOS_1, Topic, 1, binary:copy(<<"x">>, PayloadSize))
+            )
+        )
+     || RemLenBytes <- [1, 2, 3, 4],
+        PayloadSize <- [Size - 1 - RemLenBytes - VarHeaderSize],
+        PayloadSize >= 0
+    ],
+    [Frame | _] = [F || F <- Frames, byte_size(F) =:= Size],
+    Frame.
 
 connect_packet_size_limits() ->
     Limit = emqx_config:get_zone_conf(default, [mqtt, max_connect_packet_size]),

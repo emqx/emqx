@@ -1371,6 +1371,88 @@ t_filter_by_source_and_action(_Config) ->
 
     ok.
 
+%% A repeated single-value query parameter uses its first value, as in the APIs that check
+%% their query parameters against the schema.
+t_repeated_enable_uses_first_value(_Config) ->
+    {201, #{<<"id">> := EnabledId}} = create_rule(#{<<"enable">> => true}),
+    {201, #{<<"id">> := DisabledId}} = create_rule(#{<<"enable">> => false}),
+    ?assertEqual(
+        {200, [EnabledId]},
+        list_rules_just_ids([{<<"enable">>, <<"true">>}, {<<"enable">>, <<"false">>}])
+    ),
+    ?assertEqual(
+        {200, [DisabledId]},
+        list_rules_just_ids([{<<"enable">>, <<"false">>}, {<<"enable">>, <<"true">>}])
+    ),
+    ok.
+
+t_repeated_pager_params_use_first_value(_Config) ->
+    lists:foreach(fun(_) -> {201, _} = create_rule() end, lists:seq(1, 3)),
+    {200, Single} = list_rules([{<<"page">>, <<"2">>}, {<<"limit">>, <<"1">>}]),
+    ?assertMatch(#{<<"meta">> := #{<<"page">> := 2, <<"limit">> := 1}, <<"data">> := [_]}, Single),
+    ?assertEqual(
+        {200, Single},
+        list_rules([
+            {<<"page">>, <<"2">>},
+            {<<"page">>, <<"1">>},
+            {<<"limit">>, <<"1">>},
+            {<<"limit">>, <<"3">>}
+        ])
+    ),
+    ok.
+
+t_repeated_filter_params_use_first_value(_Config) ->
+    {201, _} = create_rule(#{<<"id">> => <<"aaa">>, <<"sql">> => <<"select true from \"t/a\"">>}),
+    {201, _} = create_rule(#{<<"id">> => <<"bbb">>, <<"sql">> => <<"select true from \"t/b\"">>}),
+    ?assertEqual(
+        {200, [<<"aaa">>]},
+        list_rules_just_ids([{<<"like_id">>, <<"aa">>}, {<<"like_id">>, <<"bb">>}])
+    ),
+    ?assertEqual(
+        {200, [<<"bbb">>]},
+        list_rules_just_ids([{<<"from">>, <<"t/b">>}, {<<"from">>, <<"t/a">>}])
+    ),
+    ok.
+
+%% The first `ns' value is the namespace that is both authorized and queried.
+t_repeated_ns_uses_first_value(TCConfig0) when is_list(TCConfig0) ->
+    Node = node(),
+    {ok, APIKey} = erpc:call(Node, emqx_common_test_http, create_default_app, []),
+    TCConfig = [{node, Node}, {api_key, APIKey} | TCConfig0],
+    AuthHeaderGlobal = emqx_common_test_http:auth_header(APIKey),
+    NS1 = <<"ns1">>,
+    NS2 = <<"ns2">>,
+    AuthHeaderNS1 = ensure_namespaced_api_key(NS1, TCConfig),
+    AuthHeaderNS2 = ensure_namespaced_api_key(NS2, TCConfig),
+    {201, _} = create(rule_config(#{<<"id">> => <<"r1">>}), [
+        {auth_header, AuthHeaderNS1} | TCConfig
+    ]),
+    {201, _} = create(rule_config(#{<<"id">> => <<"r2">>}), [
+        {auth_header, AuthHeaderNS2} | TCConfig
+    ]),
+    ListNs = fun(AuthHeader, Namespaces) ->
+        emqx_bridge_v2_testlib:simple_request(#{
+            method => get,
+            url => emqx_mgmt_api_test_util:api_path(["rules"]),
+            auth_header => AuthHeader,
+            query_params => [{<<"ns">>, NS} || NS <- Namespaces]
+        })
+    end,
+    ?assertMatch(
+        {200, #{<<"data">> := [#{<<"id">> := <<"r1">>}]}},
+        ListNs(AuthHeaderGlobal, [NS1, NS2])
+    ),
+    ?assertMatch(
+        {200, #{<<"data">> := [#{<<"id">> := <<"r2">>}]}},
+        ListNs(AuthHeaderGlobal, [NS2, NS1])
+    ),
+    ?assertMatch(
+        {200, #{<<"data">> := [#{<<"id">> := <<"r1">>}]}},
+        ListNs(AuthHeaderNS1, [NS1, NS2])
+    ),
+    ?assertMatch({403, _}, ListNs(AuthHeaderNS1, [NS2, NS1])),
+    ok.
+
 %% Checks that creating a rule with a `null' JSON value id is forbidden.
 t_create_rule_with_null_id(_Config) ->
     ?assertMatch(
@@ -2309,11 +2391,7 @@ t_namespaced_crud(TCConfig0) when is_list(TCConfig0) ->
     ),
     ?assertNotReceive({publish, _}),
 
-    %% Root config
-    ?assertMatch({200, _}, get_rule_engine_config(TCConfigGlobal)),
-    ?assertMatch({200, _}, get_rule_engine_config(TCConfigNS1)),
-    ?assertMatch({200, _}, get_rule_engine_config(TCConfigNS2)),
-
+    %% Rule engine settings belong to the cluster.
     {200, RootConfig0} = get_rule_engine_config(TCConfigGlobal),
     ?assertMatch(
         {200, #{<<"jq_function_default_timeout">> := 1_000}},
@@ -2321,30 +2399,21 @@ t_namespaced_crud(TCConfig0) when is_list(TCConfig0) ->
             RootConfig0#{<<"jq_function_default_timeout">> := 1_000}, TCConfigGlobal
         )
     ),
-    ?assertMatch(
-        {200, #{<<"jq_function_default_timeout">> := 2_000}},
-        set_rule_engine_config(
-            RootConfig0#{<<"jq_function_default_timeout">> := 2_000}, TCConfigNS1
-        )
+    lists:foreach(
+        fun(TCConfigNS) ->
+            ?assertEqual({200, #{}}, get_rule_engine_config(TCConfigNS)),
+            ?assertEqual({200, #{}}, set_rule_engine_config(#{}, TCConfigNS)),
+            ?assertMatch(
+                {400, _},
+                set_rule_engine_config(#{<<"jq_function_default_timeout">> => 2_000}, TCConfigNS)
+            ),
+            ?assertMatch({200, #{<<"data">> := [_]}}, list(TCConfigNS))
+        end,
+        [TCConfigNS1, TCConfigNS2]
     ),
-    ?assertMatch(
-        {200, #{<<"jq_function_default_timeout">> := 3_000}},
-        set_rule_engine_config(
-            RootConfig0#{<<"jq_function_default_timeout">> := 3_000}, TCConfigNS2
-        )
-    ),
-
     ?assertMatch(
         {200, #{<<"jq_function_default_timeout">> := 1_000}},
         get_rule_engine_config(TCConfigGlobal)
-    ),
-    ?assertMatch(
-        {200, #{<<"jq_function_default_timeout">> := 2_000}},
-        get_rule_engine_config(TCConfigNS1)
-    ),
-    ?assertMatch(
-        {200, #{<<"jq_function_default_timeout">> := 3_000}},
-        get_rule_engine_config(TCConfigNS2)
     ),
 
     %% Viewer cannot mutate anything
@@ -2390,8 +2459,9 @@ t_namespaced_crud(TCConfig0) when is_list(TCConfig0) ->
     ?assertMatch({200, _}, update(IdNS1, ConfigNS1, TCConfigGlobal, #{ns => NS2})),
     ?assertMatch({200, _}, simulate(IdNS1, SimulateParams, TCConfigGlobal, #{ns => NS2})),
     ?assertMatch({204, _}, reset_metrics(IdNS1, TCConfigGlobal, #{ns => NS2})),
-    ?assertMatch({200, _}, get_rule_engine_config(TCConfigGlobal, #{ns => NS2})),
-    ?assertMatch({200, _}, set_rule_engine_config(RootConfig0, TCConfigGlobal, #{ns => NS2})),
+    ?assertEqual({200, #{}}, get_rule_engine_config(TCConfigGlobal, #{ns => NS2})),
+    ?assertEqual({200, #{}}, set_rule_engine_config(#{}, TCConfigGlobal, #{ns => NS2})),
+    ?assertMatch({400, _}, set_rule_engine_config(RootConfig0, TCConfigGlobal, #{ns => NS2})),
     ?assertMatch({204, _}, delete(IdNS1, TCConfigGlobal, #{ns => NS2})),
 
     %% Delete
@@ -3132,7 +3202,10 @@ t_namespaced_delete_cascade_partial_failure(TCConfig0) when is_list(TCConfig0) -
             lists:foreach(fun(Pid) -> Pid ! die end, MockerPids),
             #{?snk_kind := "mt_janitor_finished_ns", failed := false}
         ),
-    ?assertNot(?ON(N1, emqx_mt_state:is_tombstoned(Namespace))),
+    %% The janitor clears the tombstone on the core node that owns this namespace, which
+    %% is not `N1'.  The table is replicated asynchronously, so poll instead of reading
+    %% `N1' once.
+    ?retry(250, 40, false = ?ON(N1, emqx_mt_state:is_tombstoned(Namespace))),
     ?assertMatch(
         [],
         ?ON(N1, emqx_resource:list_instances())

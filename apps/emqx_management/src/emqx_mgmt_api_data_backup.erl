@@ -257,7 +257,9 @@ data_export(post, #{body := Params0} = Req) ->
         ok ?= emqx_mgmt_data_backup:validate_export_root_keys(Params),
         {ok, Opts} ?= emqx_mgmt_data_backup:parse_export_request(Params),
         {ok, #{filename := Filename} = File} ?= emqx_mgmt_data_backup:export(Opts),
-        {200, File#{filename => filename:basename(Filename)}}
+        Basename = filename:basename(Filename),
+        _ = minirest_handler:update_log_meta(#{operation_details => #{filename => Basename}}),
+        {200, File#{filename => Basename}}
     else
         {error, {unknown_root_keys, UnknownKeys}} ->
             Msg = iolist_to_binary([
@@ -378,9 +380,11 @@ data_import_checked(Namespace, FileNode, Filename, AllowMismatch, _Req) when is_
 do_data_import(FileNode, Filename, Namespace, AllowMismatch) ->
     CoreNode = core_node(FileNode),
     Opts0 = emqx_utils_maps:put_if(#{}, namespace, Namespace, is_binary(Namespace)),
-    Opts = emqx_utils_maps:put_if(
-        Opts0, allow_security_profile_mismatch, true, AllowMismatch =:= true
-    ),
+    Opts =
+        case AllowMismatch of
+            true -> Opts0#{allow_security_profile_mismatch => true};
+            _ -> Opts0
+        end,
     Res =
         try
             emqx_mgmt_data_backup_proto_v2:import_file(
@@ -769,7 +773,7 @@ safe_parse_node(BodyParams) ->
 safe_parse_node(#{<<"node">> := NodeBin}, Nodes) ->
     NodesBin = [erlang:atom_to_binary(N, utf8) || N <- Nodes],
     case lists:member(NodeBin, NodesBin) of
-        true -> erlang:binary_to_atom(NodeBin, utf8);
+        true -> erlang:binary_to_existing_atom(NodeBin, utf8);
         false -> {error, io_lib:format("Unknown node: ~s", [NodeBin])}
     end;
 safe_parse_node(_, _) ->

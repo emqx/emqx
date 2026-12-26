@@ -3,6 +3,12 @@
 %%--------------------------------------------------------------------
 
 -module(emqx_lwm2m_channel).
+
+-elvis([
+    {elvis_style, no_invalid_dynamic_calls, #{
+        ignore => [{emqx_lwm2m_channel, call_session, 3}]
+    }}
+]).
 -behaviour(emqx_gateway_channel).
 
 -include("emqx_lwm2m.hrl").
@@ -487,8 +493,7 @@ do_connect(Req, Result, Channel = #channel{clientinfo = OwnerInfo}, Iter) ->
                     end
             end;
         {error, ReasonCode, _NChannel} ->
-            ErrMsg = io_lib:format("Login Failed: ~ts", [ReasonCode]),
-            Payload = erlang:list_to_binary(lists:flatten(ErrMsg)),
+            Payload = <<"Login Failed: ", (emqx_gateway_utils:reason_text(ReasonCode))/binary>>,
             iter(
                 Iter,
                 reply({error, bad_request}, Payload, Req, Result),

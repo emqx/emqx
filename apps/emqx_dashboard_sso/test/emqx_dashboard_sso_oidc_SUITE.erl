@@ -1103,6 +1103,31 @@ t_client_jwks_redaction(TCConfig) ->
     ok.
 
 -doc """
+A `file://' client secret is saved to `cluster.hocon' as the same `file://' source, so
+the secret reads the same file when the node loads the config again.
+""".
+t_file_secret_saved_source(TCConfig) ->
+    start_apps(?FUNCTION_NAME, TCConfig),
+    Node = node(),
+    {ok, {Port, _Pid}} = emqx_utils_http_test_server:start_link(random, "/[...]"),
+    on_exit(fun() -> ok = emqx_utils_http_test_server:stop() end),
+    ok = emqx_utils_http_test_server:set_handler(fun oidc_content_type_handler/2),
+    Issuer = host(Port) ++ ?OIDC_PATH_PREFIX,
+    SecretFile = filename:join(?config(priv_dir, TCConfig), "oidc_client_secret"),
+    ok = file:write_file(SecretFile, <<"ZXhhbXBsZS1hcHAtc2VjcmV0\n">>),
+    Source = iolist_to_binary(["file://", SecretFile]),
+    Params = (oidc_provider_params_local_mock(Issuer))#{<<"secret">> => Source},
+
+    ?assertMatch({200, _}, create_backend(Node, Params, #{})),
+
+    {ok, Saved} = hocon:load(emqx_config:cluster_hocon_file()),
+    ?assertMatch(
+        #{<<"dashboard">> := #{<<"sso">> := #{<<"oidc">> := #{<<"secret">> := Source}}}},
+        Saved
+    ),
+    ok.
+
+-doc """
 Resubmitting the exact `GET' response as a `PUT' body must succeed and keep
 the configured JWKS. Before the fix, the redacted `client_jwks: "******"'
 failed schema validation (`matched_no_union_member') before the handler's
@@ -1229,6 +1254,33 @@ t_kanidm_cache_control_max_age_zero(TCConfig) ->
         end
     ),
     ?assertMatch([_ | _], supervisor:which_children(emqx_dashboard_sso_oidc_sup)),
+    ok.
+
+-doc """
+Checks that we return a clean 4xx error without stacktraces when attempting to login while
+the configured secret is a file reference to an inexistent file.
+""".
+t_missing_secret_file(TCConfig) ->
+    start_apps(?FUNCTION_NAME, TCConfig),
+    Node = node(),
+    {ok, {Port, _Pid}} = emqx_utils_http_test_server:start_link(random, "/[...]"),
+    on_exit(fun() -> ok = emqx_utils_http_test_server:stop() end),
+    ok = emqx_utils_http_test_server:set_handler(fun oidc_content_type_handler/2),
+
+    Issuer = host(Port) ++ ?OIDC_PATH_PREFIX,
+    ProviderParams0 = oidc_provider_params_local_mock(Issuer),
+    ProviderParams = ProviderParams0#{~"secret" := ~"file:///tmp/i/dont/exist"},
+
+    ?assertMatch({200, _}, create_backend(Node, ProviderParams, #{})),
+    ?assertMatch(
+        {401, _Headers, #{
+            ~"reason" := #{
+                ~"msg" := ~"failed_to_read_secret_file",
+                ~"reason" := ~"No such file or directory"
+            }
+        }},
+        login_sso(Node, #{})
+    ),
     ok.
 
 %% Mirrors a Kanidm-style discovery response: ES256 signing, `none' auth on the

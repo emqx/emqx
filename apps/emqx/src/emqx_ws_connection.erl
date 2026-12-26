@@ -52,7 +52,9 @@
     %% Sockname of the ws connection
     sockname :: emqx_types:peername(),
     %% Sock state
-    sockstate :: running | shutdown,
+    %% `tarpit` denotes a banned client that is held until the tarpit timer
+    %% fires; cowboy does not read from the socket any more.
+    sockstate :: running | shutdown | tarpit,
     %% MQTT Piggyback
     mqtt_piggyback :: single | multiple,
     %% Parse State (undefined before initialization)
@@ -175,10 +177,13 @@ call(WsPid, Req, Timeout) when is_pid(WsPid) ->
 %%--------------------------------------------------------------------
 
 init(Req, Opts) ->
-    case emqx_node_readiness:is_ready() of
-        true ->
+    case emqx_node_readiness:check_new_connection() of
+        ok ->
             do_init(Req, Opts);
-        false ->
+        {error, too_many_processes} ->
+            ok = emqx_node_readiness:log_process_limit_refusal(#{transport => ws}),
+            {ok, cowboy_req:reply(503, Req), #{}};
+        {error, node_not_ready} ->
             %% Refuse to serve before node boot completes: authn/authz
             %% hooks (e.g. from plugins) may not be installed yet.
             ?SLOG(info, #{msg => ws_connection_refused_before_boot_complete}),
@@ -282,7 +287,12 @@ check_request_origin(_Req, #{check_origin_enable := false}) ->
 %%
 
 websocket_init([ConnInfo, Opts]) ->
-    init_connection(ConnInfo, Opts).
+    try
+        init_connection(ConnInfo, Opts)
+    catch
+        Class:Reason:Stacktrace ->
+            raise_scrubbed(Class, Reason, Stacktrace)
+    end.
 
 init_connection(
     ConnInfo = #{peername := Peername, sockname := Sockname},
@@ -292,7 +302,10 @@ init_connection(
     MQTTPiggyback = get_ws_opt(Type, Listener, mqtt_piggyback),
     Channel = emqx_channel:init(ConnInfo, Opts),
     _ = tune_heap_size(Channel),
+    IdleTimeout = emqx_channel:get_mqtt_conf(Zone, idle_timeout),
     State0 = #state{
+        idle_timer = emqx_utils:start_timer(IdleTimeout, idle_timeout),
+        stats_timer = paused,
         peername = Peername,
         sockname = Sockname,
         sockstate = running,
@@ -314,12 +327,6 @@ tune_heap_size(Channel) ->
     of
         #{enable := false} -> ok;
         ShutdownPolicy -> emqx_utils:tune_heap_size(ShutdownPolicy)
-    end.
-
-get_stats_enable(Zone) ->
-    case emqx_config:get_zone_conf(Zone, [stats, enable]) of
-        true -> paused;
-        false -> disabled
     end.
 
 get_force_gc(Zone) ->
@@ -372,10 +379,16 @@ get_peer_info(Type, Listener, Req, Opts) ->
             {get_peer(Req, Opts), cowboy_req:cert(Req), Host}
     end.
 
-websocket_handle(Frame, State = #state{hibernated = true}) ->
-    websocket_handle(Frame, wakeup(State));
+websocket_handle(_Frame, State = #state{sockstate = tarpit}) ->
+    %% Frames that cowboy read before the socket became passive.
+    {ok, State, hibernate};
 websocket_handle(Frame, State) ->
-    handle_ws_frame(Frame, mark_active(State)).
+    try
+        handle_ws_frame(Frame, mark_active(maybe_wakeup(State)))
+    catch
+        Class:Reason:Stacktrace ->
+            raise_scrubbed(Class, Reason, Stacktrace)
+    end.
 
 handle_ws_frame({binary, Data}, State) ->
     on_frame_in(Data, State);
@@ -386,20 +399,35 @@ handle_ws_frame(Frame, State) when Frame =:= ping; Frame =:= pong ->
 handle_ws_frame({Frame, _}, State) when Frame =:= ping; Frame =:= pong ->
     {ok, State};
 handle_ws_frame({Frame, _}, State) ->
-    %% TODO: should not close the ws connection
-    ?LOG(error, #{msg => "unexpected_frame", frame => Frame}),
+    %% A client must send MQTT packets in binary data frames. The server must
+    %% close the connection when it receives any other data frame [MQTT-6.0.0-1].
+    ?TRACE("WS-MQTT", "unexpected_frame", #{frame => Frame}),
     {[{shutdown, unexpected_ws_frame}], State}.
 
-websocket_info(Info, State = #state{hibernated = true}) ->
-    websocket_info(Info, wakeup(State));
+%% A held connection does not wake up for a message.
+websocket_info(Info, State = #state{sockstate = tarpit}) ->
+    try
+        handle_tarpit_info(Info, State)
+    catch
+        Class:Reason:Stacktrace ->
+            raise_scrubbed(Class, Reason, Stacktrace)
+    end;
+websocket_info(Info, State) ->
+    try
+        dispatch_ws_info(Info, maybe_wakeup(State))
+    catch
+        Class:Reason:Stacktrace ->
+            raise_scrubbed(Class, Reason, Stacktrace)
+    end.
+
 %% A timer message is not activity. A connection that only wakes up for its own
 %% timers goes back to hibernation. Arm the hibernate timer again here, because
 %% a timer can fire while the connection is hibernated.
-websocket_info({timeout, TRef, hibernate}, State) ->
+dispatch_ws_info({timeout, TRef, hibernate}, State) ->
     handle_timeout(TRef, hibernate, State);
-websocket_info({timeout, TRef, Msg}, State) when is_reference(TRef) ->
+dispatch_ws_info({timeout, TRef, Msg}, State) when is_reference(TRef) ->
     handle_timeout(TRef, Msg, ensure_hibernate_timer(State));
-websocket_info(Info, State) ->
+dispatch_ws_info(Info, State) ->
     handle_ws_info(Info, mark_active(State)).
 
 handle_ws_info({call, From, Req}, State) ->
@@ -418,6 +446,41 @@ handle_ws_info({stop, Reason}, State) ->
     {[{shutdown, Reason}], State};
 handle_ws_info(Info, State) ->
     handle_info(Info, State).
+
+%% An exception in a callback makes cowboy end the process with that exception.
+%% Its reason and its stacktrace arguments can hold the connection state, and
+%% with it client data. Keep their shape only.
+-spec raise_scrubbed(error | exit | throw, term(), list()) -> no_return().
+raise_scrubbed(Class, Reason, Stacktrace) ->
+    erlang:raise(
+        Class,
+        emqx_utils_scrub:term(Reason),
+        emqx_utils_scrub:stacktrace(Stacktrace)
+    ).
+
+%% A banned client in the tarpit. Messages other than the tarpit timer and
+%% calls are dropped. A peer close is seen only when the tarpit timer fires.
+handle_tarpit_info({timeout, _TRef, {tarpit, Reason}}, State) ->
+    close_tarpit(Reason, State);
+handle_tarpit_info({call, From, Req}, State) ->
+    case handle_call(From, Req, State) of
+        {ok, NState} -> {ok, NState, hibernate};
+        Result -> Result
+    end;
+handle_tarpit_info(_Info, State) ->
+    {ok, State, hibernate}.
+
+%% Cowboy sends a WebSocket close frame each time it stops a handler, also
+%% for the `{shutdown, Reason}' command. The client must get no byte, so the
+%% process exits with an exit signal to itself, which takes effect before
+%% `exit/2' returns and cannot be caught. The socket closes with its owner.
+close_tarpit(Reason, State = #state{channel = Channel}) ->
+    Shutdown = {shutdown, Reason},
+    _ = emqx_channel:terminate(Shutdown, Channel),
+    ?TRACE("SOCKET", "websocket_terminated", #{reason => Shutdown}),
+    true = exit(self(), Shutdown),
+    %% Not reached.
+    {[{shutdown, Reason}], State}.
 
 websocket_close({_, ReasonCode, _Payload}, State) when is_integer(ReasonCode) ->
     websocket_close(ReasonCode, State);
@@ -482,7 +545,7 @@ handle_event({event, connected}, State = #state{channel = Channel}) ->
     ClientId = emqx_channel:info(clientid, Channel),
     ok = set_chan_stats(State),
     emqx_cm:insert_channel_info(ClientId, info(State), emqx_chan_stats:ref()),
-    resume_stats_timer(State);
+    State#state{stats_timer = emqx_connection_util:init_stats_timer(State#state.zone)};
 handle_event({event, disconnected}, State = #state{channel = Channel}) ->
     ClientId = emqx_channel:info(clientid, Channel),
     emqx_cm:set_chan_info(ClientId, info(State)),
@@ -639,6 +702,10 @@ parse_incoming(Data, Packets, State = #state{parse_state = ParseState, channel =
     try emqx_frame:parse(Data, ParseState) of
         {_More, NParseState} ->
             {lists:reverse(Packets), State#state{parse_state = NParseState}};
+        {?PACKET(?DISCONNECT) = Packet, _Rest, NParseState} ->
+            %% A client must not send more packets after DISCONNECT.
+            %% Do not parse the rest of the data.
+            {lists:reverse(Packets, [Packet]), State#state{parse_state = NParseState}};
         {Packet, Rest, NParseState} ->
             NState = State#state{parse_state = NParseState},
             parse_incoming(Rest, [Packet | Packets], NState)
@@ -698,7 +765,12 @@ handle_incoming(Packets = [?CONNECT_PACKET(ConnPkt) | _], State) ->
         State
     ),
     NState = cancel_idle_timer(State#state{parse_state = ParseState, serialize = Serialize}),
-    do_handle_incoming(Packets, NState);
+    case do_handle_incoming(Packets, NState) of
+        {Commands, FState = #state{sockstate = tarpit}} ->
+            {Commands, FState, hibernate};
+        Result ->
+            Result
+    end;
 handle_incoming(Packets, State) ->
     do_handle_incoming(Packets, State).
 
@@ -739,7 +811,9 @@ with_channel(Fun, Args, {FrameAcc, State = #state{channel = Channel, sockstate =
         {shutdown, Reason, Packet, NChannel} ->
             NState = State#state{channel = NChannel},
             Frames = handle_outgoing(Packet, NState),
-            order_shutdown(Reason, [Frames | FrameAcc], NState)
+            order_shutdown(Reason, [Frames | FrameAcc], NState);
+        {tarpit, Reason, Delay, NChannel} ->
+            enter_tarpit(Reason, Delay, FrameAcc, State#state{channel = NChannel})
     end;
 with_channel(_Fun, _Args, {FrameAcc, State = #state{sockstate = _NotRunning}}) ->
     {FrameAcc, State}.
@@ -767,6 +841,18 @@ handle_replies([], FrameAcc, State) ->
     {FrameAcc, State};
 handle_replies(Event, FrameAcc, State) ->
     handle_replies([Event], FrameAcc, State).
+
+%% Make the socket passive and send nothing. Cowboy's own `idle_timeout'
+%% would close the connection while no data arrives, so the tarpit timer
+%% takes its place. The hibernate timer, armed by the CONNECT frame, is
+%% cancelled too: the tarpit timer is the only timer left.
+enter_tarpit(Reason, Delay, FrameAcc, State = #state{hibernate_timer = HibernateTimer}) ->
+    ok = emqx_utils:cancel_timer(HibernateTimer),
+    _ = emqx_utils:start_timer(Delay, {tarpit, Reason}),
+    Commands = [{active, false}, {set_options, #{idle_timeout => infinity}}],
+    {[Commands | FrameAcc], State#state{
+        sockstate = tarpit, hibernate_timer = undefined, hibernate_after = infinity
+    }}.
 
 order_shutdown(Reason, FrameAcc, State) ->
     {[{shutdown, Reason} | FrameAcc], State#state{sockstate = shutdown}}.
@@ -839,6 +925,7 @@ serialize_packet_and_inc_stats(Packet, Serialize, State) ->
             _ = emqx_metrics:inc_global('delivery.dropped.too_large'),
             _ = emqx_metrics:inc_global('delivery.dropped'),
             _ = inc_outgoing_stats({error, message_too_large}, State),
+            ok = emqx_channel:notify_discarded(Packet),
             <<>>;
         Data ->
             ?TRACE("WS-MQTT", "mqtt_packet_sent", #{packet => Packet}),
@@ -943,15 +1030,9 @@ ensure_stats_timer(
         stats_timer = undefined
     }
 ) ->
-    Timeout = emqx_channel:get_mqtt_conf(Zone, idle_timeout),
-    State#state{stats_timer = emqx_utils:start_timer(Timeout, emit_stats)};
+    State#state{stats_timer = emqx_connection_util:start_stats_timer(Zone)};
 ensure_stats_timer(State) ->
     %% Either already active, disabled or paused.
-    State.
-
-resume_stats_timer(State = #state{stats_timer = paused}) ->
-    State#state{stats_timer = undefined};
-resume_stats_timer(State = #state{stats_timer = disabled}) ->
     State.
 
 %%--------------------------------------------------------------------
@@ -965,8 +1046,10 @@ mark_active(State = #state{recently_active = true}) ->
 mark_active(State) ->
     ensure_hibernate_timer(State#state{recently_active = true}).
 
-wakeup(State = #state{channel = Channel}) ->
-    State#state{hibernated = false, channel = emqx_channel:wakeup(Channel)}.
+maybe_wakeup(State = #state{hibernated = true, channel = Channel}) ->
+    State#state{hibernated = false, channel = emqx_channel:wakeup(Channel)};
+maybe_wakeup(State) ->
+    State.
 
 ensure_hibernate_timer(State = #state{hibernate_after = infinity}) ->
     State;
@@ -1039,16 +1122,10 @@ init_zone_specific_state(Zone, _Opts, #state{} = State0) ->
                 {Parser2, Serialize2}
         end,
     GcState = get_force_gc(Zone),
-    StatsTimer = get_stats_enable(Zone),
-    %% MQTT Idle Timeout
-    IdleTimeout = emqx_channel:get_mqtt_conf(Zone, idle_timeout),
-    IdleTimer = emqx_utils:start_timer(IdleTimeout, idle_timeout),
     State0#state{
         parse_state = Parser,
         serialize = Serialize,
         gc_state = GcState,
-        stats_timer = StatsTimer,
-        idle_timer = IdleTimer,
         hibernate_after = emqx_channel:get_mqtt_conf(Zone, hibernate_after),
         zone = Zone
     }.

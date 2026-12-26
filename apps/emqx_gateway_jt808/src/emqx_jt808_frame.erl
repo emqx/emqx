@@ -4,6 +4,12 @@
 
 -module(emqx_jt808_frame).
 
+-elvis([
+    {elvis_style, no_common_caveats_call, #{
+        ignore => [{emqx_jt808_frame, decode_cp_string, 4}, {emqx_jt808_frame, encode_cp_string, 4}]
+    }}
+]).
+
 -behaviour(emqx_gateway_frame).
 
 -include("emqx_jt808.hrl").
@@ -39,7 +45,7 @@
 
 -type frame() :: map().
 
--type phase() :: searching_head_hex7e | {escaping_hex7d, binary()}.
+-type phase() :: searching_head_hex7e | parsing_frame | escaping_hex7d.
 
 -type parser_state() :: #{
     data => binary(),
@@ -127,8 +133,11 @@ escape_head_hex7e(<<16#02, Rest/binary>>, State = #{data := Acc, phase := escapi
 escape_head_hex7e(<<16#01, Rest/binary>>, State = #{data := Acc, phase := escaping_hex7d}) ->
     %% corner case: 0x7d has been received in the end of last frame segment
     escape_frame(Rest, State#{data => append_byte(16#7d, Acc, max_length(State))});
-escape_head_hex7e(Rest, State = #{data := _Acc, phase := escaping_hex7d}) ->
-    %% continue parsing to escape 0x7d
+escape_head_hex7e(<<>>, State = #{phase := escaping_hex7d}) ->
+    {more, State};
+escape_head_hex7e(_Rest, #{phase := escaping_hex7d}) ->
+    error(invalid_message);
+escape_head_hex7e(Rest, State = #{phase := parsing_frame}) ->
     escape_frame(Rest, State).
 
 %% @doc Find the first 0x7E byte in the packet, returning the skipped prefix
@@ -168,6 +177,8 @@ escape_frame(Rest, State = #{data := Acc}) ->
                 data => <<>>, phase => searching_head_hex7e
             }};
         {more_data_follow, NRest} ->
+            {more, State#{data => NRest, phase => parsing_frame}};
+        {more_escape, NRest} ->
             {more, State#{data => NRest, phase => escaping_hex7d}}
     end.
 
@@ -181,7 +192,7 @@ do_escape_frame(<<16#7d, _Other:8, _Rest/binary>>, _Acc, _MaxLength) ->
 do_escape_frame(<<16#7d>>, Acc, _MaxLength) ->
     %% corner case: last byte of the frame segment is 0x7d,
     %% 0x01 or 0x02 is expected in next frame segment
-    {more_data_follow, Acc};
+    {more_escape, Acc};
 do_escape_frame(<<16#7e, _Rest/binary>>, <<>>, _MaxLength) ->
     %% empty message
     error(invalid_message);
@@ -806,7 +817,7 @@ serialize(Json, Opts) ->
     ProtoVer = maps:get(<<"proto_ver">>, Header, ?PROTO_VER_2013),
     BodyStream = serialize_body(maps:get(<<"msg_id">>, Header), Body, ProtoVer, Opts),
     %% TODO: encrypt body here
-    HeaderStream = serialize_header(Header#{<<"len">> => size(BodyStream)}),
+    HeaderStream = serialize_header(Header#{<<"len">> => byte_size(BodyStream)}),
     packet(<<HeaderStream/binary, BodyStream/binary>>).
 
 serialize_header(
@@ -1518,7 +1529,7 @@ encode_cp_dword(Id, Value, Acc) ->
 encode_cp_string(Id, StringBinary, Acc, Opts) ->
     FieldName = list_to_atom("client_param_" ++ integer_to_list(Id)),
     EncodedString = maybe_encode_string(StringBinary, FieldName, Opts),
-    Length = size(EncodedString),
+    Length = byte_size(EncodedString),
     <<Acc/binary, Id:?DWORD, Length:?BYTE, EncodedString/binary>>.
 
 -spec encode_cp_byte8(integer(), binary(), binary()) -> binary().
@@ -1529,7 +1540,7 @@ encode_cp_byte8(Id, Base64Binary, Acc) ->
 -spec encode_cp_reserved(integer(), binary(), binary()) -> binary().
 encode_cp_reserved(Id, Base64Binary0, Acc) ->
     Binary = base64:decode(Base64Binary0),
-    Length = size(Binary),
+    Length = byte_size(Binary),
     <<Acc/binary, Id:?DWORD, Length:?BYTE, Binary/binary>>.
 
 packet(Binary) ->
@@ -1565,7 +1576,7 @@ from_bcd(<<N1:4, N2:4, Rest/binary>>, Acc) ->
     from_bcd(Rest, Acc ++ [$0 + N1, $0 + N2]).
 
 to_bcd(String, BCDMaxSize) ->
-    StringSize = size(String),
+    StringSize = byte_size(String),
     Prefix =
         case StringSize < BCDMaxSize of
             true -> padding_zero(BCDMaxSize * 2 - StringSize, <<>>);
@@ -1600,7 +1611,7 @@ maybe_append_fragment(Binary, 1, Total, Seq) ->
 check(Bin) ->
     case check(Bin, undefined) of
         true ->
-            Size = size(Bin) - 1,
+            Size = byte_size(Bin) - 1,
             <<Msg:Size/binary, _:8>> = Bin,
             Msg;
         false ->
@@ -1626,7 +1637,7 @@ cal_xor(C, XorValue) ->
 remove_tail_zero(<<>>) ->
     <<>>;
 remove_tail_zero(Bin) ->
-    LastIdx = search_tail_zero_pos(Bin, size(Bin) - 1),
+    LastIdx = search_tail_zero_pos(Bin, byte_size(Bin) - 1),
     binary:part(Bin, 0, LastIdx + 1).
 
 search_tail_zero_pos(_Bin, 0) ->

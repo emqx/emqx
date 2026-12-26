@@ -19,7 +19,7 @@ The entries live in `persistent_term`, under three kinds of key:
 - `{emqx_connection_conf, Listener, Zone, conf}`: the `#conf{}` record of a
   connection on that listener in that zone. It holds the listener settings
   (`active_n`, `sendq_watermark`) and the zone settings (`hibernate_after`,
-  `minor_gc_after`, `force_gc`, `force_shutdown`).
+  `minor_gc_every`, `minor_gc_after`, `force_gc`, `force_shutdown`).
 - `{emqx_connection_conf, Zone, session}`: the `#session_conf{}` record of
   in-memory sessions in the zone.
 
@@ -62,6 +62,7 @@ the current config, since an application restart can load a different config.
     pre_connect_codec/1,
     post_connect_codec/4,
     conn_conf/2,
+    spawn_opts/2,
     session_conf/1,
     post_zone_config_update/2,
     listeners_changed/1,
@@ -183,6 +184,14 @@ post_connect_codec(Zone, ProtoVer, ParseState, SerializeOpts) ->
         _ ->
             {ParseState, SerializeOpts}
     end.
+
+-doc "Return the spawn options for a new TCP or TLS connection in the zone.".
+-spec spawn_opts(listener(), emqx_types:zone()) -> [term()].
+spawn_opts({Type, _Name}, Zone) when Type =:= tcp; Type =:= ssl ->
+    %% TODO: Apply min_heap_size updates to existing connections, including zone changes.
+    [{min_heap_size, emqx_config:get_zone_conf(Zone, [mqtt, min_heap_size])}];
+spawn_opts(_Listener, _Zone) ->
+    [].
 
 -doc "Return the settings of a connection on the listener in the zone.".
 -spec conn_conf(listener(), emqx_types:zone()) -> conn_conf().
@@ -430,7 +439,11 @@ build_conn_conf(
     Zone,
     ListenerConf,
     #{
-        mqtt := #{hibernate_after := HibernateAfter, minor_gc_after := MinorGcAfter},
+        mqtt := #{
+            hibernate_after := HibernateAfter,
+            minor_gc_every := MinorGcEvery,
+            minor_gc_after := MinorGcAfter
+        },
         force_gc := ForceGc,
         force_shutdown := ForceShutdown
     }
@@ -442,6 +455,7 @@ build_conn_conf(
         active_n = ActiveN,
         sendq_watermark = Watermark,
         hibernate_after = HibernateAfter,
+        minor_gc_every = MinorGcEvery,
         minor_gc_after = MinorGcAfter,
         force_gc = force_gc(ForceGc),
         force_shutdown = ForceShutdown

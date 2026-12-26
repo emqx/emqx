@@ -611,6 +611,10 @@ stop_control_client(Client) ->
     ok = emqx_bridge_gcp_pubsub_client:stop(Client),
     ok.
 
+pubsub_publish(TCConfig, Messages) ->
+    Topic = get_config(pubsub_topic, TCConfig),
+    pubsub_publish(TCConfig, Topic, Messages).
+
 pubsub_publish(TCConfig, Topic, Messages0) ->
     pubsub_publish(TCConfig, get_config(project_id, TCConfig), Topic, Messages0).
 
@@ -2221,6 +2225,83 @@ t_permission_denied_worker(TCConfig) ->
     ),
     ok.
 
+-doc """
+Verifies that we attempt to recreate the subscription if we get a 403 error during async
+pull.
+""".
+t_permission_denied_during_pull(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    {201, #{~"status" := ~"connected"}} = create_source_api(TCConfig, #{}),
+    emqx_common_test_helpers:with_mocks(
+        #{
+            emqx_bridge_gcp_pubsub_consumer_worker =>
+                #{
+                    reply_delegator =>
+                        fun(WorkerPid, pull_async = Action, SourceResId, _Result) ->
+                            meck:passthrough([
+                                WorkerPid, Action, SourceResId, permission_denied_response()
+                            ])
+                        end
+                },
+            emqx_bridge_gcp_pubsub_client =>
+                #{
+                    query_sync =>
+                        fun(PreparedRequest = ?PREPARED_REQUEST_PAT(Method, _Path, _Body), Client) ->
+                            case Method =:= put of
+                                true ->
+                                    permission_denied_response();
+                                false ->
+                                    meck:passthrough([PreparedRequest, Client])
+                            end
+                        end
+                }
+        },
+
+        fun() ->
+            pubsub_publish(TCConfig, [#{~"data" => #{~"value" => ~"ping"}}]),
+            ?retry(
+                200,
+                10,
+                ?assertMatch(
+                    {200, #{<<"status">> := <<"disconnected">>}},
+                    get_source_api(TCConfig)
+                )
+            )
+        end
+    ),
+    ok.
+
+-doc """
+Checks that we throttle pull async retries when a 429, 500, 502, 503 or 504 error is
+returned.
+""".
+t_server_errors_during_pull(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    {201, #{~"status" := ~"connected"}} = create_source_api(TCConfig, #{}),
+    lists:foreach(
+        fun(StatusCode) ->
+            emqx_common_test_helpers:with_mock(
+                emqx_bridge_gcp_pubsub_consumer_worker,
+                reply_delegator,
+                fun(WorkerPid, pull_async = Action, SourceResId, _Result) ->
+                    FakeResult = {error, #{status_code => StatusCode, body => ~"mocked_error"}},
+                    meck:passthrough([WorkerPid, Action, SourceResId, FakeResult])
+                end,
+                fun() ->
+                    ct:pal("testing with status code ~b", [StatusCode]),
+                    {_, {ok, _}} =
+                        ?wait_async_action(
+                            pubsub_publish(TCConfig, [#{~"data" => #{~"value" => ~"ping"}}]),
+                            #{?snk_kind := "gcp_consumer_worker_throttled_pull_async"},
+                            5_000
+                        )
+                end
+            )
+        end,
+        [429, 500, 502, 503, 504]
+    ),
+    ok.
+
 t_unauthenticated_worker(TCConfig) ->
     ?check_trace(
         begin
@@ -2623,6 +2704,35 @@ t_clear_stuck_unhealthy(TCConfig) ->
             {200, #{<<"status">> := <<"connected">>}},
             get_source_api(TCConfig)
         )
+    ),
+    ok.
+
+-doc """
+Verifies that we set the shortest TTL possible (1 day) when probing a source.
+""".
+t_probe_subscription_ttl(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{
+        ~"pool_size" => 1
+    }),
+    Mod = emqx_bridge_gcp_pubsub_client,
+    ok = meck:new(Mod, [passthrough]),
+    GetCreateResps = fun() ->
+        [
+            emqx_utils_json:decode(Raw)
+         || {_, {_, query_sync, [?PREPARED_REQUEST_PAT(put, _, Raw), _]}, _} <-
+                meck:history(Mod)
+        ]
+    end,
+    {204, _} = probe_source_api(TCConfig, #{}),
+    ?assertMatch(
+        [#{~"expirationPolicy" := #{~"ttl" := ~"86400s"}}],
+        GetCreateResps()
+    ),
+    meck:reset(Mod),
+    {201, _} = create_source_api(TCConfig, #{}),
+    ?assertMatch(
+        [#{} = Req] when not is_map_key(~"expirationPolicy", Req),
+        GetCreateResps()
     ),
     ok.
 

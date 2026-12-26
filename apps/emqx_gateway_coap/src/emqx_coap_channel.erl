@@ -22,6 +22,7 @@
 -export([
     init/2,
     handle_in/2,
+    handle_udp_proxy_in/3,
     handle_frame_error/2,
     handle_deliver/2,
     handle_timeout/3,
@@ -35,6 +36,10 @@
 ]).
 
 -export_type([channel/0]).
+
+-ifdef(TEST).
+-export([merge_takeover_clientinfo/3, can_resume_with_peercert/2]).
+-endif.
 
 -include("emqx_coap.hrl").
 -include_lib("emqx/include/logger.hrl").
@@ -61,7 +66,13 @@
     %% Session token to identity this connection
     token :: binary() | undefined,
     %% CoAP block-wise transfer state
-    blockwise :: emqx_coap_blockwise:state()
+    blockwise :: emqx_coap_blockwise:state(),
+    %% The UDP source of the request being handled: the UDP proxy that
+    %% delivered it, or `undefined' for a connection without a UDP proxy.
+    %% It is `client' while a request with the client's token is handled, see
+    %% call_session_as_client/2. Between requests it is the source of the
+    %% downlink.
+    source = undefined :: emqx_coap_tm:source()
 }).
 
 -type channel() :: #channel{}.
@@ -158,7 +169,8 @@ init(
         heartbeat = Heartbeat,
         connection_required = maps:get(connection_required, Config, false),
         conn_state = idle,
-        blockwise = emqx_coap_blockwise:new(emqx_coap_blockwise:default_opts(coap))
+        blockwise = emqx_coap_blockwise:new(emqx_coap_blockwise:default_opts(coap)),
+        source = maps:get(udp_proxy_id, Config, undefined)
     }.
 
 validator(Action, Topic, Ctx, ClientInfo) ->
@@ -202,6 +214,33 @@ handle_in(Msg, Channel0) ->
                 _ ->
                     call_session(handle_response, Msg, Channel)
             end
+    end.
+
+%% A message from a UDP source that is not the current downlink of this channel.
+%% Only a request carries the client ID and token that check_auth_state/2 can
+%% verify, so other messages are dropped. The source can send them once one of
+%% its requests has been accepted and the downlink has moved to it.
+%% The session handles the request as one from `ProxyId'. The channel keeps
+%% `ProxyId' as its source only when the downlink moves to it.
+-spec handle_udp_proxy_in(coap_message() | {frame_error, any()}, pid(), channel()) ->
+    {ok, channel()}
+    | {ok, replies(), channel()}
+    | {shutdown, Reason :: term(), channel()}
+    | {shutdown, Reason :: term(), replies(), channel()}.
+handle_udp_proxy_in(Msg, ProxyId, Channel = #channel{source = Downlink}) ->
+    case emqx_coap_message:is_request(Msg) of
+        true ->
+            Result = handle_in(Msg, Channel#channel{source = ProxyId}),
+            case udp_proxy_decision(Result) of
+                commit -> Result;
+                reject -> set_result_source(Downlink, Result)
+            end;
+        false ->
+            ?SLOG(debug, #{
+                msg => "drop_coap_message_from_non_downlink_udp_source",
+                message => emqx_coap_frame:format(Msg)
+            }),
+            {ok, Channel}
     end.
 
 handle_frame_error(Reason, Channel) ->
@@ -305,6 +344,7 @@ handle_call(
         'session.subscribed',
         [ClientInfo, MountedTopic, NSubOpts]
     ),
+    %% Keep the mounted topic for notification matching and REST API listing.
     SubReq = #{topic => MountedTopic, token => Token, subopts => NSubOpts},
     NSession = emqx_coap_session:update_subscription(SubReq, Session),
     {reply, {ok, {MountedTopic, NSubOpts}}, [{event, updated}], Channel#channel{session = NSession}};
@@ -340,17 +380,23 @@ handle_call(subscriptions, _From, Channel = #channel{session = Session}) ->
     {reply, {ok, maps:to_list(Subs)}, Channel};
 handle_call({check_token, ReqToken}, _From, Channel = #channel{token = Token}) ->
     {reply, ReqToken == Token, Channel};
+handle_call({check_token_and_get_clientinfo, ReqToken}, From, Channel) ->
+    %% A node that runs an earlier release sends this form. It names no peer
+    %% certificate.
+    handle_call({check_token_and_get_clientinfo, ReqToken, undefined}, From, Channel);
 handle_call(
-    {check_token_and_get_clientinfo, ReqToken},
+    {check_token_and_get_clientinfo, ReqToken, ReqPeercert},
     _From,
-    Channel = #channel{token = Token, clientinfo = ClientInfo}
+    Channel = #channel{token = Token, conninfo = ConnInfo, clientinfo = ClientInfo}
 ) ->
-    %% Do not propagate sensitive credentials via takeover probing API.
-    SanitizedClientInfo = maps:remove(password, ClientInfo),
+    Peercert = maps:get(peercert, ConnInfo, undefined),
     Reply =
-        case ReqToken == Token of
-            true -> {ok, SanitizedClientInfo};
-            false -> false
+        case ReqToken == Token andalso can_resume_with_peercert(Peercert, ReqPeercert) of
+            true ->
+                %% Do not propagate sensitive credentials via takeover probing API.
+                {ok, maps:remove(password, ClientInfo)};
+            false ->
+                false
         end,
     {reply, Reply, Channel};
 handle_call(kick, _From, Channel) ->
@@ -493,7 +539,7 @@ check_token(Msg, Channel) ->
         false ->
             case {ReqClientId, ReqToken} of
                 {ClientId, Token} when ReqClientId =/= undefined, ReqToken =/= undefined ->
-                    with_udp_proxy_decision(commit, call_session(handle_request, Msg, Channel));
+                    with_udp_proxy_decision(commit, call_session_as_client(Msg, Channel));
                 {ClientId, ReqToken1} when
                     ReqClientId =/= undefined, ReqToken1 =/= undefined, ReqToken1 =/= Token
                 ->
@@ -504,7 +550,18 @@ check_token(Msg, Channel) ->
                     ReqToken1 =/= undefined,
                     ReqClientId1 =/= ClientId
                 ->
-                    try_takeover_with_token(Msg, ReqClientId1, ReqToken1, Channel);
+                    case Token of
+                        undefined ->
+                            %% No client has connected on this channel yet, so it
+                            %% can resume the session of the client that the
+                            %% request names.
+                            try_takeover_with_token(Msg, ReqClientId1, ReqToken1, Channel);
+                        _ ->
+                            %% This channel already serves another client. It
+                            %% keeps that client, also when the token is valid
+                            %% for the client ID in the request.
+                            with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel))
+                    end;
                 _ ->
                     with_udp_proxy_decision(reject, missing_token_or_clientid_reply(Msg, Channel))
             end
@@ -573,8 +630,12 @@ connectionless_unauthorized_reply(Msg, Channel) ->
     Reply = emqx_coap_message:piggyback({error, unauthorized}, Msg),
     {ok, {outgoing, Reply}, Channel}.
 
-try_takeover_with_token(Msg, ReqClientId, ReqToken, Channel) ->
-    case emqx_gateway_cm:call(coap, ReqClientId, {check_token_and_get_clientinfo, ReqToken}) of
+try_takeover_with_token(Msg, ReqClientId, ReqToken, Channel = #channel{conninfo = ConnInfo}) ->
+    %% The channel that holds the session checks the token and the peer
+    %% certificate of this connection.
+    Peercert = maps:get(peercert, ConnInfo, undefined),
+    Req = {check_token_and_get_clientinfo, ReqToken, Peercert},
+    case emqx_gateway_cm:call(coap, ReqClientId, Req) of
         {ok, ResumeClientInfo} ->
             takeover_and_handle_request(Msg, ReqClientId, ReqToken, ResumeClientInfo, Channel);
         undefined ->
@@ -603,13 +664,29 @@ takeover_and_handle_request(Msg, ReqClientId, ReqToken, ResumeClientInfo, Channe
                 token = ReqToken
             },
             NChannel = ensure_connected(Channel0),
-            with_udp_proxy_decision(commit, call_session(handle_request, Msg, NChannel));
+            %% The channel is connected without a connection request. The
+            %% connection process writes the channel info on this event.
+            Result = with_connected_event(call_session_as_client(Msg, NChannel)),
+            with_udp_proxy_decision(commit, Result);
         {ok, #{present := false}} ->
             ok = maybe_unregister_channel(ReqClientId),
+            %% The session can be resumed and then not be handed over. This
+            %% channel serves no client, so each subscription it has comes
+            %% from that resume.
+            ok = unsubscribe_all(),
             with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel));
         _ ->
             with_udp_proxy_decision(reject, invalid_token_reply(Msg, Channel))
     end.
+
+with_connected_event({ok, Channel}) ->
+    {ok, [{event, connected}], Channel};
+with_connected_event({ok, Reply, Channel}) when is_tuple(Reply) ->
+    {ok, [Reply, {event, connected}], Channel};
+with_connected_event({ok, Replies, Channel}) when is_list(Replies) ->
+    {ok, Replies ++ [{event, connected}], Channel};
+with_connected_event(Shutdown) ->
+    Shutdown.
 
 with_udp_proxy_decision(Decision, {ok, Channel}) ->
     {ok, {udp_proxy, Decision}, Channel};
@@ -620,20 +697,50 @@ with_udp_proxy_decision(Decision, {ok, Replies, Channel}) when is_list(Replies) 
 with_udp_proxy_decision(_Decision, Shutdown) ->
     Shutdown.
 
-merge_takeover_clientinfo(ReqClientId, ClientInfo0, ResumeClientInfo) ->
-    BaseClientInfo = ClientInfo0#{clientid => ReqClientId},
+%% The decision that the connection takes from the replies: the last one, or
+%% `reject' when there is none.
+udp_proxy_decision({ok, {udp_proxy, Decision}, _Channel}) ->
+    Decision;
+udp_proxy_decision({ok, Replies, _Channel}) when is_list(Replies) ->
     lists:foldl(
-        fun(Key, Acc) ->
-            case maps:find(Key, ResumeClientInfo) of
-                {ok, Value} ->
-                    Acc#{Key => Value};
-                error ->
-                    Acc
-            end
+        fun
+            ({udp_proxy, Decision}, _Acc) -> Decision;
+            (_Reply, Acc) -> Acc
         end,
-        BaseClientInfo,
-        [username, is_superuser, auth_expire_at, mountpoint, enable_authn]
-    ).
+        reject,
+        Replies
+    );
+udp_proxy_decision(_Result) ->
+    reject.
+
+%% The channel is the last element of each result.
+set_result_source(Source, Result) ->
+    N = tuple_size(Result),
+    Channel = element(N, Result),
+    setelement(N, Result, Channel#channel{source = Source}).
+
+%% A session that was created with a peer certificate can be resumed only by a
+%% connection that presents the same certificate.
+can_resume_with_peercert(Peercert, ReqPeercert) when is_binary(Peercert) ->
+    Peercert =:= ReqPeercert;
+can_resume_with_peercert(nossl, _ReqPeercert) ->
+    true;
+can_resume_with_peercert(undefined, _ReqPeercert) ->
+    true;
+can_resume_with_peercert(_Peercert, _ReqPeercert) ->
+    false.
+
+%% Client info keys that describe the connection which received the request.
+%% `dn' and `cn' come from the peer certificate of that connection.
+-define(TAKEOVER_CONN_KEYS, [zone, listener, protocol, peerhost, peername, sockport, dn, cn]).
+
+%% Build the client info of the resumed session. All keys come from the resumed
+%% client info (the authentication result included), except the connection keys,
+%% which come from the channel that received the request.
+merge_takeover_clientinfo(ReqClientId, ClientInfo0, ResumeClientInfo) ->
+    ResumeInfo = maps:without(?TAKEOVER_CONN_KEYS, ResumeClientInfo),
+    ConnFacts = maps:with(?TAKEOVER_CONN_KEYS, ClientInfo0),
+    maps:merge(ResumeInfo, ConnFacts#{clientid => ReqClientId}).
 
 invalid_token_reply(Msg, Channel) ->
     ErrMsg = <<"Invalid token or clientid in connection mode">>,
@@ -644,6 +751,12 @@ missing_token_or_clientid_reply(Msg, Channel) ->
     ErrMsg = <<"Missing token or clientid in connection mode">>,
     Reply = emqx_coap_message:piggyback({error, bad_request}, ErrMsg, Msg),
     {ok, {outgoing, Reply}, Channel}.
+
+unsubscribe_all() ->
+    lists:foreach(
+        fun({Topic, _SubOpts}) -> ok = emqx_broker:unsubscribe(Topic) end,
+        emqx_broker:subscriptions(self())
+    ).
 
 maybe_unregister_channel(ReqClientId) ->
     try emqx_gateway_cm:unregister_channel(coap, ReqClientId) of
@@ -728,6 +841,39 @@ auth_connect(_Input, Channel) ->
             }),
             {error, Reason}
     end.
+
+%% Checks the credentials of a connection request that a connected channel
+%% receives. The channel keeps its client, so the result is not kept. The
+%% check does not use the attributes that the connected client got from its
+%% own authentication.
+authenticate_connection_request(
+    ReqClientId, Queries, #channel{ctx = Ctx, clientinfo = ClientInfo0}
+) ->
+    ClientInfo = (maps:without([client_attrs, auth_expire_at], ClientInfo0))#{
+        clientid => ReqClientId,
+        username => maps:get(<<"username">>, Queries, undefined),
+        password => maps:get(<<"password">>, Queries, undefined),
+        is_superuser => false
+    },
+    case emqx_gateway_ctx:authenticate(Ctx, ClientInfo) of
+        {ok, _} ->
+            ok;
+        {error, Reason} ->
+            ?SLOG(warning, #{
+                msg => "client_login_failed",
+                username => maps:get(username, ClientInfo),
+                clientid => ReqClientId,
+                reason => Reason
+            }),
+            {error, Reason}
+    end.
+
+login_failed_payload(ReasonCode) ->
+    <<"Login Failed: ", (emqx_gateway_utils:reason_text(ReasonCode))/binary>>.
+
+bad_request_payload(Msg) ->
+    iolist_to_binary(io_lib:format("Bad Request: ~ts", [Msg])).
+
 process_connect(Channel, Msg, Result, Iter) ->
     #channel{ctx = Ctx, session = Session, conninfo = ConnInfo, clientinfo = ClientInfo} = Channel,
     SessFun = fun(_, _) -> Session end,
@@ -798,6 +944,10 @@ ensure_disconnected(Reason, Channel) ->
     Channel#channel{conninfo = NConnInfo, conn_state = disconnected}.
 shutdown(Reason, Channel) -> {shutdown, Reason, Channel}.
 shutdown_and_reply(Reason, Reply, Channel) -> {shutdown, Reason, Reply, Channel}.
+
+call_session(handle_request, Msg, #channel{session = Session, source = Source} = Channel) ->
+    Result = emqx_coap_session:handle_request(Source, Msg, Session),
+    handle_result(Result, Channel);
 call_session(Fun, Msg, #channel{session = Session} = Channel) ->
     Result0 = emqx_coap_session:Fun(Msg, Session),
     {Result, Channel1} = maybe_attach_blockwise_to_session_result(Fun, Msg, Result0, Channel),
@@ -866,6 +1016,14 @@ clear_observe_blockwise(
     Channel#channel{blockwise = BW0#{server_tx_block2 => ServerTx}};
 clear_observe_blockwise(_Token, Channel) ->
     Channel.
+
+%% A request with the client ID and the token of the client. Only the client
+%% can send it, and it can send it from any address, also when its address
+%% changes between a request and its retransmission. So the exchange is not
+%% tied to the source of the request.
+call_session_as_client(Msg, #channel{source = Source} = Channel) ->
+    Result = call_session(handle_request, Msg, Channel#channel{source = client}),
+    set_result_source(Source, Result).
 
 handle_result(Result, Channel) ->
     iter(
@@ -993,8 +1151,7 @@ process_connection({open, Req}, Result, Channel = #channel{conn_state = idle}, I
         {ok, _Input, NChannel} ->
             process_connect(ensure_connected(NChannel), Req, Result, Iter);
         {error, ReasonCode, NChannel} ->
-            ErrMsg = io_lib:format("Login Failed: ~ts", [ReasonCode]),
-            Payload = iolist_to_binary(ErrMsg),
+            Payload = login_failed_payload(ReasonCode),
             Reply = emqx_coap_message:piggyback({error, bad_request}, Payload, Req),
             process_shutdown(Reply, Result, NChannel, Iter)
     end;
@@ -1005,14 +1162,22 @@ process_connection(
     Iter
 ) when ConnState == connected ->
     Queries = emqx_coap_message:extract_uri_query(Req),
-    ErrMsg0 =
+    Payload =
         case Queries of
-            #{<<"clientid">> := ClientId} -> "client has connected";
-            #{<<"clientid">> := ReqClientId} -> ["channel has registered by: ", ReqClientId];
-            _ -> "invalid queries"
+            #{<<"clientid">> := ReqClientId} ->
+                %% Without valid credentials the request gets the answer that
+                %% a connection request for a client that is not connected gets.
+                case authenticate_connection_request(ReqClientId, Queries, Channel) of
+                    ok when ReqClientId =:= ClientId ->
+                        bad_request_payload("client has connected");
+                    ok ->
+                        bad_request_payload(["channel has registered by: ", ReqClientId]);
+                    {error, ReasonCode} ->
+                        login_failed_payload(ReasonCode)
+                end;
+            _ ->
+                bad_request_payload("invalid queries")
         end,
-    ErrMsg = io_lib:format("Bad Request: ~ts", [ErrMsg0]),
-    Payload = iolist_to_binary(ErrMsg),
     iter(Iter, reply({error, bad_request}, Payload, Req, Result), Channel);
 process_connection({close, Msg}, _, Channel, _) ->
     Queries = emqx_coap_message:extract_uri_query(Msg),
@@ -1054,13 +1219,14 @@ apply_management_observe_update(Result, Channel) ->
 process_reply(
     Reply,
     Result,
-    #channel{session = Session, blockwise = BW0, conninfo = ConnInfo, ctx = Ctx} = Channel,
+    #channel{source = Source, session = Session, blockwise = BW0, conninfo = ConnInfo, ctx = Ctx} =
+        Channel,
     _
 ) ->
     Req = maps:get(request_msg, Result, undefined),
     PeerKey = maps:get(peername, ConnInfo, undefined),
     {Reply1, BW1} = maybe_prepare_block2_reply(Req, Reply, PeerKey, Ctx, BW0),
-    Session2 = emqx_coap_session:set_reply(Reply1, Session),
+    Session2 = emqx_coap_session:set_reply(Source, Reply1, Session),
     DrainResult = emqx_coap_session:drain_pending_observe_notifications(Session2, BW1),
     Session3 = maps:get(session, DrainResult),
     BW2 = maps:get(blockwise, DrainResult),

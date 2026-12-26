@@ -12,6 +12,8 @@
 -include_lib("emqx/include/emqx_hooks.hrl").
 -include_lib("emqx_utils/include/emqx_message.hrl").
 -include_lib("emqx_cluster_link/include/emqx_cluster_link.hrl").
+-include_lib("emqx/include/emqx_config.hrl").
+-include_lib("emqx/include/emqx_managed_certs.hrl").
 
 -compile(export_all).
 -compile(nowarn_export_all).
@@ -46,6 +48,61 @@ end_per_testcase(TCName, Config) ->
     emqx_common_test_helpers:end_per_testcase(?MODULE, TCName, Config).
 
 %%
+
+t_protocol_error_logging('init', Config) ->
+    Config;
+t_protocol_error_logging('end', _Config) ->
+    snabbkaffe:stop().
+
+t_protocol_error_logging(_Config) ->
+    Invalid = #{'$op' => <<"route">>, 10 => <<"actor">>, 11 => 1, 12 => [invalid]},
+    Unknown = #{'$op' => <<"future_operation">>, payload => <<"private-data">>},
+    ?check_trace(
+        begin
+            lists:foreach(
+                fun(Operation) ->
+                    Msg = emqx_message:make(
+                        undefined, 0, ?ROUTE_TOPIC(<<"remote">>), term_to_binary(Operation)
+                    ),
+                    {stop, OutMsg} = emqx_cluster_link:on_message_publish(Msg),
+                    ?assertEqual(true, emqx_message:get_header(should_disconnect, OutMsg))
+                end,
+                [Invalid, Unknown]
+            )
+        end,
+        fun(Trace) ->
+            [InvalidEvent, UnknownEvent] = ?of_kind("cluster_link_routerepl_protocol_error", Trace),
+            ?assertMatch(#{reason := invalid_route_op}, InvalidEvent),
+            ?assertNot(maps:is_key(stacktrace, InvalidEvent)),
+            ?assertMatch(#{operation := <<"future_operation">>}, UnknownEvent),
+            ?assertNot(maps:is_key(payload, UnknownEvent))
+        end
+    ).
+
+-doc "A client publishing an invalid route operation is disconnected for every QoS.".
+t_invalid_route_op_disconnects_client(_Config) ->
+    Invalid = #{'$op' => <<"route">>, 10 => <<"actor">>, 11 => 1, 12 => [invalid]},
+    lists:foreach(
+        fun(QoS) ->
+            ClientId = <<"invalid-route-op-", (integer_to_binary(QoS))/binary>>,
+            {ok, Client} = emqtt:start_link([
+                {clientid, ClientId}, {proto_ver, v5}, {reconnect, 0}
+            ]),
+            true = unlink(Client),
+            Ref = monitor(process, Client),
+            {ok, _} = emqtt:connect(Client),
+            _ =
+                catch emqtt:publish(
+                    Client, ?ROUTE_TOPIC(<<"remote">>), term_to_binary(Invalid), QoS
+                ),
+            ?assertReceive(
+                {'DOWN', Ref, process, Client,
+                    {shutdown, {disconnected, ?RC_IMPLEMENTATION_SPECIFIC_ERROR, _}}},
+                5_000
+            )
+        end,
+        [0, 1, 2]
+    ).
 
 %% If an exception occurs while handling a route op message, we disconnect the upstream
 %% actor client so it restarts.
@@ -88,6 +145,106 @@ t_disconnect_on_errors(_Config) ->
                 Trace
             )
         end
+    ).
+
+-doc """
+Checks that route replication over TLS with `verify_peer` uses the CA of a referenced
+managed certificate bundle.
+""".
+t_managed_certs('init', Config) ->
+    Config;
+t_managed_certs('end', _Config) ->
+    ok = emqx_managed_certs:clean_certs_dir(),
+    snabbkaffe:stop().
+
+t_managed_certs(_Config) ->
+    Actor = ?FUNCTION_NAME,
+    TargetCluster = <<"managedcerts">>,
+    BundleName = <<"listener_ca">>,
+    #{cacertfile := CAFile, certfile := CertFile, keyfile := KeyFile} =
+        emqx_config:get([listeners, ssl, default, ssl_options]),
+    Files = maps:map(
+        fun(_Kind, Path) -> read_file(Path) end,
+        #{?FILE_KIND_CA => CAFile, ?FILE_KIND_CHAIN => CertFile, ?FILE_KIND_KEY => KeyFile}
+    ),
+    ok = emqx_managed_certs:add_managed_files(?global_ns, BundleName, Files),
+    ActorMF = mk_actor_mf(TargetCluster),
+    Link = mk_self_tls_link(TargetCluster, BundleName),
+    ?check_trace(
+        #{timetrap => 10_000},
+        begin
+            {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
+            ?block_until(#{?snk_kind := "cluster_link_routerepl_connected", actor := Actor}),
+            true = erlang:unlink(RouteRepl),
+            ok = gen:stop(RouteRepl, shutdown, infinity)
+        end,
+        fun(Trace) ->
+            ?assertEqual([], ?of_kind("cluster_link_routerepl_connection_failed", Trace))
+        end
+    ).
+
+t_default_ciphers_chacha20(init, Config) ->
+    Config;
+t_default_ciphers_chacha20('end', _Config) ->
+    snabbkaffe:stop().
+
+-doc """
+Route replication and message forwarding share the same MQTT option builder.
+Connecting to a TLS 1.2 ChaCha20-only peer checks that the builder uses the emqtt
+converter. The general TLS client converter excludes this cipher by default.
+""".
+t_default_ciphers_chacha20(_Config) ->
+    Actor = ?FUNCTION_NAME,
+    TargetCluster = <<"chacha20">>,
+    ActorMF = mk_actor_mf(TargetCluster),
+    emqx_cth_listener:with_tls12_chacha20_listener(Actor, fun(Port) ->
+        Link = mk_self_tls_link(TargetCluster, Port, #{<<"enable">> => true}),
+        ?check_trace(
+            #{timetrap => 10_000},
+            begin
+                {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
+                try
+                    {ok, _} = ?block_until(
+                        #{?snk_kind := "cluster_link_routerepl_connected", actor := Actor}, 5_000
+                    )
+                after
+                    unlink(RouteRepl),
+                    gen:stop(RouteRepl, shutdown, infinity)
+                end
+            end,
+            fun(Trace) ->
+                ?assertEqual([], ?of_kind("cluster_link_routerepl_connection_failed", Trace))
+            end
+        )
+    end).
+
+-doc """
+Checks that route replication reports a connection failure and keeps running when the
+referenced managed certificate bundle does not exist.
+""".
+t_managed_certs_missing_bundle('init', Config) ->
+    Config;
+t_managed_certs_missing_bundle('end', _Config) ->
+    snabbkaffe:stop().
+
+t_managed_certs_missing_bundle(_Config) ->
+    Actor = ?FUNCTION_NAME,
+    TargetCluster = <<"nobundle">>,
+    ActorMF = mk_actor_mf(TargetCluster),
+    Link = mk_self_tls_link(TargetCluster, <<"no_such_bundle">>),
+    ?check_trace(
+        #{timetrap => 10_000},
+        begin
+            {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
+            {ok, #{reason := Reason}} = ?block_until(
+                #{?snk_kind := "cluster_link_routerepl_connection_failed", actor := Actor}
+            ),
+            ?assertMatch(#{error := <<"failed_to_resolve_managed_certs">>}, Reason),
+            ?assert(is_process_alive(RouteRepl)),
+            true = erlang:unlink(RouteRepl),
+            ok = gen:stop(RouteRepl, shutdown, infinity)
+        end,
+        []
     ).
 
 %% If a timeout occurs during actor state initialization, we close the (potentially
@@ -156,6 +313,77 @@ t_restart_connection_on_actor_init_timeout(Config) ->
         ]
     ).
 
+t_invalid_actor_init_ack_keeps_timeout('init', Config) ->
+    t_restart_connection_on_actor_init_timeout('init', Config);
+t_invalid_actor_init_ack_keeps_timeout('end', Config) ->
+    t_restart_connection_on_actor_init_timeout('end', Config).
+
+t_invalid_actor_init_ack_keeps_timeout(Config) ->
+    Actor = ?FUNCTION_NAME,
+    TargetCluster = <<"invalid-actor-init">>,
+    ActorMF = fun
+        (incarnation) -> erlang:system_time(millisecond);
+        (marker) -> TargetCluster
+    end,
+    Link = mk_self_link(TargetCluster, [<<"#">>]),
+    HSt = ?config(hook_state, Config),
+    hookst_put(ignore_init, invalid, HSt),
+    ?check_trace(
+        #{timetrap => 10_000},
+        begin
+            {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
+            ?block_until(#{
+                ?snk_kind := "cluster_link_routerepl_handshake_invalid_ack", actor := Actor
+            }),
+            ?block_until(#{?snk_kind := "cluster_link_routerepl_handshake_timeout", actor := Actor}),
+            hookst_put(ignore_init, false, HSt),
+            ?block_until(#{?snk_kind := "cluster_link_routerepl_bootstrap_complete", actor := Actor}),
+            true = erlang:unlink(RouteRepl),
+            ok = gen:stop(RouteRepl, shutdown, infinity)
+        end,
+        fun(Trace) ->
+            ?assert(
+                ?strict_causality(
+                    #{?snk_kind := "cluster_link_routerepl_handshake_invalid_ack"},
+                    #{?snk_kind := "cluster_link_routerepl_handshake_timeout"},
+                    Trace
+                )
+            )
+        end
+    ).
+
+t_invalid_actor_init_ack_then_valid('init', Config) ->
+    t_restart_connection_on_actor_init_timeout('init', Config);
+t_invalid_actor_init_ack_then_valid('end', Config) ->
+    t_restart_connection_on_actor_init_timeout('end', Config).
+
+t_invalid_actor_init_ack_then_valid(Config) ->
+    Actor = ?FUNCTION_NAME,
+    TargetCluster = <<"invalid-then-valid-ack">>,
+    ActorMF = fun
+        (incarnation) -> erlang:system_time(millisecond);
+        (marker) -> TargetCluster
+    end,
+    Link = mk_self_link(TargetCluster, [<<"#">>]),
+    HSt = ?config(hook_state, Config),
+    hookst_put(ignore_init, invalid_then_valid, HSt),
+    ?check_trace(
+        #{timetrap => 10_000},
+        begin
+            {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
+            ?block_until(#{
+                ?snk_kind := "cluster_link_routerepl_handshake_invalid_ack", actor := Actor
+            }),
+            ?block_until(#{?snk_kind := "cluster_link_routerepl_bootstrap_complete", actor := Actor}),
+            true = erlang:unlink(RouteRepl),
+            ok = gen:stop(RouteRepl, shutdown, infinity)
+        end,
+        fun(Trace) ->
+            ?assertEqual(1, length(?of_kind("cluster_link_routerepl_connected", Trace))),
+            ?assertEqual([], ?of_kind("cluster_link_routerepl_handshake_timeout", Trace))
+        end
+    ).
+
 h_restart_connection_on_actor_init_timeout(
     Msg = #message{
         topic = Topic = <<?ROUTE_TOPIC_PREFIX, Cluster/binary>>,
@@ -171,6 +399,16 @@ h_restart_connection_on_actor_init_timeout(
             case hookst_get(ignore_init, HSt) of
                 true ->
                     %% Ignore the handshake:
+                    {stop, Msg};
+                Mode when Mode =:= invalid; Mode =:= invalid_then_valid ->
+                    MsgResp = emqx_cluster_link_mqtt:mk_actor_init_ack(Actor, true, Msg),
+                    emqx_broker:publish(
+                        MsgResp#message{payload = term_to_binary(#{'$op' => <<"actor_init_ack">>})}
+                    ),
+                    case Mode of
+                        invalid -> ok;
+                        invalid_then_valid -> emqx_broker:publish(MsgResp)
+                    end,
                     {stop, Msg};
                 _ ->
                     %% Accept the handshake:
@@ -351,8 +589,8 @@ t_consistency_under_unstable_connectivity(Config) ->
             {ok, RouteRepl} = emqx_cluster_link_routerepl:start_link(Actor, ActorMF, Link),
             ?block_until(#{?snk_kind := "cluster_link_routerepl_online", actor := Actor}),
             %% Start test workers filling up routing tables:
-            ok = emqx_cluster_link_routerepl:push(TargetCluster, Actor, add, <<"#">>, tc),
-            ok = emqx_cluster_link_routerepl:push(TargetCluster, Actor, delete, <<"#">>, tc),
+            ok = emqx_cluster_link_routerepl:push(TargetCluster, Actor, add, <<"#">>, <<"tc">>),
+            ok = emqx_cluster_link_routerepl:push(TargetCluster, Actor, delete, <<"#">>, <<"tc">>),
             Workers = [
                 spawn_link(fun() -> route_worker_init(TargetCluster, Actor, Scenario) end)
              || Scenario <- [
@@ -440,7 +678,7 @@ route_worker_loop({fixed, Topic} = Scenario, PushF, N, St) ->
     case maps:get(Topic, St, none) of
         none ->
             Op = add,
-            RouteID = {self(), N},
+            RouteID = term_to_binary({self(), N}),
             NSt = maps:put(Topic, RouteID, St);
         RouteID ->
             Op = delete,
@@ -455,7 +693,7 @@ route_worker_loop({seq, Prefix, AddEach, DeleteEach} = Scenario, PushF, N, St0) 
 
 route_worker_seq_add(Prefix, AddEach, PushF, N, St) when N rem AddEach =:= 0 ->
     Topic = emqx_topic:join([Prefix, integer_to_binary(N div AddEach)]),
-    RouteID = {self(), N},
+    RouteID = term_to_binary({self(), N}),
     false = maps:is_key(Topic, St),
     ok = PushF(add, Topic, RouteID),
     maps:put(Topic, RouteID, St);
@@ -520,6 +758,38 @@ mk_self_link(TargetCluster, Topics) ->
         ssl => #{enable => false},
         topics => Topics
     }.
+
+mk_self_tls_link(TargetCluster, BundleName) ->
+    Bind = emqx_config:get([listeners, ssl, default, bind]),
+    Port = emqx_common_test_helpers:listener_port(Bind),
+    RawSsl = #{
+        <<"enable">> => true,
+        <<"verify">> => <<"verify_peer">>,
+        <<"managed_certs">> => #{<<"bundle_name">> => BundleName}
+    },
+    mk_self_tls_link(TargetCluster, Port, RawSsl).
+
+mk_self_tls_link(TargetCluster, Port, RawSsl) ->
+    Schema = #{roots => [{ssl, hoconsc:ref(emqx_schema, "ssl_client_opts")}]},
+    #{ssl := Ssl} = hocon_tconf:check_plain(
+        Schema, #{<<"ssl">> => RawSsl}, #{atom_key => true}
+    ),
+    #{
+        name => TargetCluster,
+        server => "127.0.0.1:" ++ integer_to_list(Port),
+        ssl => Ssl,
+        topics => [<<"#">>]
+    }.
+
+mk_actor_mf(Marker) ->
+    fun
+        (incarnation) -> erlang:system_time(millisecond);
+        (marker) -> Marker
+    end.
+
+read_file(Path) ->
+    {ok, Bin} = file:read_file(emqx_schema:naive_env_interpolation(Path)),
+    Bin.
 
 mk_hookst() ->
     ets:new(?MODULE, [set, public]).

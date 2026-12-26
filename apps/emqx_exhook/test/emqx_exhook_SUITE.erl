@@ -13,6 +13,7 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("emqx/include/emqx_hooks.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
+-include_lib("emqx_exhook/include/emqx_exhook.hrl").
 
 -define(OTHER_CLUSTER_NAME_STRING, "test_emqx_cluster").
 
@@ -84,7 +85,9 @@ init_per_testcase(TC, Config) when TC == t_handler_tcp; TC == t_handler_ws ->
     Config1 = common_init(TC, Config),
     emqx_common_test_helpers:listeners_enable_authn_scoped(),
     Config1;
-init_per_testcase(t_update_order_with_unhealthy_server = TC, Config) ->
+init_per_testcase(TC, Config) when
+    TC =:= t_update_order_with_unhealthy_server; TC =:= t_shared_hookpoint_owners
+->
     _ = emqx_exhook_demo_svr:start(),
     _ = emqx_exhook_demo_svr:start(<<"test1">>, 9001),
     common_init(TC, Config);
@@ -94,7 +97,12 @@ init_per_testcase(TC, Config) ->
 
 end_per_testcase(t_health_check = TC, Config) ->
     common_stop(TC, Config);
-end_per_testcase(t_update_order_with_unhealthy_server = TC, Config) ->
+end_per_testcase(t_health_check_reload_timer = TC, Config) ->
+    ok = emqx_exhook_demo_svr:stop(),
+    common_stop(TC, Config);
+end_per_testcase(TC, Config) when
+    TC =:= t_update_order_with_unhealthy_server; TC =:= t_shared_hookpoint_owners
+->
     common_stop(TC, Config),
     ok = emqx_exhook_demo_svr:stop(<<"test1">>),
     ok = emqx_exhook_demo_svr:stop();
@@ -113,6 +121,9 @@ common_init(TC, Config) ->
     ExHookConf =
         case TC of
             t_update_order_with_unhealthy_server -> ?CONF_TWO_SERVERS;
+            t_shared_hookpoint_owners -> ?CONF_TWO_SERVERS;
+            t_health_check_reload_timer -> #{};
+            t_reload_releases_dropped_hookpoints -> #{};
             _ -> ?CONF_DEFAULT
         end,
     Apps = emqx_cth_suite:start(
@@ -471,6 +482,110 @@ t_health_check(_Config) ->
 
     ok.
 
+-doc """
+Attempts to reproduce the scenario in https://github.com/emqx/emqx/issues/20458
+
+Previously, each the reload timer fired, it would reload the servers, and that would
+blindly update the hookpoint counter, leaking it.
+""".
+t_health_check_reload_timer(_TCConfig) ->
+    %% sanity checks: no hooks nor servers configured
+    ?assertMatch([], emqx_hooks:lookup('message.publish')),
+    ?assertMatch([], emqx_exhook_mgr:list()),
+
+    Name = ~"to_be_removed",
+    Cfg = #{~"name" => Name, ~"url" => "http://127.0.0.1:9000"},
+    {ok, _} = emqx_exhook_mgr:update_config([exhook, servers], {add, Cfg}),
+    ?retry(200, 10, ?assertMatch(#{status := connected}, emqx_exhook_mgr:lookup(Name))),
+
+    %% stop server
+    _ = emqx_exhook_demo_svr:stop(),
+    erlang:send(erlang:whereis(emqx_exhook_mgr), refresh_tick),
+    ?assertMatch(#{status := connecting}, emqx_exhook_mgr:lookup(Name)),
+
+    %% let a reload timer "fire"
+    erlang:send(erlang:whereis(emqx_exhook_mgr), {timeout, mocked, {reload, Name}}),
+    ?assertMatch(#{status := connecting}, emqx_exhook_mgr:lookup(Name)),
+
+    %% restart
+    _ = emqx_exhook_demo_svr:start(),
+    erlang:send(erlang:whereis(emqx_exhook_mgr), {timeout, mocked, {reload, Name}}),
+    ?assertMatch(#{status := connected}, emqx_exhook_mgr:lookup(Name)),
+
+    %% remove server
+    {ok, _} = emqx_exhook_mgr:update_config(
+        [exhook, servers],
+        {delete, Name}
+    ),
+
+    %% should have correctly removed hooks
+    ?assertMatch(not_found, emqx_exhook_mgr:lookup(Name)),
+    ?assertMatch([], emqx_exhook_mgr:list()),
+    ?assertMatch([], emqx_hooks:lookup('message.publish')),
+    ok.
+
+-doc """
+Two providers declare the same hookpoint. When one of them is deleted, the hookpoint stays
+registered and the other provider still gets the callback. This is checked for both deletion
+orders. When the last provider is deleted, the hookpoint is unregistered.
+""".
+t_shared_hookpoint_owners(_) ->
+    Default = <<"default">>,
+    Test1 = <<"test1">>,
+    DefaultCfg = #{<<"name">> => Default, <<"url">> => <<"http://127.0.0.1:9000">>},
+    ?assertEqual([Default, Test1], emqx_exhook_mgr:running()),
+    ?assertMatch([_], exhook_callbacks('message.publish')),
+
+    %% delete `default` first: `test1` keeps the hookpoint
+    ok = delete_server(Default),
+    ok = assert_publish_callback(Test1),
+
+    %% add `default` again, then delete `test1` first: `default` keeps the hookpoint
+    {ok, _} = emqx_exhook_mgr:update_config([exhook, servers], {add, DefaultCfg}),
+    ?retry(200, 10, ?assertMatch(#{status := connected}, emqx_exhook_mgr:lookup(Default))),
+    ok = delete_server(Test1),
+    ok = assert_publish_callback(Default),
+
+    %% the last owner releases the hookpoint
+    ok = delete_server(Default),
+    ?assertEqual([], emqx_exhook_mgr:running()),
+    ?assertEqual([], exhook_callbacks('message.publish')),
+    ok.
+
+-doc """
+A provider reloads after a failed health check and declares fewer hookpoints than before.
+The hookpoints that it no longer declares are unregistered, and the others stay registered.
+""".
+t_reload_releases_dropped_hookpoints(_) ->
+    Name = <<"reload_fewer_hooks">>,
+    Cfg = #{<<"name">> => Name, <<"url">> => <<"http://127.0.0.1:9000">>},
+    {ok, _} = emqx_exhook_mgr:update_config([exhook, servers], {add, Cfg}),
+    ?retry(200, 10, ?assertMatch(#{status := connected}, emqx_exhook_mgr:lookup(Name))),
+    ?assertMatch([_], exhook_callbacks('message.publish')),
+    ?assertMatch([_], exhook_callbacks('client.connect')),
+
+    %% the provider goes down, and comes back with only `client.connect`
+    MgrPid = erlang:whereis(emqx_exhook_mgr),
+    _ = emqx_exhook_demo_svr:stop(),
+    MgrPid ! refresh_tick,
+    ?assertMatch(#{status := connecting}, emqx_exhook_mgr:lookup(Name)),
+    emqx_common_test_helpers:on_exit(fun meck:unload/0),
+    ok = meck:new(emqx_exhook_demo_svr, [passthrough, no_history]),
+    meck:expect(
+        emqx_exhook_demo_svr,
+        on_provider_loaded,
+        fun(_Req, Md) -> {ok, #{hooks => [#{name => <<"client.connect">>}]}, Md} end
+    ),
+    _ = emqx_exhook_demo_svr:start(),
+    MgrPid ! {timeout, mocked, {reload, Name}},
+    ?assertMatch(#{status := connected}, emqx_exhook_mgr:lookup(Name)),
+    ?assertEqual([], exhook_callbacks('message.publish')),
+    ?assertMatch([_], exhook_callbacks('client.connect')),
+
+    ok = delete_server(Name),
+    ?assertEqual([], exhook_callbacks('client.connect')),
+    ok.
+
 t_error_update_conf(_) ->
     Path = [exhook, servers],
     Name = <<"error_update">>,
@@ -778,7 +893,7 @@ t_stop_timeout(_) ->
 
     %% stop application
     ok = application:stop(emqx_exhook),
-    ?block_until(#{?snk_kind := exhook_mgr_terminated}, 20000),
+    {ok, _} = ?block_until(#{?snk_kind := exhook_mgr_terminated}, 20000),
     receive
         {Ref, CallbackPid} -> CallbackPid ! Ref
     after 1000 ->
@@ -841,6 +956,26 @@ t_ssl_clear(_) ->
     {ok, _} = emqx_tls_certfile_gc:force(),
     ?assertMatch({error, enoent}, list_pem_dir(SvrName)),
     ok.
+
+delete_server(Name) ->
+    {ok, _} = emqx_exhook_mgr:update_config([exhook, servers], {delete, Name}),
+    ?assertEqual(not_found, emqx_exhook_mgr:lookup(Name)),
+    ok.
+
+exhook_callbacks(Hookpoint) ->
+    [C || C = {callback, {emqx_exhook_handler, _, _}, _, _} <- emqx_hooks:lookup(Hookpoint)].
+
+%% Publish one message and check that the provider `Name` got the `message.publish` callback.
+assert_publish_callback(Name) ->
+    ?assertMatch([_], exhook_callbacks('message.publish')),
+    Before = publish_callbacks(Name),
+    _ = emqx:publish(emqx_message:make(<<"c1">>, <<"t/1">>, <<"hello">>)),
+    ?assertEqual(Before + 1, publish_callbacks(Name)),
+    ok.
+
+publish_callbacks(Name) ->
+    Metrics = maps:get('message.publish', emqx_exhook_metrics:hooks_metrics(Name), #{}),
+    maps:get(succeed, Metrics, 0).
 
 t_format_props(_) ->
     ?assertMatch(

@@ -401,6 +401,55 @@ t_handle_in_extended_auth_no_topic_alias(_) ->
         ok = emqx_hooks:del('client.authenticate', {?MODULE, authenticate_continue})
     end.
 
+-doc "Re-authentication uses the session username and reports a provider mismatch.".
+t_enhanced_auth_username(_) ->
+    mock_cm_open_session(),
+    SessionUsername = <<"certificate-user">>,
+    Props = #{'Authentication-Method' => <<"method">>},
+    {ok, Agent} = emqx_utils_agent:start_link({stop, {ok, #{}}}),
+    ok = emqx_hooks:add(
+        'client.authenticate', {?MODULE, authenticate_continue, [self(), Agent]}, ?HP_HIGHEST
+    ),
+    try
+        Channel = channel(clientinfo(#{username => SessionUsername}), #{conn_state => idle}),
+        Pkt = (connpkt(Props))#mqtt_packet_connect{
+            proto_ver = ?MQTT_PROTO_V5, username = <<"connect-user">>
+        },
+        {continue, _, Channel1} = emqx_channel:handle_in(?CONNECT_PACKET(Pkt), Channel),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
+        Reauth = ?AUTH_PACKET(?RC_RE_AUTHENTICATE, Props),
+        ?assertMatch(
+            {ok, [{event, {set_namespace, global}}, {outgoing, ?AUTH_PACKET(?RC_SUCCESS)}], _},
+            emqx_channel:handle_in(Reauth, Channel1)
+        ),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
+        ok = emqx_utils_agent:set(Agent, {stop, {continue, #{}}}),
+        {ok,
+            [
+                {event, {set_namespace, global}},
+                {outgoing, ?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION)}
+            ],
+            Channel2} = emqx_channel:handle_in(
+            Reauth, Channel1
+        ),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
+        ok = emqx_utils_agent:set(Agent, {stop, {error, enhanced_auth_username_mismatch}}),
+        Reports = emqx_cth_log_capture:capture(debug, fun() ->
+            ?assertMatch(
+                {ok, [{outgoing, ?DISCONNECT_PACKET(?RC_NOT_AUTHORIZED)}, {close, not_authorized}],
+                    _},
+                emqx_channel:handle_in(?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION, Props), Channel2)
+            )
+        end),
+        ?assertReceive({authenticate, #{username := SessionUsername}}),
+        ?assertMatch(
+            [#{reason := enhanced_auth_username_mismatch, auth_method := <<"method">>}],
+            [Report || #{msg := authentication_failure} = Report <- Reports]
+        )
+    after
+        ok = emqx_hooks:del('client.authenticate', {?MODULE, authenticate_continue})
+    end.
+
 t_handle_in_unexpected_packet(_) ->
     Channel = emqx_channel:set_field(conn_state, idle, channel()),
     Packet = ?DISCONNECT_PACKET(?RC_PROTOCOL_ERROR),
@@ -510,6 +559,27 @@ t_handle_in_re_auth(_) ->
             ?AUTH_PACKET(?RC_RE_AUTHENTICATE, Properties), Channel2
         ).
 
+-doc """
+When re-authentication renders a mountpoint that the check refuses, the client is
+disconnected, and the channel keeps the mountpoint that it got at connect.
+""".
+t_handle_in_re_auth_refused_mountpoint(_) ->
+    Properties = #{
+        'Authentication-Method' => <<"auth_method">>,
+        'Authentication-Data' => <<"auth_data">>
+    },
+    %% The client ID `${username}` rendered into the mountpoint `${clientid}/` at connect.
+    MountPoint = <<"${username}/">>,
+    ClientInfo = clientinfo(#{
+        clientid => <<"${username}">>, username => <<"+">>, mountpoint => MountPoint
+    }),
+    Channel1 = channel(ClientInfo, #{conn_state => connected}),
+    ConnInfo = emqx_channel:info(conninfo, Channel1),
+    Channel2 = emqx_channel:set_field(conninfo, ConnInfo#{conn_props => Properties}, Channel1),
+    {ok, [{outgoing, ?DISCONNECT_PACKET(?RC_NOT_AUTHORIZED)}, {close, not_authorized}], Channel3} =
+        emqx_channel:handle_in(?AUTH_PACKET(?RC_RE_AUTHENTICATE, Properties), Channel2),
+    ?assertMatch(#{mountpoint := MountPoint}, emqx_channel:info(clientinfo, Channel3)).
+
 t_handle_in_qos0_publish(_) ->
     ok = meck:expect(emqx_broker, publish, fun(_) -> [] end),
     Channel = channel(#{conn_state => connected}),
@@ -600,6 +670,58 @@ t_bad_receive_maximum(_) ->
             C1
         ).
 
+-doc """
+A CONNECT that the packet check rejects does not run the `client.connect` hook.
+A CONNECT that passes the check runs it.
+""".
+t_connect_hook_runs_after_check(_) ->
+    mock_cm_open_session(),
+    Self = self(),
+    ok = emqx_hooks:add('client.connect', {?MODULE, record_connect_hook, [Self]}, ?HP_HIGHEST),
+    on_exit(fun() -> emqx_hooks:del('client.connect', {?MODULE, record_connect_hook}) end),
+    Rejected = [
+        #{'Receive-Maximum' => 0},
+        #{'Maximum-Packet-Size' => 0},
+        #{'Request-Problem-Information' => 2}
+    ],
+    lists:foreach(
+        fun(Props) ->
+            {shutdown, protocol_error, ?CONNACK_PACKET(?RC_PROTOCOL_ERROR), _} =
+                emqx_channel:handle_in(
+                    ?CONNECT_PACKET((connpkt(Props))#mqtt_packet_connect{proto_ver = ?MQTT_PROTO_V5}),
+                    channel(#{conn_state => idle})
+                ),
+            ?assertNotReceive({connect_hook_called, _}, 100, Props)
+        end,
+        Rejected
+    ),
+    {continue, _Replies, _} =
+        emqx_channel:handle_in(
+            ?CONNECT_PACKET(connpkt(#{'Receive-Maximum' => 1})),
+            channel(#{conn_state => idle})
+        ),
+    ?assertReceive({connect_hook_called, #{'Receive-Maximum' := 1}}).
+
+record_connect_hook(_ConnInfo, Props, Pid) ->
+    Pid ! {connect_hook_called, Props},
+    {ok, Props}.
+
+-doc """
+A discarded CONNACK or AUTH packet makes the connection process exit. A
+discarded packet of another type does not.
+""".
+t_discarded_connack_or_auth_exits(_) ->
+    ?assertExit(
+        {shutdown, connack_too_large},
+        emqx_channel:notify_discarded(?CONNACK_PACKET(?RC_SUCCESS))
+    ),
+    ?assertExit(
+        {shutdown, auth_too_large},
+        emqx_channel:notify_discarded(?AUTH_PACKET(?RC_CONTINUE_AUTHENTICATION))
+    ),
+    ok = emqx_channel:notify_discarded(?SUBACK_PACKET(1, [?QOS_0])),
+    ok = emqx_channel:notify_discarded(?PUBLISH_PACKET(?QOS_0, <<"t">>, undefined, <<>>)).
+
 t_override_client_receive_maximum(_) ->
     mock_cm_open_session(),
     emqx_config:put_zone_conf(default, [mqtt, response_information], test),
@@ -629,7 +751,7 @@ t_handle_in_pubrec_id_in_use(_) ->
             {error, ?RC_PACKET_IDENTIFIER_IN_USE}
         end
     ),
-    {ok, {outgoing, ?PUBREL_PACKET(1, ?RC_PACKET_IDENTIFIER_IN_USE)}, _Channel} =
+    {ok, {outgoing, ?PUBREL_PACKET(1, ?RC_SUCCESS)}, _Channel} =
         emqx_channel:handle_in(?PUBREC_PACKET(1, ?RC_SUCCESS), channel()).
 
 t_handle_in_pubrec_id_not_found(_) ->
@@ -802,6 +924,11 @@ t_handle_in_frame_error(_) ->
             {frame_error, #{cause => invalid_property_code, property_code => 16#2B}},
             channel(#{conn_state => connected})
         )
+    ),
+    %% no DISCONNECT packet for v4
+    ?assertMatch(
+        {ok, {close, frame_too_large}, _},
+        emqx_channel:handle_in({frame_error, #{cause => frame_too_large}}, v4(ConnectedChan))
     ),
     DisconnectedChan = channel(#{conn_state => disconnected}),
     {ok, DisconnectedChan} =
@@ -1317,6 +1444,41 @@ t_handle_call_takeover_end(_) ->
     {shutdown, takenover, [], _, _Chan} =
         emqx_channel:handle_call({takeover, 'end'}, Chan1).
 
+%% The channel resumed a session, and another connection tries to take the
+%% session over before the channel handles `continue'. The takeover is refused,
+%% and the channel finishes the resumption on `continue'.
+t_handle_call_takeover_begin_during_resumption(_) ->
+    Session = session(#{subscriptions => #{<<"t">> => ?DEFAULT_SUBOPTS}}),
+    ok = meck:expect(emqx_cm, open_session, fun(_, _, _, _) ->
+        {ok, #{session => Session, present => true, replay => replay_ctx}}
+    end),
+    RemoteMsg = emqx_message:make(<<"remote">>, ?QOS_1, <<"t">>, <<"remote">>),
+    ok = meck:expect(emqx_cm, takeover_session_end, fun(replay_ctx) ->
+        {ok, [{deliver, <<"t">>, RemoteMsg}]}
+    end),
+    {continue, _Replies, Chan0} =
+        emqx_channel:handle_in(?CONNECT_PACKET(connpkt()), channel(#{conn_state => idle})),
+    ConnInfo = emqx_channel:info(conninfo, Chan0),
+    Chan1 = emqx_channel:set_field(conninfo, ConnInfo#{expiry_interval => 60000}, Chan0),
+    ?assertMatch(
+        {reply, {error, session_resuming}, Chan1},
+        emqx_channel:handle_call({takeover, 'begin'}, Chan1)
+    ),
+    {ok, [{outgoing, Packets}, {event, updated}], _Chan2} =
+        emqx_channel:handle_info(continue, Chan1),
+    ?assertMatch([?PUBLISH_PACKET(_, <<"t">>, _, <<"remote">>)], Packets).
+
+%% A takeover refused because the session is still resuming gives CONNACK
+%% `server_busy'.
+t_handle_in_connect_session_resuming(_) ->
+    ok = meck:expect(emqx_cm, open_session, fun(_, _, _, _) ->
+        {error, session_resuming}
+    end),
+    ConnPkt = (connpkt())#mqtt_packet_connect{proto_ver = ?MQTT_PROTO_V5, properties = #{}},
+    {shutdown, server_busy, ?CONNACK_PACKET(?RC_SERVER_BUSY, 0, Props), _Chan} =
+        emqx_channel:handle_in(?CONNECT_PACKET(ConnPkt), channel(#{conn_state => idle})),
+    ?assertMatch(#{'Reason-String' := <<"SESSION_RESUMING">>}, Props).
+
 t_handle_call_takeover_kick(_) ->
     Packet = ?DISCONNECT_PACKET(?RC_SESSION_TAKEN_OVER),
     {shutdown, takenover, ok, Packet, _Chan} =
@@ -1473,6 +1635,11 @@ t_handle_info_unsubscribe(_) ->
 t_handle_info_sock_closed(_) ->
     Channel = channel(#{conn_state => disconnected}),
     {ok, Channel} = emqx_channel:handle_info({sock_closed, reason}, Channel).
+
+-doc "Checks that an info message without delivers does not run the delivery path.".
+t_handle_info_no_delivers(_) ->
+    Channel = channel(#{conn_state => disconnected}),
+    ?assertEqual({ok, Channel}, emqx_channel:handle_info(unknown_info, Channel)).
 
 %%--------------------------------------------------------------------
 %% Test cases for handle_timeout
@@ -2063,7 +2230,7 @@ t_terminate_reason_reaches_session_hooks(_) ->
         {normal, fun sock_closed_normal/1, will_channel(connected, 0, 10)},
         {auth_expired, fun auth_expire/1, will_channel(connected, 0, 10)},
         {internal_error, fun internal_error/1, will_channel(connected, 60_000, 10)},
-        {frame_error, fun frame_error_v4/1, v4(will_channel(connected, 60_000, 10))},
+        {frame_error, fun frame_error_v4/1, v4(will_channel(connected, 0, 10))},
         {oom, fun oom/1, will_channel(connected, 60_000, 10)}
     ],
     Results = [{Name, session_terminations(Fun, Channel)} || {Name, Fun, Channel} <- Scenarios],
@@ -2085,7 +2252,7 @@ t_terminate_reason_reaches_session_hooks(_) ->
                 {{shutdown, internal_error}, {'session.terminated', {shutdown, internal_error}}}
             ]},
             {frame_error, [
-                {{shutdown, #{shutdown_count := frame_too_large}}, {'session.terminated', _}}
+                {{shutdown, frame_too_large}, {'session.terminated', {shutdown, frame_too_large}}}
             ]},
             {oom, [
                 {{shutdown, #{shutdown_count := proc_heap_too_large}}, {'session.terminated', _}}
@@ -2093,6 +2260,32 @@ t_terminate_reason_reaches_session_hooks(_) ->
         ],
         Results
     ).
+
+-doc """
+A packet larger than `mqtt.max_packet_size` on a connected MQTT 3.1.1 channel
+with session expiry > 0 closes the connection, but does not end the session.
+After the socket is closed, the channel keeps the session until it expires, and
+`session.terminated` does not run.
+""".
+t_frame_too_large_v4_keeps_session(_) ->
+    Self = self(),
+    Hook = 'session.terminated',
+    ok = emqx_hooks:add(Hook, {?MODULE, record_session_hook, [Hook, Self]}, ?HP_HIGHEST),
+    on_exit(fun() -> emqx_hooks:del(Hook, {?MODULE, record_session_hook}) end),
+    Channel0 = channel(#{conn_state => connected}),
+    ConnInfo = emqx_channel:info(conninfo, Channel0),
+    Channel1 = v4(emqx_channel:set_field(conninfo, ConnInfo#{expiry_interval => 60_000}, Channel0)),
+    {ok, {close, frame_too_large}, Channel2} =
+        emqx_channel:handle_in({frame_error, #{cause => frame_too_large}}, Channel1),
+    {ok, {event, disconnected}, Channel3} =
+        emqx_channel:handle_info({sock_closed, frame_too_large}, Channel2),
+    ?assertEqual(disconnected, emqx_channel:info(conn_state, Channel3)),
+    ?assertNotEqual(undefined, emqx_channel:info(session_state, Channel3)),
+    ?assertMatch(#{expire_session := _}, emqx_channel:info(timers, Channel3)),
+    receive
+        {session_hook, Terminated} -> ct:fail({unexpected_session_hook, Terminated})
+    after 0 -> ok
+    end.
 
 record_session_hook(_ClientInfo, _SessInfo, Hook, Pid) ->
     Pid ! {session_hook, Hook},
@@ -2514,8 +2707,12 @@ auth_expire(Channel0) ->
 internal_error(Channel) ->
     emqx_channel:handle_info(test_internal_error, Channel).
 
-frame_error_v4(Channel) ->
-    emqx_channel:handle_in({frame_error, #{cause => frame_too_large}}, Channel).
+%% The connection process closes the socket and then handles
+%% `{sock_closed, Reason}' for the `{close, Reason}' reply.
+frame_error_v4(Channel0) ->
+    {ok, {close, Reason}, Channel} =
+        emqx_channel:handle_in({frame_error, #{cause => frame_too_large}}, Channel0),
+    emqx_channel:handle_info({sock_closed, Reason}, Channel).
 
 %% The connection process exits from its OOM check without a channel step.
 oom(Channel) ->

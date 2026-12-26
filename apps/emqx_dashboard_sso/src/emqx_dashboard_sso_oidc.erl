@@ -290,37 +290,39 @@ login(
         nonce => Nonce,
         redirect_uri => CallbackUrl
     }),
-
     Data = maps:with([nonce, require_pkce, pkce_verifier], Opts),
-    case emqx_dashboard_sso_oidc_session:new(Data) of
-        {ok, State} ->
-            case
-                oidcc:create_redirect_url(
-                    ?PROVIDER_SVR_NAME,
-                    ClientId,
-                    emqx_secret:unwrap(Secret),
-                    Opts#{
-                        state => State,
-                        client_jwks => ClientJwks,
-                        preferred_auth_methods => AuthMethods
-                    }
-                )
-            of
-                {ok, [Base, Delimiter, Params]} ->
-                    RedirectUri = <<Base/binary, Delimiter/binary, Params/binary>>,
-                    %% The cookie binds `State' to this browser. The callback
-                    %% rejects a `state' that arrives without it.
-                    Cookie = emqx_dashboard_sso_browser_binding:set_cookie_headers(
-                        oidc, State, #{max_age => SessionExpiry, url => CallbackUrl}
-                    ),
-                    Headers = maps:merge(?REDIRECT_HEADERS(RedirectUri), Cookie),
-                    Redirect = {302, Headers, ?REDIRECT_BODY},
-                    {redirect, Redirect};
-                {error, _Reason} = Error ->
-                    Error
-            end;
-        Error ->
-            Error
+    maybe
+        ok ?= check_secret(Secret),
+        {ok, State} ?= emqx_dashboard_sso_oidc_session:new(Data),
+        {ok, [Base, Delimiter, Params]} ?=
+            oidcc:create_redirect_url(
+                ?PROVIDER_SVR_NAME,
+                ClientId,
+                emqx_secret:unwrap(Secret),
+                Opts#{
+                    state => State,
+                    client_jwks => ClientJwks,
+                    preferred_auth_methods => AuthMethods
+                }
+            ),
+        RedirectUri = <<Base/binary, Delimiter/binary, Params/binary>>,
+        %% The cookie binds `State' to this browser. The callback
+        %% rejects a `state' that arrives without it.
+        Cookie = emqx_dashboard_sso_browser_binding:set_cookie_headers(
+            oidc, State, #{max_age => SessionExpiry, url => CallbackUrl}
+        ),
+        Headers = maps:merge(?REDIRECT_HEADERS(RedirectUri), Cookie),
+        Redirect = {302, Headers, ?REDIRECT_BODY},
+        {redirect, Redirect}
+    end.
+
+check_secret(Secret) ->
+    try
+        _ = emqx_secret:unwrap(Secret),
+        ok
+    catch
+        throw:#{msg := failed_to_read_secret_file} = Details ->
+            {error, Details}
     end.
 
 convert_certs(

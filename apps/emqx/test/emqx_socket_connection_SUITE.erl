@@ -320,6 +320,100 @@ t_recv_packet_sizes(_) ->
     ?assert(Expected =:= Received),
     ?assertNotReceive({publish, _}).
 
+-doc """
+By default a connection runs one minor garbage collection after every 4
+messages, and none after a period of inactivity.
+""".
+t_minor_gc_by_message_count(_) ->
+    with_traced_conn(fun(Pid) ->
+        send_events(Pid, 3),
+        ?assertEqual(timeout, await_minor_gc(Pid, 300)),
+        send_events(Pid, 1),
+        ?assertEqual(ok, await_minor_gc(Pid, 2000)),
+        send_events(Pid, 3),
+        ?assertEqual(timeout, await_minor_gc(Pid, 300)),
+        send_events(Pid, 1),
+        ?assertEqual(ok, await_minor_gc(Pid, 2000)),
+        ?assertEqual(timeout, await_minor_gc(Pid, 300))
+    end).
+
+-doc """
+A connection with messages in its mailbox handles all of them before it runs the
+minor garbage collection that is due, because each collection scans the mailbox.
+""".
+t_minor_gc_waits_for_empty_mailbox(_) ->
+    with_traced_conn(fun(Pid) ->
+        true = erlang:suspend_process(Pid),
+        send_events(Pid, 12),
+        true = erlang:resume_process(Pid),
+        ?assertEqual(ok, await_minor_gc(Pid, 2000)),
+        ?assertEqual(timeout, await_minor_gc(Pid, 300))
+    end).
+
+-doc """
+With `mqtt.minor_gc_after` set, a connection also runs one minor garbage
+collection after that period of inactivity, whatever the number of messages.
+""".
+t_minor_gc_after_inactivity(_) ->
+    ok = set_mqtt_conf(minor_gc_after, <<"50ms">>),
+    try
+        with_traced_conn(fun(Pid) ->
+            send_events(Pid, 1),
+            ?assertEqual(ok, await_minor_gc(Pid, 2000)),
+            ?assertEqual(timeout, await_minor_gc(Pid, 300)),
+            %% A collection that the count made due is not followed by an idle one.
+            send_events(Pid, 4),
+            ?assertEqual(ok, await_minor_gc(Pid, 2000)),
+            ?assertEqual(timeout, await_minor_gc(Pid, 300))
+        end)
+    after
+        ok = set_mqtt_conf(minor_gc_after, infinity)
+    end.
+
+-doc "With both settings at `infinity` a connection runs no minor garbage collection.".
+t_minor_gc_disabled(_) ->
+    ok = set_mqtt_conf(minor_gc_every, infinity),
+    try
+        with_traced_conn(fun(Pid) ->
+            send_events(Pid, 12),
+            %% The reply shows that the connection has handled the messages.
+            _ = sys:get_state(Pid),
+            ?assertEqual(timeout, await_minor_gc(Pid, 300))
+        end)
+    after
+        ok = set_mqtt_conf(minor_gc_every, 4)
+    end.
+
+set_mqtt_conf(Name, Value) ->
+    {ok, _} = emqx:update_config([mqtt, Name], Value),
+    emqx_connection_conf:sync().
+
+%% Open a connection and trace the garbage collections that it requests.
+with_traced_conn(TestFun) ->
+    {{ok, Sock}, {ok, #{?snk_meta := #{pid := Pid}}}} = ?wait_async_action(
+        gen_tcp:connect("127.0.0.1", 1883, [binary, {active, false}, {nodelay, true}]),
+        #{?snk_kind := connection_started, listener := {tcp, default}}
+    ),
+    _ = sys:get_state(Pid),
+    _ = erlang:trace_pattern({erlang, garbage_collect, 2}, true, []),
+    1 = erlang:trace(Pid, true, [call]),
+    try
+        TestFun(Pid)
+    after
+        erlang:trace_pattern({erlang, garbage_collect, 2}, false, []),
+        gen_tcp:close(Sock)
+    end.
+
+%% Send messages that a connection handles without a side effect.
+send_events(Pid, N) ->
+    lists:foreach(fun(_) -> Pid ! {event, {set_namespace, global}} end, lists:seq(1, N)).
+
+await_minor_gc(Pid, Timeout) ->
+    receive
+        {trace, Pid, call, {erlang, garbage_collect, [Pid, [{type, minor}]]}} -> ok
+    after Timeout -> timeout
+    end.
+
 recv_packet(Sock, Size, Timeout) ->
     {ok, Data} = gen_tcp:recv(Sock, Size, Timeout),
     {Packet, <<>>, _ParseState} = emqx_frame:parse(Data),
@@ -342,6 +436,36 @@ send_in_chunks(Sock, Bin, Size) when byte_size(Bin) > Size ->
     send_in_chunks(Sock, Rest, Size);
 send_in_chunks(Sock, Bin, _Size) ->
     ok = gen_tcp:send(Sock, Bin).
+
+-doc """
+After DISCONNECT, the socket parser ignores the remaining packets and the
+connection does not schedule another read, including when a select is armed.
+""".
+t_parse_incoming_stops_at_disconnect(_) ->
+    ok = meck_esockd_socket([no_history]),
+    try
+        Data = iolist_to_binary([
+            emqx_frame:serialize(?DISCONNECT_PACKET()),
+            emqx_frame:serialize(?PUBLISH_PACKET(?QOS_0, <<"t">>, undefined, <<"after">>)),
+            <<16#82, 16#06, 16#00, 16#01, 16#00, 16#01, $t, 16#03>>
+        ]),
+        State = connstate_after_connect(channel(connected)),
+        ?assertMatch(
+            {disconnect, 1, [?PACKET(?DISCONNECT)], _},
+            emqx_socket_connection:parse_incoming(Data, State)
+        ),
+        lists:foreach(
+            fun(Recv) ->
+                ?assertMatch(
+                    {ok, [{incoming, ?PACKET(?DISCONNECT)}], _},
+                    emqx_socket_connection:handle_msg({Recv, Data}, State)
+                )
+            end,
+            [recv_more, recv_armed]
+        )
+    after
+        ok = meck:unload(esockd_socket)
+    end.
 
 t_parse_incoming_first_packet_hints(_) ->
     ok = meck_esockd_socket([no_history]),

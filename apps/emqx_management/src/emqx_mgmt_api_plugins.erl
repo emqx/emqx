@@ -699,6 +699,10 @@ do_install_package_on_nodes(NameVsn, Bin) ->
      || {Node, Response} <- lists:zip(GoodNodes, Responses),
         Response =/= ok
     ],
+    InstalledNodes = [
+        Node
+     || {Node, ok} <- lists:zip(GoodNodes, Responses)
+    ],
     case {NodeErrors, BadNodes} of
         {[], []} ->
             {204};
@@ -707,35 +711,53 @@ do_install_package_on_nodes(NameVsn, Bin) ->
                 true ->
                     ?SLOG(error, #{
                         msg => "plugin_install_failed",
-                        node_errors => NodeErrors
+                        node_errors => NodeErrors,
+                        installed_nodes => InstalledNodes
                     }),
                     {500, #{
                         code => 'INTERNAL_ERROR',
-                        message => format_node_errors(NodeErrors)
+                        message => install_error_msg(NameVsn, NodeErrors, InstalledNodes)
                     }};
                 false ->
                     ?SLOG(warning, #{
                         msg => "invalid_plugin_package",
-                        node_errors => NodeErrors
+                        node_errors => NodeErrors,
+                        installed_nodes => InstalledNodes
                     }),
                     {400, #{
                         code => 'BAD_PLUGIN_INFO',
-                        message => format_node_errors(NodeErrors)
+                        message => install_error_msg(NameVsn, NodeErrors, InstalledNodes)
                     }}
             end;
         {NodeErrors, BadNodes} ->
             ?SLOG(error, #{
                 msg => "plugin_install_failed",
                 node_errors => NodeErrors,
-                bad_nodes => BadNodes
+                bad_nodes => BadNodes,
+                installed_nodes => InstalledNodes
             }),
             {500, #{
                 code => 'INTERNAL_ERROR',
-                message => format_node_errors(
-                    NodeErrors ++ [{Node, {badnode, Node}} || Node <- BadNodes]
+                message => install_error_msg(
+                    NameVsn,
+                    NodeErrors ++ [{Node, {badnode, Node}} || Node <- BadNodes],
+                    InstalledNodes
                 )
             }}
     end.
+
+%% The nodes that accepted the package keep it, so the caller is told where it
+%% is and how to remove it.
+install_error_msg(_NameVsn, NodeErrors, []) ->
+    format_node_errors(NodeErrors);
+install_error_msg(NameVsn, NodeErrors, InstalledNodes) ->
+    iolist_to_binary([
+        format_node_errors(NodeErrors),
+        ". The package was installed on node(s) ",
+        lists:join(", ", [atom_to_binary(Node) || Node <- InstalledNodes]),
+        ". To remove it from the cluster, call DELETE /api/v5/plugins/",
+        NameVsn
+    ]).
 
 %% Whether the failure is not the package's fault: the node could not be
 %% reached, another installation of the same plugin held its installation lock,
@@ -803,9 +825,28 @@ update_plugin(put, #{bindings := #{name := NameVsn, action := Action}}) ->
     end).
 
 plugin_config(get, #{bindings := #{name := NameVsn}}) ->
-    get_plugin_config(NameVsn);
+    case get_plugin_config(NameVsn) of
+        {200, Headers, Config} ->
+            {200, Headers, emqx_plugins_redact:redact(NameVsn, Config)};
+        FailureResponse ->
+            FailureResponse
+    end;
 plugin_config(put, #{bindings := #{name := NameVsn}, body := Config}) ->
-    return_config_update_result(put_plugin_config(NameVsn, Config)).
+    return_config_update_result(
+        put_plugin_config(NameVsn, deobfuscate_plugin_config(NameVsn, Config))
+    ).
+
+%% The config read API masks credentials, so a client can send masked values
+%% back. Replace them with the stored values before the update.
+deobfuscate_plugin_config(NameVsn, Config) when is_map(Config) ->
+    case emqx_plugins:get_config(NameVsn, #{}) of
+        OldConfig when is_map(OldConfig) ->
+            emqx_plugins_redact:deobfuscate(NameVsn, Config, OldConfig);
+        _ ->
+            emqx_plugins_redact:deobfuscate(NameVsn, Config, #{})
+    end;
+deobfuscate_plugin_config(_NameVsn, Config) ->
+    Config.
 
 upload_plugin_config(post, #{
     bindings := #{name := NameVsn}, body := #{<<"config">> := #{type := _} = ConfigUpload}

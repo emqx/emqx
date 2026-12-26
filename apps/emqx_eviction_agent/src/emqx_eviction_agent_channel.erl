@@ -27,7 +27,8 @@
     handle_cast/2,
     handle_info/2,
     terminate/2,
-    code_change/3
+    code_change/3,
+    format_status/1
 ]).
 
 -type opts() :: #{
@@ -111,9 +112,9 @@ init([#{conninfo := OldConnInfo, clientinfo := #{clientid := ClientId} = OldClie
     end.
 
 handle_call(kick, _From, Channel) ->
-    {stop, kicked, ok, Channel};
+    {stop, {shutdown, kicked}, ok, Channel};
 handle_call(discard, _From, Channel) ->
-    {stop, discarded, ok, Channel};
+    {stop, {shutdown, discarded}, ok, Channel};
 handle_call(
     {takeover, 'begin'},
     _From,
@@ -188,6 +189,30 @@ terminate(Reason, #{clientinfo := ClientInfo, session := Session} = Channel) ->
 code_change(_OldVsn, Channel, _Extra) ->
     {ok, Channel}.
 
+%% The channel holds the session of an evicted client, with its pending
+%% messages. `gen_server` writes the state, the last message and the reason to
+%% the log when the process ends with an error. Keep their shape only.
+%% `sys:get_status/1` shows the same reduced state, and `sys:get_state/1` still
+%% returns the full state.
+format_status(Status) ->
+    maps:map(
+        fun
+            (state, Channel) ->
+                emqx_utils_scrub:term(Channel);
+            (message, Message) ->
+                emqx_utils_scrub:term(Message);
+            (reason, {Reason, Stacktrace}) when is_list(Stacktrace) ->
+                {emqx_utils_scrub:term(Reason), emqx_utils_scrub:stacktrace(Stacktrace)};
+            (reason, Reason) ->
+                emqx_utils_scrub:term(Reason);
+            (log, Events) ->
+                [emqx_utils_scrub:term(Event) || Event <- Events];
+            (_Key, Value) ->
+                Value
+        end,
+        Status
+    ).
+
 %%--------------------------------------------------------------------
 %% Internal functions
 %%--------------------------------------------------------------------
@@ -196,13 +221,15 @@ handle_deliver(
     Delivers,
     #{
         takeover := true,
-        pendings := Pendings
+        pendings := Pendings,
+        session := Session,
+        clientinfo := ClientInfo
     } = Channel
 ) ->
     %% NOTE: Order is important here. While the takeover is in
     %% progress, the session cannot enqueue messages, since it already
     %% passed on the queue to the new connection in the session state.
-    NPendings = lists:append(Pendings, emqx_channel:maybe_nack(Delivers)),
+    NPendings = lists:append(Pendings, emqx_channel:maybe_nack(Delivers, ClientInfo, Session)),
     Channel#{pendings => NPendings};
 handle_deliver(
     Delivers,
@@ -214,7 +241,7 @@ handle_deliver(
 ) ->
     % NOTE
     % This is essentially part of `emqx_session_mem` logic, thus call it directly.
-    Delivers1 = emqx_channel:maybe_nack(Delivers),
+    Delivers1 = emqx_channel:maybe_nack(Delivers, ClientInfo, Session),
     Messages = emqx_session:enrich_delivers(ClientInfo, Delivers1, Session),
     NSession = emqx_session_mem:enqueue(ClientInfo, Messages, Session),
     Channel#{session := NSession}.
@@ -267,7 +294,9 @@ open_session(ConnInfo, #{clientid := ClientId} = ClientInfo, MaybeWillMsg) ->
             % See also:
             % * `emqx_channel:maybe_resume_session/1`,
             % * `emqx_session_mem:replay_enqueue/4`.
-            DeliversLocal = emqx_channel:maybe_nack(emqx_utils:drain_deliver()),
+            DeliversLocal = emqx_channel:maybe_nack(
+                emqx_utils:drain_deliver(), ClientInfo, Session
+            ),
             NSession = emqx_session_mem:replay_enqueue(ClientInfo, DeliversLocal, RCtx, Session),
             NChannel = Channel#{session => NSession},
             ok = emqx_cm:register_channel(ClientId, self(), ConnInfo),

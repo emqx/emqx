@@ -409,6 +409,22 @@ t_websocket_handle_packet_order(_) ->
         iolist_to_binary(emqx_frame:serialize(?PUBREC_PACKET(2)))
     ).
 
+-doc """
+The parser stops at a DISCONNECT and does not parse the data after it in the
+same WebSocket message: a valid PUBLISH is not returned, and a malformed
+SUBSCRIBE does not give a frame error.
+""".
+t_parse_incoming_stops_at_disconnect(_) ->
+    Data = iolist_to_binary([
+        emqx_frame:serialize(?DISCONNECT_PACKET()),
+        emqx_frame:serialize(?PUBLISH_PACKET(?QOS_0, <<"t">>, undefined, <<"after">>)),
+        <<16#82, 16#06, 16#00, 16#01, 16#00, 16#01, $t, 16#03>>
+    ]),
+    ?assertMatch(
+        {[?PACKET(?DISCONNECT)], _},
+        ?ws_conn:parse_incoming(Data, [], st_after_connect())
+    ).
+
 %% The first frame marks the connection as active, which arms the hibernate
 %% timer. The frames themselves are ignored, so handling another one leaves the
 %% state as it is.
@@ -422,6 +438,21 @@ t_websocket_handle_pong(_) ->
 
 t_websocket_handle_bad_frame(_) ->
     {[{shutdown, unexpected_ws_frame}], _St} = ?ws_conn:websocket_handle({badframe, <<>>}, st()).
+
+-doc """
+A text frame closes the connection, because MQTT packets must be in binary frames.
+The client causes it, so the log is at the debug level, not an error.
+""".
+t_websocket_handle_text_frame_log(_) ->
+    St = st(),
+    SendTextFrame = fun() ->
+        {[{shutdown, unexpected_ws_frame}], _} = ?ws_conn:websocket_handle({text, <<"hi">>}, St)
+    end,
+    Capture = fun(Level) ->
+        [R || #{frame := text} = R <- emqx_cth_log_capture:capture(Level, SendTextFrame)]
+    end,
+    ?assertEqual([], Capture(info)),
+    ?assertMatch([#{msg := "unexpected_frame"}], Capture(debug)).
 
 t_websocket_info_call(_) ->
     From = {make_ref(), self()},
@@ -730,8 +761,8 @@ t_ws_max_frame_size_derived(_) ->
     ws_close(Ws2).
 
 -doc """
-A PUBLISH packet whose remaining length equals the zone's `max_packet_size`
-is accepted over WebSocket, as it is over TCP.
+A PUBLISH packet whose whole size equals the zone's `max_packet_size` is
+accepted over WebSocket. A packet one byte larger closes the connection.
 """.
 t_ws_max_frame_size_boundary(_) ->
     Ws = ws_open(#{}),
@@ -742,13 +773,18 @@ t_ws_max_frame_size_boundary(_) ->
     }),
     ok = ws_send(Ws, {binary, emqx_frame:serialize(Connect)}),
     ?assertEqual({binary, <<32, 2, 0, 0>>}, ws_await_frame(Ws)),
-    %% Remaining length: 2-byte topic length, 1-byte topic, 2-byte packet ID, payload.
-    Payload = binary:copy(<<0>>, ?SMALL_MAX_PACKET_SIZE - 5),
+    %% Fixed header: 3 bytes. Topic length, topic and packet ID: 5 bytes.
+    Payload = binary:copy(<<0>>, ?SMALL_MAX_PACKET_SIZE - 8),
     Publish = iolist_to_binary(emqx_frame:serialize(?PUBLISH_PACKET(?QOS_1, <<"t">>, 1, Payload))),
-    %% Fixed header: 1 byte type and flags, 2 bytes remaining length.
-    ?assertEqual(?SMALL_MAX_PACKET_SIZE + 3, byte_size(Publish)),
+    ?assertEqual(?SMALL_MAX_PACKET_SIZE, byte_size(Publish)),
     ok = ws_send(Ws, {binary, Publish}),
     ?assertEqual({binary, <<64, 2, 0, 1>>}, ws_await_frame(Ws)),
+    Oversized = iolist_to_binary(
+        emqx_frame:serialize(?PUBLISH_PACKET(?QOS_1, <<"t">>, 2, <<Payload/binary, 0>>))
+    ),
+    ?assertEqual(?SMALL_MAX_PACKET_SIZE + 1, byte_size(Oversized)),
+    ok = ws_send(Ws, {binary, Oversized}),
+    ?assertMatch({close, _, <<"frame_too_large">>}, ws_await_frame(Ws)),
     ws_close(Ws).
 
 -doc """
@@ -869,6 +905,12 @@ t_ws_max_frame_size_explicit(_) ->
     ?assertEqual(1009, ws_await_close(Ws)),
     ?assertNot(meck:called(?ws_conn, websocket_handle, [{binary, Payload}, '_'])),
     ws_close(Ws).
+
+-doc "A zone change after CONNECT keeps the MQTT idle timer cancelled.".
+t_zone_change_after_connect(_) ->
+    State = ?ws_conn:cancel_idle_timer(st()),
+    {_, NewState} = ?ws_conn:handle_replies([{event, {zone_changed, default}}], [], State),
+    ?assertEqual(undefined, ?ws_conn:info(idle_timer, NewState)).
 
 -doc """
 When the client's zone changes after CONNECT, the connection sends cowboy the
