@@ -2856,3 +2856,30 @@ t_missing_secret_file(TCConfig) ->
         #{expected => ExpectedMsg}
     ),
     ok.
+
+-doc """
+Checks that the connector is created, and that it does not connect, when its password is
+a file that `node.secret_file_allow_list` does not allow. The path is not checked when
+the config is saved, and the file is not read.
+""".
+t_secret_file_not_in_allow_list(TCConfig) ->
+    Path = filename:join(?config(priv_dir, TCConfig), "password"),
+    ok = file:write_file(Path, ~"secret"),
+    ok = application:set_env(emqx_utils, secret_file_allow_list, [~"/no/such/dir/**"]),
+    on_exit(fun() -> application:unset_env(emqx_utils, secret_file_allow_list) end),
+    ExpectedMsg = emqx_utils:format(#{
+        msg => secret_file_rejected,
+        path => Path,
+        reason => not_in_allow_list
+    }),
+    ?assertMatch(
+        {201, #{
+            ~"status" := ~"disconnected",
+            ~"status_reason" := ExpectedMsg
+        }},
+        create_connector_api(TCConfig, #{
+            ~"password" => iolist_to_binary(["file://", Path])
+        }),
+        #{expected => ExpectedMsg}
+    ),
+    ok.

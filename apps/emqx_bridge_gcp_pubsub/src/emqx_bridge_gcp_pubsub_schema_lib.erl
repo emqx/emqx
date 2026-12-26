@@ -9,7 +9,8 @@
 ]).
 -export([
     legacy_service_account_json_root_converter/2,
-    service_account_json_validator/2
+    service_account_json_validator/2,
+    decode_service_account_json/1
 ]).
 
 %% `hocon_schema` API
@@ -48,21 +49,45 @@ authentication_field() ->
     | {error, {wrong_type, term()}}
     | {error, {missing_keys, [binary()]}}.
 service_account_json_validator(Val0, Opts) ->
+    case emqx_schema_secret:is_file(Val0) of
+        true ->
+            %% The file of a `file://' secret is not read in a config check.
+            %% The connector reads it when it starts.
+            ok;
+        false ->
+            service_account_json_validator_unwrapped(emqx_secret:unwrap(Val0), Opts)
+    end.
+
+service_account_json_validator_unwrapped(Val, Opts) ->
     MaybeObfuscated = maps:get(maybe_obfuscated, Opts, false),
-    Redacted = emqx_utils_redact:redacted_value(),
-    case emqx_secret:unwrap(Val0) of
-        Redacted when MaybeObfuscated ->
+    Redacted = Val =:= emqx_utils_redact:redacted_value(),
+    case Redacted andalso MaybeObfuscated of
+        true ->
             %% we'll deobfuscate in the http api handler
             ok;
-        Val ->
+        false ->
             do_service_account_json_validator(Val)
     end.
 
 do_service_account_json_validator(Val) ->
-    %% `Val' may be a secret reference (e.g. `file://...'); unwrap it before
-    %% decoding so file-based service account credentials validate correctly.
-    case emqx_utils_json:safe_decode(emqx_secret:unwrap(Val)) of
-        {ok, Map} ->
+    case decode_service_account_json(Val) of
+        {ok, _Map} -> ok;
+        {error, _} = Error -> Error
+    end.
+
+-doc """
+Decode a service account JSON and check that it has the fields of a service account.
+
+The config check uses it for a value that is set directly. The value of a `file://`
+secret is not read in a config check, so the client uses it when it starts.
+The error has no content of the value other than its `type` field.
+""".
+-spec decode_service_account_json(binary()) ->
+    {ok, map()}
+    | {error, string() | #{wrong_type := term()} | #{missing_keys := [binary()]}}.
+decode_service_account_json(Val) ->
+    case emqx_utils_json:safe_decode(Val) of
+        {ok, Map} when is_map(Map) ->
             ExpectedKeys = [
                 <<"type">>,
                 <<"project_id">>,
@@ -78,13 +103,13 @@ do_service_account_json_validator(Val) ->
             Type = maps:get(<<"type">>, Map, null),
             case {MissingKeys, Type} of
                 {[], <<"service_account">>} ->
-                    ok;
+                    {ok, Map};
                 {[], Type} ->
                     {error, #{wrong_type => Type}};
                 {_, _} ->
                     {error, #{missing_keys => MissingKeys}}
             end;
-        {error, _} ->
+        _NotAnObject ->
             {error, "not a json"}
     end.
 
@@ -130,8 +155,8 @@ fields(auth_service_account_json) ->
             })},
         {service_account_json,
             %% Use a secret schema so file-based references (`file://...') are
-            %% wrapped into a file-reading secret; the validator then unwraps
-            %% and reads the file content. A plain binary field would pass the
+            %% wrapped into a file-reading secret, which the validator accepts
+            %% without reading the file. A plain binary field would pass the
             %% literal `file://...' to the validator and fail as "not a json".
             emqx_schema_secret:mk(
                 #{
