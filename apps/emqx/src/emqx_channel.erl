@@ -622,7 +622,11 @@ process_connect(?CONNECT_PACKET(ConnPkt) = Packet, Channel) ->
                     NChannel3 = NChannel2#channel{will_msg = emqx_packet:will_msg(NConnPkt)},
                     post_process_connect(Properties, NChannel3);
                 {continue, Properties, NChannel2} ->
-                    handle_out(auth, {?RC_CONTINUE_AUTHENTICATION, Properties}, NChannel2);
+                    %% Store will_msg now, because the CONNECT packet is not available when the
+                    %% AUTH exchange ends. A channel that has no session yet does not publish it,
+                    %% and a CONNACK with an error clears it.
+                    NChannel3 = NChannel2#channel{will_msg = emqx_packet:will_msg(NConnPkt)},
+                    handle_out(auth, {?RC_CONTINUE_AUTHENTICATION, Properties}, NChannel3);
                 {error, ReasonCode, NChannel2} ->
                     handle_out(connack, ReasonCode, NChannel2)
             end;
