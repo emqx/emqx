@@ -648,8 +648,6 @@ is_group_acl_denied({group_authorization_failed, _}) -> true;
 is_group_acl_denied(_) -> false.
 
 %% Show the failed API but omit the generic connection stage.
-maybe_clean_error({nxdomain, _}) ->
-    nxdomain;
 maybe_clean_error({Reason, connect}) ->
     Reason;
 maybe_clean_error({client_down, Reason}) ->

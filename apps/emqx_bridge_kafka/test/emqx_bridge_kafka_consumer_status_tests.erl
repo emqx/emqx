@@ -31,12 +31,27 @@ status_reason_test_() ->
         {"DNS errors keep their existing short reason",
             ?_assertEqual(
                 {disconnected, {Endpoint, nxdomain}},
-                status({error, {client_down, [{Broker, {nxdomain, []}}]}})
+                status({error, {client_down, [{Broker, {nxdomain, connect}}]}})
             )},
         {"TLS alert details are preserved",
             ?_assertEqual(
                 {disconnected, {Endpoint, TLS}},
                 status({error, {client_down, [{Broker, {TLS, connect}}]}})
+            )},
+        {"SASL handshake error keeps the stage",
+            ?_assertEqual(
+                {disconnected, {Endpoint, {{sasl_auth_error, illegal_sasl_state}, sasl_handshake}}},
+                status(
+                    {error,
+                        {client_down, [
+                            {Broker, {{sasl_auth_error, illegal_sasl_state}, sasl_handshake}}
+                        ]}}
+                )
+            )},
+        {"credential file errors preserve the cause",
+            ?_assertEqual(
+                {disconnected, {Endpoint, enoent}},
+                status({error, {client_down, [{Broker, {enoent, connect}}]}})
             )},
         {"only a direct group ACL denial confirms connectivity",
             ?_assertEqual(connected, status({error, ACL}))},
@@ -69,7 +84,7 @@ status_reason_test_() ->
                 {disconnected, "Invalid credentials;" ++ _},
                 channel_status(
                     ~"connector:kafka_consumer:test",
-                    {error, {client_down, [{Broker, {Auth, connect}}]}}
+                    {error, {client_down, [{Broker, {Auth, sasl_authenticate}}]}}
                 )
             )},
         {"live source omits the caller pid on send failure",
@@ -78,6 +93,101 @@ status_reason_test_() ->
                 channel_status(~"connector:kafka_consumer:test", {error, SendDown})
             )}
     ].
+
+%% Exercise the released protocol library against a broker that explicitly rejects
+%% ApiVersions. The same reason must survive the consumer and producer status paths.
+api_versions_rejection_test() ->
+    with_version_probe_broker(
+        fun(Socket, CorrelationId) ->
+            %% ApiVersions v0 response: UNSUPPORTED_VERSION (35), empty API list.
+            gen_tcp:send(Socket, <<CorrelationId:32, 35:16, 0:32>>)
+        end,
+        fun(Broker, Endpoint) ->
+            Config = #{nolink => true, connect_timeout => 1000},
+            Reason = {{failed_to_query_api_versions, unsupported_version}, api_versions},
+            ?assertEqual({error, Reason}, kpro:connect(Broker, Config)),
+            ?assertEqual(
+                {disconnected, {Endpoint, Reason}},
+                status({error, {client_down, [{Broker, Reason}]}})
+            ),
+            ?assertEqual(
+                {disconnected,
+                    iolist_to_binary(
+                        io_lib:format(
+                            "Failed to connect partition 0; topic=t; error=~0p",
+                            [{client_down, {Endpoint, Reason}}]
+                        )
+                    )},
+                channel_status(
+                    ~"PROBE_12345678:kafka_consumer:test",
+                    {error, {client_down, [{Broker, Reason}]}}
+                )
+            ),
+            ?assertEqual(
+                {error, [#{host => Endpoint, reason => Reason}]},
+                wolff_client:check_connectivity([Broker], Config)
+            )
+        end
+    ).
+
+%% A TCP connection alone does not establish Kafka connectivity. A silent broker
+%% must retain the failed operation and Wolff must still classify the timeout.
+api_versions_timeout_test() ->
+    with_version_probe_broker(
+        fun(Socket, _CorrelationId) ->
+            {error, closed} = gen_tcp:recv(Socket, 0, 2000),
+            ok
+        end,
+        fun(Broker, Endpoint) ->
+            Config = #{nolink => true, connect_timeout => 500},
+            Reason = {timeout, api_versions},
+            ?assertEqual({error, Reason}, kpro:connect(Broker, Config)),
+            ?assertEqual(
+                {disconnected, {Endpoint, Reason}},
+                status({error, {client_down, [{Broker, Reason}]}})
+            ),
+            ?assertEqual(
+                {error, [#{host => Endpoint, reason => connection_timed_out}]},
+                wolff_client:check_connectivity([Broker], Config)
+            )
+        end
+    ).
+
+with_version_probe_broker(Reply, Fun) ->
+    {ok, Listener} = gen_tcp:listen(0, [
+        binary, {packet, 4}, {active, false}, {ip, {127, 0, 0, 1}}
+    ]),
+    {ok, Port} = inet:port(Listener),
+    Broker = {"127.0.0.1", Port},
+    Endpoint = iolist_to_binary(["127.0.0.1:", integer_to_binary(Port)]),
+    {Pid, Ref} = spawn_monitor(fun() -> version_probe_broker(Listener, Reply) end),
+    try
+        Fun(Broker, Endpoint)
+    after
+        gen_tcp:close(Listener),
+        receive
+            {'DOWN', Ref, process, Pid, normal} -> ok;
+            {'DOWN', Ref, process, Pid, Reason} -> error({broker_failed, Reason})
+        after 3000 ->
+            exit(Pid, kill),
+            error(broker_timeout)
+        end
+    end.
+
+version_probe_broker(Listener, Reply) ->
+    case gen_tcp:accept(Listener) of
+        {ok, Socket} ->
+            try
+                {ok, <<18:16, 0:16, CorrelationId:32, _/binary>>} =
+                    gen_tcp:recv(Socket, 0, 1000),
+                ok = Reply(Socket, CorrelationId)
+            after
+                gen_tcp:close(Socket)
+            end,
+            version_probe_broker(Listener, Reply);
+        {error, closed} ->
+            ok
+    end.
 
 status(Reply) ->
     with_fake_client(Reply, fun(Name) ->

@@ -1455,6 +1455,14 @@ t_create_connector_while_connection_is_down(TCConfig) ->
                     get_action_api(TCConfig)
                 )
             ),
+            ?retry(
+                500,
+                20,
+                ?assertMatch(
+                    {200, #{<<"status">> := Connected}},
+                    get_connector_api(TCConfig)
+                )
+            ),
             %% Now the connection drops again; this time, status should be
             %% `?status_connecting' to avoid destroying wolff_producers and their replayq
             %% buffers.
