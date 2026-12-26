@@ -312,3 +312,75 @@ t_custom_headers(TCConfig) ->
         emqx_bridge_s3_test_helpers:get_object_metadata(Bucket, Key)
     ),
     ok.
+
+-doc """
+The connector becomes connected against an S3-compatible service that rejects the `max-buckets`
+parameter of ListBuckets with `501 NotImplemented`, as Cloudflare R2 does. Once the service has
+rejected it, later health checks of the same endpoint do not send it again.
+""".
+t_list_buckets_max_buckets_not_implemented(TCConfig) ->
+    on_exit(fun() -> ok = emqx_utils_http_test_server:stop() end),
+    on_exit(fun() ->
+        [
+            persistent_term:erase(K)
+         || {K = {emqx_s3_client, list_buckets, _, _, _}, _} <- persistent_term:get()
+        ]
+    end),
+    {ok, {Port, _}} = emqx_utils_http_test_server:start_link(random, "/", false),
+    TestPid = self(),
+    emqx_utils_http_test_server:set_handler(
+        fun(Req, State) ->
+            QS = cowboy_req:parse_qs(Req),
+            TestPid ! {list_buckets, QS},
+            Rep =
+                case lists:keymember(~"max-buckets", 1, QS) of
+                    true ->
+                        cowboy_req:reply(
+                            501,
+                            #{~"content-type" => ~"application/xml"},
+                            ~"""
+                            <?xml version="1.0" encoding="UTF-8"?>
+                            <Error><Code>NotImplemented</Code>
+                            <Message>ListBuckets search parameter max-buckets not implemented</Message>
+                            </Error>
+                            """,
+                            Req
+                        );
+                    false ->
+                        cowboy_req:reply(
+                            200,
+                            #{~"content-type" => ~"application/xml"},
+                            ~"""
+                            <?xml version="1.0" encoding="UTF-8"?>
+                            <ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                            <Owner><ID>owner</ID><DisplayName>owner</DisplayName></Owner>
+                            <Buckets><Bucket><Name>b1</Name>
+                            <CreationDate>2026-01-01T00:00:00.000Z</CreationDate></Bucket></Buckets>
+                            </ListAllMyBucketsResult>
+                            """,
+                            Req
+                        )
+                end,
+            {ok, Rep, State}
+        end
+    ),
+    Overrides = #{~"host" => ~"127.0.0.1", ~"port" => Port},
+    ?assertMatch(
+        {201, #{~"status" := ~"connected"}},
+        create_connector_api(TCConfig, Overrides)
+    ),
+    [FirstQS | LaterQSs] = received_list_buckets_requests(),
+    ?assertEqual([{~"max-buckets", ~"1"}], FirstQS),
+    ?assertMatch([[]], lists:uniq(LaterQSs)),
+    ?assertMatch(
+        {204, _},
+        emqx_bridge_v2_testlib:probe_connector_api2(TCConfig, Overrides)
+    ),
+    ?assertMatch([[]], lists:uniq(received_list_buckets_requests())),
+    ok.
+
+received_list_buckets_requests() ->
+    receive
+        {list_buckets, QS} -> [QS | received_list_buckets_requests()]
+    after 0 -> []
+    end.
