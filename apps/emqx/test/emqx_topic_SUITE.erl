@@ -327,6 +327,279 @@ t_sys_intersect(_) ->
     false = intersection(<<"$SYS/broker">>, <<"+/+">>),
     false = intersection(<<"$SYS/broker">>, <<"#">>).
 
+t_is_subset(_) ->
+    Cases = [
+        %% {T1, T2, Is T1 a subset of T2}
+        {<<"t/a">>, <<"t/a">>, true},
+        {<<"t/a">>, <<"t/+">>, true},
+        {<<"t/+">>, <<"t/+">>, true},
+        {<<"t/+">>, <<"t/#">>, true},
+        {<<"t">>, <<"t/#">>, true},
+        {<<"t/a/b">>, <<"#">>, true},
+        {<<"$SYS/+">>, <<"$SYS/#">>, true},
+        {<<"/">>, <<"+/+">>, true},
+        {<<"t/#">>, <<"t/+">>, false},
+        {<<"t/#">>, <<"t/+/#">>, false},
+        {<<"t/+">>, <<"t/a">>, false},
+        {<<"t/a/b">>, <<"t/a">>, false},
+        {<<"t/a">>, <<"t/a/b">>, false},
+        {<<"#">>, <<"+">>, false},
+        {<<"#">>, <<"+/#">>, true},
+        {<<"+/#">>, <<"#">>, true},
+        {<<"#">>, <<"+/+/#">>, false},
+        {<<"/#">>, <<"/+/#">>, true},
+        {<<"/#">>, <<"+/+/#">>, true},
+        {<<"/+/#">>, <<"/#">>, true},
+        {<<"/#">>, <<"+/+/+/#">>, false},
+        {<<"/a/#">>, <<"/a/+/#">>, false},
+        {<<"$SYS/a">>, <<"#">>, false},
+        {<<"$SYS/a">>, <<"+/a">>, false},
+        {<<"+/a">>, <<"$SYS/a">>, false}
+    ],
+    lists:foreach(
+        fun({T1, T2, Expected}) ->
+            [
+                ?assertEqual(Expected, emqx_topic:is_subset(A, B), #{t1 => A, t2 => B})
+             || A <- [T1, words(T1)], B <- [T2, words(T2)]
+            ]
+        end,
+        Cases
+    ).
+
+-doc """
+For valid filters, T1 is a subset of T2 when their intersection is T1. The empty topic is not
+valid, so `#` and `+/#` match the same topics and count as the same filter, as do `/#` and
+`/+/#`.
+""".
+t_is_subset_same_as_intersection(_) ->
+    ?assert(
+        proper:quickcheck(
+            ?FORALL(
+                {T1, T2},
+                subset_pair_gen(),
+                emqx_topic:is_subset(T1, T2) =:=
+                    (same_filter(intersection(T1, T2), T1))
+            ),
+            [{numtests, 20000}, {to_file, user}]
+        )
+    ).
+
+same_filter(T1, T2) ->
+    normalize_filter(T1) =:= normalize_filter(T2).
+
+normalize_filter(<<"+/#">>) -> <<"#">>;
+normalize_filter(<<"/+/#">>) -> <<"/#">>;
+normalize_filter(Filter) -> Filter.
+
+-doc "A filter with `#` before its last level is not valid and has no subset.".
+t_is_subset_invalid_filter(_) ->
+    ?assert(
+        proper:quickcheck(
+            ?FORALL(
+                {T1, T2},
+                invalid_pair_gen(),
+                not emqx_topic:is_subset(T1, T2)
+            ),
+            [{numtests, 20000}, {to_file, user}]
+        )
+    ).
+
+-doc """
+Two filters intersect when they have a valid topic in common. The empty topic is not valid, so
+`+` and `/#` do not intersect. A filter with `#` before its last level does not make the check
+fail.
+""".
+t_intersects(_) ->
+    Cases = [
+        %% {T1, T2, Do they intersect}
+        {<<"t/a">>, <<"t/a">>, true},
+        {<<"t/a">>, <<"t/b">>, false},
+        {<<"t/+">>, <<"t/a">>, true},
+        {<<"+/a">>, <<"t/+">>, true},
+        {<<"+/+/#">>, <<"secret/#">>, true},
+        {<<"t/+/b">>, <<"t/a/c">>, false},
+        {<<"#">>, <<"$SYS/#">>, false},
+        {<<"+/a">>, <<"$SYS/a">>, false},
+        {<<"$SYS/+">>, <<"$SYS/a">>, true},
+        {<<"+">>, <<"/#">>, false},
+        {<<"+">>, <<"+/#">>, true},
+        {<<"/+">>, <<"/#">>, true},
+        {<<"#">>, <<"/#">>, true},
+        {<<"/">>, <<"/#">>, true},
+        {<<"x/a/y">>, <<"x/#/y">>, true}
+    ],
+    lists:foreach(
+        fun({T1, T2, Expected}) ->
+            [
+                ?assertEqual(Expected, emqx_topic:intersects(A, B), #{t1 => A, t2 => B})
+             || {A, B} <- [{T1, T2}, {T2, T1}, {words(T1), T2}, {T1, words(T2)}]
+            ]
+        end,
+        Cases
+    ),
+    ?assert(
+        proper:quickcheck(
+            ?FORALL(
+                {T1, T2},
+                subset_pair_gen(),
+                begin
+                    Intersection = intersection(T1, T2),
+                    emqx_topic:intersects(T1, T2) =:=
+                        (Intersection =/= false andalso Intersection =/= <<>>)
+                end
+            ),
+            [{numtests, 20000}, {to_file, user}]
+        )
+    ),
+    ?assert(
+        proper:quickcheck(
+            ?FORALL(
+                {T1, T2},
+                invalid_pair_gen(),
+                is_boolean(emqx_topic:intersects(T1, T2))
+            ),
+            [{numtests, 20000}, {to_file, user}]
+        )
+    ).
+
+-doc """
+Checks is_subset/2 and intersects/2 against match/2 on valid topic names, without
+intersection/2: a topic of a subset matches the other filter, and a topic that matches both
+filters means that they intersect.
+""".
+t_subset_and_intersects_match_topics(_) ->
+    ?assert(
+        proper:quickcheck(
+            ?FORALL(
+                {{T1, T2}, Name},
+                {subset_pair_gen(), topic_name_gen()},
+                begin
+                    M1 = emqx_topic:match(Name, T1),
+                    M2 = emqx_topic:match(Name, T2),
+                    (not (emqx_topic:is_subset(T1, T2) andalso M1) orelse M2) andalso
+                        (not (M1 andalso M2) orelse emqx_topic:intersects(T1, T2))
+                end
+            ),
+            [{numtests, 20000}, {to_file, user}]
+        )
+    ).
+
+-doc """
+Checks is_subset/2 and intersects/2 for all pairs of small valid filters against the topic names
+of up to 3 levels that match them. Two filters intersect when a name matches both, and T1 is a
+subset of T2 when each name that matches T1 matches T2.
+""".
+t_subset_and_intersects_all_small_filters(_) ->
+    Names = [
+        N
+     || L <- levels_upto([<<"a">>, <<"b">>, <<>>, <<"$x">>], 3), N <- [join_levels(L)], N =/= <<>>
+    ],
+    Filters =
+        [
+            F
+         || L <- levels_upto([<<"a">>, <<>>, <<"$x">>, <<"+">>], 2),
+            Last <- [[], [<<"#">>]],
+            F <- [join_levels(L ++ Last)],
+            F =/= <<>>
+        ] ++ [<<"#">>],
+    Matches = maps:from_list([{F, [N || N <- Names, emqx_topic:match(N, F)]} || F <- Filters]),
+    lists:foreach(
+        fun({T1, T2}) ->
+            M1 = maps:get(T1, Matches),
+            M2 = maps:get(T2, Matches),
+            Info = #{t1 => T1, t2 => T2},
+            ?assertEqual(M1 -- M2 =:= [], emqx_topic:is_subset(T1, T2), Info),
+            ?assertEqual(M1 -- (M1 -- M2) =/= [], emqx_topic:intersects(T1, T2), Info)
+        end,
+        [{T1, T2} || T1 <- Filters, T2 <- Filters]
+    ).
+
+levels_upto(Levels, N) ->
+    lists:append([levels_of(Levels, K) || K <- lists:seq(1, N)]).
+
+levels_of(_Levels, 0) -> [[]];
+levels_of(Levels, N) -> [[L | Rest] || L <- Levels, Rest <- levels_of(Levels, N - 1)].
+
+%% A valid topic name: not empty, with no wildcard.
+topic_name_gen() ->
+    ?SUCHTHAT(
+        Name,
+        ?LET(
+            Levels,
+            non_empty(list(oneof([<<"a">>, <<"b">>, <<"c">>, <<"$x">>, <<>>]))),
+            join_levels(Levels)
+        ),
+        Name =/= <<>>
+    ).
+
+subset_level_gen() ->
+    oneof([<<"a">>, <<"b">>, <<"$x">>, <<>>, <<"+">>]).
+
+%% A valid filter that is not empty: + only as a whole level, # only as the whole last level.
+subset_filter_gen() ->
+    ?SUCHTHAT(
+        Filter,
+        ?LET(
+            {Levels, Last},
+            {non_empty(list(subset_level_gen())), oneof([[], [<<"#">>]])},
+            join_levels(Levels ++ Last)
+        ),
+        Filter =/= <<>>
+    ).
+
+%% Two independent filters seldom contain one another, so most pairs have one filter made
+%% wider than the other.
+subset_pair_gen() ->
+    oneof([
+        {subset_filter_gen(), subset_filter_gen()},
+        ?LET(T1, subset_filter_gen(), {T1, widen_gen(T1)}),
+        ?LET(T2, subset_filter_gen(), {widen_gen(T2), T2})
+    ]).
+
+%% Replace some levels with +, and maybe replace the levels from a position on with #.
+widen_gen(Filter) ->
+    Levels = binary:split(Filter, <<"/">>, [global]),
+    N = length(Levels),
+    ?LET(
+        {Mask, Cut},
+        {vector(N, boolean()), choose(0, N)},
+        begin
+            Plus = [
+                case Wide of
+                    true -> <<"+">>;
+                    false -> Level
+                end
+             || {Level, Wide} <- lists:zip(Levels, Mask)
+            ],
+            case Cut of
+                0 -> join_levels(Plus);
+                _ -> join_levels(lists:sublist(Plus, Cut - 1) ++ [<<"#">>])
+            end
+        end
+    ).
+
+%% A filter with # before its last level.
+invalid_filter_gen() ->
+    ?LET(
+        {Prefix, Suffix},
+        {list(subset_level_gen()), non_empty(list(oneof([<<"#">>, subset_level_gen()])))},
+        join_levels(Prefix ++ [<<"#">> | Suffix])
+    ).
+
+%% T1 is a valid filter, or the invalid filter T2 with each # replaced by a level or by +.
+invalid_pair_gen() ->
+    oneof([
+        {subset_filter_gen(), invalid_filter_gen()},
+        ?LET(
+            {T2, Level},
+            {invalid_filter_gen(), oneof([<<"a">>, <<"+">>])},
+            {binary:replace(T2, <<"#">>, Level, [global]), T2}
+        )
+    ]).
+
+join_levels(Levels) ->
+    iolist_to_binary(lists:join($/, Levels)).
+
 t_union(_) ->
     Union = fun(Topics) -> lists:sort(emqx_topic:union(Topics)) end,
     ?assertEqual([], Union([])),

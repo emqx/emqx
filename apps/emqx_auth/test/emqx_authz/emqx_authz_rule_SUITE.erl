@@ -22,6 +22,7 @@
 }).
 
 -define(PROFILE_ENV_VAR, "EMQX_SECURITY_PROFILE").
+-define(SUB, #{action_type => subscribe, qos => 0}).
 
 all() ->
     emqx_common_test_helpers:all(?MODULE).
@@ -73,10 +74,10 @@ t_compile(_) ->
         emqx_authz_rule:compile({allow, {ipaddr, "127.0.0.1"}, all, [{eq, "#"}, {eq, "+"}]})
     ),
 
-    %% A filter with a wildcard is split, a filter without one becomes an eq filter.
+    %% A filter with a wildcard is split, a filter without one becomes a topic name.
     ?assertEqual(
         {allow, all, all, [
-            [<<"a">>, '+', <<"b">>], [<<"a">>, '#'], {eq, <<"a/b">>}, {eq, <<"a/#">>}
+            [<<"a">>, '+', <<"b">>], [<<"a">>, '#'], {topic, <<"a/b">>}, {eq, <<"a/#">>}
         ]},
         emqx_authz_rule:compile({allow, all, all, ["a/+/b", "a/#", "a/b", {eq, "a/#"}]})
     ),
@@ -95,7 +96,7 @@ t_compile(_) ->
 
     ?assertEqual(
         {allow, {'and', [{clientid, {eq, <<"test">>}}, {username, {eq, <<"test">>}}]}, publish, [
-            {eq, <<"topic/test">>}
+            {topic, <<"topic/test">>}
         ]},
         emqx_authz_rule:compile(
             {allow, {'and', [{client, "test"}, {user, "test"}]}, publish, ["topic/test"]}
@@ -130,7 +131,7 @@ t_compile(_) ->
 
     ?assertEqual(
         {allow, {username, {eq, <<"test">>}},
-            #{action_type => publish, qos => [0, 1, 2], retain => all}, [{eq, <<"topic/test">>}]},
+            #{action_type => publish, qos => [0, 1, 2], retain => all}, [{topic, <<"topic/test">>}]},
         emqx_authz_rule:compile(
             {allow, {username, "test"}, {publish, [{retain, all}]}, ["topic/test"]}
         )
@@ -139,7 +140,7 @@ t_compile(_) ->
     ?assertEqual(
         {allow, {username, {eq, <<"test">>}}, #{action_type => publish, qos => [1], retain => true},
             [
-                {eq, <<"topic/test">>}
+                {topic, <<"topic/test">>}
             ]},
         emqx_authz_rule:compile(
             {allow, {username, "test"}, {publish, [{qos, 1}, {retain, true}]}, ["topic/test"]}
@@ -148,7 +149,7 @@ t_compile(_) ->
 
     ?assertEqual(
         {allow, {username, {eq, <<"test">>}}, #{action_type => subscribe, qos => [1, 2]}, [
-            {eq, <<"topic/test">>}
+            {topic, <<"topic/test">>}
         ]},
         emqx_authz_rule:compile(
             {allow, {username, "test"}, {subscribe, [{qos, 1}, {qos, 2}]}, ["topic/test"]}
@@ -157,7 +158,7 @@ t_compile(_) ->
 
     ?assertEqual(
         {allow, {username, {eq, <<"test">>}}, #{action_type => subscribe, qos => [1]}, [
-            {eq, <<"topic/test">>}
+            {topic, <<"topic/test">>}
         ]},
         emqx_authz_rule:compile(
             {allow, {username, "test"}, {subscribe, [{qos, 1}]}, ["topic/test"]}
@@ -166,7 +167,7 @@ t_compile(_) ->
 
     ?assertEqual(
         {allow, {username, {eq, <<"test">>}}, #{action_type => all, qos => [2], retain => true}, [
-            {eq, <<"topic/test">>}
+            {topic, <<"topic/test">>}
         ]},
         emqx_authz_rule:compile(
             {allow, {username, "test"}, {all, [{qos, 2}, {retain, true}]}, ["topic/test"]}
@@ -174,14 +175,14 @@ t_compile(_) ->
     ),
 
     ?assertEqual(
-        {allow, {client_attr, <<"a1">>, {eq, <<"v1">>}}, all, [{eq, <<"topic/test">>}]},
+        {allow, {client_attr, <<"a1">>, {eq, <<"v1">>}}, all, [{topic, <<"topic/test">>}]},
         emqx_authz_rule:compile(
             {allow, {client_attr, "a1", "v1"}, all, ["topic/test"]}
         )
     ),
 
     ?assertMatch(
-        {allow, {client_attr, <<"a2">>, {re_pattern, _, _, _, _}}, all, [{eq, <<"topic/test">>}]},
+        {allow, {client_attr, <<"a2">>, {re_pattern, _, _, _, _}}, all, [{topic, <<"topic/test">>}]},
         emqx_authz_rule:compile(
             {allow, {client_attr, "a2", {re, "v2.*"}}, all, ["topic/test"]}
         )
@@ -911,18 +912,26 @@ t_topic_match_same_as_words(_) ->
     ?assert(
         proper:quickcheck(
             ?FORALL(
-                {Topic, Filter, Username},
-                {topic_gen(), topic_filter_gen(), oneof([<<"a">>, <<"$SYS">>, <<"u">>])},
+                {Topic, Filter, Username, Permission, Action},
+                {
+                    topic_gen(),
+                    topic_filter_gen(),
+                    oneof([<<"a">>, <<"$SYS">>, <<"u">>]),
+                    oneof([allow, deny]),
+                    action_gen()
+                },
                 begin
                     ClientInfo = client_info(#{username => Username}),
-                    Rule = emqx_authz_rule:compile({allow, all, all, [Filter]}),
-                    New = emqx_authz_rule:match(
-                        ClientInfo, #{action_type => subscribe, qos => 0}, Topic, Rule
-                    ),
-                    Old = word_match(Topic, Filter, Username),
+                    Rule = emqx_authz_rule:compile({Permission, all, all, [Filter]}),
+                    New = emqx_authz_rule:match(ClientInfo, Action, Topic, Rule),
+                    Old =
+                        case word_match(Permission, Action, Topic, Filter, Username) of
+                            true -> {matched, Permission};
+                            false -> nomatch
+                        end,
                     ?WHENFAIL(
-                        ct:pal("topic: ~0p~nfilter: ~0p~nnew: ~0p~nold: ~0p", [
-                            Topic, Filter, New, Old
+                        ct:pal("topic: ~0p~nfilter: ~0p~nrule: ~0p ~0p~nnew: ~0p~nold: ~0p", [
+                            Topic, Filter, Permission, Action, New, Old
                         ]),
                         New =:= Old
                     )
@@ -937,12 +946,13 @@ t_topic_matches_same_as_words(_) ->
     ?assert(
         proper:quickcheck(
             ?FORALL(
-                {Topic, Filter1, Filter2, Username},
+                {Topic, Filter1, Filter2, Username, Action},
                 {
                     topic_gen(),
                     topic_filter_gen(),
                     topic_filter_gen(),
-                    oneof([<<"a">>, <<"$SYS">>, <<"u">>])
+                    oneof([<<"a">>, <<"$SYS">>, <<"u">>]),
+                    action_gen()
                 },
                 begin
                     ClientInfo = client_info(#{username => Username}),
@@ -950,13 +960,17 @@ t_topic_matches_same_as_words(_) ->
                         emqx_authz_rule:compile({deny, all, all, [Filter1]}),
                         emqx_authz_rule:compile({allow, all, all, [Filter2]})
                     ],
-                    New = emqx_authz_rule:matches(
-                        ClientInfo, #{action_type => subscribe, qos => 0}, Topic, Rules
-                    ),
+                    New = emqx_authz_rule:matches(ClientInfo, Action, Topic, Rules),
                     Old =
-                        case word_match(Topic, Filter1, Username) of
-                            {matched, allow} -> {matched, deny};
-                            nomatch -> word_match(Topic, Filter2, Username)
+                        case
+                            {
+                                word_match(deny, Action, Topic, Filter1, Username),
+                                word_match(allow, Action, Topic, Filter2, Username)
+                            }
+                        of
+                            {true, _} -> {matched, deny};
+                            {false, true} -> {matched, allow};
+                            {false, false} -> nomatch
                         end,
                     ?WHENFAIL(
                         ct:pal("topic: ~0p~nfilters: ~0p~nnew: ~0p~nold: ~0p", [
@@ -970,20 +984,340 @@ t_topic_matches_same_as_words(_) ->
         )
     ).
 
-%% Matching before topic filters were kept as binaries.
-word_match(Topic, Filter, Username) ->
-    TopicWords = emqx_topic:words(Topic),
-    Matched =
-        case Filter of
-            {eq, F} -> TopicWords =:= emqx_topic:words(bin(F));
-            "eq " ++ F -> TopicWords =:= emqx_topic:words(bin(F));
-            <<"eq ", F/binary>> -> TopicWords =:= emqx_topic:words(F);
-            F -> emqx_topic:match(TopicWords, emqx_topic:words(render_username(bin(F), Username)))
+-doc """
+An allow rule grants a subscription only to a topic filter that is a subset of the rule filter.
+""".
+t_allow_subscribe_subset(_) ->
+    Cases = [
+        %% {Topic filter, Rule filter, Expected}
+        {<<"t/#">>, "t/+", nomatch},
+        {<<"t/#">>, "t/+/#", nomatch},
+        {<<"#">>, "+", nomatch},
+        {<<"+">>, "+", {matched, allow}},
+        {<<"#">>, "+/#", {matched, allow}},
+        {<<"#">>, "+/+/#", nomatch},
+        {<<"/#">>, "/+/#", {matched, allow}},
+        {<<"/#">>, "+/+/#", {matched, allow}},
+        {<<"/a/#">>, "/a/+/#", nomatch},
+        {<<"t/+/a">>, "t/a/+", nomatch},
+        {<<"t/+">>, "t/+", {matched, allow}},
+        {<<"t/+">>, "t/#", {matched, allow}},
+        {<<"t/a">>, "t/+", {matched, allow}},
+        {<<"t">>, "t/#", {matched, allow}},
+        {<<"t/a/#">>, "t/#", {matched, allow}},
+        {<<"t/+/a">>, "t/+/+", {matched, allow}},
+        {<<"$SYS/#">>, "#", nomatch},
+        {<<"$SYS/+">>, "$SYS/#", {matched, allow}},
+        %% A shared subscription is checked by its topic filter.
+        {#share{group = <<"g">>, topic = <<"t/#">>}, "t/+", nomatch},
+        {#share{group = <<"g">>, topic = <<"t/a">>}, "t/+", {matched, allow}}
+    ],
+    lists:foreach(
+        fun({Topic, Filter, Expected}) ->
+            lists:foreach(
+                fun(ActionCond) ->
+                    Rule = emqx_authz_rule:compile({allow, all, ActionCond, [Filter]}),
+                    ?assertEqual(
+                        Expected,
+                        emqx_authz_rule:match(client_info(), ?SUB, Topic, Rule),
+                        #{topic => Topic, filter => Filter, action => ActionCond}
+                    ),
+                    %% The same result when a rule before it has split the topic.
+                    Rules = [emqx_authz_rule:compile({allow, all, all, ["+/+/+/+/+/+/x"]}), Rule],
+                    ?assertEqual(
+                        Expected,
+                        emqx_authz_rule:matches(client_info(), ?SUB, Topic, Rules),
+                        #{topic => Topic, filter => Filter, action => ActionCond}
+                    )
+                end,
+                [subscribe, all, {subscribe, [{qos, 0}]}, {all, [{qos, 0}]}]
+            )
         end,
-    case Matched of
-        true -> {matched, allow};
-        false -> nomatch
+        Cases
+    ).
+
+-doc """
+A deny rule refuses a subscription to a topic filter that has a topic in common with the rule
+filter: a wider filter, a narrower filter, or a filter with a wildcard where the rule filter has
+a text level.
+""".
+t_deny_subscribe_intersection(_) ->
+    Cases = [
+        %% {Topic filter, Rule filter, Expected}
+        {<<"t/#">>, "t/+", {matched, deny}},
+        {<<"t/#">>, "t/+/#", {matched, deny}},
+        {<<"#">>, "+", {matched, deny}},
+        {<<"#">>, "+/#", {matched, deny}},
+        {<<"t/a">>, "t/+", {matched, deny}},
+        {<<"t/+">>, "t/a", {matched, deny}},
+        {<<"+/a">>, "t/a", {matched, deny}},
+        {<<"+">>, "t/#", {matched, deny}},
+        {<<"+/+/#">>, "secret/#", {matched, deny}},
+        {<<"+/#">>, "secret/#", {matched, deny}},
+        {<<"#">>, "secret/#", {matched, deny}},
+        {<<"secret/+/a">>, "secret/b/#", {matched, deny}},
+        {<<"t/b">>, "t/a", nomatch},
+        {<<"u/+">>, "t/a", nomatch},
+        {<<"t/+/b">>, "t/a/c", nomatch},
+        {<<"+/+">>, "secret/#/a", nomatch},
+        {<<"t/+">>, "t/#/a", nomatch},
+        {<<"#">>, "$SYS/#", nomatch},
+        {<<"+/a">>, "$SYS/a", nomatch},
+        %% The only topic in common is the empty topic, which is not valid.
+        {<<"+">>, "/#", nomatch},
+        {<<"/#">>, "+", nomatch},
+        {<<"/+">>, "/#", {matched, deny}},
+        {<<"$SYS/+">>, "$SYS/a", {matched, deny}},
+        %% A shared subscription is checked by its topic filter.
+        {#share{group = <<"g">>, topic = <<"t/#">>}, "t/+", {matched, deny}},
+        {#share{group = <<"g">>, topic = <<"+/+/#">>}, "secret/#", {matched, deny}},
+        {#share{group = <<"g">>, topic = <<"u/+">>}, "t/a", nomatch}
+    ],
+    lists:foreach(
+        fun({Topic, Filter, Expected}) ->
+            lists:foreach(
+                fun(ActionCond) ->
+                    Rule = emqx_authz_rule:compile({deny, all, ActionCond, [Filter]}),
+                    Info = #{topic => Topic, filter => Filter, action => ActionCond},
+                    ?assertEqual(
+                        Expected, emqx_authz_rule:match(client_info(), ?SUB, Topic, Rule), Info
+                    ),
+                    %% The same result when a rule before it has split the topic.
+                    Rules = [emqx_authz_rule:compile({allow, all, all, ["+/+/+/+/+/+/x"]}), Rule],
+                    ?assertEqual(
+                        Expected, emqx_authz_rule:matches(client_info(), ?SUB, Topic, Rules), Info
+                    )
+                end,
+                [subscribe, all, {subscribe, [{qos, 0}]}, {all, [{qos, 0}]}]
+            )
+        end,
+        Cases
+    ).
+
+-doc """
+A deny rule for a subtree, before an allow rule for a wider filter, refuses each topic filter
+that covers a topic of the subtree. It does not refuse a topic filter outside the subtree.
+""".
+t_deny_subtree_before_wider_allow(_) ->
+    Rules = [
+        emqx_authz_rule:compile({deny, all, subscribe, ["devices/secret/#"]}),
+        emqx_authz_rule:compile({allow, all, subscribe, ["devices/#"]})
+    ],
+    Check = fun(Topic) -> emqx_authz_rule:matches(client_info(), ?SUB, Topic, Rules) end,
+    lists:foreach(
+        fun(Topic) -> ?assertEqual({matched, deny}, Check(Topic), #{topic => Topic}) end,
+        [
+            <<"devices/secret/a">>,
+            <<"devices/secret/#">>,
+            <<"devices/+/#">>,
+            <<"devices/+/a">>,
+            <<"devices/#">>,
+            #share{group = <<"g">>, topic = <<"devices/+/#">>}
+        ]
+    ),
+    lists:foreach(
+        fun(Topic) -> ?assertEqual({matched, allow}, Check(Topic), #{topic => Topic}) end,
+        [
+            <<"devices/public/a">>,
+            <<"devices/public/#">>,
+            <<"devices/public/+">>
+        ]
+    ).
+
+-doc """
+A rule filter with a placeholder is rendered, then checked as a subset for an allow rule and
+for a topic in common for a deny rule.
+""".
+t_subscribe_subset_pattern(_) ->
+    ClientInfo = client_info(#{clientid => <<"c1">>}),
+    Allow = emqx_authz_rule:compile({allow, all, subscribe, ["clients/${clientid}/+"]}),
+    ?assertEqual(nomatch, emqx_authz_rule:match(ClientInfo, ?SUB, <<"clients/c1/#">>, Allow)),
+    ?assertEqual(
+        {matched, allow}, emqx_authz_rule:match(ClientInfo, ?SUB, <<"clients/c1/+">>, Allow)
+    ),
+    ?assertEqual(
+        {matched, allow}, emqx_authz_rule:match(ClientInfo, ?SUB, <<"clients/c1/a">>, Allow)
+    ),
+    ?assertEqual(nomatch, emqx_authz_rule:match(ClientInfo, ?SUB, <<"clients/c2/a">>, Allow)),
+    Deny = emqx_authz_rule:compile({deny, all, subscribe, ["clients/${clientid}/+"]}),
+    ?assertEqual(
+        {matched, deny}, emqx_authz_rule:match(ClientInfo, ?SUB, <<"clients/c1/#">>, Deny)
+    ),
+    ?assertEqual(
+        {matched, deny}, emqx_authz_rule:match(ClientInfo, ?SUB, <<"clients/+/a">>, Deny)
+    ),
+    ?assertEqual({matched, deny}, emqx_authz_rule:match(ClientInfo, ?SUB, <<"+/+/#">>, Deny)),
+    ?assertEqual(nomatch, emqx_authz_rule:match(ClientInfo, ?SUB, <<"clients/c2/+">>, Deny)).
+
+-doc "An `eq` filter matches only the same topic filter, for allow and deny rules.".
+t_subscribe_eq_unchanged(_) ->
+    lists:foreach(
+        fun(Permission) ->
+            Rule = emqx_authz_rule:compile({Permission, all, subscribe, [{eq, "t/#"}]}),
+            ?assertEqual(
+                {matched, Permission}, emqx_authz_rule:match(client_info(), ?SUB, <<"t/#">>, Rule)
+            ),
+            ?assertEqual(nomatch, emqx_authz_rule:match(client_info(), ?SUB, <<"t/+">>, Rule)),
+            ?assertEqual(nomatch, emqx_authz_rule:match(client_info(), ?SUB, <<"t/a">>, Rule)),
+            %% An eq filter without a wildcard also matches only the same topic filter.
+            NameRule = emqx_authz_rule:compile({Permission, all, subscribe, [{eq, "t/a"}]}),
+            ?assertEqual(
+                {matched, Permission},
+                emqx_authz_rule:match(client_info(), ?SUB, <<"t/a">>, NameRule)
+            ),
+            ?assertEqual(nomatch, emqx_authz_rule:match(client_info(), ?SUB, <<"t/+">>, NameRule))
+        end,
+        [allow, deny]
+    ).
+
+-doc "A publish is matched against the rule filter as before.".
+t_publish_match_unchanged(_) ->
+    Pub = #{action_type => publish, qos => 0, retain => false},
+    lists:foreach(
+        fun({Permission, ActionCond}) ->
+            Rule = emqx_authz_rule:compile({Permission, all, ActionCond, ["t/+", "u/#"]}),
+            Match = fun(Topic) -> emqx_authz_rule:match(client_info(), Pub, Topic, Rule) end,
+            ?assertEqual({matched, Permission}, Match(<<"t/a">>)),
+            ?assertEqual({matched, Permission}, Match(<<"u">>)),
+            ?assertEqual({matched, Permission}, Match(<<"u/a/b">>)),
+            ?assertEqual(nomatch, Match(<<"t/a/b">>)),
+            ?assertEqual(nomatch, Match(<<"v">>))
+        end,
+        [{P, A} || P <- [allow, deny], A <- [publish, all]]
+    ).
+
+-doc """
+An allow rule with a filter that is not valid, with `#` before the last level, matches no
+subscription and does not stop the next rules.
+""".
+t_allow_subscribe_invalid_rule_filter(_) ->
+    ClientInfo = client_info(#{clientid => <<"y">>}),
+    lists:foreach(
+        fun({Filter, Topic}) ->
+            Invalid = emqx_authz_rule:compile({allow, all, subscribe, [Filter]}),
+            Next = emqx_authz_rule:compile({allow, all, subscribe, ["#"]}),
+            Info = #{filter => Filter, topic => Topic},
+            ?assertEqual(nomatch, emqx_authz_rule:match(ClientInfo, ?SUB, Topic, Invalid), Info),
+            ?assertEqual(
+                {matched, allow},
+                emqx_authz_rule:matches(ClientInfo, ?SUB, Topic, [Invalid, Next]),
+                Info
+            )
+        end,
+        [
+            {Filter, Topic}
+         || {Filters, Topics} <- [
+                {["x/#/y", "x/#/${clientid}"], [<<"x/#">>, <<"x/a/y">>, <<"x/+/y">>, <<"x/y">>]},
+                {["#/y", "#/${clientid}"], [<<"#">>, <<"a/y">>, <<"+/y">>, <<"y">>]}
+            ],
+            Filter <- Filters,
+            Topic <- Topics
+        ]
+    ).
+
+-doc """
+The cost to check a subscription to a very long topic does not grow with its length for each
+rule. Whether the topic has a wildcard is found once, the topic is split at most once, and the
+check of a rule stops at the first level that differs. This holds for topic names and filters,
+for allow and deny rules, and for rule filters with `#`, without a wildcard, and with a
+placeholder.
+""".
+t_subscribe_long_topic_filter_cost(_) ->
+    Long = <<"devices/", (binary:copy(<<"/">>, 60_000))/binary>>,
+    Rules = fun(Permission, Prefix, Suffix, N) ->
+        [
+            emqx_authz_rule:compile(
+                {Permission, all, subscribe, [Prefix ++ integer_to_list(I) ++ Suffix]}
+            )
+         || I <- lists:seq(1, N)
+        ]
+    end,
+    lists:foreach(
+        fun({Topic, Permission, Prefix, Suffix}) ->
+            One = subscribe_reductions(Topic, Rules(Permission, Prefix, Suffix, 1)),
+            Many = subscribe_reductions(Topic, Rules(Permission, Prefix, Suffix, 100)),
+            Info = #{
+                topic_end => binary:last(Topic),
+                permission => Permission,
+                rule => Prefix ++ "N" ++ Suffix,
+                one => One,
+                many => Many
+            },
+            ct:pal("reductions: ~0p", [Info]),
+            ?assert(Many < 5 * One, Info)
+        end,
+        [
+            {Topic, P, Prefix, Suffix}
+         || Topic <- [Long, <<Long/binary, "+">>],
+            P <- [allow, deny],
+            Prefix <- ["devices/", "devices/${clientid}/"],
+            Suffix <- ["/#", ""]
+        ]
+    ).
+
+%% Runs in a new process, so that the heap of the test process does not change the result.
+subscribe_reductions(Topic, Rules) ->
+    ClientInfo = client_info(#{clientid => <<"c1">>}),
+    {Pid, MRef} = spawn_monitor(fun() ->
+        {reductions, R0} = process_info(self(), reductions),
+        nomatch = emqx_authz_rule:matches(ClientInfo, ?SUB, Topic, Rules),
+        {reductions, R1} = process_info(self(), reductions),
+        exit({reductions, R1 - R0})
+    end),
+    receive
+        {'DOWN', MRef, process, Pid, {reductions, Reductions}} -> Reductions;
+        {'DOWN', MRef, process, Pid, Reason} -> error(Reason)
     end.
+
+%% Matching before topic filters were kept as binaries: split every filter and the topic.
+%% An allow rule for a subscribe checks that the topic filter is a subset of the rule filter.
+%% A deny rule for a subscribe checks that the two filters have a topic in common.
+word_match(Permission, Action, Topic, Filter, Username) ->
+    TopicWords = emqx_topic:words(Topic),
+    case Filter of
+        {eq, F} ->
+            TopicWords =:= emqx_topic:words(bin(F));
+        "eq " ++ F ->
+            TopicWords =:= emqx_topic:words(bin(F));
+        <<"eq ", F/binary>> ->
+            TopicWords =:= emqx_topic:words(F);
+        F ->
+            FilterWords = emqx_topic:words(render_username(bin(F), Username)),
+            word_match_mode(Permission, Action, TopicWords, FilterWords)
+    end.
+
+word_match_mode(allow, #{action_type := subscribe}, TopicWords, FilterWords) ->
+    %% A rule filter with `#` before its last level is not valid and matches nothing.
+    not lists:member('#', lists:droplast(FilterWords)) andalso
+        case emqx_topic:intersection(TopicWords, FilterWords) of
+            false -> false;
+            Intersection -> same_filter(emqx_topic:words(Intersection), TopicWords)
+        end;
+word_match_mode(deny, #{action_type := subscribe}, TopicWords, FilterWords) ->
+    %% A rule filter with `#` before its last level is not valid. It refuses each topic filter
+    %% that has a topic in common with it when the `#` is read as a `+`.
+    Words = [hash_as_plus(W) || W <- lists:droplast(FilterWords)] ++ [lists:last(FilterWords)],
+    %% The empty topic is not valid, so it is not a topic in common.
+    not lists:member(emqx_topic:intersection(TopicWords, Words), [false, <<>>]);
+word_match_mode(_Permission, _Action, TopicWords, FilterWords) ->
+    emqx_topic:match(TopicWords, FilterWords).
+
+%% The empty topic is not valid, so `#` and `+/#` match the same topics, as do `/#` and `/+/#`.
+same_filter(Words1, Words2) ->
+    normalize_filter(Words1) =:= normalize_filter(Words2).
+
+normalize_filter(['+', '#']) -> ['#'];
+normalize_filter(['', '+', '#']) -> ['', '#'];
+normalize_filter(Words) -> Words.
+
+hash_as_plus('#') -> '+';
+hash_as_plus(W) -> W.
+
+action_gen() ->
+    oneof([
+        #{action_type => subscribe, qos => 0},
+        #{action_type => publish, qos => 0, retain => false}
+    ]).
 
 render_username(Filter, Username) ->
     binary:replace(Filter, <<"${username}">>, Username, [global]).
@@ -1016,18 +1350,25 @@ topic_gen() ->
         ?LET(Topic, valid_topic_gen(), #share{group = <<"g">>, topic = Topic})
     ]).
 
+%% The empty topic is not valid.
 valid_topic_gen() ->
-    ?LET(
-        {Levels, Last},
-        {
-            non_empty(
-                list(
-                    oneof([<<"a">>, <<"b">>, <<"$SYS">>, <<"+">>, <<>>, <<"abcde">>, <<"abcdefgh">>])
-                )
-            ),
-            oneof([[], [<<"#">>]])
-        },
-        iolist_to_binary(lists:join(<<"/">>, Levels ++ Last))
+    ?SUCHTHAT(
+        Topic,
+        ?LET(
+            {Levels, Last},
+            {
+                non_empty(
+                    list(
+                        oneof([
+                            <<"a">>, <<"b">>, <<"$SYS">>, <<"+">>, <<>>, <<"abcde">>, <<"abcdefgh">>
+                        ])
+                    )
+                ),
+                oneof([[], [<<"#">>]])
+            },
+            iolist_to_binary(lists:join(<<"/">>, Levels ++ Last))
+        ),
+        Topic =/= <<>>
     ).
 
 topic_filter_gen() ->
