@@ -37,7 +37,17 @@ init_per_testcase(_Case, Config) ->
     Config.
 
 end_per_testcase(_Case, _Config) ->
-    {atomic, ok} = mria:clear_table(emqx_license_session_hwm).
+    clear_tables().
+
+%% The day of `Ts' as the history formats it; the suite uses `+00:00'.
+utc_day(Ts) ->
+    {{Y, M, D}, _} = calendar:system_time_to_universal_time(Ts, millisecond),
+    iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Y, M, D])).
+
+clear_tables() ->
+    {atomic, ok} = mria:clear_table(emqx_license_session_hwm),
+    {atomic, ok} = mria:clear_table(emqx_license_tps_hwm),
+    ok.
 
 -doc "A single day produces one row; lower observations do not reduce the peak.".
 t_daily_high_watermark(_Config) ->
@@ -100,6 +110,48 @@ t_monthly_fold_tiebreak(_Config) ->
     %% The later observation should win the tie-break.
     ?assertNotEqual(nomatch, binary:match(ObservedAt, <<"2025-04-15">>)).
 
+-doc """
+`observed_at` is RFC 3339 with milliseconds and the configured offset, and
+parses back to the stored timestamp, for both metrics.
+""".
+t_observed_at_offset(_Config) ->
+    %% 2026-04-18T13:53:05.123Z
+    Ts = 1_776_520_385_123,
+    ok = sys:suspend(emqx_license_resources),
+    try
+        lists:foreach(
+            fun({Timezone, Expected}) ->
+                emqx_config:put([license, high_watermark_timezone], Timezone),
+                lists:foreach(
+                    fun(Metric) ->
+                        ok = clear_tables(),
+                        ok = emqx_license_session_hwm:observe(Metric, Ts, 1),
+                        ok = emqx_license_session_hwm:sync(),
+                        [#{observed_at := ObservedAt}] =
+                            emqx_license_session_hwm:list_history(Metric, daily, 10),
+                        ?assertEqual({Timezone, Metric, Expected}, {Timezone, Metric, ObservedAt}),
+                        ?assertEqual(
+                            Ts,
+                            calendar:rfc3339_to_system_time(
+                                binary_to_list(ObservedAt), [{unit, millisecond}]
+                            )
+                        )
+                    end,
+                    [sessions, tps]
+                )
+            end,
+            [
+                {<<"+02:00">>, <<"2026-04-18T15:53:05.123+02:00">>},
+                {<<"-05:30">>, <<"2026-04-18T08:23:05.123-05:30">>},
+                {<<"+00:00">>, <<"2026-04-18T13:53:05.123+00:00">>},
+                %% RFC 3339 has no seconds in an offset: such a time is in UTC.
+                {<<"+02:00:30">>, <<"2026-04-18T13:53:05.123Z">>}
+            ]
+        )
+    after
+        ok = sys:resume(emqx_license_resources)
+    end.
+
 -doc "A +02:00 timezone shifts a late-UTC timestamp into the next day.".
 t_timezone_daily_boundary(_Config) ->
     emqx_config:put([license, high_watermark_timezone], <<"+02:00">>),
@@ -126,14 +178,17 @@ t_gc_retains_recent_months(_Config) ->
 
 -doc "Data survives application stop/start because the table uses disc_copies.".
 t_persist_after_restart(_Config) ->
-    %% 1_776_520_385_000 = 2026-04-18T13:53:05Z
-    Ts = 1_776_520_385_000,
+    %% The restart runs the GC with the real clock, so use a recent time.
+    Ts = erlang:system_time(millisecond),
+    Period = utc_day(Ts),
     ok = emqx_license_session_hwm:observe(Ts, 15),
     ok = emqx_license_session_hwm:sync(),
     ok = application:stop(emqx_license),
     ok = application:start(emqx_license),
-    [#{period := <<"2026-04-18">>, high_watermark := 15}] =
-        emqx_license_session_hwm:list_history(daily, 10).
+    ?assertMatch(
+        [#{period := Period, high_watermark := 15}],
+        [R || #{period := P} = R <- emqx_license_session_hwm:list_history(daily, 10), P =:= Period]
+    ).
 
 -doc "list_history returns empty list when no data exists.".
 t_empty_history(_Config) ->
