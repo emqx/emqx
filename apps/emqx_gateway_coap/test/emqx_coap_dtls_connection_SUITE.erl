@@ -880,6 +880,59 @@ t_udp_datagram_for_dtls_client_dropped(_Config) ->
         _ = catch ssl:close(DSock)
     end.
 
+-doc """
+A connection process that fails while its channel handles a message ends with
+an exception whose reason holds client data. No log event holds that data.
+The crash report still shows the class of the exception.
+""".
+t_crash_report_keeps_no_client_data(_Config) ->
+    ClientId = <<"client_crash">>,
+    Secret = <<"crash-secret-7d3a9e51">>,
+    {ok, Sock, Channel} = dtls_connect(),
+    _ = connection(Channel, ClientId),
+    [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, ClientId),
+    ok = meck:new(emqx_coap_channel, [passthrough, no_history]),
+    ok = meck:expect(
+        emqx_coap_channel,
+        handle_cast,
+        fun
+            ({?MODULE, crash}, _Chann) ->
+                erlang:error({test_crash, Secret});
+            (Req, Chann) ->
+                meck:passthrough([Req, Chann])
+        end
+    ),
+    try
+        MRef = monitor(process, Pid),
+        Events = emqx_cth_log_capture:capture_events(info, fun() ->
+            ok = emqx_gateway_conn:cast(Pid, {?MODULE, crash}),
+            ?assertReceive({'DOWN', MRef, process, Pid, _}, 5000)
+        end),
+        CrashEvents = [
+            E
+         || #{msg := {report, #{label := {proc_lib, crash}, report := [Info | _]}}} = E <- Events,
+            proplists:get_value(pid, Info) =:= Pid
+        ],
+        ?assertMatch([_], CrashEvents, Events),
+        [#{msg := {report, #{report := [CrashReport | _]}}}] = CrashEvents,
+        ?assertMatch(
+            {exit, #{exception := error, context := {test_crash, _}}, _},
+            proplists:get_value(error_info, CrashReport)
+        ),
+        lists:foreach(
+            fun(Event) ->
+                Printed = emqx_utils:format(Event),
+                ?assertEqual(nomatch, binary:match(Printed, Secret), Printed)
+            end,
+            Events
+        )
+    after
+        meck:unload(emqx_coap_channel),
+        _ = catch emqx_gateway_cm:kick_session(coap, ClientId),
+        er_coap_channel:close(Channel),
+        er_coap_dtls_socket:close(Sock)
+    end.
+
 raw_req(MsgId, URI) ->
     emqx_coap_SUITE:raw_req(post, MsgId, crypto:strong_rand_bytes(4), URI).
 

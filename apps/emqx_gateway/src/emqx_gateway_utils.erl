@@ -58,7 +58,8 @@ Utility functions for EMQX gateway.
 -export([stringfy/1, reason_name/1, reason_text/1]).
 
 -export([
-    parse_failure_log_fields/3
+    parse_failure_log_fields/3,
+    raise_scrubbed/3
 ]).
 
 %% Common Envs
@@ -640,3 +641,19 @@ parse_failure_log_fields(Data, Reason, Stacktrace) ->
         reason => emqx_utils_scrub:term(Reason),
         stacktrace => emqx_utils_scrub:stacktrace(Stacktrace)
     }.
+
+-doc """
+Raise the exception again with its reason and its stacktrace reduced to their
+shape by `emqx_utils_scrub`.
+
+A WebSocket connection calls it from its cowboy callbacks. Cowboy ends the
+process with the exception that a callback raises, and its reason and its
+stacktrace arguments can hold the connection state and client data.
+""".
+-spec raise_scrubbed(error | exit | throw, term(), list()) -> no_return().
+raise_scrubbed(Class, Reason, Stacktrace) ->
+    erlang:raise(
+        Class,
+        emqx_utils_scrub:term(Reason),
+        emqx_utils_scrub:stacktrace(Stacktrace)
+    ).

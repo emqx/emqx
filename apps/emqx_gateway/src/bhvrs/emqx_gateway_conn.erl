@@ -486,7 +486,7 @@ process_msg([Msg | More], State) ->
             {stop,
                 #{
                     exception => Exception,
-                    context => Context,
+                    context => emqx_utils_scrub:term(Context),
                     stacktrace => emqx_utils_scrub:stacktrace(Stack)
                 },
                 State}

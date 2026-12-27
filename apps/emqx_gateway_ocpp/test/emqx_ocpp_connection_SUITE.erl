@@ -11,6 +11,7 @@
 -include_lib("common_test/include/ct.hrl").
 
 -define(SOCK_PEER, {{127, 0, 0, 1}, 3456}).
+-define(CLIENT_DATA, <<"client-data-0a7c5d24">>).
 
 all() ->
     emqx_common_test_helpers:all(?MODULE).
@@ -82,8 +83,51 @@ t_parse_sec_websocket_protocol_unparseable(_Config) ->
     ),
     meck:unload(cowboy_req).
 
+-doc """
+An exception in `websocket_init/1` leaves the callback with the class kept and
+with no client data in the reason or in the stacktrace arguments.
+""".
+t_websocket_init_exception_scrubbed(_Config) ->
+    assert_raises_scrubbed(fun() ->
+        emqx_ocpp_connection:websocket_init([req(), #{}, bad_state()])
+    end).
+
+-doc """
+An exception in `websocket_handle/2` leaves the callback with the class kept
+and with no client data in the reason or in the stacktrace arguments.
+""".
+t_websocket_handle_exception_scrubbed(_Config) ->
+    assert_raises_scrubbed(fun() ->
+        emqx_ocpp_connection:websocket_handle({ping, ?CLIENT_DATA}, bad_state())
+    end).
+
+-doc """
+An exception in `websocket_info/2` leaves the callback with the class kept and
+with no client data in the reason or in the stacktrace arguments.
+""".
+t_websocket_info_exception_scrubbed(_Config) ->
+    assert_raises_scrubbed(fun() ->
+        emqx_ocpp_connection:websocket_info(
+            {call, {self(), make_ref()}, {req, ?CLIENT_DATA}}, bad_state()
+        )
+    end).
+
 ws_opts() ->
     #{}.
 
 st() ->
     st.
+
+%% A term that is not the state of the connection, so the callback fails on it.
+bad_state() ->
+    {not_a_state, ?CLIENT_DATA}.
+
+assert_raises_scrubbed(Fun) ->
+    try Fun() of
+        Result -> ct:fail({unexpected_return, Result})
+    catch
+        Class:Reason:Stacktrace ->
+            ?assertEqual(error, Class),
+            Printed = iolist_to_binary(io_lib:format("~p", [{Class, Reason, Stacktrace}])),
+            ?assertEqual(nomatch, binary:match(Printed, ?CLIENT_DATA), Printed)
+    end.
