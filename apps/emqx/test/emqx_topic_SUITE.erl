@@ -277,7 +277,11 @@ t_intersect(_) ->
     <<"1/2/3/4/5">> = intersection(<<"1/+/3/+/5/#">>, <<"+/2/+/4/+">>),
     <<"t/local/1">> = intersection(<<"t/local/1/#">>, <<"t/local/+">>),
     false = intersection(<<"t/global/#">>, <<"t/local/+">>),
-    false = intersection(<<"t/local/1/+">>, <<"t/local/+">>).
+    false = intersection(<<"t/local/1/+">>, <<"t/local/+">>),
+    %% The only common topic is the empty one, which is not valid.
+    false = intersection(<<"+">>, <<"/#">>),
+    false = intersection(<<"/#">>, <<"+">>),
+    <<"/+">> = intersection(<<"/+">>, <<"/#">>).
 
 t_intersect_topic_wildcard(_) ->
     <<"t/test/1">> = intersection(<<"t/test/#">>, <<"t/test/1">>),
@@ -444,8 +448,8 @@ t_intersects(_) ->
                 subset_pair_gen(),
                 begin
                     Intersection = intersection(T1, T2),
-                    emqx_topic:intersects(T1, T2) =:=
-                        (Intersection =/= false andalso Intersection =/= <<>>)
+                    Intersection =/= <<>> andalso
+                        emqx_topic:intersects(T1, T2) =:= (Intersection =/= false)
                 end
             ),
             [{numtests, 20000}, {to_file, user}]

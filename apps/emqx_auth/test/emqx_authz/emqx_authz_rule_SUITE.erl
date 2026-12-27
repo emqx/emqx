@@ -1297,8 +1297,7 @@ word_match_mode(deny, #{action_type := subscribe}, TopicWords, FilterWords) ->
     %% A rule filter with `#` before its last level is not valid. It refuses each topic filter
     %% that has a topic in common with it when the `#` is read as a `+`.
     Words = [hash_as_plus(W) || W <- lists:droplast(FilterWords)] ++ [lists:last(FilterWords)],
-    %% The empty topic is not valid, so it is not a topic in common.
-    not lists:member(emqx_topic:intersection(TopicWords, Words), [false, <<>>]);
+    emqx_topic:intersection(TopicWords, Words) =/= false;
 word_match_mode(_Permission, _Action, TopicWords, FilterWords) ->
     emqx_topic:match(TopicWords, FilterWords).
 

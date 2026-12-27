@@ -217,64 +217,37 @@ is_equal(T1, T2) when is_list(T2) ->
 %% The intersection of two filters is either false or a new topic filter that would match only those topics,
 %% that can be matched by both input filters.
 %% For example, the intersection of "t/global/#" and "t/+/1/+" is "t/global/1/+".
+%% The empty topic is not valid, so `+` and `/#`, whose only common topic is the empty one, do not
+%% intersect.
 -spec intersection(TopicOrFilter, TopicOrFilter) -> topic() | false when
     TopicOrFilter :: topic() | words().
-intersection(Topic1, Topic2) when is_binary(Topic1) ->
-    intersection(words(Topic1), Topic2);
-intersection(Topic1, Topic2) when is_binary(Topic2) ->
-    intersection(Topic1, words(Topic2));
 intersection(Topic1, Topic2) ->
-    case intersect_start(Topic1, Topic2) of
+    case intersection_words(Topic1, Topic2) of
         false -> false;
         Intersection -> join(Intersection)
     end.
 
-%% @doc Tells if two topics or filters have a valid topic name in common. It compares the words
-%% level by level and builds no intersection, so it does not fail when a filter has `#` before
-%% its last level: that `#` is read as a `+`. The empty topic is not valid, so `+` and `/#`,
-%% whose only common topic is the empty one, do not intersect.
+%% @doc Tells if two topics or filters have a valid topic name in common, as `intersection/2`
+%% does, but does not join the intersection. So it does not fail when a filter has `#` before
+%% its last level: that `#` is read as a `+`.
 -spec intersects(TopicOrFilter, TopicOrFilter) -> boolean() when
     TopicOrFilter :: topic() | words().
-intersects(T1, T2) when is_binary(T1) ->
-    intersects(words(T1), T2);
-intersects(T1, T2) when is_binary(T2) ->
-    intersects(T1, words(T2));
-intersects([<<"$", _/bytes>> | _], [W | _]) when ?IS_WILDCARD(W) ->
-    false;
-intersects([W | _], [<<"$", _/bytes>> | _]) when ?IS_WILDCARD(W) ->
-    false;
-intersects(Words1, Words2) ->
-    not only_empty_topic(Words1, Words2) andalso intersects_words(Words1, Words2).
+intersects(Topic1, Topic2) ->
+    case intersection_words(Topic1, Topic2) of
+        false -> false;
+        _Intersection -> true
+    end.
 
-intersects_words(_, ['#']) ->
-    true;
-intersects_words(['#'], _) ->
-    true;
-intersects_words([W1 | T1], [W2 | T2]) when ?IS_WILDCARD(W1); ?IS_WILDCARD(W2); W1 =:= W2 ->
-    intersects_words(T1, T2);
-intersects_words([], []) ->
-    true;
-intersects_words(_, _) ->
-    false.
-
-%% The only topic the two filters have in common is the empty topic: one level, the empty one.
-only_empty_topic([''], ['#']) ->
-    true;
-only_empty_topic(['#'], ['']) ->
-    true;
-only_empty_topic([W1 | T1], [W2 | T2]) ->
-    empty_level(W1, W2) andalso no_more_levels(T1, T2);
-only_empty_topic(_, _) ->
-    false.
-
-empty_level('', W) -> W =:= '' orelse W =:= '+';
-empty_level('+', W) -> W =:= '';
-empty_level(_, _) -> false.
-
-no_more_levels([], []) -> true;
-no_more_levels([], ['#']) -> true;
-no_more_levels(['#'], []) -> true;
-no_more_levels(_, _) -> false.
+intersection_words(Topic1, Topic2) when is_binary(Topic1) ->
+    intersection_words(words(Topic1), Topic2);
+intersection_words(Topic1, Topic2) when is_binary(Topic2) ->
+    intersection_words(Topic1, words(Topic2));
+intersection_words(Topic1, Topic2) ->
+    case intersect_start(Topic1, Topic2) of
+        [] -> false;
+        [''] -> false;
+        Intersection -> Intersection
+    end.
 
 intersect_start([<<"$", _/bytes>> | _], [W | _]) when ?IS_WILDCARD(W) ->
     false;
