@@ -75,6 +75,127 @@ t_subscribe_unsubscribe(_) ->
     ?assertEqual(0, emqx_shared_sub_v2:subscription_count()).
 
 -doc """
+This testcase verifies V2 membership under concurrent MQTT traffic.
+- With a subscriber remaining on every owner node, each publication reaches
+  one client while other clients subscribe and unsubscribe.
+- After churn, each owner's published count and both local indexes agree
+  with its subscribed channels. Removing the last member clears the population
+  and the owner's count.
+""".
+t_concurrent_membership(Config) ->
+    G = ~"concurrent",
+    T = ~"shared/concurrent",
+    Share = emqx_topic:maybe_format_share(emqx_topic:make_shared_record(G, T)),
+    %% Start a 3-node cluster:
+    Nodes = emqx_cth_cluster:start(
+        [
+            {shared_core, #{role => core, apps => [emqx]}},
+            {shared_repl1, #{role => replicant, apps => [emqx]}},
+            {shared_repl2, #{role => replicant, apps => [emqx]}}
+        ],
+        #{work_dir => emqx_cth_suite:work_dir(?FUNCTION_NAME, Config)}
+    ),
+    ?onExit(emqx_cth_cluster:stop(Nodes)),
+    %% Join "stable" clients last so that removing earlier members also moves stable
+    %% subscribers:
+    {ClientsChurn, ChansChurn} = lists:unzip([
+        connect_member(Node, I, Share)
+     || Node <- Nodes, I <- [1, 2, 3]
+    ]),
+    {ClientsStable, ChansStable} = lists:unzip([
+        connect_member(Node, 0, Share)
+     || Node <- Nodes
+    ]),
+    Chans = ChansChurn ++ ChansStable,
+    assert_membership(Nodes, G, T, Chans),
+    %% Give cluster-wide routing information time to converge:
+    ok = emqx_cth_cluster:sync_routes(Nodes),
+    %% Publish independently on every node as well as between leaving and rejoining:
+    Jobs = [{publish, C} || C <- ClientsStable] ++ [{churn, C} || C <- ClientsChurn],
+    Sent = emqx_utils:pmap(
+        fun
+            ({publish, Client}) ->
+                [publish_message(Client, T, I) || I <- lists:seq(1, 150)];
+            ({churn, Client}) ->
+                lists:map(
+                    fun(I) ->
+                        {ok, _, [0]} = emqtt:unsubscribe(Client, Share),
+                        Payload = publish_message(Client, T, I),
+                        {ok, _, [1]} = emqtt:subscribe(Client, Share, 1),
+                        Payload
+                    end,
+                    lists:seq(1, 50)
+                )
+        end,
+        Jobs,
+        30_000
+    ),
+    %% Verify no message was dropped or duplicated / membership is consistent:
+    Expected = lists:append(Sent),
+    Received = lists:map(
+        fun(_) ->
+            {publish, Msg} = ?assertReceive({publish, #{topic := T}}, 5_000),
+            maps:get(payload, Msg)
+        end,
+        Expected
+    ),
+    ?assertSameSet(Expected, Received),
+    assert_membership(Nodes, G, T, Chans),
+    ?assertNotReceive({publish, #{topic := T}}, 1_000),
+    %% Verify concurrent unsubscribes preserve consistency:
+    ok = emqx_utils:pforeach(
+        fun(Client) -> {ok, _, [0]} = emqtt:unsubscribe(Client, Share) end,
+        ClientsChurn
+    ),
+    assert_membership(Nodes, G, T, ChansStable),
+    ok = emqx_utils:pforeach(
+        fun(Client) -> {ok, _, [0]} = emqtt:unsubscribe(Client, Share) end,
+        ClientsStable
+    ),
+    assert_membership(Nodes, G, T, []).
+
+connect_member(Node, I, Share) ->
+    Port = emqx_cth_cluster:get_tcp_mqtt_port(Node),
+    ClientId = iolist_to_binary([atom_to_binary(Node), "-", integer_to_binary(I)]),
+    {ok, Client} = emqtt:start_link([{port, Port}, {clientid, ClientId}, {proto_ver, v5}]),
+    ?onExit(emqtt:stop(Client)),
+    {ok, _} = emqtt:connect(Client),
+    {ok, _, [1]} = emqtt:subscribe(Client, Share, 1),
+    {Client, ?ON(Node, emqx_cth_broker:connection_chanpid(ClientId))}.
+
+publish_message(Client, Topic, Seq) ->
+    Payload = term_to_binary({Client, Seq}),
+    {ok, #{reason_code := 0}} = emqtt:publish(Client, Topic, Payload, 1),
+    Payload.
+
+assert_membership(Nodes, G, T, Channels) ->
+    lists:foreach(
+        fun(Node) ->
+            Pids = [Pid || Pid <- Channels, node(Pid) =:= Node],
+            ok = ?ON(Node, assert_local_membership(G, T, Pids))
+        end,
+        Nodes
+    ).
+
+assert_local_membership(G, T, []) ->
+    ?assertNot(lists:keymember(node(), 1, emqx_shared_sub_v2:owners(G, T))),
+    ?assertEqual(false, emqx_shared_sub_v2:lookup_population(G, T));
+assert_local_membership(G, T, Pids) ->
+    Count = length(Pids),
+    Slots = [{emqx_shared_sub_v2:lookup_slot(G, T, Pid), Pid} || Pid <- Pids],
+    ?assertEqual(Count, proplists:get_value(node(), emqx_shared_sub_v2:owners(G, T))),
+    ?assertMatch({_, Count}, emqx_shared_sub_v2:lookup_population(G, T)),
+    ?assertSameSet(Pids, emqx_shared_sub_v2:list_local_subscribers(G, T)),
+    ?assertSameSet(lists:seq(0, Count - 1), [Slot || {Slot, _} <- Slots]),
+    lists:foreach(
+        fun({Slot, Pid}) ->
+            ?assertEqual(Pid, emqx_shared_sub_v2:lookup_subscriber(G, T, Slot))
+        end,
+        Slots
+    ),
+    ?assertEqual(false, emqx_shared_sub_v2:lookup_subscriber(G, T, Count)).
+
+-doc """
 This testcase verifies that a partial result includes the local subscriber PID
 and the RPC error from the unreachable owner node.
 """.
