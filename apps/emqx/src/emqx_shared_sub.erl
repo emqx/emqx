@@ -256,17 +256,20 @@ heal_subscriptions(SubPid) when is_pid(SubPid) ->
         v2 ->
             ok;
         v1 ->
-            lists:foreach(
-                fun
-                    (#share{group = Group, topic = Topic}) ->
-                        %% Writes the same record again, so it is safe when nothing is lost.
-                        ok = subscribe(Group, Topic, SubPid);
-                    (_) ->
-                        ok
-                end,
-                emqx_broker:subscription_topics(SubPid)
-            )
+            do_heal_subscriptions(SubPid)
     end.
+
+do_heal_subscriptions(SubPid) ->
+    lists:foreach(
+        fun
+            (#share{group = Group, topic = Topic}) ->
+                %% Writes the same record again, so it is safe when nothing is lost.
+                ok = subscribe(Group, Topic, SubPid);
+            (_) ->
+                ok
+        end,
+        emqx_broker:subscription_topics(SubPid)
+    ).
 
 -doc """
 Return nodes outside `Exclude` whose shared memberships require explicit cleanup.
