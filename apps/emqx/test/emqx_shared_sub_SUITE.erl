@@ -393,6 +393,7 @@ t_sticky_resubscribe(Config) when is_list(Config) ->
         ?assertReceive({deliver, Topic, #message{payload = <<"sticky">>}}),
         ok = emqx_shared_sub:unsubscribe(Group, Topic, self()),
         ?assertNot(emqx_router:has_route(Topic, {Group, node()})),
+        ?assertEqual({error, no_subscribers}, emqx_shared_sub:dispatch(Group, Topic, Delivery)),
         ok = emqx_shared_sub:subscribe(Group, Topic, self()),
         ?assert(emqx_router:has_route(Topic, {Group, node()})),
         ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, Delivery)),

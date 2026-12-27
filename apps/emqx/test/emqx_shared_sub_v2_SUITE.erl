@@ -243,6 +243,7 @@ assert_weight_change(Pick) ->
 This testcase verifies subscriber selection after a slot disappears.
 - A missing slot falls back to slot zero.
 - Selection skips the excluded PID even during fallback.
+- Stale population yields no destination after the last subscriber leaves.
 - Local dispatch returns `{error, no_subscribers}` after last subscriber leaves.
 """.
 t_stale_slot(_) ->
@@ -270,11 +271,12 @@ t_stale_slot(_) ->
     ?assertEqual(false, emqx_shared_sub_v2:destination_local(G, T, {Alias, 1}, 0, A)),
     ok = emqx_shared_sub:unsubscribe(G, T, A),
     ?assertEqual(empty, emqx_shared_sub_v2:pick_slot(Alias, 1, undefined)),
+    ?assertEqual(false, emqx_shared_sub_v2:destination_local(G, T, {Alias, 1}, 0, undefined)),
     ?assertEqual({error, no_subscribers}, emqx_shared_sub_v2:dispatch_local(G, T, 0, #message{})).
 
 -doc """
 This testcase verifies that selection finds the replacement subscriber
-when the local population is recreated after the initial lookup.
+when the local population is recreated, unless that subscriber is excluded.
 """.
 t_select_across_recreation(_) ->
     G = ~"recreate",
@@ -287,7 +289,8 @@ t_select_across_recreation(_) ->
     ok = emqx_shared_sub:unsubscribe(G, T, A),
     ok = subscribe(G, T, B),
     {Alias, 1} = emqx_shared_sub_v2:lookup_population(G, T),
-    ?assertEqual({Alias, B}, emqx_shared_sub_v2:destination_local(G, T, Population, 0, undefined)).
+    ?assertEqual({Alias, B}, emqx_shared_sub_v2:destination_local(G, T, Population, 0, undefined)),
+    ?assertEqual(false, emqx_shared_sub_v2:destination_local(G, T, Population, 0, B)).
 
 -doc """
 This testcase verifies sticky delivery across membership changes.
@@ -344,6 +347,18 @@ t_sticky_publisher_lifetime(_) ->
     ?assertEqual(2, emqx_shared_sub_sticky:num_bindings()),
     Publisher ! stop,
     ?retry(10, 100, ?assertEqual(0, emqx_shared_sub_sticky:num_bindings())).
+
+-doc "A stale DOWN and unexpected messages leave the publisher's sticky binding intact.".
+t_sticky_unexpected(_) ->
+    Key = {self(), ~"sticky-unexpected", ~"t"},
+    Binding = {1, self()},
+    ok = emqx_shared_sub_sticky:bind(Key, Binding),
+    Worker = whereis(emqx_shared_sub_sticky),
+    Worker ! {'DOWN', make_ref(), process, self(), normal},
+    ok = gen_server:cast(Worker, unexpected),
+    Worker ! unexpected,
+    _ = sys:get_state(Worker),
+    ?assertEqual(Binding, emqx_shared_sub_sticky:lookup(Key)).
 
 -doc """
 This testcase verifies that a replacement subscriber receives sticky
