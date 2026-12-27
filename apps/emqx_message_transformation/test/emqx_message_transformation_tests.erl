@@ -108,6 +108,47 @@ topics_after_serialization_test() ->
         Modes
     ).
 
+operation_key_wrong_type_test_() ->
+    Inputs = [42, true, #{<<"x">> => 1}, [42], [<<"payload">>, 42]],
+    Modes = [
+        #{partial => true, make_serializable => true},
+        #{required => false, make_serializable => true},
+        #{required => false, make_serializable => false}
+    ],
+    [
+        {
+            lists:flatten(io_lib:format("invalid key ~p with ~p", [Key, Opts])),
+            ?_assertThrow(
+                {emqx_message_transformation_schema, [
+                    #{
+                        kind := validation_error,
+                        path := ?TRANSFORMATIONS_PATH ".1.operations.1.key",
+                        reason := #{expected := <<"string">>}
+                    }
+                ]},
+                check_operation_key(Key, Opts)
+            )
+        }
+     || Key <- Inputs, Opts <- Modes
+    ].
+
+operation_key_serialization_test() ->
+    Opts = #{partial => true, make_serializable => true},
+    Key = <<"payload.x">>,
+    Parts = [<<"payload">>, <<"x">>],
+    ?assertEqual(Key, check_operation_key(Key, Opts)),
+    ?assertEqual(Key, check_operation_key(Parts, Opts)),
+    ?assertEqual(Parts, check_operation_key(Key, #{make_serializable => false})).
+
+check_operation_key(Key, Opts) ->
+    Root = <<"message_transformation">>,
+    Inner = <<"transformations">>,
+    Operation = #{<<"key">> => Key, <<"value">> => <<"1">>},
+    Raw = #{Root => #{Inner => [transformation(<<"foo">>, [Operation])]}},
+    #{Root := #{Inner := [#{<<"operations">> := [#{<<"key">> := Checked}]}]}} =
+        hocon_tconf:check_plain(emqx_message_transformation_schema, Raw, Opts, [Root]),
+    Checked.
+
 schema_test_() ->
     [
         {"topics is always a list 1",

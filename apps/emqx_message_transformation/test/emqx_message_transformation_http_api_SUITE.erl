@@ -1759,6 +1759,51 @@ t_load_config_missing_operation_key(_Config) ->
     ?assertEqual([], emqx_message_transformation:list()),
     ok.
 
+%% https://github.com/emqx/emqx/issues/20248
+-doc """
+An operation key with the wrong type is rejected during config normalization,
+without changing existing transformations or reporting a converter crash.
+""".
+t_put_configs_invalid_operation_key(_Config) ->
+    {201, _} = insert(transformation(<<"existing">>, [dummy_operation()])),
+    Before = emqx_message_transformation:list(),
+    Path = emqx_mgmt_api_test_util:api_path(["configs?mode=merge"]),
+    Headers = [emqx_mgmt_api_test_util:auth_header_()],
+    Conf =
+        ~"""
+    message_transformation {
+        transformations = [{
+            name = invalid
+            topics = ["t/#"]
+            failure_action = drop
+            operations = [{key = 42, value = "1"}]
+        }]
+    }
+    """,
+    {ok, {{_, 400, _}, _, Body}} = httpc:request(
+        put, {Path, Headers, "text/plain", Conf}, [], [{body_format, binary}]
+    ),
+    #{<<"errors">> := #{<<"message_transformation">> := RootError}} =
+        emqx_utils_json:decode(Body),
+    %% Root-stage errors may be compacted by conf CLI before reaching the API.
+    Error =
+        case RootError of
+            [E] -> E;
+            #{} = E -> E
+        end,
+    ?assertMatch(
+        #{
+            <<"kind">> := <<"validation_error">>,
+            <<"path">> := <<"message_transformation.transformations.1.operations.1.key">>,
+            <<"reason">> := #{<<"expected">> := <<"string">>}
+        },
+        Error
+    ),
+    ?assertNot(maps:is_key(<<"stacktrace">>, Error)),
+    ?assertNot(maps:is_key(<<"exception">>, Error)),
+    ?assertEqual(Before, emqx_message_transformation:list()),
+    ok.
+
 missing_operation_key_hocon() ->
     <<
         "message_transformation { transformations = [{ name = r, topics = [\"t/#\"],"

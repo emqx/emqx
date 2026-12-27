@@ -126,7 +126,6 @@ fields(log_failure) ->
     ];
 fields(operation) ->
     [
-        %% TODO: more strict type check??
         {key,
             mk(
                 typerefl:alias("string", key()), #{
@@ -320,12 +319,14 @@ parse_key_path(undefined, _Opts) ->
     undefined;
 parse_key_path(<<"">>, _Opts) ->
     throw(#{reason => <<"key must be non-empty">>});
-parse_key_path(Key, #{make_serializable := true}) ->
-    case is_binary(Key) of
+parse_key_path(Key, #{make_serializable := true}) when is_binary(Key) ->
+    Key;
+parse_key_path(Parts, #{make_serializable := true}) when is_list(Parts) ->
+    case lists:all(fun erlang:is_binary/1, Parts) of
         true ->
-            Key;
+            iolist_to_binary(lists:join(".", Parts));
         false ->
-            iolist_to_binary(lists:join(".", Key))
+            throw(#{expected => <<"string">>})
     end;
 parse_key_path(Key, _Opts) when is_binary(Key) ->
     Parts = binary:split(Key, <<".">>, [global]),
@@ -357,4 +358,6 @@ parse_key_path(Key, _Opts) when is_binary(Key) ->
         _ ->
             throw(#{invalid_key => Key, allowed_root_keys => ?ALLOWED_ROOT_KEYS})
     end,
-    Parts.
+    Parts;
+parse_key_path(_Key, _Opts) ->
+    throw(#{expected => <<"string">>}).
