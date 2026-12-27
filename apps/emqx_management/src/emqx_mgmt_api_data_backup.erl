@@ -380,9 +380,11 @@ data_import_checked(Namespace, FileNode, Filename, AllowMismatch, _Req) when is_
 do_data_import(FileNode, Filename, Namespace, AllowMismatch) ->
     CoreNode = core_node(FileNode),
     Opts0 = emqx_utils_maps:put_if(#{}, namespace, Namespace, is_binary(Namespace)),
-    Opts = emqx_utils_maps:put_if(
-        Opts0, allow_security_profile_mismatch, true, AllowMismatch =:= true
-    ),
+    Opts =
+        case AllowMismatch of
+            true -> Opts0#{allow_security_profile_mismatch => true};
+            _ -> Opts0
+        end,
     Res =
         try
             emqx_mgmt_data_backup_proto_v2:import_file(
@@ -771,7 +773,7 @@ safe_parse_node(BodyParams) ->
 safe_parse_node(#{<<"node">> := NodeBin}, Nodes) ->
     NodesBin = [erlang:atom_to_binary(N, utf8) || N <- Nodes],
     case lists:member(NodeBin, NodesBin) of
-        true -> erlang:binary_to_atom(NodeBin, utf8);
+        true -> erlang:binary_to_existing_atom(NodeBin, utf8);
         false -> {error, io_lib:format("Unknown node: ~s", [NodeBin])}
     end;
 safe_parse_node(_, _) ->

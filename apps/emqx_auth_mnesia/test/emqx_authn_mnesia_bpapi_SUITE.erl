@@ -113,6 +113,37 @@ t_global_storage_during_rolling_upgrade(Config) ->
     %% Verify that now the user moved to the namespaced table
     assert_namespaced_record(Nodes).
 
+-doc """
+A replicant clears its local copy of the `bpapi' table when it bootstraps the
+shard again, and the cluster version of `emqx_authn' is missing until the copy
+is filled again. A user added on the node in that window goes to the
+namespaced table, and adding the same user again is rejected.
+""".
+t_add_user_while_cluster_version_missing(Config) ->
+    [_OldNode, NewNode] = Nodes = ?config(nodes, Config),
+    wait_authn_version(Nodes, 3),
+    State = ?ON(NewNode, begin
+        {ok, S} = emqx_authn_mnesia:create(?AUTHN_ID, authn_config()),
+        S
+    end),
+    Key = {multicall, emqx_authn},
+    [Record] = ?ON(NewNode, ets:lookup(bpapi, Key)),
+    true = ?ON(NewNode, ets:delete(bpapi, Key)),
+    try
+        ?assertError(
+            {exception, badarg, _}, ?ON(NewNode, emqx_bpapi:supported_version(emqx_authn))
+        ),
+        UserInfo = #{user_id => ?USER_ID, password => <<"p">>},
+        ?assertMatch({ok, _}, ?ON(NewNode, emqx_authn_mnesia:add_user(UserInfo, State))),
+        ?assertMatch(
+            {error, already_exist},
+            ?ON(NewNode, emqx_authn_mnesia:add_user(UserInfo, State))
+        )
+    after
+        true = ?ON(NewNode, ets:insert(bpapi, Record))
+    end,
+    assert_namespaced_record(Nodes).
+
 announce_authn_version(Node, Version) ->
     APIs0 = ?ON(Node, emqx_bpapi:supported_apis(Node)),
     APIs = [{emqx_authn, Version} | lists:keydelete(emqx_authn, 1, APIs0)],

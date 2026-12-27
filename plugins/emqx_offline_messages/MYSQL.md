@@ -1,0 +1,130 @@
+# MySQL backend
+
+See [How it works](README.md#how-it-works) for subscription, replay, batching and retention behavior
+shared by all backends.
+
+## Requirements
+
+- EMQX 7.0 or later on every node.
+- MySQL 8.0 or later, or MariaDB 10.6 or later, with InnoDB.
+  Tables use no JSON column type and no foreign keys. The schema has no stored routines.
+  The test suite runs against MySQL 8.4. The schema, queries and legacy conversion
+  were also checked manually on MariaDB 10.6 and 10.11. Other servers are not tested.
+- If binary logging is enabled, use `binlog_format=ROW` or `MIXED`.
+  The plugin uses `READ COMMITTED` isolation. InnoDB rejects writes with `binlog_format=STATEMENT`
+  at this isolation level.
+- The same plugin version, namespace and topic configuration on all nodes serving those topics.
+- Topic names of at most 2048 bytes.
+- Client IDs of at most 2048 bytes. Authorization denies a client with a longer client ID
+  a subscription to a MySQL-managed topic. Such a client receives no MySQL-managed messages.
+
+## Setup
+
+Create a database and an account with access to it. Install the packaged schema:
+
+```sh
+mysql -h mysql.example.net -u owner -p mqtt < priv/mysql.sql
+```
+
+The schema owner needs `CREATE`, `INDEX` and `INSERT` privileges.
+The plugin account needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` privileges:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON mqtt.* TO 'emqx'@'%';
+```
+
+Alternatively, set `init_default_schema = true`. The plugin installs the schema at startup when
+the schema version is missing. The plugin account then also needs
+the schema owner privileges. Several nodes can install the schema at the same time.
+The plugin does not change a complete schema.
+A failed installation or an incompatible schema version fails the backend health check.
+The plugin does not create the database or database account.
+
+```hocon
+mysql {
+    enable = true
+    host = "mysql.example.net"
+    port = 3306
+    database = "mqtt"
+    username = "emqx"
+    password = "secret"
+    namespace = "production"
+    topics = ["mysql-offline/#"]
+    init_default_schema = false
+    ssl { enable = true, verify = verify_peer, cacertfile = "/certs/ca.pem" }
+}
+```
+
+Connection settings are `host`, `port`, `database`, `username`, `password`, `ssl` and `query_timeout`.
+See [Delivery settings](README.md#delivery-settings) for the shared configuration.
+The three connection pool settings are `message_publish_pool_size`, `message_read_pool_size`
+and `subscription_meta_pool_size`.
+MySQL does not have the PostgreSQL `set_statement_timeout` setting.
+
+MySQL has no server-side timeout for writes. The plugin limits row-lock waits instead:
+
+- Each connection sets `innodb_lock_wait_timeout` to `query_timeout`, rounded up to whole seconds.
+  A statement that waits longer for a row lock fails on the server and is rolled back.
+- The plugin waits for a reply 5 seconds longer than the lock wait.
+  With the default `query_timeout` of 5000 ms, it waits up to 10 seconds.
+
+A statement that stays slow for other reasons, for example a disk stall, can still exceed this time.
+MQTT 5 publishers receive an error acknowledgement and stay connected. MQTT 3.x publishers
+receive a normal acknowledgement. In either case, the message may still be stored.
+
+TLS verifies the server certificate and host name by default: `verify = verify_peer` and
+`server_name_indication = auto`. Without `cacertfile`, the plugin trusts the CA certificates
+of the EMQX setting `node.trusted_certs`, which are the system CA bundle by default.
+
+MySQL limits the size of one statement with `max_allowed_packet`.
+A batch of messages is sent in one multi-statement query with base64-encoded payloads.
+Set `max_allowed_packet` above 1.4 times `writer.flush_max_bytes` plus the largest expected payload.
+
+## Upgrade from plugin versions before 3.0.0
+
+Follow the [upgrade steps](README.md#upgrade-to-300). Pause publishers before stopping
+the old plugin. Complete any data conversion before enabling the new backend.
+
+The new backend uses fresh `mqtt_omp_*` tables. It does not read `mqtt_msg` or `mqtt_sub`.
+Version 3.0.0 starts with its default configuration. Configure it again. Do not copy the old configuration.
+The six custom SQL settings, `pool_size`, `batch_size` and `batch_time` no longer exist.
+Use the three connection pool settings and `writer` settings instead.
+Custom queries are no longer supported.
+
+Subscription behavior changes for MySQL-managed topics:
+
+- An acknowledgement advances the progress of one subscriber. It does not delete the message for others.
+- Authorization denies exact-topic subscriptions to managed topics with QoS other than 1, and
+  subscriptions with client IDs longer than 2048 bytes.
+- Exact-topic subscriptions receive messages at QoS 1.
+- Wildcard filters that overlap managed topics are accepted at any QoS. They are stored and
+  restored on connect, and they receive live messages only. Stored messages are not replayed to them.
+  See [Subscribing](README.md#subscribing).
+- Authorization denies subscriptions from [durable sessions](README.md#durable-sessions).
+
+To retain data from the default legacy schema:
+
+1. Stop the old plugin version on all nodes, and all other writers to its tables.
+2. Install `priv/mysql.sql` in the same database.
+3. Ensure the target namespace contains no rows. Back up the source tables.
+4. Review `priv/mysql-convert-legacy.sql`. By default, it reads legacy `arrived` values in the
+   server's global time zone, which the legacy plugin used. Its comments describe how to set
+   `@omp_source_time_zone` when the legacy connections used another time zone.
+5. Run it with the target namespace:
+
+   ```sh
+   mysql -h mysql.example.net -u owner -p mqtt \
+     -e "SET @omp_namespace = 'production'; SOURCE priv/mysql-convert-legacy.sql;"
+   ```
+
+6. Use the same namespace when you configure the MySQL backend in version 3.0.0.
+
+The conversion assigns offsets within each topic in legacy `id` order.
+It converts exact subscriptions to QoS 1 and starts their progress at zero.
+Converted exact subscribers replay the retained history.
+Wildcard subscriptions keep their QoS. They are restored on connect and receive live messages only.
+Invalid or missing message GUIDs receive new GUIDs during replay.
+The legacy tables do not contain MQTT properties, message expiry or independent acknowledgement progress.
+Messages already deleted by the legacy plugin cannot be recovered.
+Customized legacy schemas require adapted conversion queries.
+The conversion does not remove the source tables.

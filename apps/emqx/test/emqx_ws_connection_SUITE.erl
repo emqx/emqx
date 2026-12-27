@@ -1115,6 +1115,12 @@ t_ws_max_frame_size_explicit(_) ->
     ?assertNot(meck:called(?ws_conn, websocket_handle, [{binary, Payload}, '_'])),
     ws_close(Ws).
 
+-doc "A zone change after CONNECT keeps the MQTT idle timer cancelled.".
+t_zone_change_after_connect(_) ->
+    State = ?ws_conn:cancel_idle_timer(st()),
+    {_, NewState} = ?ws_conn:handle_replies([{event, {zone_changed, default}}], [], State),
+    ?assertEqual(undefined, ?ws_conn:info(idle_timer, NewState)).
+
 -doc """
 When the client's zone changes after CONNECT, the connection sends cowboy the
 message size limit for the new zone.

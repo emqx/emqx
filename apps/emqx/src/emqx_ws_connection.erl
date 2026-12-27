@@ -307,7 +307,10 @@ init_connection(
     MQTTPiggyback = get_ws_opt(Type, Listener, mqtt_piggyback),
     Channel = emqx_channel:init(ConnInfo, Opts),
     _ = tune_heap_size(Channel),
+    IdleTimeout = emqx_channel:get_mqtt_conf(Zone, idle_timeout),
     State0 = #state{
+        idle_timer = emqx_utils:start_timer(IdleTimeout, idle_timeout),
+        stats_timer = paused,
         peername = Peername,
         sockname = Sockname,
         sockstate = running,
@@ -329,12 +332,6 @@ tune_heap_size(Channel) ->
     of
         #{enable := false} -> ok;
         ShutdownPolicy -> emqx_utils:tune_heap_size(ShutdownPolicy)
-    end.
-
-get_stats_enable(Zone) ->
-    case emqx_config:get_zone_conf(Zone, [stats, enable]) of
-        true -> paused;
-        false -> disabled
     end.
 
 get_force_gc(Zone) ->
@@ -564,7 +561,7 @@ handle_event({event, connected}, State = #state{channel = Channel}) ->
     ClientId = emqx_channel:info(clientid, Channel),
     ok = set_chan_stats(State),
     emqx_cm:insert_channel_info(ClientId, info(State), emqx_chan_stats:ref()),
-    resume_stats_timer(State);
+    State#state{stats_timer = emqx_connection_util:init_stats_timer(State#state.zone)};
 handle_event({event, disconnected}, State = #state{channel = Channel}) ->
     ClientId = emqx_channel:info(clientid, Channel),
     emqx_cm:set_chan_info(ClientId, info(State)),
@@ -1050,15 +1047,9 @@ ensure_stats_timer(
         stats_timer = undefined
     }
 ) ->
-    Timeout = emqx_channel:get_mqtt_conf(Zone, stats_emit_interval),
-    State#state{stats_timer = emqx_utils:start_timer(Timeout, emit_stats)};
+    State#state{stats_timer = emqx_connection_util:start_stats_timer(Zone)};
 ensure_stats_timer(State) ->
     %% Either already active, disabled or paused.
-    State.
-
-resume_stats_timer(State = #state{stats_timer = paused}) ->
-    State#state{stats_timer = undefined};
-resume_stats_timer(State = #state{stats_timer = disabled}) ->
     State.
 
 %%--------------------------------------------------------------------
@@ -1181,16 +1172,10 @@ init_zone_specific_state(Zone, _Opts, #state{} = State0) ->
                 {Parser2, Serialize2}
         end,
     GcState = get_force_gc(Zone),
-    StatsTimer = get_stats_enable(Zone),
-    %% MQTT Idle Timeout
-    IdleTimeout = emqx_channel:get_mqtt_conf(Zone, idle_timeout),
-    IdleTimer = emqx_utils:start_timer(IdleTimeout, idle_timeout),
     State0#state{
         parse_state = Parser,
         serialize = Serialize,
         gc_state = GcState,
-        stats_timer = StatsTimer,
-        idle_timer = IdleTimer,
         hibernate_after = emqx_channel:get_mqtt_conf(Zone, hibernate_after),
         zone = Zone
     }.

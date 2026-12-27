@@ -4,6 +4,12 @@
 
 -module(emqx_jt808_frame).
 
+-elvis([
+    {elvis_style, no_common_caveats_call, #{
+        ignore => [{emqx_jt808_frame, decode_cp_string, 4}, {emqx_jt808_frame, encode_cp_string, 4}]
+    }}
+]).
+
 -behaviour(emqx_gateway_frame).
 
 -include("emqx_jt808.hrl").
@@ -811,7 +817,7 @@ serialize(Json, Opts) ->
     ProtoVer = maps:get(<<"proto_ver">>, Header, ?PROTO_VER_2013),
     BodyStream = serialize_body(maps:get(<<"msg_id">>, Header), Body, ProtoVer, Opts),
     %% TODO: encrypt body here
-    HeaderStream = serialize_header(Header#{<<"len">> => size(BodyStream)}),
+    HeaderStream = serialize_header(Header#{<<"len">> => byte_size(BodyStream)}),
     packet(<<HeaderStream/binary, BodyStream/binary>>).
 
 serialize_header(
@@ -1523,7 +1529,7 @@ encode_cp_dword(Id, Value, Acc) ->
 encode_cp_string(Id, StringBinary, Acc, Opts) ->
     FieldName = list_to_atom("client_param_" ++ integer_to_list(Id)),
     EncodedString = maybe_encode_string(StringBinary, FieldName, Opts),
-    Length = size(EncodedString),
+    Length = byte_size(EncodedString),
     <<Acc/binary, Id:?DWORD, Length:?BYTE, EncodedString/binary>>.
 
 -spec encode_cp_byte8(integer(), binary(), binary()) -> binary().
@@ -1534,7 +1540,7 @@ encode_cp_byte8(Id, Base64Binary, Acc) ->
 -spec encode_cp_reserved(integer(), binary(), binary()) -> binary().
 encode_cp_reserved(Id, Base64Binary0, Acc) ->
     Binary = base64:decode(Base64Binary0),
-    Length = size(Binary),
+    Length = byte_size(Binary),
     <<Acc/binary, Id:?DWORD, Length:?BYTE, Binary/binary>>.
 
 packet(Binary) ->
@@ -1570,7 +1576,7 @@ from_bcd(<<N1:4, N2:4, Rest/binary>>, Acc) ->
     from_bcd(Rest, Acc ++ [$0 + N1, $0 + N2]).
 
 to_bcd(String, BCDMaxSize) ->
-    StringSize = size(String),
+    StringSize = byte_size(String),
     Prefix =
         case StringSize < BCDMaxSize of
             true -> padding_zero(BCDMaxSize * 2 - StringSize, <<>>);
@@ -1605,7 +1611,7 @@ maybe_append_fragment(Binary, 1, Total, Seq) ->
 check(Bin) ->
     case check(Bin, undefined) of
         true ->
-            Size = size(Bin) - 1,
+            Size = byte_size(Bin) - 1,
             <<Msg:Size/binary, _:8>> = Bin,
             Msg;
         false ->
@@ -1631,7 +1637,7 @@ cal_xor(C, XorValue) ->
 remove_tail_zero(<<>>) ->
     <<>>;
 remove_tail_zero(Bin) ->
-    LastIdx = search_tail_zero_pos(Bin, size(Bin) - 1),
+    LastIdx = search_tail_zero_pos(Bin, byte_size(Bin) - 1),
     binary:part(Bin, 0, LastIdx + 1).
 
 search_tail_zero_pos(_Bin, 0) ->

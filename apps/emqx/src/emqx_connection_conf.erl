@@ -19,7 +19,7 @@ The entries live in `persistent_term`, under three kinds of key:
 - `{emqx_connection_conf, Listener, Zone, conf}`: the `#conf{}` record of a
   connection on that listener in that zone. It holds the listener settings
   (`active_n`, `sendq_watermark`) and the zone settings (`hibernate_after`,
-  `minor_gc_after`, `force_gc`, `force_shutdown`).
+  `minor_gc_every`, `minor_gc_after`, `force_gc`, `force_shutdown`).
 - `{emqx_connection_conf, Zone, session}`: the `#session_conf{}` record of
   in-memory sessions in the zone.
 
@@ -446,7 +446,11 @@ build_conn_conf(
     Zone,
     ListenerConf,
     #{
-        mqtt := #{hibernate_after := HibernateAfter, minor_gc_after := MinorGcAfter},
+        mqtt := #{
+            hibernate_after := HibernateAfter,
+            minor_gc_every := MinorGcEvery,
+            minor_gc_after := MinorGcAfter
+        },
         force_gc := ForceGc,
         force_shutdown := ForceShutdown
     }
@@ -458,6 +462,7 @@ build_conn_conf(
         active_n = ActiveN,
         sendq_watermark = Watermark,
         hibernate_after = HibernateAfter,
+        minor_gc_every = MinorGcEvery,
         minor_gc_after = MinorGcAfter,
         force_gc = force_gc(ForceGc),
         force_shutdown = ForceShutdown

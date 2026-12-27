@@ -4385,7 +4385,7 @@ mqtt_general() ->
             sc(
                 timeout_duration(),
                 #{
-                    default => <<"60s">>,
+                    default => <<"15s">>,
                     importance => ?IMPORTANCE_LOW,
                     desc => ?DESC(mqtt_stats_emit_interval)
                 }
@@ -4402,23 +4402,25 @@ mqtt_general() ->
             sc(
                 range(200, inf),
                 #{
-                    %% NOTE
-                    %% Using 610 words (third step of the heap block size ladder) provides a good
-                    %% balance of memory use, CPU and latency across the tested QoS1 workloads,
-                    %% both for `gen_tcp` and `socket` backends.
-                    %% Compared with 233 words under default GC settings, measured mean RSS fell
-                    %% about 3-15% and peak RSS 3-25%. CPU use and latency improved by a few
-                    %% percent across most workloads.
-                    default => 610,
+                    default => 233,
                     importance => ?IMPORTANCE_LOW,
                     desc => ?DESC(mqtt_min_heap_size)
+                }
+            )},
+        {"minor_gc_every",
+            sc(
+                hoconsc:union([infinity, pos_integer()]),
+                #{
+                    default => 4,
+                    importance => ?IMPORTANCE_LOW,
+                    desc => ?DESC(mqtt_minor_gc_every)
                 }
             )},
         {"minor_gc_after",
             sc(
                 hoconsc:union([infinity, timeout_duration_ms()]),
                 #{
-                    default => <<"10ms">>,
+                    default => infinity,
                     importance => ?IMPORTANCE_LOW,
                     desc => ?DESC(mqtt_minor_gc_after)
                 }

@@ -32,11 +32,11 @@ New messages normally go to the newest bucket, the head.
 Bucket boundaries come from fences.
 A fence is a DS record that a flush transaction writes.
 DS sets its value to the serial of that transaction, and its timestamp to the timestamp of that transaction.
-So a message stored before the fence has a smaller or equal serial and an earlier DS timestamp.
-A message stored after the fence has a greater or equal serial and a later DS timestamp.
-The index relies on this property.
-Serials can be equal because DS can give one serial to several transactions that commit together.
-See "Accepted inaccuracy" for the effect.
+MQ and Streams write each limited message in a separate transaction from the fence.
+Within a shard, the built-in DS backends assign distinct serials even when they commit these transactions in one batch.
+A message stored before the fence has a smaller serial and an earlier DS timestamp.
+A message stored after the fence has a greater serial and a later DS timestamp.
+The index relies on this ordering to locate the same bucket on insertion and replacement.
 
 When a bucket is full, the index asks the surrounding transaction to create a new fence,
 and on next index flush, the new fence is used to spawn a new head bucket.
@@ -78,24 +78,20 @@ The caller must:
 * Pass the serial of the transaction that wrote each new message.
 * Pass the DS timestamps of removed messages (in lastvalue case).
 
-The index then guarantees:
-If T is a bucket boundary and S is the sum of counters of buckets above the boundary,
-the non of valid top-S messages can be older than T.
+When updates arrive in commit order, the counters describe the writes processed so far.
+For a boundary T, sum the message counts from the head through the bucket starting at T.
+If the sum is S, the index accounts for S messages stored at or after T.
 
 ```
     newest                              oldest
              t1         t2         t3
     [  5     |     10   |     10    |     10    ]
-                                      ^^^ no valid message from top-25 can be older that t3
+                                      ^^^ the index counts 25 messages from t3 onwards
 ```
-
-In other words, if we want to keep at least S messages, we are safe to delete messages older than T.
-
-Valid here means not outdated or purged.
 
 ## Accepted inaccuracies
 
-The index is not strictly exact. Its errors must keep this property to keep the guarantees:
+For GC to delete messages safely, accounting errors must satisfy these conditions:
 
 * A bucket can count less than is stored. GC then keeps more data.
 * A bucket can count more than is stored only in two cases:
@@ -105,8 +101,8 @@ The index is not strictly exact. Its errors must keep this property to keep the 
     The extra count of the tail can only move the deadline to the start of the tail,
     and make the index drop older buckets. Those buckets hold no messages to keep.
 
-So GC can delete messages later than needed, but never earlier.
-These are the known errors:
+Under these conditions, GC can delete messages later than needed, but never earlier.
+These are the known sources of inaccuracy:
 
 * Bucket size. The deadline is always a bucket boundary.
   Up to one bucket of extra data stays. Bucket size is the threshold, a percentage of the limit.
@@ -115,12 +111,6 @@ These are the known errors:
 * Rebuilt index. After an old node rewrites the index, all its data is in one bucket at (0, 0).
   That bucket cannot give a deadline, so GC keeps everything older than the next boundaries.
   The fence in DS is treated as seen, so the first boundary comes from the next fence.
-* Shared serial. A message can share the fence serial but be stored after the fence.
-  It is added to the bucket before the fence, because its serial is not greater than the fence serial.
-  When it is replaced, it is subtracted from the bucket after the fence, because of its DS timestamp.
-  So the bucket before the fence counts more than is stored, and the newer bucket after the fence counts less.
-  A counter can become negative. We do not clamp it: the sum of the two buckets is correct.
-  The index cannot tell whether such a message was stored before or after the fence.
 * Rotation at a seen fence. A flush can see the purge fence before the rotation and not close the head.
   It counts the messages stored after the fence in the old head.
   The rotation drops the old head, so the new head counts less than is stored.
@@ -129,12 +119,9 @@ These are the known errors:
   The bucket that contains T keeps counting the deleted messages, so it counts more than is stored.
   It is the tail: the older buckets hold only messages stored before T.
 
-Lost updates make break this property.
-A lost replacement of a large last-value message by a small one is not safe:
-the bucket of the old larger message keeps counting its bytes, and the newer bucket misses
-only the bytes of the new smaller message.
-The older bucket then counts more than is stored, so a byte limit can be reached too early,
-and GC can delete messages that the queue must keep. This error corrects over time.
+Lost or reordered updates can break these conditions.
+When a smaller value replaces a large one, the index counts the old value until it processes the replacement.
+If it processes a later write first, it can reach the byte limit too early.
 
 ## Merging
 

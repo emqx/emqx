@@ -1,49 +1,218 @@
 {
-    "$postgresql_label": {"en": "PostgreSQL"},
-    "$postgresql_host_label": {"en": "Host"},
-    "$postgresql_port_label": {"en": "Port"},
-    "$postgresql_database_label": {"en": "Database"},
-    "$postgresql_username_label": {"en": "Username"},
-    "$postgresql_password_label": {"en": "Password"},
-    "$postgresql_namespace_label": {"en": "Deployment namespace"},
-    "$postgresql_topics_label": {"en": "Managed topic filters"},
-    "$postgresql_init_default_schema_label": {"en": "Initialize default schema"},
-    "$postgresql_async_batched_label": {"en": "Asynchronous batching"},
-    "$postgresql_async_batched_desc": {"en": "Acknowledge QoS 1/2 publishes after buffer admission, before PostgreSQL commits them. A failed flush can lose acknowledged messages. QoS 0 uses regular broker dispatch."},
-    "$postgresql_max_topic_length_label": {"en": "Maximum topic length (bytes)"},
-    "$postgresql_new_subscription_start_label": {"en": "New subscription start position"},
-    "$postgresql_query_timeout_label": {"en": "Query timeout (ms)"},
-    "$postgresql_set_statement_timeout_label": {"en": "Set database statement timeout"},
-    "$postgresql_message_publish_pool_size_label": {"en": "Message publish connection pool size"},
-    "$postgresql_message_read_pool_size_label": {"en": "Message read connection pool size"},
-    "$postgresql_subscription_meta_pool_size_label": {"en": "Subscription connection pool size"},
-    "$postgresql_subscription_expiry_label": {"en": "Subscription expiry (ms)"},
-    "$postgresql_ssl_label": {"en": "TLS"},
-    "$postgresql_ssl_enable_label": {"en": "Enable TLS"},
-    "$postgresql_ssl_verify_label": {"en": "Certificate verification"},
-    "$postgresql_ssl_server_name_indication_label": {"en": "Server name indication"},
-    "$postgresql_ssl_cacertfile_label": {"en": "CA certificate file"},
-    "$postgresql_ssl_certfile_label": {"en": "Client certificate file"},
-    "$postgresql_ssl_keyfile_label": {"en": "Client private key file"},
-    "$postgresql_writer_label": {"en": "Batch writer"},
-    "$postgresql_writer_pool_size_label": {"en": "Batch worker count"},
-    "$postgresql_writer_min_flush_timeout_label": {"en": "Idle batch delay (ms)"},
-    "$postgresql_writer_max_flush_timeout_label": {"en": "Maximum batch delay (ms)"},
-    "$postgresql_writer_flush_max_messages_label": {"en": "Batch message limit"},
-    "$postgresql_writer_flush_max_bytes_label": {"en": "Batch payload limit (bytes)"},
-    "$postgresql_writer_call_timeout_label": {"en": "Buffer admission timeout (ms)"},
-    "$postgresql_read_label": {"en": "Delivery and recovery"},
-    "$postgresql_read_page_max_messages_label": {"en": "Maximum messages per page"},
-    "$postgresql_read_reorder_max_distance_label": {"en": "Maximum reorder distance (messages)"},
-    "$postgresql_read_reorder_timeout_label": {"en": "Reorder timeout (ms)"},
-    "$postgresql_read_idle_poll_interval_label": {"en": "Idle poll interval (ms)"},
-    "$postgresql_checkpoint_label": {"en": "Progress checkpoints"},
-    "$postgresql_checkpoint_interval_label": {"en": "Checkpoint interval (ms)"},
-    "$postgresql_checkpoint_max_pending_label": {"en": "Unsaved acknowledgement limit"},
-    "$postgresql_retention_label": {"en": "Message retention"},
-    "$postgresql_retention_max_age_label": {"en": "Maximum message age (ms)"},
-    "$postgresql_retention_max_messages_label": {"en": "Maximum messages per topic"},
-    "$postgresql_retention_interval_label": {"en": "Cleanup interval (ms)"},
+    "$namespace_desc": {
+        "en": "Use a separate namespace for each deployment that shares the database. Changing it leaves existing messages and subscriptions in the old namespace."
+    },
+    "$max_topic_length_desc": {
+        "en": "Limit the length of managed topic names and subscription filters, including the mountpoint."
+    },
+    "$new_subscription_start_desc": {
+        "en": "For new exact subscriptions, earliest replays stored messages. Latest starts with new messages and allows cleanup to remove fully acknowledged messages."
+    },
+    "$mysql_query_timeout_desc": {
+        "en": "Set the connection timeout and the InnoDB lock wait timeout. The plugin rounds the lock wait up to whole seconds."
+    },
+    "$redis_query_timeout_desc": {
+        "en": "Set how long the plugin waits for pool requests, plus a margin. The Redis driver uses a separate five-second timeout per command attempt."
+    },
+    "$postgresql_query_timeout_desc": {
+        "en": "Set the connection and request timeout. This also sets the statement timeout when enabled."
+    },
+    "$postgresql_set_statement_timeout_desc": {
+        "en": "Set statement_timeout on each connection. Disable this if a connection pooler discards session settings."
+    },
+    "$message_publish_pool_size_desc": {
+        "en": "Number of workers that store published messages. Writes to the same topic use the same worker."
+    },
+    "$message_read_pool_size_desc": {
+        "en": "Number of workers that read stored messages for replay and recovery."
+    },
+    "$subscription_meta_pool_size_desc": {
+        "en": "Number of workers that manage subscriptions and save delivery progress."
+    },
+    "$writer_pool_size_desc": {
+        "en": "Number of asynchronous writers. Each writer flushes its topic batches in sequence."
+    },
+    "$writer_min_flush_timeout_desc": {
+        "en": "Flush the buffer after this long without a new message."
+    },
+    "$writer_max_flush_timeout_desc": {
+        "en": "Schedule a flush this long after the first buffered message, even if messages keep arriving."
+    },
+    "$writer_flush_max_messages_desc": {
+        "en": "Flush when the total message count across the writer's topics reaches this limit."
+    },
+    "$writer_flush_max_bytes_desc": {
+        "en": "Flush when the total payload size across the writer's topics reaches this limit."
+    },
+    "$read_page_max_messages_desc": {
+        "en": "Limit how many messages a subscription reads from storage in one request."
+    },
+    "$read_reorder_max_distance_desc": {
+        "en": "Set the minimum reorder window. The window grows with the number of nodes and recent batch sizes."
+    },
+    "$read_reorder_max_messages_desc": {
+        "en": "Cap the reorder window. The reader recovers messages beyond the window from storage."
+    },
+    "$read_reorder_timeout_desc": {
+        "en": "Wait this long for a missing live message before reading it from storage."
+    },
+    "$read_idle_poll_interval_desc": {
+        "en": "How often an idle subscription checks storage for missed messages."
+    },
+    "$checkpoint_interval_desc": {
+        "en": "Wait this long after progress advances before saving it. A reconnect before the checkpoint can repeat delivery."
+    },
+    "$checkpoint_max_pending_desc": {
+        "en": "Save progress before the timer expires when the delivered offset advances by this much."
+    },
+    "$retention_max_age_desc": {
+        "en": "Cleanup removes expired messages from the start of each topic, even if subscribers have not read them."
+    },
+    "$retention_max_messages_desc": {
+        "en": "Keep the most recent messages per topic up to this limit. Cleanup can remove unread messages."
+    },
+    "$retention_interval_desc": {
+        "en": "How long to wait between cleanup cycles for this namespace."
+    },
+    "$postgresql_label": {
+        "en": "PostgreSQL"
+    },
+    "$postgresql_host_label": {
+        "en": "Host"
+    },
+    "$postgresql_port_label": {
+        "en": "Port"
+    },
+    "$postgresql_database_label": {
+        "en": "Database"
+    },
+    "$postgresql_username_label": {
+        "en": "Username"
+    },
+    "$postgresql_password_label": {
+        "en": "Password"
+    },
+    "$postgresql_namespace_label": {
+        "en": "Deployment namespace"
+    },
+    "$postgresql_topics_label": {
+        "en": "Managed topic filters"
+    },
+    "$postgresql_init_default_schema_label": {
+        "en": "Initialize default schema"
+    },
+    "$postgresql_async_batched_label": {
+        "en": "Asynchronous batching"
+    },
+    "$postgresql_async_batched_desc": {
+        "en": "Acknowledge QoS 1/2 publishes after buffer admission, before PostgreSQL commits them. A failed flush can lose acknowledged messages. QoS 0 uses regular broker dispatch."
+    },
+    "$postgresql_max_topic_length_label": {
+        "en": "Maximum topic length (bytes)"
+    },
+    "$postgresql_new_subscription_start_label": {
+        "en": "New subscription start position"
+    },
+    "$postgresql_query_timeout_label": {
+        "en": "Query timeout (ms)"
+    },
+    "$postgresql_set_statement_timeout_label": {
+        "en": "Set database statement timeout"
+    },
+    "$postgresql_message_publish_pool_size_label": {
+        "en": "Message publish connection pool size"
+    },
+    "$postgresql_message_read_pool_size_label": {
+        "en": "Message read connection pool size"
+    },
+    "$postgresql_subscription_meta_pool_size_label": {
+        "en": "Subscription connection pool size"
+    },
+    "$postgresql_ssl_label": {
+        "en": "TLS"
+    },
+    "$postgresql_ssl_enable_label": {
+        "en": "Enable TLS"
+    },
+    "$postgresql_ssl_verify_label": {
+        "en": "Certificate verification"
+    },
+    "$postgresql_ssl_server_name_indication_label": {
+        "en": "Server name indication"
+    },
+    "$postgresql_ssl_cacertfile_label": {
+        "en": "CA certificate file"
+    },
+    "$postgresql_ssl_certfile_label": {
+        "en": "Client certificate file"
+    },
+    "$postgresql_ssl_keyfile_label": {
+        "en": "Client private key file"
+    },
+    "$postgresql_writer_label": {
+        "en": "Batch writer"
+    },
+    "$postgresql_writer_pool_size_label": {
+        "en": "Batch worker count"
+    },
+    "$postgresql_writer_min_flush_timeout_label": {
+        "en": "Idle batch delay (ms)"
+    },
+    "$postgresql_writer_max_flush_timeout_label": {
+        "en": "Maximum batch delay (ms)"
+    },
+    "$postgresql_writer_flush_max_messages_label": {
+        "en": "Batch message limit"
+    },
+    "$postgresql_writer_flush_max_bytes_label": {
+        "en": "Batch payload limit (bytes)"
+    },
+    "$postgresql_writer_call_timeout_label": {
+        "en": "Writer timeout (ms)"
+    },
+    "$writer_call_timeout_desc": {
+        "en": "How long a publisher waits for the writer to accept a message. Each writer also has this long to flush on shutdown.",
+        "zh": "发布者等待写入进程接收消息的最长时间。关闭时，每个写入进程也有相同的时间来写入缓冲的消息。"
+    },
+    "$postgresql_read_label": {
+        "en": "Delivery and recovery"
+    },
+    "$postgresql_read_page_max_messages_label": {
+        "en": "Maximum messages per page"
+    },
+    "$postgresql_read_reorder_max_distance_label": {
+        "en": "Minimum reorder window (messages)"
+    },
+    "$postgresql_read_reorder_max_messages_label": {
+        "en": "Maximum reorder window (messages)"
+    },
+    "$postgresql_read_reorder_timeout_label": {
+        "en": "Reorder timeout (ms)"
+    },
+    "$postgresql_read_idle_poll_interval_label": {
+        "en": "Idle poll interval (ms)"
+    },
+    "$postgresql_checkpoint_label": {
+        "en": "Progress checkpoints"
+    },
+    "$postgresql_checkpoint_interval_label": {
+        "en": "Checkpoint interval (ms)"
+    },
+    "$postgresql_checkpoint_max_pending_label": {
+        "en": "Unsaved acknowledgement limit"
+    },
+    "$postgresql_retention_label": {
+        "en": "Message retention"
+    },
+    "$postgresql_retention_max_age_label": {
+        "en": "Maximum message age (ms)"
+    },
+    "$postgresql_retention_max_messages_label": {
+        "en": "Maximum messages per topic"
+    },
+    "$postgresql_retention_interval_label": {
+        "en": "Cleanup interval (ms)"
+    },
     "$postgresql_enable_label": {
         "en": "Enable PostgreSQL"
     },
@@ -63,8 +232,8 @@
         "zh": "要持久化的主题"
     },
     "$mysql_topics_desc": {
-        "en": "Topic filters for topics to persist, separated by commas",
-        "zh": "要持久化的主题过滤器，用逗号分隔"
+        "en": "Topic filters for the QoS 1/2 messages to store",
+        "zh": "要存储的 QoS 1/2 消息的主题过滤器"
     },
     "$mysql_init_default_schema_label": {
         "en": "Initialize Default Schema",
@@ -74,61 +243,24 @@
         "en": "Initialize the default schema for the database",
         "zh": "初始化数据库的默认架构"
     },
-    "$mysql_insert_message_sql_label": {
-        "en": "MySQL Insert Message SQL",
-        "zh": "MySQL 插入消息 SQL"
+    "$mysql_async_batched_desc": {
+        "en": "Acknowledge QoS 1/2 publishes after buffer admission, before MySQL commits them. A failed flush can lose acknowledged messages. QoS 0 uses regular broker dispatch."
     },
-    "$mysql_insert_message_sql_desc": {
-        "en": "SQL statement for inserting messages",
-        "zh": "用于插入消息的 SQL 语句"
+    "$mysql_host_label": {
+        "en": "MySQL Host",
+        "zh": "MySQL 主机"
     },
-    "$mysql_delete_message_sql_label": {
-        "en": "MySQL Delete Message SQL",
-        "zh": "MySQL 删除消息 SQL"
+    "$mysql_host_desc": {
+        "en": "MySQL server host name or IP address",
+        "zh": "MySQL 服务器主机名或 IP 地址"
     },
-    "$mysql_delete_message_sql_desc": {
-        "en": "SQL statement for deleting messages",
-        "zh": "用于删除消息的 SQL 语句"
+    "$mysql_port_label": {
+        "en": "MySQL Port",
+        "zh": "MySQL 端口"
     },
-    "$mysql_select_message_sql_label": {
-        "en": "MySQL Select Message SQL",
-        "zh": "MySQL 查询消息 SQL"
-    },
-    "$mysql_select_message_sql_desc": {
-        "en": "SQL statement for retrieving messages",
-        "zh": "用于检索消息的 SQL 语句"
-    },
-    "$mysql_insert_subscription_sql_label": {
-        "en": "MySQL Insert Subscription SQL",
-        "zh": "MySQL 插入订阅 SQL"
-    },
-    "$mysql_insert_subscription_sql_desc": {
-        "en": "SQL statement for inserting subscriptions",
-        "zh": "用于插入订阅的 SQL 语句"
-    },
-    "$mysql_select_subscriptions_sql_label": {
-        "en": "MySQL Select Subscriptions SQL",
-        "zh": "MySQL 查询订阅 SQL"
-    },
-    "$mysql_select_subscriptions_sql_desc": {
-        "en": "SQL statement for retrieving subscriptions",
-        "zh": "用于检索订阅的 SQL 语句"
-    },
-    "$mysql_delete_subscription_sql_label": {
-        "en": "MySQL Delete Subscription SQL",
-        "zh": "MySQL 删除订阅 SQL"
-    },
-    "$mysql_delete_subscription_sql_desc": {
-        "en": "SQL statement for deleting subscriptions",
-        "zh": "用于删除订阅的 SQL 语句"
-    },
-    "$mysql_server_label": {
-        "en": "MySQL Server",
-        "zh": "MySQL 服务器"
-    },
-    "$mysql_server_desc": {
-        "en": "MySQL server addresses",
-        "zh": "MySQL 服务器地址"
+    "$mysql_port_desc": {
+        "en": "MySQL server port",
+        "zh": "MySQL 服务器端口"
     },
     "$mysql_database_label": {
         "en": "MySQL Database",
@@ -137,14 +269,6 @@
     "$mysql_database_desc": {
         "en": "MySQL Database",
         "zh": "MySQL 数据库"
-    },
-    "$mysql_pool_size_label": {
-        "en": "MySQL Pool Size",
-        "zh": "MySQL 连接池大小"
-    },
-    "$mysql_pool_size_desc": {
-        "en": "MySQL connection pool size",
-        "zh": "MySQL 连接池大小"
     },
     "$mysql_username_label": {
         "en": "MySQL Username",
@@ -161,30 +285,6 @@
     "$mysql_password_desc": {
         "en": "MySQL Password",
         "zh": "MySQL 密码"
-    },
-    "$mysql_batch_size_label": {
-        "en": "MySQL Batch Size",
-        "zh": "MySQL 批量大小"
-    },
-    "$mysql_batch_size_desc": {
-        "en": "Number of messages to batch before writing",
-        "zh": "写入前批量处理的消息数量"
-    },
-    "$mysql_batch_time_label": {
-        "en": "MySQL Batch Time (ms)",
-        "zh": "MySQL 批量时间 (ms)"
-    },
-    "$mysql_batch_time_desc": {
-        "en": "Maximum time in milliseconds to wait before writing a batch",
-        "zh": "写入批量数据前等待的最大时间（毫秒）"
-    },
-    "$mysql_query_mode_label": {
-        "en": "MySQL Query Mode",
-        "zh": "MySQL 查询模式"
-    },
-    "$mysql_query_mode_desc": {
-        "en": "Query mode (Sync/Async)",
-        "zh": "查询模式 (同步/异步)"
     },
     "$mysql_ssl_enable_label": {
         "en": "MySQL SSL Enable",
@@ -215,8 +315,8 @@
         "zh": "MySQL SSL CA 证书文件"
     },
     "$mysql_ssl_cacertfile_desc": {
-        "en": "Path to SSL CA certificate file",
-        "zh": "SSL CA 证书文件路径"
+        "en": "Path to SSL CA certificate file. When empty, the CA certificates of the EMQX setting node.trusted_certs are used.",
+        "zh": "SSL CA 证书文件路径。为空时使用 EMQX 配置 node.trusted_certs 中的 CA 证书。"
     },
     "$mysql_ssl_certfile_label": {
         "en": "MySQL SSL Cert File",
@@ -313,64 +413,11 @@
         "zh": "要持久化的主题"
     },
     "$redis_topics_desc": {
-        "en": "Topic filters for topics to persist, separated by commas",
-        "zh": "要持久化的主题过滤器，用逗号分隔"
+        "en": "Topic filters for the QoS 1/2 messages to store",
+        "zh": "要存储的 QoS 1/2 消息的主题过滤器"
     },
-    "$redis_pool_size_label": {
-        "en": "Redis Pool Size",
-        "zh": "Redis 连接池大小"
-    },
-    "$redis_pool_size_desc": {
-        "en": "Redis connection pool size",
-        "zh": "Redis 连接池大小"
-    },
-    "$redis_message_key_prefix_label": {
-        "en": "Redis Message Key Prefix",
-        "zh": "Redis 消息键前缀"
-    },
-    "$redis_message_key_prefix_desc": {
-        "en": "Prefix for message keys in Redis",
-        "zh": "Redis 中消息键的前缀"
-    },
-    "$redis_subscription_key_prefix_label": {
-        "en": "Redis Subscription Key Prefix",
-        "zh": "Redis 订阅键前缀"
-    },
-    "$redis_subscription_key_prefix_desc": {
-        "en": "Prefix for subscription keys in Redis",
-        "zh": "Redis 中订阅键的前缀"
-    },
-    "$redis_message_ttl_label": {
-        "en": "Redis Message TTL",
-        "zh": "Redis 消息存活时间"
-    },
-    "$redis_message_ttl_desc": {
-        "en": "Time to live for messages in seconds",
-        "zh": "消息的存活时间（秒）"
-    },
-    "$redis_batch_size_label": {
-        "en": "Redis Batch Size",
-        "zh": "Redis 批量大小"
-    },
-    "$redis_batch_size_desc": {
-        "en": "Number of messages to batch before writing",
-        "zh": "写入前批量处理的消息数量"
-    },
-    "$redis_batch_time_label": {
-        "en": "Redis Batch Time",
-        "zh": "Redis 批量时间"
-    },
-    "$redis_batch_time_desc": {
-        "en": "Maximum time in milliseconds to wait before writing a batch",
-        "zh": "写入批量数据前等待的最大时间（毫秒）"
-    },
-    "$redis_query_mode_label": {
-        "en": "Redis Query Mode",
-        "zh": "Redis 查询模式"
-    },
-    "$redis_query_mode_desc": {
-        "en": "Query mode (Sync/Async)",
-        "zh": "查询模式 (同步/异步)"
+    "$redis_async_batched_desc": {
+        "en": "Acknowledge QoS 1/2 publishes after buffer admission, before Redis stores them. A failed flush can lose acknowledged messages. QoS 0 uses regular broker dispatch."
     },
     "$redis_ssl_enable_label": {
         "en": "Redis SSL Enable",
@@ -401,8 +448,8 @@
         "zh": "Redis SSL CA 证书"
     },
     "$redis_ssl_cacertfile_desc": {
-        "en": "Path to SSL CA certificate file",
-        "zh": "SSL CA 证书文件路径"
+        "en": "Path to SSL CA certificate file. When empty, the CA certificates of the EMQX setting node.trusted_certs are used.",
+        "zh": "SSL CA 证书文件路径。为空时使用 EMQX 配置 node.trusted_certs 中的 CA 证书。"
     },
     "$redis_ssl_certfile_label": {
         "en": "Redis SSL Certificate",

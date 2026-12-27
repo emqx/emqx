@@ -79,7 +79,7 @@
 ]).
 
 %% Internal callback
--export([wakeup_from_hib/2, recvloop/2, get_state/1]).
+-export([wakeup_from_hib/2, recvloop/2, recvloop/3, get_state/1]).
 
 %% Export for CT
 -export([set_field/3]).
@@ -113,11 +113,8 @@
     channel :: emqx_channel:channel(),
     %% FIXME
     thresholds :: #thresholds{},
-    %% Stats Timer
-    %% When `disabled` stats are never reported.
-    %% Until complete CONNECT packet received acts as idle timer, which shuts
-    %% the connection down once triggered.
-    stats_timer :: disabled | option(reference()) | {idle, reference()},
+    %% The idle timer ends at CONNECT. Keep stats paused until the connected event.
+    stats_timer :: {idle, option(reference())} | paused | disabled | option(reference()),
 
     %% Conf tuple, rarely changes:
     conf :: #conf{},
@@ -430,7 +427,7 @@ run_loop(
                     %% Handle the error it left in the mailbox, so that an
                     %% oversized first packet is reported and counted as such
                     %% rather than as a plain close.
-                    handle_recv(ErrorMsg, Parent, State);
+                    handle_recv(ErrorMsg, Parent, State, 1);
                 none ->
                     ok = Transport:fast_close(Socket),
                     exit_on_sock_error(Reason)
@@ -456,38 +453,58 @@ exit_on_sock_error(Reason) ->
 %%--------------------------------------------------------------------
 %% Recv Loop
 
+recvloop(Parent, State) ->
+    recvloop(Parent, State, 0).
+
+%% `Handled' is the number of messages handled since the last GC. A minor GC runs
+%% every `N' messages, so that garbage does not grow the heap while the connection
+%% waits for more messages. When `N' is `infinity' the guard is always false,
+%% because a number compares less than an atom.
+recvloop(Parent, State = #state{conf = #conf{minor_gc_every = N}}, Handled) when Handled >= N ->
+    %% Each GC scans the whole mailbox, so wait until the mailbox is empty.
+    receive
+        Msg ->
+            handle_recv(Msg, Parent, State, Handled)
+    after 0 ->
+        run_minor_gc(),
+        ?MODULE:recvloop(Parent, State)
+    end;
 recvloop(
     Parent,
     State = #state{
         conf = #conf{
             zone = Zone, hibernate_after = HibernateTimeout
         }
-    }
+    },
+    Handled
 ) ->
     receive
         Msg ->
-            handle_recv(Msg, Parent, State)
+            handle_recv(Msg, Parent, State, Handled + 1)
     after HibernateTimeout ->
         case emqx_olp:backoff_hibernation(Zone) of
             true ->
-                recvloop(Parent, State);
+                recvloop(Parent, State, Handled);
             false ->
                 _ = try_set_chan_stats(State),
                 hibernate(Parent, cancel_stats_timer(State))
         end
     end.
 
-handle_recv({system, From, Request}, Parent, State) ->
+handle_recv({system, From, Request}, Parent, State, _Handled) ->
     sys:handle_system_msg(Request, From, Parent, ?MODULE, [], State);
-handle_recv(Msg, Parent, State) ->
+handle_recv(Msg, Parent, State, Handled) ->
     case process_msg(Msg, ensure_stats_timer(State)) of
         {ok, NewState = #state{sockstate = tarpit}} ->
             hibernate(Parent, NewState);
         {ok, NewState} ->
-            ?MODULE:recvloop(Parent, NewState);
+            ?MODULE:recvloop(Parent, NewState, Handled);
         {stop, Reason, NewState} ->
             terminate(Reason, NewState)
     end.
+
+run_minor_gc() ->
+    erlang:garbage_collect(self(), [{type, minor}]).
 
 hibernate(Parent, State = #state{channel = Channel}) ->
     NState = State#state{channel = emqx_channel:hibernate(Channel)},
@@ -499,18 +516,11 @@ wakeup_from_hib(Parent, State = #state{channel = Channel}) ->
 %%--------------------------------------------------------------------
 %% Ensure/cancel stats timer
 
-init_stats_timer(#state{conf = #conf{zone = Zone}}) ->
-    case emqx_config:get_zone_conf(Zone, [stats, enable]) of
-        true -> undefined;
-        false -> disabled
-    end.
-
 -compile({inline, [ensure_stats_timer/1]}).
 ensure_stats_timer(
     State = #state{stats_timer = undefined, conf = #conf{zone = Zone}}
 ) ->
-    Timeout = emqx_channel:get_mqtt_conf(Zone, stats_emit_interval),
-    State#state{stats_timer = start_timer(Timeout, emit_stats)};
+    State#state{stats_timer = emqx_connection_util:start_stats_timer(Zone)};
 ensure_stats_timer(State) ->
     %% Either already active, disabled, or paused.
     State.
@@ -684,7 +694,8 @@ handle_msg(
     ClientId = emqx_channel:info(clientid, Channel),
     ok = set_chan_stats(State),
     emqx_cm:insert_channel_info(ClientId, info(State), emqx_chan_stats:ref()),
-    {ok, ensure_stats_timer(State)};
+    Timer = emqx_connection_util:init_stats_timer(info(zone, State)),
+    {ok, State#state{stats_timer = Timer}};
 handle_msg({event, disconnected}, State = #state{channel = Channel}) ->
     ClientId = emqx_channel:info(clientid, Channel),
     emqx_cm:set_chan_info(ClientId, info(State)),
@@ -1056,7 +1067,7 @@ handle_incoming(Packet = ?PACKET(Type), #state{quic_conn_ss = QSS} = State) ->
             NState = State#state{
                 parser = Parser,
                 serialize = Serialize,
-                stats_timer = init_stats_timer(State)
+                stats_timer = paused
             },
             with_channel(handle_in, [Packet], NState);
         _ ->
@@ -1095,7 +1106,7 @@ with_channel(Fun, Args, State = #state{channel = Channel}) ->
     end.
 
 %% Stop reading, keep only the tarpit timer, and send nothing. The process
-%% hibernates in `handle_recv/3'.
+%% hibernates in `handle_recv/4'.
 enter_tarpit(Reason, Delay, State = #state{transport = Transport, socket = Socket}) ->
     case Transport:setopts(Socket, [{active, false}]) of
         ok ->

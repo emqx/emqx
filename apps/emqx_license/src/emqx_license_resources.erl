@@ -304,15 +304,19 @@ monotonic_ms() ->
 
 update_resources() ->
     Now = erlang:system_time(millisecond),
-    #{sessions := Sessions, tps := TPS} = stats(),
-    ets:insert(?MODULE, {total_connection_count, Sessions}),
-    Max0 = cached_max_tps(),
-    Max = max(Max0, TPS),
-    ets:insert(?MODULE, {latest_cluster_tps, TPS}),
-    ets:insert(?MODULE, {max_cluster_tps, Max}),
-    ok = emqx_license_session_hwm:observe(Now, Sessions),
-    ok = emqx_license_session_hwm:observe(tps, Now, TPS),
-    ok.
+    case stats() of
+        #{sessions := Sessions, tps := TPS} ->
+            ets:insert(?MODULE, {total_connection_count, Sessions}),
+            Max0 = cached_max_tps(),
+            Max = max(Max0, TPS),
+            ets:insert(?MODULE, {latest_cluster_tps, TPS}),
+            ets:insert(?MODULE, {max_cluster_tps, Max}),
+            ok = emqx_license_session_hwm:observe(Now, Sessions),
+            ok = emqx_license_session_hwm:observe(tps, Now, TPS);
+        undefined ->
+            %% Keep the cached values. The next round tries again.
+            ok
+    end.
 
 ensure_timer(#{check_peer_interval := CheckInterval} = State) ->
     _ =
@@ -330,16 +334,29 @@ total_sessions_v2(Nodes) ->
 stats() ->
     Nodes = mria:running_nodes(),
     %% Upgrade from v2 to v3 if any node in the cluster is before v3.
-    Stats =
-        case emqx_bpapi:supported_version(emqx_license) of
-            2 ->
-                SessionsV2 = total_sessions_v2(Nodes),
-                #{sessions => SessionsV2, tps => 0};
-            V when V > 2 ->
-                Now = erlang:system_time(millisecond),
-                stats(Nodes, Now)
-        end,
-    #{sessions := Sessions, tps := TPS} = Stats,
+    case cluster_api_version() of
+        undefined ->
+            ?tp(debug, emqx_license_resources_skipped, #{reason => unknown_cluster_api_version}),
+            undefined;
+        2 ->
+            SessionsV2 = total_sessions_v2(Nodes),
+            add_extra_sessions(#{sessions => SessionsV2, tps => 0});
+        V when V > 2 ->
+            Now = erlang:system_time(millisecond),
+            add_extra_sessions(stats(Nodes, Now))
+    end.
+
+%% The cluster version of the API is read from the local copy of the
+%% replicated `bpapi' table. A replicant clears this copy when it bootstraps
+%% the shard again, and the record is missing until the copy is filled again.
+cluster_api_version() ->
+    try
+        emqx_bpapi:supported_version(emqx_license)
+    catch
+        error:badarg -> undefined
+    end.
+
+add_extra_sessions(#{sessions := Sessions, tps := TPS}) ->
     ExtraSessions = emqx_license_session_count:sum_callbacks(),
     #{sessions => Sessions + ExtraSessions, tps => erlang:round(TPS)}.
 

@@ -1117,8 +1117,16 @@ lookup_by_record_tx(#?AUTHN_NS_TAB{user_id = ?AUTHN_NS_KEY(Namespace, UserGroup,
 lookup_by_record_tx(#user_info{user_id = Key}) ->
     mnesia:read(?TAB, Key, write).
 
+%% The version is read from the local copy of the replicated `bpapi' table. A
+%% replicant clears this copy when it bootstraps the shard again, and the record
+%% is missing until the copy is filled again. Assume the new table then: the
+%% legacy table would let a new legacy record hide an existing namespaced one.
 cluster_supports_global_ns_table() ->
-    emqx_bpapi:supported_version(emqx_authn) >= ?GLOBAL_NS_TABLE_BPAPI_VSN.
+    try
+        emqx_bpapi:supported_version(emqx_authn) >= ?GLOBAL_NS_TABLE_BPAPI_VSN
+    catch
+        error:badarg -> true
+    end.
 
 is_namespaced_record(#?AUTHN_NS_TAB{}) -> true;
 is_namespaced_record(#user_info{}) -> false.
