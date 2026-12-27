@@ -37,17 +37,12 @@ init_per_testcase(_Case, Config) ->
     Config.
 
 end_per_testcase(_Case, _Config) ->
-    clear_tables().
+    {atomic, ok} = mria:clear_table(emqx_license_session_hwm).
 
 %% The day of `Ts' as the history formats it; the suite uses `+00:00'.
 utc_day(Ts) ->
     {{Y, M, D}, _} = calendar:system_time_to_universal_time(Ts, millisecond),
     iolist_to_binary(io_lib:format("~4..0B-~2..0B-~2..0B", [Y, M, D])).
-
-clear_tables() ->
-    {atomic, ok} = mria:clear_table(emqx_license_session_hwm),
-    {atomic, ok} = mria:clear_table(emqx_license_tps_hwm),
-    ok.
 
 -doc "A single day produces one row; lower observations do not reduce the peak.".
 t_daily_high_watermark(_Config) ->
@@ -112,7 +107,7 @@ t_monthly_fold_tiebreak(_Config) ->
 
 -doc """
 `observed_at` is RFC 3339 with milliseconds and the configured offset, and
-parses back to the stored timestamp, for both metrics.
+parses back to the stored timestamp.
 """.
 t_observed_at_offset(_Config) ->
     %% 2026-04-18T13:53:05.123Z
@@ -122,22 +117,17 @@ t_observed_at_offset(_Config) ->
         lists:foreach(
             fun({Timezone, Expected}) ->
                 emqx_config:put([license, high_watermark_timezone], Timezone),
-                lists:foreach(
-                    fun(Metric) ->
-                        ok = clear_tables(),
-                        ok = emqx_license_session_hwm:observe(Metric, Ts, 1),
-                        ok = emqx_license_session_hwm:sync(),
-                        [#{observed_at := ObservedAt}] =
-                            emqx_license_session_hwm:list_history(Metric, daily, 10),
-                        ?assertEqual({Timezone, Metric, Expected}, {Timezone, Metric, ObservedAt}),
-                        ?assertEqual(
-                            Ts,
-                            calendar:rfc3339_to_system_time(
-                                binary_to_list(ObservedAt), [{unit, millisecond}]
-                            )
-                        )
-                    end,
-                    [sessions, tps]
+                {atomic, ok} = mria:clear_table(emqx_license_session_hwm),
+                ok = emqx_license_session_hwm:observe(Ts, 1),
+                ok = emqx_license_session_hwm:sync(),
+                [#{observed_at := ObservedAt}] =
+                    emqx_license_session_hwm:list_history(daily, 10),
+                ?assertEqual({Timezone, Expected}, {Timezone, ObservedAt}),
+                ?assertEqual(
+                    Ts,
+                    calendar:rfc3339_to_system_time(
+                        binary_to_list(ObservedAt), [{unit, millisecond}]
+                    )
                 )
             end,
             [

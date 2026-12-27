@@ -35,9 +35,11 @@ The table uses `ordered_set` so that GC of old periods is efficient.
     terminate/2
 ]).
 
--define(TAB, emqx_license_session_hwm).
+%% Name of the session high-watermark table and of its record.
+-define(EMQX_LICENSE_HWM, emqx_license_session_hwm).
+-define(TAB, ?EMQX_LICENSE_HWM).
 
--record(emqx_license_session_hwm, {
+-record(?EMQX_LICENSE_HWM, {
     %% Calendar tuple `{Year, Month, Day}` — sorts naturally in ordered_set.
     period :: {non_neg_integer(), non_neg_integer(), non_neg_integer()},
     high_watermark :: non_neg_integer(),
@@ -50,8 +52,8 @@ create_tables() ->
         {type, ordered_set},
         {storage, disc_copies},
         {rlog_shard, ?LICENSE_SHARD},
-        {record_name, emqx_license_session_hwm},
-        {attributes, record_info(fields, emqx_license_session_hwm)}
+        {record_name, ?EMQX_LICENSE_HWM},
+        {attributes, record_info(fields, ?EMQX_LICENSE_HWM)}
     ]),
     [?TAB].
 
@@ -169,7 +171,7 @@ should_observe(Timestamp, Count) ->
                 case mnesia:dirty_read(?TAB, Period) of
                     [] ->
                         true;
-                    [#emqx_license_session_hwm{high_watermark = High}] ->
+                    [#?EMQX_LICENSE_HWM{high_watermark = High}] ->
                         Count > High
                 end
             catch
@@ -183,22 +185,22 @@ maybe_update_in_transaction(Period, Timestamp, Count) ->
         [] ->
             mnesia:write(?TAB, new_record(Period, Timestamp, Count), write),
             inserted;
-        [#emqx_license_session_hwm{high_watermark = High} = Record] when Count > High ->
+        [#?EMQX_LICENSE_HWM{high_watermark = High} = Record] when Count > High ->
             mnesia:write(
                 ?TAB,
-                Record#emqx_license_session_hwm{
+                Record#?EMQX_LICENSE_HWM{
                     high_watermark = Count,
                     observed_at = Timestamp
                 },
                 write
             ),
             updated;
-        [#emqx_license_session_hwm{}] ->
+        [#?EMQX_LICENSE_HWM{}] ->
             unchanged
     end.
 
 new_record(Period, Timestamp, Count) ->
-    #emqx_license_session_hwm{
+    #?EMQX_LICENSE_HWM{
         period = Period,
         high_watermark = Count,
         observed_at = Timestamp
@@ -207,7 +209,7 @@ new_record(Period, Timestamp, Count) ->
 read_rows() ->
     lists:reverse(ets:tab2list(?TAB)).
 
-format_row(#emqx_license_session_hwm{
+format_row(#?EMQX_LICENSE_HWM{
     period = Period,
     high_watermark = HighWatermark,
     observed_at = ObservedAt
@@ -224,7 +226,7 @@ format_period({Year, Month, Day}) ->
 
 fold_monthly(Rows) ->
     Monthly = lists:foldl(
-        fun(#emqx_license_session_hwm{period = {Y, M, _}} = Row, Acc) ->
+        fun(#?EMQX_LICENSE_HWM{period = {Y, M, _}} = Row, Acc) ->
             MonthKey = {Y, M},
             Formatted = format_row(Row),
             Candidate = Formatted#{period => format_month(MonthKey)},
