@@ -54,12 +54,16 @@ t_fence_lifecycle(Config) ->
     Opts = #{bytes => infinity, count => 10, threshold_percentage => 20},
     %% The first flush fills the head and writes a fence.
     Serial0 = write_message(DB),
+    [{_, TsUs0, _}] = read(DB, ?MESSAGE_TOPIC),
     flush(DB, Opts, [add(Serial0, 2)], true),
     [{_, FenceTsUs, FenceSerialBin}] = read(DB, ?FENCE_TOPIC),
     FenceSerial = binary:decode_unsigned(FenceSerialBin),
-    ?assert(FenceSerial > Serial0),
     %% The second flush closes the head at the fence and marks it seen. The fence stays.
     Serial1 = write_message(DB),
+    %% The fence falls strictly between the two writes in both orders.
+    [{_, TsUs0, _}, {_, TsUs1, _}] = lists:sort(read(DB, ?MESSAGE_TOPIC)),
+    ?assert(Serial0 < FenceSerial andalso FenceSerial < Serial1),
+    ?assert(TsUs0 < FenceTsUs andalso FenceTsUs < TsUs1),
     flush(DB, Opts, [add(Serial1, 1)], false),
     ?assertEqual([{?FENCE_TOPIC, FenceTsUs, FenceSerialBin}], read(DB, ?FENCE_TOPIC)),
     ?assertMatch(
