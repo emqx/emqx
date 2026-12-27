@@ -23,7 +23,7 @@
 ]).
 
 introduced_in() ->
-    "6.3.4".
+    "6.3.5".
 
 -spec send(node(), pid(), emqx_types:topic(), term()) -> true.
 send(Node, Pid, Topic, Msg) ->
