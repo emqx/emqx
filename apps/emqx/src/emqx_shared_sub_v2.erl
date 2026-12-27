@@ -43,6 +43,7 @@ if it needs to bind another subscriber.
 %% Membership introspection
 -export([
     owners/2,
+    has_owners/2,
     lookup_population/2,
     lookup_subscriber/3,
     lookup_slot/3
@@ -97,6 +98,10 @@ child_specs() ->
         #{
             id => emqx_shared_sub_sticky,
             start => {emqx_shared_sub_sticky, start_link, []}
+        },
+        #{
+            id => emqx_shared_sub_counter,
+            start => {emqx_shared_sub_counter, start_link, []}
         }
     ].
 
@@ -125,11 +130,7 @@ init_local() ->
     ok = emqx_utils_ets:new(?SHARED_SUBSCRIBER, [
         protected, set, {read_concurrency, true}
     ]),
-    %%   {{Group, Topic}, Counter}    shared by all `round_robin_per_group`
-    %%                                publishers on this node.
-    ok = emqx_utils_ets:new(?SHARED_SUBS_ROUND_ROBIN_COUNTER, [
-        public, set, {write_concurrency, true}
-    ]),
+    ok = emqx_shared_sub_counter:init_table(),
     ets:whereis(?SHARED_SUBSCRIBER).
 
 -spec subscribe(emqx_types:group(), emqx_types:topic(), pid(), local_state()) ->
@@ -311,6 +312,17 @@ owners(G, T, Exclude) when is_pid(Exclude) ->
         false -> lists:keydelete(node(), 1, Owners)
     end.
 
+-doc "Return whether this group and topic filter have any owner nodes.".
+-spec has_owners(emqx_types:group(), emqx_types:topic()) -> boolean().
+has_owners(G, T) ->
+    %% NOTE: Numbers sort before all node names in the ordered set.
+    case ets:next(?SHARED_SUBSCRIPTION_V2, {G, T, 0}) of
+        {G, T, _Node} ->
+            true;
+        _ ->
+            false
+    end.
+
 -doc "Return global subscriber counts by owner node.".
 -spec owners(emqx_types:group(), emqx_types:topic()) -> [{node(), population()}].
 owners(G, T) ->
@@ -345,7 +357,7 @@ choose(Strategy, G, T, [{Node, Count}]) ->
             round_robin ->
                 next_counter(G, T, Count);
             round_robin_per_group ->
-                next_group_counter(G, T);
+                emqx_shared_sub_counter:next_counter(G, T);
             Hash ->
                 Hash
         end,
@@ -365,7 +377,7 @@ choose(Strategy, G, T, Weights) ->
             round_robin_per_group ->
                 %% NOTE
                 %% Index into node weights is permuted to avoid long same-node pick sequences.
-                Counter = next_group_counter(G, T),
+                Counter = emqx_shared_sub_counter:next_counter(G, T),
                 {Epoch, I} = permute_epoch_counter(Counter, S),
                 {I, Epoch * S + I};
             Hash ->
@@ -387,10 +399,6 @@ next_counter(G, T, S) ->
         end,
     put(Key, N),
     N.
-
-next_group_counter(G, T) ->
-    Key = {G, T},
-    ets:update_counter(?SHARED_SUBS_ROUND_ROBIN_COUNTER, Key, 1, {Key, -1}).
 
 permute_epoch_counter(I, EpochSize) ->
     Epoch = I div EpochSize,

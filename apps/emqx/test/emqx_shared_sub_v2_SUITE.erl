@@ -5,14 +5,17 @@
 
 -include_lib("proper/include/proper.hrl").
 -include_lib("stdlib/include/assert.hrl").
+-include_lib("emqx/include/asserts.hrl").
+
 -include("emqx.hrl").
 -include("emqx_shared_sub.hrl").
--include_lib("emqx/include/asserts.hrl").
 
 -compile(export_all).
 -compile(nowarn_export_all).
 
 -define(onExit(EXPR), emqx_common_test_helpers:on_exit(fun() -> EXPR end)).
+
+-define(ON(NODE, BODY), erpc:call(NODE, fun() -> BODY end)).
 
 all() ->
     emqx_common_test_helpers:all(?MODULE).
@@ -106,6 +109,7 @@ This testcase verifies per-group round-robin with one or more owner nodes.
   in picks and each subscriber between K - 1 and K + 1 visits.
 """.
 t_round_robin_per_group(_) ->
+    ok = suspend_counter_gc(),
     ?assert(proper:quickcheck(prop_round_robin(round_robin_per_group))).
 
 prop_round_robin(Strategy) ->
@@ -222,6 +226,7 @@ This testcase verifies that per-group round-robin applies new weights
 immediately and respects them over two consecutive cycles.
 """.
 t_round_robin_per_group_weight_change(_) ->
+    ok = suspend_counter_gc(),
     G = ~"round_robin_per_group",
     T = ~"weight_change",
     Pick = fun(W) -> emqx_shared_sub_v2:choose(round_robin_per_group, G, T, W) end,
@@ -238,6 +243,54 @@ assert_weight_change(Pick) ->
     Second = [Pick(Weights) || _ <- lists:seq(1, Cycle)],
     ?assertEqual(Expected, lists:sort([N || {N, _} <- First])),
     ?assertEqual(Expected, lists:sort([N || {N, _} <- Second])).
+
+-doc """
+This testcase verifies per-group round-robin counter reclamation.
+- The publisher keeps the counter while the only subscriber is on a remote node.
+- The publisher reclaims the counter when the last subscriber leaves,
+  whether that subscriber is local or remote.
+""".
+t_round_robin_counter_gc(Config) ->
+    Nodes = emqx_cth_cluster:start(
+        [
+            {counter_core, #{role => core, apps => [emqx]}},
+            {counter_repl, #{role => replicant, apps => [emqx]}}
+        ],
+        #{work_dir => emqx_cth_suite:work_dir(?FUNCTION_NAME, Config)}
+    ),
+    ?onExit(emqx_cth_cluster:stop(Nodes)),
+    [Publisher, Owner] = Nodes,
+    G = ~"counter-gc",
+    Local = ~"a",
+    Remote = ~"b",
+    Self = self(),
+    A = ?ON(Publisher, spawn(fun() -> forward(Self) end)),
+    B = ?ON(Owner, spawn(fun() -> forward(Self) end)),
+    ok = ?ON(Publisher, emqx_shared_sub:subscribe(G, Local, A)),
+    ok = ?ON(Owner, emqx_shared_sub:subscribe(G, Remote, B)),
+    ?retry(200, 50, ?assert(?ON(Publisher, emqx_shared_sub_v2:has_owners(G, Remote)))),
+    ?assertEqual(0, ?ON(Publisher, emqx_shared_sub_counter:next_counter(G, Local))),
+    ?assertEqual(0, ?ON(Publisher, emqx_shared_sub_counter:next_counter(G, Remote))),
+    ?assertEqual(
+        #{
+            {G, Local} => 0,
+            {G, Remote} => 0
+        },
+        ?ON(Publisher, emqx_shared_sub_counter:all())
+    ),
+    ok = ?ON(Publisher, emqx_shared_sub:unsubscribe(G, Local, A)),
+    ?retry(
+        100,
+        20,
+        ?assertEqual(#{{G, Remote} => 0}, ?ON(Publisher, emqx_shared_sub_counter:all()))
+    ),
+    ?assertEqual(1, ?ON(Publisher, emqx_shared_sub_counter:next_counter(G, Remote))),
+    ok = ?ON(Owner, emqx_shared_sub:unsubscribe(G, Remote, B)),
+    ?retry(
+        100,
+        20,
+        ?assertEqual(#{}, ?ON(Publisher, emqx_shared_sub_counter:all()))
+    ).
 
 -doc """
 This testcase verifies subscriber selection after a slot disappears.
@@ -413,3 +466,7 @@ forward(Parent) ->
             Parent ! {self(), D},
             forward(Parent)
     end.
+
+suspend_counter_gc() ->
+    ?onExit(sys:resume(emqx_shared_sub_counter)),
+    sys:suspend(emqx_shared_sub_counter).
