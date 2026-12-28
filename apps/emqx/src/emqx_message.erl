@@ -65,6 +65,7 @@
 ]).
 
 -export([
+    has_zero_expiry_interval/1,
     is_expired/2,
     update_expiry/1,
     timestamp_now/0
