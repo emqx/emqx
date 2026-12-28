@@ -899,6 +899,18 @@ t_matches(_) ->
         )
     ).
 
+-doc "Check the word matcher against the same deny rule for literal and wildcard subscriptions.".
+t_word_match_subscription(_) ->
+    Filter = <<"#/#">>,
+    Rule = emqx_authz_rule:compile({deny, all, subscribe, [Filter]}),
+    lists:foreach(
+        fun(Topic) ->
+            Matched = emqx_authz_rule:match(client_info(), ?SUB, Topic, Rule) =:= {matched, deny},
+            ?assertEqual(Matched, word_match(deny, ?SUB, Topic, Filter, <<"test">>))
+        end,
+        [<<"a">>, <<"+">>]
+    ).
+
 %% Rules split only the filters with a wildcard, split the topic at most once, and match
 %% rendered filters as binaries. For a valid topic, the result must be the same as the word
 %% matching that split every filter and the topic.
@@ -1269,10 +1281,8 @@ subscribe_reductions(Topic, Rules) ->
         {'DOWN', MRef, process, Pid, Reason} -> error(Reason)
     end.
 
-%% Matching before topic filters were kept as binaries: split every filter and the topic.
-%% An allow rule for a subscribe checks that the topic filter is a subset of the rule filter.
-%% A deny rule for a subscribe checks that the two filters have a topic in common.
-word_match(Permission, Action, Topic, Filter, Username) ->
+%% The reference matcher splits both the topic and the rule filter into words.
+word_match(Permission, #{action_type := Type}, Topic, Filter, Username) ->
     TopicWords = emqx_topic:words(Topic),
     case Filter of
         {eq, F} ->
@@ -1283,23 +1293,24 @@ word_match(Permission, Action, Topic, Filter, Username) ->
             TopicWords =:= emqx_topic:words(F);
         F ->
             FilterWords = emqx_topic:words(render_username(bin(F), Username)),
-            word_match_mode(Permission, Action, TopicWords, FilterWords)
+            case Type =:= subscribe andalso emqx_topic:wildcard(TopicWords) of
+                true -> match_wildcard_subscription(Permission, TopicWords, FilterWords);
+                false -> emqx_topic:match(TopicWords, FilterWords)
+            end
     end.
 
-word_match_mode(allow, #{action_type := subscribe}, TopicWords, FilterWords) ->
+match_wildcard_subscription(allow, TopicWords, FilterWords) ->
     %% A rule filter with `#` before its last level is not valid and matches nothing.
     not lists:member('#', lists:droplast(FilterWords)) andalso
         case emqx_topic:intersection(TopicWords, FilterWords) of
             false -> false;
             Intersection -> same_filter(emqx_topic:words(Intersection), TopicWords)
         end;
-word_match_mode(deny, #{action_type := subscribe}, TopicWords, FilterWords) ->
+match_wildcard_subscription(deny, TopicWords, FilterWords) ->
     %% A rule filter with `#` before its last level is not valid. It refuses each topic filter
     %% that has a topic in common with it when the `#` is read as a `+`.
     Words = [hash_as_plus(W) || W <- lists:droplast(FilterWords)] ++ [lists:last(FilterWords)],
-    emqx_topic:intersection(TopicWords, Words) =/= false;
-word_match_mode(_Permission, _Action, TopicWords, FilterWords) ->
-    emqx_topic:match(TopicWords, FilterWords).
+    emqx_topic:intersection(TopicWords, Words) =/= false.
 
 %% The empty topic is not valid, so `#` and `+/#` match the same topics, as do `/#` and `/+/#`.
 same_filter(Words1, Words2) ->
