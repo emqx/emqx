@@ -392,6 +392,25 @@ t_stats_fun({'end', _Config}) ->
     ok = emqx_broker:unsubscribe(<<"topic">>),
     ok = emqx_broker:unsubscribe(<<"topic2">>).
 
+t_publish_zero_message_expiry_interval({init, Config}) ->
+    Config;
+t_publish_zero_message_expiry_interval(Config) when is_list(Config) ->
+    Topic = <<"t_zero_expiry">>,
+    ok = emqx_broker:subscribe(Topic),
+    Msg0 = emqx_message:make(Topic, <<"payload">>),
+    Msg = emqx_message:set_headers(
+        #{properties => #{'Message-Expiry-Interval' => 0}}, Msg0
+    ),
+    ?assertEqual([], emqx_broker:publish(Msg)),
+    receive
+        {deliver, _, _} -> ct:fail(zero_expiry_message_delivered)
+    after 100 ->
+        ok
+    end,
+    ok = emqx_broker:unsubscribe(Topic);
+t_publish_zero_message_expiry_interval({'end', _Config}) ->
+    ok.
+
 t_subscribed({init, Config}) ->
     emqx_broker:subscribe(<<"topic">>),
     Config;
