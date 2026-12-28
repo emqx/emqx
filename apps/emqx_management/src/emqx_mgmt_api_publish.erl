@@ -237,12 +237,18 @@ make_bad_req_reply(Reason) ->
     make_publish_error_response(?RC_IMPLEMENTATION_SPECIFIC_ERROR, to_binary(Reason)).
 
 -spec is_ok_deliver(
-    {_NodeOrShare, _MatchedTopic, emqx_types:deliver_result()} | persisted | consumed
+    {_NodeOrShare, _MatchedTopic, emqx_types:deliver_result()}
+    | persisted
+    | consumed
+    | expired
 ) -> boolean().
 is_ok_deliver({_NodeOrShare, _MatchedTopic, ok}) -> true;
 is_ok_deliver({_NodeOrShare, _MatchedTopic, {ok, _}}) -> true;
 is_ok_deliver(persisted) -> true;
 is_ok_deliver(consumed) -> true;
+%% Zero Message Expiry Interval: dropped as expired, but the publish
+%% itself succeeded, mirroring the MQTT acknowledgement.
+is_ok_deliver(expired) -> true;
 is_ok_deliver({_NodeOrShare, _MatchedTopic, {error, _}}) -> false.
 
 %% @hidden Map MQTT publish result reason code to HTTP status code.

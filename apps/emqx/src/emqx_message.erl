@@ -65,7 +65,6 @@
 ]).
 
 -export([
-    has_zero_expiry_interval/1,
     is_expired/2,
     update_expiry/1,
     timestamp_now/0
@@ -357,14 +356,6 @@ portable_headers() ->
 -spec keep_portable_headers(emqx_types:message()) -> emqx_types:message().
 keep_portable_headers(Msg = #message{headers = Headers}) ->
     Msg#message{headers = maps:with(?PORTABLE_HEADERS, Headers)}.
-
--spec has_zero_expiry_interval(emqx_types:message()) -> boolean().
-has_zero_expiry_interval(
-    #message{headers = #{properties := #{'Message-Expiry-Interval' := 0}}}
-) ->
-    true;
-has_zero_expiry_interval(_Msg) ->
-    false.
 
 -spec is_expired(emqx_types:message(), atom()) -> boolean().
 is_expired(

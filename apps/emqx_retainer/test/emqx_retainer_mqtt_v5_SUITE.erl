@@ -58,20 +58,38 @@ clean_retained(Topic) ->
 %% Publish
 %%--------------------------------------------------------------------
 
+-doc """
+A retained publish with a zero Message Expiry Interval is acknowledged as
+success, is not dispatched to a live subscriber, is not stored, and
+deletes the retained message it would have replaced. A non-retained
+zero-expiry QoS 2 publish is likewise acknowledged and not dispatched.
+""".
 t_retained_zero_message_expiry_interval(_) ->
     Topic = <<"Topic/ZeroExpiry">>,
     clean_retained(Topic),
+    {ok, Pub} = emqtt:start_link([{proto_ver, v5}]),
+    {ok, _} = emqtt:connect(Pub),
+    {ok, _} = emqtt:publish(
+        Pub, Topic, #{}, <<"old retained">>, [{qos, 1}, {retain, true}]
+    ),
     {ok, Sub} = emqtt:start_link([{proto_ver, v5}]),
     {ok, _} = emqtt:connect(Sub),
     {ok, _, _} = emqtt:subscribe(Sub, Topic, 1),
-    {ok, Pub} = emqtt:start_link([{proto_ver, v5}]),
-    {ok, _} = emqtt:connect(Pub),
+    [Old] = receive_messages(1),
+    ?assertEqual(<<"old retained">>, maps:get(payload, Old)),
     {ok, _} = emqtt:publish(
         Pub,
         Topic,
         #{'Message-Expiry-Interval' => 0},
-        <<"payload">>,
+        <<"expired retained">>,
         [{qos, 1}, {retain, true}]
+    ),
+    {ok, _} = emqtt:publish(
+        Pub,
+        Topic,
+        #{'Message-Expiry-Interval' => 0},
+        <<"expired live">>,
+        [{qos, 2}, {retain, false}]
     ),
     ?assertEqual([], receive_messages(1)),
     ok = emqtt:disconnect(Pub),

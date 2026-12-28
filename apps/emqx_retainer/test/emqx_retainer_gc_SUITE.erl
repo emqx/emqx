@@ -182,20 +182,18 @@ store_retained(NMessages, Config) ->
         lists:foreach(
             fun(N) ->
                 Num = integer_to_binary(N),
+                Headers =
+                    case ExpiryInterval of
+                        0 -> #{};
+                        _ -> #{properties => #{'Message-Expiry-Interval' => ExpiryInterval}}
+                    end,
                 Msg = emqx_message:make(
                     ?MODULE,
                     0,
                     <<"retained/", Num/binary>>,
                     <<"payload">>,
                     #{retain => true},
-                    case ExpiryInterval of
-                            0 -> #{};
-                            _ ->
-                                #{
-                                    properties =>
-                                        #{'Message-Expiry-Interval' => ExpiryInterval}
-                                }
-                        end
+                    Headers
                 ),
                 emqx:publish2(Msg)
             end,

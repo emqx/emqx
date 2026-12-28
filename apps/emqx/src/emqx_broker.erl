@@ -305,6 +305,44 @@ publish2(#message{} = Msg) ->
     publish2(#message{} = Msg, _Opts = #{}).
 
 -spec publish2(emqx_types:message(), publish_opts()) -> emqx_types:publish_result2().
+%% A zero Message Expiry Interval has already expired on receipt. Decide
+%% this before invoking publish hooks, so the message is neither stored
+%% nor dispatched. The explicit `[expired]' result is a non-empty publish
+%% result, so QoS 1 and QoS 2 acknowledgement reason codes map it to
+%% MQTT success rather than no-matching-subscribers.
+%%
+%% A retained zero-expiry publish is the one exception to skipping the
+%% hook chain: it still runs `message.publish' so topic rewrite happens
+%% before the retainer hook, and the retainer deletes any retained
+%% message for the rewritten topic and stops the chain. The message
+%% itself is then dropped as expired and is not routed.
+publish2(
+    #message{
+        flags = #{retain := true},
+        headers = #{properties := #{'Message-Expiry-Interval' := 0}}
+    } = Msg,
+    Opts
+) ->
+    _ = emqx_trace:publish(Msg),
+    emqx_message:is_sys(Msg) orelse inc_metrics('messages.publish', Msg),
+    case maps:get(bypass_hook, Opts, false) of
+        true ->
+            drop_expired(Msg);
+        false ->
+            case emqx_hooks:'message.publish'(emqx_message:clean_dup(Msg)) of
+                #message{headers = #{should_disconnect := true}} = Message ->
+                    {error, disconnect, Message};
+                #message{} = Message ->
+                    drop_expired(Message)
+            end
+    end;
+publish2(
+    #message{headers = #{properties := #{'Message-Expiry-Interval' := 0}}} = Msg,
+    _Opts
+) ->
+    _ = emqx_trace:publish(Msg),
+    emqx_message:is_sys(Msg) orelse inc_metrics('messages.publish', Msg),
+    drop_expired(Msg);
 publish2(#message{} = Msg, Opts) ->
     _ = emqx_trace:publish(Msg),
     emqx_message:is_sys(Msg) orelse inc_metrics('messages.publish', Msg),
@@ -313,6 +351,19 @@ publish2(#message{} = Msg, Opts) ->
             {ok, do_publish(Msg), Msg};
         false ->
             eval_hook_and_publish(Msg, Opts)
+    end.
+
+drop_expired(Msg) ->
+    ok = emqx_hooks:'message.dropped'(Msg, #{node => node()}, expired),
+    ok = inc_expired_dropped_cnt(Msg),
+    {ok, [expired], Msg}.
+
+inc_expired_dropped_cnt(Msg) ->
+    case emqx_message:is_sys(Msg) of
+        true ->
+            ok;
+        false ->
+            emqx_metrics:inc_global('messages.dropped')
     end.
 
 eval_hook_and_publish(Msg, Opts) ->
@@ -341,15 +392,7 @@ eval_hook_and_publish(Msg, Opts) ->
             {ok, do_publish(Msg1), Msg1}
     end.
 
-do_publish(Msg) ->
-    case emqx_message:has_zero_expiry_interval(Msg) of
-        true ->
-            [];
-        false ->
-            do_publish_checked(Msg)
-    end.
-
-do_publish_checked(#message{topic = Topic} = Msg) ->
+do_publish(#message{topic = Topic} = Msg) ->
     PersistRes = persist_publish(Msg),
     Routes = aggre(emqx_router:match_routes(Topic)),
     Delivery = delivery(Msg),

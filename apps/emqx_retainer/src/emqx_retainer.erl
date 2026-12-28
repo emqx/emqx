@@ -149,14 +149,19 @@ on_message_publish(
         _ ->
             {ok, Msg}
     end;
+%% A retained publish with a zero Message Expiry Interval deletes any
+%% retained message for its (possibly rewritten) topic and stops the
+%% publish hook chain. `emqx_broker:publish2/2' then drops the message
+%% itself as expired without dispatching it.
 on_message_publish(
     Msg = #message{
         flags = #{retain := true},
+        topic = Topic,
         headers = #{properties := #{'Message-Expiry-Interval' := 0}}
     }
 ) ->
-    ok = emqx_retainer_publisher:delete_message(Msg#message.topic),
-    {ok, emqx_message:set_header(allow_publish, false, Msg)};
+    ok = emqx_retainer_publisher:delete_message(Topic),
+    {stop, emqx_message:set_header(allow_publish, false, Msg)};
 on_message_publish(Msg = #message{flags = #{retain := true}}) ->
     Msg1 = emqx_message:set_header(retained, true, Msg),
     emqx_retainer_publisher:store_retained(Msg1),
