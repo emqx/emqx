@@ -149,6 +149,14 @@ on_message_publish(
         _ ->
             {ok, Msg}
     end;
+on_message_publish(
+    Msg = #message{
+        flags = #{retain := true},
+        headers = #{properties := #{'Message-Expiry-Interval' := 0}}
+    }
+) ->
+    ok = emqx_retainer_publisher:delete_message(Msg#message.topic),
+    {ok, emqx_message:set_header(allow_publish, false, Msg)};
 on_message_publish(Msg = #message{flags = #{retain := true}}) ->
     Msg1 = emqx_message:set_header(retained, true, Msg),
     emqx_retainer_publisher:store_retained(Msg1),
