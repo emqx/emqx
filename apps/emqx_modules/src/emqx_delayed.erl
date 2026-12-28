@@ -151,14 +151,6 @@ on_message_ingress(
 on_message_ingress(_Ctx, Msg) ->
     {ok, Msg}.
 
-%% A zero Message Expiry Interval has already expired on receipt, so do
-%% not store the message for delayed publish. Let the hook chain continue
-%% so topic rewrite and retained-message deletion still happen;
-%% `emqx_broker:publish2/2' then drops the message as expired.
-on_message_publish(
-    Msg = #message{headers = #{properties := #{'Message-Expiry-Interval' := 0}}}
-) ->
-    {ok, Msg};
 on_message_publish(
     Msg = #message{
         id = Id,
