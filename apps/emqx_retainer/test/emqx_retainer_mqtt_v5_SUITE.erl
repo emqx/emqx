@@ -58,6 +58,30 @@ clean_retained(Topic) ->
 %% Publish
 %%--------------------------------------------------------------------
 
+t_retained_zero_message_expiry_interval(_) ->
+    Topic = <<"Topic/ZeroExpiry">>,
+    clean_retained(Topic),
+    {ok, Sub} = emqtt:start_link([{proto_ver, v5}]),
+    {ok, _} = emqtt:connect(Sub),
+    {ok, _, _} = emqtt:subscribe(Sub, Topic, 1),
+    {ok, Pub} = emqtt:start_link([{proto_ver, v5}]),
+    {ok, _} = emqtt:connect(Pub),
+    {ok, _} = emqtt:publish(
+        Pub,
+        Topic,
+        #{'Message-Expiry-Interval' => 0},
+        <<"payload">>,
+        [{qos, 1}, {retain, true}]
+    ),
+    ?assertEqual([], receive_messages(1)),
+    ok = emqtt:disconnect(Pub),
+    ok = emqtt:disconnect(Sub),
+    {ok, Sub2} = emqtt:start_link([{proto_ver, v5}]),
+    {ok, _} = emqtt:connect(Sub2),
+    {ok, _, _} = emqtt:subscribe(Sub2, Topic, 1),
+    ?assertEqual([], receive_messages(1)),
+    ok = emqtt:disconnect(Sub2).
+
 t_publish_retain_message(_) ->
     Topic = <<"Topic/A">>,
 
