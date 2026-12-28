@@ -902,11 +902,6 @@ add_generation_drop_old() ->
         [Slab || Slab = {_Shard, Gen} <- Slabs, Gen < Newest - 1]
     ).
 
-%% @doc This stateful property-based testcase verifies consistency of
-%% commiting and restoring the session state. It creates a chain of
-%% random state changes (writes and deletes), as well as commit and
-%% restore actions and verifies that the session state is consistent
-%% with the model.
 t_state_fuzz(init, Config) ->
     meck:new(emqx_ds, [passthrough, no_history]),
     meck:expect(emqx_ds, stream_to_binary, fun(_, A) -> {ok, term_to_binary(A)} end),
@@ -918,6 +913,12 @@ t_state_fuzz(init, Config) ->
         meck:unload(emqx_ds)
     end,
     start_local(?FUNCTION_NAME, [{cleanup, Cleanup} | Config]).
+
+-doc """
+Check session reads against a model of random writes and deletions.
+A commit must save the current state and a takeover must restore it.
+In both cases, the set of rejected QoS 2 sequence numbers must match the model.
+""".
 t_state_fuzz(_Config) ->
     NTests = ct:get_config({fuzzer, n_tests}, 50),
     MaxSize = ct:get_config({fuzzer, max_size}, 100),
@@ -966,18 +967,26 @@ t_state_fuzz(_Config) ->
 
 t_qos2_rejected_upgrade(init, Config) ->
     start_local(?FUNCTION_NAME, Config).
+
+-doc """
+After a hot upgrade, a running session must treat a missing QoS 2 rejection
+set as empty and record its first rejection without a reconnect.
+A checkpoint started before the upgrade must still finish cleanly.
+""".
 t_qos2_rejected_upgrade(_Config) ->
     Id = <<"rejected-upgrade">>,
     State = emqx_persistent_session_ds_state,
     {ok, S0} = State:commit(State:create_new(Id), #{lifetime => new, sync => true}),
-    %% A session running across a hot upgrade has no rejection set yet.
+    %% Simulate the old session format. The count, lookup and formatted state
+    %% must all agree that the session has no rejected deliveries.
     Old = maps:remove(qos2_rejected, S0),
     ?assertEqual(0, State:n_qos2_rejected(Old)),
     ?assertEqual(undefined, State:get_qos2_rejected(1, Old)),
     ?assertEqual(#{}, maps:get(qos2_rejected, State:format(Old))),
     S1 = State:put_qos2_rejected(1, Old),
     ?assertEqual(true, State:get_qos2_rejected(1, S1)),
-    %% Simulate a checkpoint started before the upgrade.
+    %% Simulate a checkpoint reply that arrives after the upgrade. The reply
+    %% must clear the dirty flag and leave the rejection set empty.
     S2 = State:set_last_alive_at(123, S0),
     {ok, Pending} = State:commit(S2, #{lifetime => up, sync => false}),
     OldPending = maps:remove(qos2_rejected, Pending),

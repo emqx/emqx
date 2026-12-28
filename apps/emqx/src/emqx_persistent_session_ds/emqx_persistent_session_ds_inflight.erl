@@ -365,14 +365,17 @@ reject_replayed_pubrel_quota_test() ->
     {ok, Q9} = pubcomp(2, Q8),
     ?assertMatch({{5, Msg}, _}, pop(Q9)).
 
-%% Test that behavior of iqueue is identical to that of a regular queue of integers:
+%% A negative PUBREC can remove a delivery from the middle of the queue.
+%% All other deliveries must stay in order, even when the removal splits
+%% a range of consecutive sequence numbers.
 iqueue_compat_test_() ->
     Props = [iqueue_compat()],
     Opts = [{numtests, 1000}, {to_file, user}, {max_size, 100}],
     {timeout, 30, [?_assert(proper:quickcheck(Prop, Opts)) || Prop <- Props]}.
 
-%% Generate pushes with increasing arguments, pops, and arbitrary deletions.
-%% Verify equivalent results for the optimized and reference implementations:
+%% Apply the same random operations to the compressed queue and a plain queue.
+%% Compare every pop and all remaining entries after each successful deletion.
+%% Deleting a sequence number that is absent must return an error.
 iqueue_compat() ->
     ?FORALL(
         Cmds,

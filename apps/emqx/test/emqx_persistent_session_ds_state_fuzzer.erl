@@ -114,7 +114,8 @@ get_metadata() ->
     ]).
 
 seqno() ->
-    %% Sequence numbers one epoch apart use the same QoS 2 packet ID.
+    %% Deliveries 1, 16#8001 and 16#10001 share a QoS 2 packet ID.
+    %% Adding or removing a rejection for one must leave the others unchanged.
     oneof([range(1, 100), 1, 16#7FFF, 16#8000, 16#8001, 16#10001]).
 
 stream_id() ->
@@ -281,6 +282,8 @@ pmap_type_and_key(#gs{sessions = S}) ->
     ).
 
 pmap_key(#s.qos2_rejected, Keys) ->
+    %% Try both known and random sequence numbers. Looking up an absent
+    %% rejection must return undefined. Deleting it must leave the set unchanged.
     oneof([seqno() | Keys]);
 pmap_key(_, Keys) ->
     oneof([one_that_does_not_exist | Keys]).
@@ -425,6 +428,8 @@ postcondition(S, {call, ?MODULE, gen_get, [SessionId, {Idx, Fun, Key}]}, Result)
     ),
     true;
 postcondition(S, {call, ?MODULE, end_checkpoint, [SessionId]}, _Result) ->
+    %% The session can change while a checkpoint is pending. When the reply
+    %% arrives, new rejections must still be present and deleted ones must stay absent.
     assert_qos2_rejected(S, SessionId, get_state(SessionId)),
     true;
 postcondition(S, {call, ?MODULE, graceful_takeover, [SessionId]}, Result) ->
@@ -647,6 +652,9 @@ do_takeover(SessionId) ->
         end
     ).
 
+%% Rejecting the same delivery twice must count only once. Check the sequence
+%% numbers too, since losing one rejection and retaining a deleted one would
+%% leave the count unchanged.
 assert_qos2_rejected(#gs{sessions = Sessions}, SessionId, State) ->
     #{SessionId := #s{qos2_rejected = Expected}} = Sessions,
     ?assertEqual(map_size(Expected), emqx_persistent_session_ds_state:n_qos2_rejected(State)),
