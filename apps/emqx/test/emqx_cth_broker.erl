@@ -34,6 +34,13 @@ connection_chanmod(ClientId) ->
     ConnMod = emqx_cm:do_get_chann_conn_mod(ClientId, ChanPid),
     {ConnMod, ChanPid}.
 
+-spec connection_chanpid(pid() | emqx_types:clientid()) -> pid().
+connection_chanpid(Client) when is_pid(Client) ->
+    connection_chanpid(emqtt_info(clientid, Client));
+connection_chanpid(ClientId) ->
+    [ChanPid] = emqx_cm:lookup_channels(local, ClientId),
+    ChanPid.
+
 get_connection_info(connmod, ConnMod, _State) ->
     ConnMod;
 get_connection_info(Info, emqx_connection, State) ->

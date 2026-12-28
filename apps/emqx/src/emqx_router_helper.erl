@@ -12,10 +12,8 @@
 %% 2. Managing portions of cluster-wide tables belonging to dead / "left"
 %%    cluster members, i.e. members that are not supposed to come back
 %%    online again: the global routing table (v2 routing schema only) and
-%%    the shared subscription table (both routing schemas).
-%%    With the v3 routing schema, Mria removes the routes of a node that
-%%    goes down (`auto_clean'), but nothing does the same for the shared
-%%    subscription table.
+%%    the legacy shared subscription table. This helper runs only while at
+%%    least one of these tables uses the legacy schema.
 %%
 %% Only core nodes purge. Every node, replicants included, keeps the status
 %% of the nodes that are down or left, and dispatch to shared subscription
@@ -61,6 +59,7 @@
     post_start/0,
     monitor/1,
     is_routable/1,
+    is_reachable/1,
     unreachable_nodes/0,
     schedule_purge/0,
     schedule_force_purge/0
@@ -147,10 +146,21 @@ start_link() ->
 
 -spec post_start() -> ignore.
 post_start() ->
-    %% Cleanup any routes left by old incarnations of this node (if any).
-    %% Depending on the size of routing tables this can take signicant amount of time.
+    post_start(emqx_router:get_schema_vsn()).
+
+post_start(v3) ->
+    ignore;
+post_start(v2) ->
+    %% Clean up routes left by a previous incarnation of this node.
     _ = mria:wait_for_tables([?ROUTING_NODE_V2]),
-    _ = purge_dead_node(node()),
+    Node = node(),
+    case node_has_routes(Node) of
+        true ->
+            ok = emqx_router:cleanup_routes(Node),
+            ok = remove_routing_node(Node);
+        false ->
+            ok
+    end,
     ignore.
 
 %% @doc Monitor routing node
@@ -175,12 +185,18 @@ is_routable(Node) ->
             %% can skip additional checks:
             true;
         v2 ->
-            is_routable_v2(Node)
+            is_reachable(Node)
     end.
 
-is_routable_v2(Node) when Node == node() ->
+-doc """
+Is the remote node reachable according to the local helper cache?
+Result is independent of the routing schema.
+Local node and nodes with no known status are considered reachable.
+""".
+-spec is_reachable(node()) -> boolean().
+is_reachable(Node) when Node == node() ->
     true;
-is_routable_v2(Node) ->
+is_reachable(Node) ->
     try
         lookup_node_reachable(Node)
     catch
@@ -458,15 +474,6 @@ handle_purge(Node, Why, State) ->
     end,
     State.
 
-purge_dead_node(Node) ->
-    case node_has_routes(Node) of
-        true ->
-            ok = do_purge_node(Node),
-            true;
-        false ->
-            false
-    end.
-
 purge_dead_node_trans(Node) ->
     StillKnown = lookup_node_status(Node) =/= notfound,
     case StillKnown andalso node_has_state(Node) of
@@ -519,24 +526,19 @@ list_routing_nodes() ->
 %% the routes of a node that goes down (`auto_clean'), so there is nothing
 %% to purge.
 node_has_routes(Node) ->
-    ets:member(?ROUTING_NODE_V2, Node).
+    emqx_router:get_schema_vsn() =:= v2 andalso ets:member(?ROUTING_NODE_V2, Node).
 
 %% Nodes that are not running, but still own routes (v2 routing schema only)
-%% or shared subscription members.
-%% Replicants scan the shared subscription table too: only core nodes purge,
+%% or legacy shared subscription members.
+%% Replicants scan the legacy shared subscription table too: only core nodes purge,
 %% but dispatch on every node skips the members of the nodes found here.
 list_orphan_nodes(RunningNodes) ->
     RoutingNodes = list_routing_nodes() -- RunningNodes,
-    RoutingNodes ++ emqx_shared_sub:member_nodes(RunningNodes ++ RoutingNodes).
+    RoutingNodes ++ emqx_shared_sub:orphan_nodes(RunningNodes ++ RoutingNodes).
 
 %% Does the node own state that a purge removes?
-%% With v3, Mria removes the routes of the node (`auto_clean'), so only
-%% shared subscription members are left to purge.
 node_has_state(Node) ->
-    case emqx_router:get_schema_vsn() of
-        v3 -> emqx_shared_sub:has_members_on(Node);
-        v2 -> node_has_routes(Node) orelse emqx_shared_sub:has_members_on(Node)
-    end.
+    node_has_routes(Node) orelse emqx_shared_sub:needs_purge(Node).
 
 %%
 
