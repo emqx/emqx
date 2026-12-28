@@ -37,6 +37,7 @@
 %% Hooks
 -export([
     on_message_publish/1,
+    on_message_retained_cleanup/1,
     pre_config_update/3,
     post_config_update/5
 ]).
@@ -134,6 +135,21 @@
 %% Hook API
 %%------------------------------------------------------------------------------
 
+%% A retained publish with a zero Message Expiry Interval deletes any
+%% retained message for its (possibly rewritten) topic and stops the
+%% hook chain. This clause must come before the empty-payload clause
+%% below, so an empty expired publish is also stopped here instead of
+%% continuing the chain. `emqx_broker:publish2/2' drops the message
+%% itself as expired without dispatching it, and normally reaches this
+%% code through the dedicated `message.retained_cleanup' hook rather
+%% than `message.publish'.
+on_message_publish(
+    Msg = #message{
+        flags = #{retain := true},
+        headers = #{properties := #{'Message-Expiry-Interval' := 0}}
+    }
+) ->
+    on_message_retained_cleanup(Msg);
 %% RETAIN flag set to 1 and payload containing zero bytes
 on_message_publish(
     Msg = #message{
@@ -149,24 +165,20 @@ on_message_publish(
         _ ->
             {ok, Msg}
     end;
-%% A retained publish with a zero Message Expiry Interval deletes any
-%% retained message for its (possibly rewritten) topic and stops the
-%% publish hook chain. `emqx_broker:publish2/2' then drops the message
-%% itself as expired without dispatching it.
-on_message_publish(
-    Msg = #message{
-        flags = #{retain := true},
-        topic = Topic,
-        headers = #{properties := #{'Message-Expiry-Interval' := 0}}
-    }
-) ->
-    ok = emqx_retainer_publisher:delete_message(Topic),
-    {stop, emqx_message:set_header(allow_publish, false, Msg)};
 on_message_publish(Msg = #message{flags = #{retain := true}}) ->
     Msg1 = emqx_message:set_header(retained, true, Msg),
     emqx_retainer_publisher:store_retained(Msg1),
     {ok, Msg};
 on_message_publish(Msg) ->
+    {ok, Msg}.
+
+%% Dedicated retained cleanup for a publish that expired on receipt:
+%% delete the retained message for its (possibly rewritten) topic and
+%% stop the cleanup chain. Nothing is stored.
+on_message_retained_cleanup(Msg = #message{flags = #{retain := true}, topic = Topic}) ->
+    ok = emqx_retainer_publisher:delete_message(Topic),
+    {stop, emqx_message:set_header(allow_publish, false, Msg)};
+on_message_retained_cleanup(Msg) ->
     {ok, Msg}.
 
 %%------------------------------------------------------------------------------
@@ -599,12 +611,16 @@ load_hooks() ->
     }),
     ok = emqx_retainer_channel:register_hooks(),
     ok = emqx_hooks:put('message.publish', {?MODULE, on_message_publish, []}, ?HP_RETAINER),
+    ok = emqx_hooks:put(
+        'message.retained_cleanup', {?MODULE, on_message_retained_cleanup, []}, ?HP_RETAINER
+    ),
     emqx_stats:update_interval(emqx_retainer_stats, fun ?MODULE:stats_fun/0),
     ok.
 
 -spec unload_hooks() -> ok.
 unload_hooks() ->
     ok = emqx_hooks:del('message.publish', {?MODULE, on_message_publish}),
+    ok = emqx_hooks:del('message.retained_cleanup', {?MODULE, on_message_retained_cleanup}),
     ok = emqx_retainer_channel:unregister_hooks(),
     ok = emqx_extsub_handler_registry:unregister(emqx_retainer_extsub_handler),
     emqx_stats:cancel_update(emqx_retainer_stats),
