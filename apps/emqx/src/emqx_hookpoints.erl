@@ -71,6 +71,7 @@ Any other term continues with the current accumulator.
     'session.terminated',
     'session.save_subopts',
     'message.publish',
+    'message.retained_cleanup',
     'message.ingress',
     'message.puback',
     'message.pubrec',
@@ -302,6 +303,11 @@ when
 -callback 'message.publish'(Msg) ->
     fold_callback_result(Msg) | {stop, [emqx_types:message()]}
 when
+    Msg :: emqx_types:message().
+
+%% Cleanup for a retained publish that expired on receipt. Only topic
+%% rewrite and retained-message deletion register here.
+-callback 'message.retained_cleanup'(Msg) -> fold_callback_result(Msg) when
     Msg :: emqx_types:message().
 
 %% Return {stop, undefined} to skip the automatic QoS 1 PUBACK.
