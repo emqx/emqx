@@ -311,11 +311,14 @@ publish2(#message{} = Msg) ->
 %% result, so QoS 1 and QoS 2 acknowledgement reason codes map it to
 %% MQTT success rather than no-matching-subscribers.
 %%
-%% A retained zero-expiry publish is the one exception to skipping the
-%% hook chain: it still runs `message.publish' so topic rewrite happens
-%% before the retainer hook, and the retainer deletes any retained
-%% message for the rewritten topic and stops the chain. The message
-%% itself is then dropped as expired and is not routed.
+%% No zero-expiry publish runs the `message.publish' chain: hooks on
+%% that chain store messages (for example Streams and Message Queues
+%% at `?HP_RETAINER + 1'), and an expired message must not be stored.
+%% A retained zero-expiry publish instead runs the dedicated
+%% `message.retained_cleanup' hook, which only topic rewrite and
+%% retained-message deletion register on, so the retained message for
+%% the rewritten topic is still deleted. The message itself is then
+%% dropped as expired and is not routed.
 publish2(
     #message{
         flags = #{retain := true},
@@ -329,7 +332,7 @@ publish2(
         true ->
             drop_expired(Msg);
         false ->
-            case emqx_hooks:'message.publish'(emqx_message:clean_dup(Msg)) of
+            case emqx_hooks:'message.retained_cleanup'(emqx_message:clean_dup(Msg)) of
                 #message{headers = #{should_disconnect := true}} = Message ->
                     {error, disconnect, Message};
                 #message{} = Message ->
