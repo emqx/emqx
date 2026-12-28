@@ -75,6 +75,9 @@ register_hook(Rules) ->
     emqx_hooks:put('client.subscribe', {?MODULE, rewrite_subscribe, [SubRules]}, ?HP_REWRITE),
     emqx_hooks:put('client.unsubscribe', {?MODULE, rewrite_unsubscribe, [SubRules]}, ?HP_REWRITE),
     emqx_hooks:put('message.publish', {?MODULE, rewrite_publish, [PubRules]}, ?HP_REWRITE),
+    emqx_hooks:put(
+        'message.retained_cleanup', {?MODULE, rewrite_publish, [PubRules]}, ?HP_REWRITE
+    ),
     case ErrRules of
         [] ->
             ok;
@@ -89,7 +92,8 @@ register_hook(Rules) ->
 unregister_hook() ->
     emqx_hooks:del('client.subscribe', {?MODULE, rewrite_subscribe}),
     emqx_hooks:del('client.unsubscribe', {?MODULE, rewrite_unsubscribe}),
-    emqx_hooks:del('message.publish', {?MODULE, rewrite_publish}).
+    emqx_hooks:del('message.publish', {?MODULE, rewrite_publish}),
+    emqx_hooks:del('message.retained_cleanup', {?MODULE, rewrite_publish}).
 
 rewrite_subscribe(ClientInfo, _Properties, TopicFilters, Rules) ->
     Binds = fill_client_binds(ClientInfo),
