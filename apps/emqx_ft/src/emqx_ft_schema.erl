@@ -27,7 +27,7 @@
     | [json_value()]
     | #{binary() => json_value()}.
 
--reflect_type([json_value/0]).
+-export_type([json_value/0]).
 
 %% NOTE
 %% This is rather conservative limit, mostly dictated by the filename limitations
@@ -257,6 +257,7 @@ desc(storage_backend) ->
 desc(_) ->
     undefined.
 
+%% `user_data' is not a field of `filemeta', see `take_user_data/1'.
 schema(filemeta) ->
     #{
         roots => [
@@ -266,11 +267,10 @@ schema(filemeta) ->
                     validator => validator(filename),
                     converter => converter(unicode_string)
                 })},
-            {size, hoconsc:mk(non_neg_integer())},
-            {expire_at, hoconsc:mk(non_neg_integer())},
+            {size, hoconsc:mk(non_neg_integer(), #{converter => converter(integer)})},
+            {expire_at, hoconsc:mk(non_neg_integer(), #{converter => converter(integer)})},
             {checksum, hoconsc:mk({atom(), binary()}, #{converter => converter(checksum)})},
-            {segments_ttl, hoconsc:mk(pos_integer())},
-            {user_data, hoconsc:mk(json_value())}
+            {segments_ttl, hoconsc:mk(pos_integer(), #{converter => converter(integer)})}
         ]
     };
 schema(command_response) ->
@@ -318,6 +318,20 @@ converter(checksum) ->
             _ = byte_size(Hex) =:= 64 orelse throw({expected_length, 64}),
             {sha256, binary:decode_hex(Hex)}
     end;
+converter(integer) ->
+    fun
+        (undefined, #{}) ->
+            undefined;
+        (Int, #{}) when is_integer(Int) ->
+            Int;
+        (Str, #{}) when is_binary(Str) ->
+            case string:to_integer(string:trim(Str)) of
+                {Int, <<>>} when is_integer(Int) -> Int;
+                _ -> throw({expected_type, integer})
+            end;
+        (_, #{}) ->
+            throw({expected_type, integer})
+    end;
 converter(unicode_string) ->
     fun
         (undefined, #{}) ->
@@ -352,19 +366,34 @@ decode(SchemaName, Payload) when is_binary(Payload) ->
         {error, Error} ->
             {error, {invalid_filemeta_json, Error}}
     end;
-decode(SchemaName, Map) when is_map(Map) ->
+decode(SchemaName, Map0) when is_map(Map0) ->
     Schema = schema(SchemaName),
+    {UserData, Map} = take_user_data(Map0),
     try
         Meta = hocon_tconf:check_plain(Schema, Map, #{atom_key => true, required => false}),
-        {ok, Meta}
+        {ok, put_user_data(user_data, UserData, Meta)}
     catch
         throw:{_Schema, Errors} ->
             {error, {invalid_filemeta, Errors}}
     end.
 
-encode(SchemaName, Map = #{}) ->
+encode(SchemaName, Map0 = #{}) ->
     Schema = schema(SchemaName),
-    hocon_tconf:make_serializable(Schema, emqx_utils_maps:binary_key_map(Map), #{}).
+    {UserData, Map} = take_user_data(emqx_utils_maps:binary_key_map(Map0)),
+    put_user_data(<<"user_data">>, UserData, hocon_tconf:make_serializable(Schema, Map, #{})).
+
+%% `user_data' is an arbitrary JSON value that belongs to the client. A HOCON field
+%% converts its value, so `user_data' is handled outside of the schema and stays as
+%% the client sent it. JSON `null' means that there is no user data.
+take_user_data(Map0) ->
+    case maps:take(<<"user_data">>, Map0) of
+        {null, Map} -> {undefined, Map};
+        {UserData, Map} -> {UserData, Map};
+        error -> {undefined, Map0}
+    end.
+
+put_user_data(_Key, undefined, Map) -> Map;
+put_user_data(Key, UserData, Map) -> Map#{Key => UserData}.
 
 %% Test-only helpers
 
