@@ -42,6 +42,7 @@
     'session.save_subopts'/2,
     'message.ingress'/2,
     'message.publish'/1,
+    'message.retained_cleanup'/1,
     'message.puback'/4,
     'message.dropped'/3,
     'message.delivered'/2,
@@ -658,6 +659,13 @@ when
     emqx_types:message() | [emqx_types:message()].
 'message.publish'(Message) ->
     do_run_fold(lookup('message.publish'), [], Message).
+
+%% Dedicated cleanup for a retained publish that expired on receipt.
+%% Only topic rewrite and retained-message deletion register here, so
+%% running it cannot store or dispatch the expired message.
+-spec 'message.retained_cleanup'(emqx_types:message()) -> emqx_types:message().
+'message.retained_cleanup'(Message) ->
+    do_run_fold(lookup('message.retained_cleanup'), [], Message).
 
 -spec 'message.puback'(
     emqx_types:packet_id(),
