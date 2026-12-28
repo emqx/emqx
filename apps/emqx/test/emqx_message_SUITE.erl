@@ -135,6 +135,15 @@ t_undefined_headers(_) ->
     Msg2 = emqx_message:set_header(c, 3, Msg),
     ?assertEqual(3, emqx_message:get_header(c, Msg2)).
 
+t_zero_message_expiry_interval(_) ->
+    Msg0 = emqx_message:make(<<"topic">>, <<"payload">>),
+    Msg = emqx_message:set_headers(
+        #{properties => #{'Message-Expiry-Interval' => 0}}, Msg0
+    ),
+    ?assert(emqx_message:has_zero_expiry_interval(Msg)),
+    ?assertNot(emqx_message:has_zero_expiry_interval(Msg0)),
+    ?assert(emqx_message:is_expired(Msg, undefined)).
+
 t_is_expired_1(_) ->
     test_msg_expired_property(?MODULE).
 
