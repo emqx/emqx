@@ -432,11 +432,14 @@ t_publish_zero_message_expiry_interval({'end', _Config}) ->
     ok.
 
 -doc """
-A retained message with a zero Message Expiry Interval still runs the
-publish hook chain so topic rewrite happens before the retainer hook
-deletes the retained message for the rewritten topic and stops the
-chain. The message itself is dropped as expired and is not dispatched.
-This suite does not start the retainer app, so a fake retainer hook at
+A retained message with a zero Message Expiry Interval does not run
+the `message.publish' chain at all, so hooks that store messages
+(Streams and Message Queues register at `?HP_RETAINER + 1') cannot
+store it. It runs only the dedicated `message.retained_cleanup' hook:
+topic rewrite first, then retained-message deletion for the rewritten
+topic. The message itself is dropped as expired and is not
+dispatched, for both a non-empty and an empty payload. This suite
+does not start the retainer app, so a fake retainer hook at
 `?HP_RETAINER' stands in for it; real retained deletion is covered by
 `emqx_retainer_mqtt_v5_SUITE'.
 """.
@@ -448,13 +451,17 @@ t_publish_retained_zero_message_expiry_interval(Config) when is_list(Config) ->
     ok = emqx_broker:subscribe(Topic),
     ok = emqx_broker:subscribe(RewrittenTopic),
     ok = emqx_hooks:add(
-        'message.publish', {?MODULE, rewrite_zero_expiry_topic, [self()]}, ?HP_REWRITE
+        'message.retained_cleanup', {?MODULE, rewrite_zero_expiry_topic, [self()]}, ?HP_REWRITE
     ),
     ok = emqx_hooks:add(
-        'message.publish', {?MODULE, delete_retained_zero_expiry, [self()]}, ?HP_RETAINER
+        'message.retained_cleanup',
+        {?MODULE, delete_retained_zero_expiry, [self()]},
+        ?HP_RETAINER
     ),
+    %% Streams and Message Queues store from `message.publish' at this
+    %% priority; the spy proves that chain never runs.
     ok = emqx_hooks:add(
-        'message.publish', {?MODULE, on_publish_hook_called, [self()]}, ?HP_LOWEST
+        'message.publish', {?MODULE, on_publish_hook_called, [self()]}, ?HP_RETAINER + 1
     ),
     ok = emqx_hooks:add(
         'message.dropped', {?MODULE, on_message_dropped_reason, [self()]}, ?HP_HIGHEST
@@ -468,13 +475,22 @@ t_publish_retained_zero_message_expiry_interval(Config) when is_list(Config) ->
     ?assertReceive({rewrite_hook, Topic}),
     ?assertReceive({retainer_delete, RewrittenTopic}),
     ?assertReceive({message_dropped, expired, RewrittenTopic}),
+    %% An empty payload takes the same cleanup path and is likewise
+    %% neither dispatched nor passed to `message.publish'.
+    EmptyMsg = Msg#message{payload = <<>>},
+    ?assertMatch(
+        {ok, [expired], #message{topic = RewrittenTopic}}, emqx_broker:publish2(EmptyMsg)
+    ),
+    ?assertReceive({rewrite_hook, Topic}),
+    ?assertReceive({retainer_delete, RewrittenTopic}),
+    ?assertReceive({message_dropped, expired, RewrittenTopic}),
     ?assertNotReceive({publish_hook_called, _}),
     ?assertNotReceive({deliver, _, _}),
     ok = emqx_broker:unsubscribe(Topic),
     ok = emqx_broker:unsubscribe(RewrittenTopic);
 t_publish_retained_zero_message_expiry_interval({'end', _Config}) ->
-    emqx_hooks:del('message.publish', {?MODULE, rewrite_zero_expiry_topic}),
-    emqx_hooks:del('message.publish', {?MODULE, delete_retained_zero_expiry}),
+    emqx_hooks:del('message.retained_cleanup', {?MODULE, rewrite_zero_expiry_topic}),
+    emqx_hooks:del('message.retained_cleanup', {?MODULE, delete_retained_zero_expiry}),
     emqx_hooks:del('message.publish', {?MODULE, on_publish_hook_called}),
     emqx_hooks:del('message.dropped', {?MODULE, on_message_dropped_reason}),
     ok.
@@ -496,7 +512,7 @@ delete_retained_zero_expiry(
     Msg = #message{
         flags = #{retain := true},
         topic = Topic,
-        headers = #{properties := #{'Message-Expiry-Interval' => 0}}
+        headers = #{properties := #{'Message-Expiry-Interval' := 0}}
     },
     TestPid
 ) ->
