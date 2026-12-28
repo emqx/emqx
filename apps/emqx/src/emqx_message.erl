@@ -358,6 +358,14 @@ portable_headers() ->
 keep_portable_headers(Msg = #message{headers = Headers}) ->
     Msg#message{headers = maps:with(?PORTABLE_HEADERS, Headers)}.
 
+-spec has_zero_expiry_interval(emqx_types:message()) -> boolean().
+has_zero_expiry_interval(
+    #message{headers = #{properties := #{'Message-Expiry-Interval' := 0}}}
+) ->
+    true;
+has_zero_expiry_interval(_Msg) ->
+    false.
+
 -spec is_expired(emqx_types:message(), atom()) -> boolean().
 is_expired(
     #message{
@@ -366,7 +374,7 @@ is_expired(
     },
     _
 ) ->
-    elapsed(CreatedAt) > timer:seconds(Interval);
+    Interval =:= 0 orelse elapsed(CreatedAt) > timer:seconds(Interval);
 is_expired(#message{timestamp = CreatedAt}, Zone) ->
     case emqx_config:get_zone_conf(Zone, [mqtt, message_expiry_interval], infinity) of
         infinity -> false;
