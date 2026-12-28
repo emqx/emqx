@@ -1431,7 +1431,7 @@ disconnect(Session = #session{}, _ConnInfo) ->
 
 -spec terminate(emqx_types:clientinfo(), _Reason, session()) -> ok.
 terminate(_ClienInfo, Reason, Session) ->
-    maybe_redispatch_shared_messages(Reason, Session),
+    _ = maybe_redispatch_shared_messages(Reason, Session),
     ok.
 
 maybe_redispatch_shared_messages(takenover, _Session) ->
@@ -1442,27 +1442,43 @@ maybe_redispatch_shared_messages(_Reason, Session) ->
     redispatch_shared_messages(Session).
 
 redispatch_shared_messages(#session{inflight = Inflight, mqueue = Q}) ->
-    AllInflights = emqx_inflight:to_list(fun sort_fun/2, Inflight),
-    F = fun({_PacketId, Data}) ->
-        case inflight_message(Data) of
-            #message{qos = ?QOS_1} = Msg ->
-                %% For QoS 2, here is what the spec says:
-                %% If the Client's Session terminates before the Client reconnects,
-                %% the Server MUST NOT send the Application Message to any other
-                %% subscribed Client [MQTT-4.8.2-5].
-                {true, Msg};
-            _ ->
-                false
-        end
-    end,
-    InflightList = lists:filtermap(F, AllInflights),
-    %% Redispatched messages enter another queue as new entries.
-    emqx_shared_sub:redispatch(InflightList ++ redispatch_queue(Q)).
+    AccUnsub0 = redispatch_inflight(Inflight, #{}),
+    _AccUnsub = redispatch_queue(Q, AccUnsub0).
 
-redispatch_queue({empty, _}) ->
-    [];
-redispatch_queue(Q) ->
-    emqx_mqueue:to_list(Q).
+redispatch_inflight(Inflight, AccUnsub) ->
+    Messages = emqx_inflight:to_list(fun sort_fun/2, Inflight),
+    lists:foldl(fun redispatch_inflight_message/2, AccUnsub, Messages).
+
+redispatch_queue({empty, _}, AccUnsub) ->
+    AccUnsub;
+redispatch_queue(Q, AccUnsub) ->
+    emqx_mqueue:fold(fun redispatch_message/2, AccUnsub, Q).
+
+redispatch_inflight_message({_PacketId, Data}, AccUnsub) ->
+    case inflight_message(Data) of
+        #message{qos = ?QOS_1} = Msg ->
+            redispatch_message(Msg, AccUnsub);
+        _ ->
+            %% If the Client's Session terminates before the Client reconnects,
+            %% the Server MUST NOT send the Application Message to any other
+            %% subscribed Client [MQTT-4.8.2-5].
+            AccUnsub
+    end.
+
+redispatch_message(Msg, AccUnsub) ->
+    case emqx_shared_sub:need_redispatch(Msg) of
+        {Group, Topic} = Dest ->
+            case AccUnsub of
+                #{Dest := _} ->
+                    ok;
+                #{} ->
+                    ok = emqx_broker:unsubscribe(emqx_topic:make_shared_record(Group, Topic))
+            end,
+            _ = emqx_shared_sub:redispatch(Group, Topic, Msg),
+            AccUnsub#{Dest => true};
+        false ->
+            AccUnsub
+    end.
 
 %%--------------------------------------------------------------------
 %% Next Packet Id

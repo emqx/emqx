@@ -21,7 +21,8 @@
 ]).
 
 -export([
-    dispatch/5
+    dispatch/4,
+    redispatch/4
 ]).
 
 -export([
@@ -114,8 +115,16 @@ maybe_delete_round_robin_count({Group, _Topic} = GroupTopic) ->
 
 %% Subscriber pick:
 
-dispatch(Strategy, Group, Topic, Msg, Exclude) ->
-    Excludes = [Exclude || is_pid(Exclude)],
+dispatch(Strategy, Group, Topic, Msg) ->
+    dispatch(Strategy, Group, Topic, Msg, []).
+
+redispatch(Strategy, Group, Topic, Msg) ->
+    %% NOTE
+    %% Replicant may still see the terminating PID until the unsubscribe reaches
+    %% its local table replica.
+    dispatch(Strategy, Group, Topic, Msg, [self()]).
+
+dispatch(Strategy, Group, Topic, Msg, Excludes) ->
     case pick(Strategy, Msg, Group, Topic, Excludes) of
         false ->
             {error, no_subscribers};

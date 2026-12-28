@@ -37,7 +37,8 @@ if it needs to bind another subscriber.
     list_subscribers/2,
     list_local_subscribers/2,
     subscription_count/0,
-    dispatch/5
+    dispatch/4,
+    redispatch/4
 ]).
 
 %% Membership introspection
@@ -60,8 +61,8 @@ if it needs to bind another subscriber.
 -include_lib("eunit/include/eunit.hrl").
 
 -export([
-    destination_local/5,
-    pick_slot/3,
+    destination_local/4,
+    pick_slot/2,
     choose/4
 ]).
 
@@ -255,31 +256,43 @@ list_local_subscribers(G, T) ->
     emqx_shared_sub:strategy(),
     emqx_types:group(),
     emqx_types:topic(),
-    emqx_types:message(),
-    pid() | undefined
+    emqx_types:message()
 ) -> emqx_types:deliver_result().
-dispatch(Strategy, G, T, Msg, Exclude) ->
-    case destination(Strategy, G, T, Msg, Exclude) of
+dispatch(Strategy, G, T, Msg) ->
+    case destination(Strategy, G, T, Msg) of
         false ->
             {error, no_subscribers};
         {Node, Selection} when Node =:= node() ->
-            dispatch_local(G, T, Selection, Msg, Exclude);
+            do_dispatch_local(G, T, Selection, Msg);
         {Node, Selection} ->
             true = emqx_shared_sub_proto_v2:dispatch(Node, G, T, Selection, Msg),
             {ok, 1}
     end.
 
-destination(sticky, G, T, Msg, Exclude) ->
+-spec redispatch(
+    emqx_shared_sub:strategy(),
+    emqx_types:group(),
+    emqx_types:topic(),
+    emqx_types:message()
+) -> emqx_types:deliver_result().
+redispatch(Strategy, G, T, Msg) ->
+    %% NOTE
+    %% This callback is here for backward compatibility (v1) purposes.
+    %% Needs no special handing here, as the session is expected to not be part of
+    %% the local members set.
+    dispatch(Strategy, G, T, Msg).
+
+destination(sticky, G, T, Msg) ->
     Key = {shared_sub_sticky, G, T},
     maybe
         {Node, Selection} ?= get(Key),
         true ?= ets:member(?SHARED_SUBSCRIPTION_V2, {G, T, Node}),
-        true ?= Node =/= node() orelse has_local(G, T, Exclude),
+        true ?= Node =/= node() orelse has_local(G, T),
         {Node, {sticky, self(), Selection}}
     else
         _ ->
             Strategy = emqx_shared_sub:initial_sticky_pick(G),
-            case destination(Strategy, G, T, Msg, Exclude) of
+            case destination(Strategy, G, T, Msg) of
                 false ->
                     erase(Key),
                     false;
@@ -288,29 +301,20 @@ destination(sticky, G, T, Msg, Exclude) ->
                     {OwnerNode, {sticky, self(), InitialSelection}}
             end
     end;
-destination(local, G, T, _Msg, Exclude) ->
-    case has_local(G, T, Exclude) of
+destination(local, G, T, _Msg) ->
+    case has_local(G, T) of
         true ->
             {node(), selection_random()};
         false ->
             RemoteOwnerNodes = lists:keydelete(node(), 1, owners(G, T)),
             choose(random, G, T, RemoteOwnerNodes)
     end;
-destination(hash_clientid, G, T, Msg, Exclude) ->
-    choose(hash(Msg#message.from), G, T, owners(G, T, Exclude));
-destination(hash_topic, G, T, Msg, Exclude) ->
-    choose(hash(Msg#message.topic), G, T, owners(G, T, Exclude));
-destination(Strategy, G, T, _, Exclude) ->
-    choose(Strategy, G, T, owners(G, T, Exclude)).
-
-owners(G, T, undefined) ->
-    owners(G, T);
-owners(G, T, Exclude) when is_pid(Exclude) ->
-    Owners = owners(G, T),
-    case has_local(G, T, Exclude) of
-        true -> Owners;
-        false -> lists:keydelete(node(), 1, Owners)
-    end.
+destination(hash_clientid, G, T, Msg) ->
+    choose(hash(Msg#message.from), G, T, owners(G, T));
+destination(hash_topic, G, T, Msg) ->
+    choose(hash(Msg#message.topic), G, T, owners(G, T));
+destination(Strategy, G, T, _) ->
+    choose(Strategy, G, T, owners(G, T)).
 
 -doc "Return whether this group and topic filter have any owner nodes.".
 -spec has_owners(emqx_types:group(), emqx_types:topic()) -> boolean().
@@ -329,15 +333,8 @@ owners(G, T) ->
     Pattern = #?SHARED_SUBSCRIPTION_V2{key = {G, T, '$1'}, count = '$2'},
     ets:select(?SHARED_SUBSCRIPTION_V2, [{Pattern, [], [{{'$1', '$2'}}]}]).
 
-has_local(G, T, Exclude) ->
-    case lookup_population(G, T) of
-        false ->
-            false;
-        {Alias, 1} when is_pid(Exclude) ->
-            not ets:member(?SHARED_SUBSCRIBER, {Alias, Exclude});
-        _ ->
-            true
-    end.
+has_local(G, T) ->
+    ets:member(?SHARED_SUBSCRIBER, {G, T}).
 
 -spec choose(
     random | round_robin | round_robin_per_group | _Hash :: non_neg_integer(),
@@ -442,35 +439,34 @@ BPAPI v2 target: ordered casts from publishers @ `emqx_shared_sub_proto_v2:dispa
 dispatch_local(G, T, Selection, Msg) ->
     case emqx:is_running() of
         true ->
-            dispatch_local(G, T, Selection, Msg, undefined);
+            do_dispatch_local(G, T, Selection, Msg);
         false ->
             {error, not_running}
     end.
 
-dispatch_local(G, T, Selection, Msg, Exclude) ->
-    case destination_local(G, T, Selection, Exclude) of
+do_dispatch_local(G, T, Selection, Msg) ->
+    case destination_local(G, T, Selection) of
         false ->
-            redispatch(G, T, Selection, Msg, Exclude);
+            retry_dispatch(G, T, Selection, Msg);
         {_Alias, Pid} ->
             Pid ! emqx_shared_sub:delivery(G, T, Msg),
             {ok, 1}
     end.
 
-redispatch(_G, _T, _Selection, _Msg, _Exclude) ->
+retry_dispatch(_G, _T, _Selection, _Msg) ->
     %% TODO
     %% Define a redispatch policy when the selected node cannot pick a subscriber.
     {error, no_subscribers}.
 
-destination_local(G, T, {sticky, Publisher, Selection}, Exclude) ->
+destination_local(G, T, {sticky, Publisher, Selection}) ->
     Key = {Publisher, G, T},
     maybe
         {Alias, Pid} = Binding ?= emqx_shared_sub_sticky:lookup(Key),
-        true ?= Pid =/= Exclude,
         true ?= ets:member(?SHARED_SUBSCRIBER, {Alias, Pid}),
         Binding
     else
         _ ->
-            case destination_local(G, T, Selection, Exclude) of
+            case destination_local(G, T, Selection) of
                 false ->
                     false;
                 NBinding ->
@@ -478,76 +474,52 @@ destination_local(G, T, {sticky, Publisher, Selection}, Exclude) ->
                     NBinding
             end
     end;
-destination_local(G, T, Selection, Exclude) ->
+destination_local(G, T, Selection) ->
     case lookup_population(G, T) of
         false ->
             false;
         Population ->
-            destination_local(G, T, Population, Selection, Exclude)
+            destination_local(G, T, Population, Selection)
     end.
 
 -spec destination_local(
     emqx_types:group(),
     emqx_types:topic(),
     {group_alias(), population()},
-    non_neg_integer(),
-    pid() | undefined
+    non_neg_integer()
 ) -> {group_alias(), pid()} | false.
-destination_local(G, T, Population, Selection, Exclude) ->
-    case pick_local(Population, Selection, Exclude) of
-        excluded ->
-            false;
-        empty ->
-            %% Last subscriber may have left and a new one joined during selection:
+destination_local(G, T, Population, Selection) ->
+    case pick_local(Population, Selection) of
+        false ->
+            %% Last subscriber may have left and a new one joined during selection.
             case lookup_population(G, T) of
                 false ->
                     false;
                 NPopulation ->
-                    case pick_local(NPopulation, Selection, Exclude) of
-                        empty -> false;
-                        excluded -> false;
-                        Binding -> Binding
-                    end
+                    pick_local(NPopulation, Selection)
             end;
         Binding ->
             Binding
     end.
 
-pick_local({Alias, Count}, Selection, Exclude) ->
-    case pick_slot(Alias, Selection rem Count, Exclude) of
+pick_local({Alias, Count}, Selection) ->
+    case pick_slot(Alias, Selection rem Count) of
         Pid when is_pid(Pid) ->
             {Alias, Pid};
-        Reason ->
-            Reason
+        false ->
+            false
     end.
 
--spec pick_slot(group_alias(), slot(), pid() | undefined) -> pid() | empty | excluded.
-pick_slot(Alias, Slot, Exclude) ->
+-spec pick_slot(group_alias(), slot()) -> pid() | false.
+pick_slot(Alias, Slot) ->
     case lookup_subscriber(Alias, Slot) of
         false when Slot =/= 0 ->
             %% Concurrent `unsubscribe/4` may have deleted this slot since we read
             %% the count. Use slot 0, as it stays occupied as long as any local
             %% subscriber remains.
-            pick_slot(Alias, 0, Exclude);
-        false ->
-            %% No subscribers remain under this alias.
-            empty;
-        Exclude ->
-            %% Try the lowest other slot once, bounding the search to three reads.
-            AltSlot =
-                case Slot of
-                    0 -> 1;
-                    _ -> 0
-                end,
-            %% Concurrent `unsubscribe/4` may have moved the excluded PID here.
-            case lookup_subscriber(Alias, AltSlot) of
-                false when AltSlot =:= 0 -> empty;
-                false -> excluded;
-                Exclude -> excluded;
-                AltPid -> AltPid
-            end;
-        Pid ->
-            Pid
+            lookup_subscriber(Alias, 0);
+        Result ->
+            Result
     end.
 
 -doc "Return the local subscriber at this slot, or `false` if the slot is empty.".
