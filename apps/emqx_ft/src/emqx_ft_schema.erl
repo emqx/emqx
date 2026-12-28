@@ -352,7 +352,11 @@ ref(Ref) ->
 -spec backend(emqx_config:config()) ->
     {_Type :: atom(), emqx_config:config()}.
 backend(Config) ->
-    catch maps:foreach(fun emit_enabled/2, Config).
+    try
+        maps:foreach(fun emit_enabled/2, Config)
+    catch
+        throw:Enabled -> Enabled
+    end.
 
 -spec emit_enabled(atom(), emqx_config:config()) ->
     no_return().
