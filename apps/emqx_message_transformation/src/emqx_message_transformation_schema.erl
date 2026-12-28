@@ -321,8 +321,11 @@ parse_key_path(<<"">>, _Opts) ->
     throw(#{reason => <<"key must be non-empty">>});
 parse_key_path(Key, #{make_serializable := true}) when is_binary(Key) ->
     Key;
-parse_key_path(Parts, #{make_serializable := true}) when is_list(Parts) ->
-    case lists:all(fun erlang:is_binary/1, Parts) of
+%% Partial checks normalize raw configuration, not parsed key paths.
+parse_key_path(_Key, #{make_serializable := true, partial := true}) ->
+    throw(#{expected => <<"string">>});
+parse_key_path([_ | _] = Parts, #{make_serializable := true}) ->
+    case is_parsed_key_path(Parts) of
         true ->
             iolist_to_binary(lists:join(".", Parts));
         false ->
@@ -336,28 +339,38 @@ parse_key_path(Key, _Opts) when is_binary(Key) ->
         false ->
             ok
     end,
-    case Parts of
-        [<<"payload">> | _] ->
-            ok;
-        [<<"qos">>] ->
-            ok;
-        [<<"retain">>] ->
-            ok;
-        [<<"topic">>] ->
-            ok;
-        [<<"user_property">>, _] ->
-            ok;
-        [<<"user_property">>] ->
-            throw(#{
-                invalid_key => Key, reason => <<"must define exactly one key inside user property">>
-            });
-        [<<"user_property">> | _] ->
-            throw(#{
-                invalid_key => Key, reason => <<"must define exactly one key inside user property">>
-            });
-        _ ->
-            throw(#{invalid_key => Key, allowed_root_keys => ?ALLOWED_ROOT_KEYS})
-    end,
+    validate_key_root(Key, Parts),
     Parts;
 parse_key_path(_Key, _Opts) ->
     throw(#{expected => <<"string">>}).
+
+is_parsed_key_path(Parts) ->
+    lists:all(fun is_parsed_key_part/1, Parts) andalso is_allowed_key_shape(Parts).
+
+is_parsed_key_part(Part) ->
+    is_binary(Part) andalso Part =/= <<>> andalso binary:match(Part, <<".">>) =:= nomatch.
+
+is_allowed_key_shape([<<"payload">> | _]) -> true;
+is_allowed_key_shape([<<"qos">>]) -> true;
+is_allowed_key_shape([<<"retain">>]) -> true;
+is_allowed_key_shape([<<"topic">>]) -> true;
+is_allowed_key_shape([<<"user_property">>, _]) -> true;
+is_allowed_key_shape(_) -> false.
+
+validate_key_root(Key, [<<"user_property">> | _] = Parts) ->
+    case is_allowed_key_shape(Parts) of
+        true ->
+            ok;
+        false ->
+            throw(#{
+                invalid_key => Key,
+                reason => <<"must define exactly one key inside user property">>
+            })
+    end;
+validate_key_root(Key, Parts) ->
+    case is_allowed_key_shape(Parts) of
+        true ->
+            ok;
+        false ->
+            throw(#{invalid_key => Key, allowed_root_keys => ?ALLOWED_ROOT_KEYS})
+    end.

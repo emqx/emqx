@@ -109,12 +109,30 @@ topics_after_serialization_test() ->
     ).
 
 operation_key_wrong_type_test_() ->
-    Inputs = [42, true, #{<<"x">> => 1}, [42], [<<"payload">>, 42]],
-    Modes = [
+    CommonInputs = [
+        42,
+        true,
+        #{<<"x">> => 1},
+        [],
+        [42],
+        [<<>>],
+        [<<"payload">>, 42],
+        [<<"badroot">>],
+        [<<"user_property">>],
+        [<<"payload">>, <<"a.b">>]
+    ],
+    AllModes = [
         #{partial => true, make_serializable => true},
         #{required => false, make_serializable => true},
         #{required => false, make_serializable => false}
     ],
+    RawOnlyModes = [
+        #{partial => true, make_serializable => true},
+        #{required => false, make_serializable => false}
+    ],
+    Cases =
+        [{Key, Opts} || Key <- CommonInputs, Opts <- AllModes] ++
+            [{[<<"payload">>, <<"x">>], Opts} || Opts <- RawOnlyModes],
     [
         {
             lists:flatten(io_lib:format("invalid key ~p with ~p", [Key, Opts])),
@@ -129,16 +147,31 @@ operation_key_wrong_type_test_() ->
                 check_operation_key(Key, Opts)
             )
         }
-     || Key <- Inputs, Opts <- Modes
+     || {Key, Opts} <- Cases
     ].
 
 operation_key_serialization_test() ->
-    Opts = #{partial => true, make_serializable => true},
-    Key = <<"payload.x">>,
-    Parts = [<<"payload">>, <<"x">>],
-    ?assertEqual(Key, check_operation_key(Key, Opts)),
-    ?assertEqual(Key, check_operation_key(Parts, Opts)),
-    ?assertEqual(Parts, check_operation_key(Key, #{make_serializable => false})).
+    PartialOpts = #{partial => true, make_serializable => true},
+    SerializeOpts = #{required => false, make_serializable => true},
+    Keys = [
+        <<"payload">>,
+        <<"payload.x">>,
+        <<"qos">>,
+        <<"retain">>,
+        <<"topic">>,
+        <<"user_property.k">>
+    ],
+    lists:foreach(
+        fun(Key) ->
+            Parts = check_operation_key(Key, #{make_serializable => false}),
+            ?assertEqual(Key, check_operation_key(Key, PartialOpts)),
+            ?assertEqual(Key, check_operation_key(Key, SerializeOpts)),
+            ?assertEqual(Key, check_operation_key(Parts, SerializeOpts)),
+            ?assertEqual(Key, check_operation_key(Parts, SerializeOpts#{partial => false})),
+            ?assertEqual(Key, serialize_operation_key(Parts))
+        end,
+        Keys
+    ).
 
 check_operation_key(Key, Opts) ->
     Root = <<"message_transformation">>,
@@ -148,6 +181,15 @@ check_operation_key(Key, Opts) ->
     #{Root := #{Inner := [#{<<"operations">> := [#{<<"key">> := Checked}]}]}} =
         hocon_tconf:check_plain(emqx_message_transformation_schema, Raw, Opts, [Root]),
     Checked.
+
+serialize_operation_key(Parts) ->
+    Root = <<"message_transformation">>,
+    Inner = <<"transformations">>,
+    Operation = #{<<"key">> => Parts, <<"value">> => <<"1">>},
+    Parsed = #{Root => #{Inner => [transformation(<<"foo">>, [Operation])]}},
+    #{Root := #{Inner := [#{<<"operations">> := [#{<<"key">> := Serialized}]}]}} =
+        hocon_tconf:make_serializable(emqx_message_transformation_schema, Parsed, #{}),
+    Serialized.
 
 schema_test_() ->
     [
