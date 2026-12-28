@@ -214,11 +214,11 @@ post_start() ->
 
 -spec subscribe(emqx_types:group(), emqx_types:topic(), pid()) -> ok.
 subscribe(Group, Topic, SubPid) when is_pid(SubPid) ->
-    gen_server:call(?SERVER, {subscribe, Group, Topic, SubPid}).
+    gen_server:call(?SERVER, {subscribe, Group, Topic, SubPid}, infinity).
 
 -spec unsubscribe(emqx_types:group(), emqx_types:topic(), pid()) -> ok.
 unsubscribe(Group, Topic, SubPid) when is_pid(SubPid) ->
-    gen_server:call(?SERVER, {unsubscribe, Group, Topic, SubPid}).
+    gen_server:call(?SERVER, {unsubscribe, Group, Topic, SubPid}, infinity).
 
 -spec unsubscribe_down(emqx_types:group(), emqx_types:topic(), pid()) -> ok.
 unsubscribe_down(Group, Topic, SubPid) when is_pid(SubPid) ->
