@@ -341,7 +341,15 @@ eval_hook_and_publish(Msg, Opts) ->
             {ok, do_publish(Msg1), Msg1}
     end.
 
-do_publish(#message{topic = Topic} = Msg) ->
+do_publish(Msg) ->
+    case emqx_message:has_zero_expiry_interval(Msg) of
+        true ->
+            [];
+        false ->
+            do_publish_checked(Msg)
+    end.
+
+do_publish_checked(#message{topic = Topic} = Msg) ->
     PersistRes = persist_publish(Msg),
     Routes = aggre(emqx_router:match_routes(Topic)),
     Delivery = delivery(Msg),
