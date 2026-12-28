@@ -117,8 +117,9 @@ t_delayed_message(_) ->
 
 -doc """
 A delayed publish with a zero Message Expiry Interval has already
-expired, so it is not stored for delayed publish and the hook chain
-continues to topic rewrite and retained-message deletion.
+expired, so `emqx_broker:publish2/2' drops it before the
+`message.publish' chain and it is not stored for delayed publish.
+`emqx_delayed' needs no zero-expiry special case of its own.
 """.
 t_delayed_zero_message_expiry_interval(_) ->
     Msg0 = emqx_message:make(?MODULE, 1, <<"publish">>, <<"expired">>),
@@ -130,7 +131,7 @@ t_delayed_zero_message_expiry_interval(_) ->
         Msg0
     ),
     Msg = emqx_message:set_flag(retain, true, Msg1),
-    ?assertMatch({ok, #message{topic = <<"publish">>}}, on_message_publish(Msg)),
+    ?assertMatch({ok, [expired], #message{topic = <<"publish">>}}, emqx_broker:publish2(Msg)),
     ?assertEqual([], ets:tab2list(emqx_delayed)).
 
 t_delayed_message_abs_time(_) ->
