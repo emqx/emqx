@@ -176,6 +176,7 @@ store_retained(NMessages, Config) ->
     [N1 | _] = ?config(cluster, Config),
     StartN = proplists:get_value(start_n, Config, 1),
     ExpiryInterval = proplists:get_value(expiry_interval_s, Config, 1),
+    ok = set_msg_expiry_interval(ExpiryInterval, Config),
     ?ON(
         N1,
         lists:foreach(
@@ -187,13 +188,33 @@ store_retained(NMessages, Config) ->
                     <<"retained/", Num/binary>>,
                     <<"payload">>,
                     #{retain => true},
-                    #{properties => #{'Message-Expiry-Interval' => ExpiryInterval}}
+                    case ExpiryInterval of
+                            0 -> #{};
+                            _ ->
+                                #{
+                                    properties =>
+                                        #{'Message-Expiry-Interval' => ExpiryInterval}
+                                }
+                        end
                 ),
                 emqx:publish2(Msg)
             end,
             lists:seq(StartN, StartN + NMessages - 1)
         )
     ).
+
+%% A Message-Expiry-Interval of 0 now means already expired, so
+%% never-expire retained messages omit the property and rely on
+%% msg_expiry_interval = 0s. Restore the suite default otherwise.
+set_msg_expiry_interval(ExpiryInterval, Config) ->
+    [N1 | _] = ?config(cluster, Config),
+    Interval =
+        case ExpiryInterval of
+            0 -> <<"0s">>;
+            _ -> <<"3s">>
+        end,
+    {ok, _} = ?ON(N1, emqx_retainer:update_config(#{<<"msg_expiry_interval">> => Interval})),
+    ok.
 
 enable_clear_expired(Interval, Config) ->
     [N1 | _] = ?config(cluster, Config),
