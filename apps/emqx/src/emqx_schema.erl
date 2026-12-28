@@ -1483,6 +1483,15 @@ fields("deflate_opts") ->
     ];
 fields("broker") ->
     [
+        {sync_persist_publish,
+            sc(
+                boolean(),
+                #{
+                    default => false,
+                    importance => ?IMPORTANCE_LOW,
+                    desc => ?DESC(broker_sync_persist_publish)
+                }
+            )},
         {enable_session_registry,
             sc(
                 boolean(),

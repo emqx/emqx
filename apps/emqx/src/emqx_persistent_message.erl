@@ -107,7 +107,7 @@ pre_config_update(_Root, _NewConf, _OldConf) ->
 Check if a message has durable subscribers and save message to `messages` DB if so.
 """.
 -spec persist(emqx_types:message(), persist_opts()) ->
-    noreply | {skipped, needs_no_persistence} | reference().
+    ok | emqx_ds:error(_) | noreply | reference() | {skipped, disabled | needs_no_persistence}.
 persist(Msg, Opts) ->
     ?WITH_DURABILITY_ENABLED(
         case needs_persistence(Msg) andalso has_subscribers(Msg) of
@@ -149,21 +149,25 @@ store_batch([#message{from = From} | _] = Msgs, Opts) ->
     ),
     case Sync of
         true ->
-            receive
-                ?ds_tx_commit_reply(MaybeRef, Reply) ->
-                    case emqx_ds:dirty_append_outcome(MaybeRef, Reply) of
-                        {ok, _Serial} ->
-                            ok;
-                        {error, _, _} = Err ->
-                            Err
-                    end
-            after 5_000 ->
-                ?err_rec(commit_timeout)
-            end;
+            wait_for_commit(MaybeRef);
         false ->
             MaybeRef;
         noreply ->
             noreply
+    end.
+
+wait_for_commit({error, _, _} = Err) ->
+    Err;
+wait_for_commit(Ref) when is_reference(Ref) ->
+    receive
+        ?ds_tx_commit_reply(Ref, Reply) ->
+            case emqx_ds:dirty_append_outcome(Ref, Reply) of
+                {ok, _Serial} -> ok;
+                {error, _, _} = Err -> Err
+            end
+    after 5_000 ->
+        demonitor(Ref, [flush]),
+        ?err_rec(commit_timeout)
     end.
 
 count_and_convert([Msg]) ->

@@ -269,14 +269,25 @@ publish(#message{} = Msg) ->
 publish(#message{} = Msg, Opts) ->
     _ = emqx_trace:publish(Msg),
     emqx_message:is_sys(Msg) orelse inc_metrics('messages.publish', Msg),
+    PersistOpts = persist_opts(Msg),
     case maps:get(bypass_hook, Opts, false) of
         true ->
-            do_publish(Msg);
+            do_publish(Msg, PersistOpts);
         false ->
-            eval_hook_and_publish(Msg, Opts)
+            eval_hook_and_publish(Msg, Opts, PersistOpts)
     end.
 
-eval_hook_and_publish(Msg, Opts) ->
+%% The original QoS determines the acknowledgement, even if a hook changes
+%% the QoS or splits the publish into multiple messages.
+persist_opts(#message{qos = ?QOS_1}) ->
+    case emqx_config:get([broker, sync_persist_publish], false) of
+        true -> #{sync => true};
+        false -> #{sync => noreply}
+    end;
+persist_opts(_) ->
+    #{sync => noreply}.
+
+eval_hook_and_publish(Msg, Opts, PersistOpts) ->
     case emqx_hooks:'message.publish'(emqx_message:clean_dup(Msg)) of
         #message{headers = #{should_disconnect := true}, topic = Topic} ->
             ?TRACE("MQTT", "msg_publish_not_allowed_disconnect", #{
@@ -296,36 +307,51 @@ eval_hook_and_publish(Msg, Opts) ->
                     []
             end;
         Msg1 = #message{} ->
-            do_publish(Msg1);
+            do_publish(Msg1, PersistOpts);
         Msgs when is_list(Msgs) ->
-            do_publish_many(Msgs)
+            do_publish_many(Msgs, PersistOpts, [])
     end.
 
-do_publish_many([]) ->
-    [];
-do_publish_many([Msg | T]) ->
-    do_publish(Msg) ++ do_publish_many(T).
+do_publish_many([], _PersistOpts, Acc) ->
+    lists:append(lists:reverse(Acc));
+do_publish_many([Msg | T], PersistOpts, Acc) ->
+    case do_publish(Msg, PersistOpts) of
+        disconnect -> disconnect;
+        Results -> do_publish_many(T, PersistOpts, [Results | Acc])
+    end.
 
-do_publish(#message{topic = Topic} = Msg) ->
-    PersistRes = persist_publish(Msg),
-    Routes = aggre(emqx_router:match_routes(Topic)),
-    Delivery = delivery(Msg),
-    RouteRes = route(Routes, Delivery, PersistRes),
-    do_forward_external(Delivery, RouteRes).
+do_publish(#message{topic = Topic} = Msg, PersistOpts) ->
+    case persist_publish(Msg, PersistOpts) of
+        disconnect ->
+            disconnect;
+        PersistRes ->
+            Routes = aggre(emqx_router:match_routes(Topic)),
+            Delivery = delivery(Msg),
+            RouteRes = route(Routes, Delivery, PersistRes),
+            do_forward_external(Delivery, RouteRes)
+    end.
 
 -doc """
 Return `[persisted]` when built-in persistence accepts the message, or when
 a publish hook marks the message with `emqx_message:mark_persisted/1`
-after storing it. Return `[]` otherwise.
+after storing it. Return `disconnect` on a failed or unconfirmed synchronous
+write and `[]` when the message needs no persistence.
 
 The broker includes `persisted` in the publish result alongside any subscriber
 delivery results. The primary purpose of this result is to help `publish` callers
 detect that the message was not completely dropped.
 """.
-persist_publish(Msg) ->
-    case emqx_persistent_message:persist(Msg, #{sync => noreply}) of
+persist_publish(Msg, PersistOpts) ->
+    case emqx_persistent_message:persist(Msg, PersistOpts) of
+        ok ->
+            [persisted];
         noreply ->
             [persisted];
+        {error, Class, Reason} ->
+            ?TRACE("MQTT", "msg_persist_failed", #{
+                topic => Msg#message.topic, class => Class, reason => Reason
+            }),
+            disconnect;
         {skipped, _} ->
             %% Persisted by some subsystem via hook
             case emqx_message:is_persisted(Msg) of
