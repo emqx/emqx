@@ -425,6 +425,9 @@ end_per_testcase(TestCase, _Config) when
     emqx_common_test_helpers:call_janitor(),
     ok;
 end_per_testcase(_TestCase, _Config) ->
+    %% Only the process that starts snabbkaffe can stop it. In an `on_exit' callback, which
+    %% runs in the janitor process, `snabbkaffe:stop/0' waits forever.
+    ok = snabbkaffe:stop(),
     emqx_bridge_v2_testlib:delete_all_rules(),
     emqx_bridge_v2_testlib:delete_all_bridges_and_connectors(),
     emqx_common_test_helpers:call_janitor(),
@@ -1032,7 +1035,6 @@ t_json_payload_decoding(_Config) ->
     Topic = <<"some/topic">>,
 
     ok = snabbkaffe:start_trace(),
-    on_exit(fun() -> snabbkaffe:stop() end),
     on_exit(fun() -> delete_rule(?TMP_RULEID) end),
     lists:foreach(
         fun(#{select_fields := Fs, payload := P, expected := E} = Case) ->
