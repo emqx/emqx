@@ -392,15 +392,6 @@ t_stats_fun({'end', _Config}) ->
     ok = emqx_broker:unsubscribe(<<"topic">>),
     ok = emqx_broker:unsubscribe(<<"topic2">>).
 
-on_publish_hook_called(Msg, TestPid) ->
-    TestPid ! {publish_hook_called, emqx_message:topic(Msg)},
-    {ok, Msg}.
-
-on_message_dropped_reason(Msg, _By, Reason, TestPid) ->
-    emqx_message:is_sys(Msg) orelse
-        (TestPid ! {message_dropped, Reason, emqx_message:topic(Msg)}),
-    ok.
-
 t_subscribed({init, Config}) ->
     emqx_broker:subscribe(<<"topic">>),
     Config;

@@ -269,7 +269,9 @@
     %% If schema validation failure action is set to `disconnect'.
     | disconnect
     %% If caller specifies `hook_prohibition_as_error => true'.
-    | {blocked, message()}.
+    | {blocked, message()}
+    | persisted
+    | consumed.
 -type publish_result2() ::
     {ok, publish_routes(), message()}
     %% If schema validation failure action is set to `disconnect'.
