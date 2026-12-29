@@ -114,12 +114,12 @@ the topic in the set of the connection.
 
 | Build and plugin state | QoS 1 publish to a topic already seen (reductions/msg, lower is better) | QoS 1 publish to a new topic (reductions/msg, lower is better) |
 |---|---|---|
-| EMQX 6.3.4, hooks removed (baseline) | 915 | 907 |
-| EMQX 6.3.4, plugin 1.0.0, only `published` enabled | 934 | 1253 |
-| EMQX 6.3.4, plugin 1.0.0, all events enabled | 934 | 1247 |
+| EMQX 6.3.4, hooks removed (baseline) | 916 | 907 |
+| EMQX 6.3.4, plugin 1.0.0, only `published` enabled | 936 | 1248 |
+| EMQX 6.3.4, plugin 1.0.0, all events enabled | 936 | 1243 |
 
 The table shows the work of the connection process: the median of 5 runs, with a spread of at most
-7 reductions/msg. It does not include the writer process.
+12 reductions/msg. It does not include the writer process.
 
 Each distinct topic of a connection uses about 30 bytes, and no copy of the topic. The worst case is
 connections × `max_topics_per_connection` × 30 bytes: about 30 KB for a connection at the default cap.
