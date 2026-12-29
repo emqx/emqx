@@ -40,6 +40,9 @@ init_per_testcase(_Case, Config) ->
     Config.
 
 end_per_testcase(_Case, _Config) ->
+    %% Only the process that starts snabbkaffe can stop it. In an `on_exit' callback, which
+    %% runs in the janitor process, `snabbkaffe:stop/0' waits forever.
+    ok = snabbkaffe:stop(),
     emqx_common_test_helpers:call_janitor(),
     ok.
 
@@ -371,7 +374,6 @@ t_paused_dead_target(_Config) ->
 
     %% Only the live request is read after the limit is removed
     ok = snabbkaffe:start_trace(),
-    emqx_common_test_helpers:on_exit(fun snabbkaffe:stop/0),
     emqx_config:put([retainer, flow_control, batch_deliver_limiter], infinity),
     ok = update_limiter(),
     _ = receive_batch(Ref2),
@@ -579,7 +581,6 @@ t_no_request_when_buffer_full(_Config) ->
 t_lazy_no_handover(_Config) ->
     store_messages(),
     ok = snabbkaffe:start_trace(),
-    emqx_common_test_helpers:on_exit(fun snabbkaffe:stop/0),
     {Client, Channel} = connect(#{}),
     {ok, _, _} = emqtt:subscribe(Client, <<"t/+/a">>, 1),
     ?assertEqual([<<"t/1/a">>, <<"t/2/a">>, <<"t/3/a">>], lists:sort(receive_publishes(3))),
@@ -594,7 +595,6 @@ t_handover_more_batches(_Config) ->
     store_qos1_messages(),
     ok = set_batch_read_number(1),
     ok = snabbkaffe:start_trace(),
-    emqx_common_test_helpers:on_exit(fun snabbkaffe:stop/0),
     {Client, Channel} = connect(#{}),
     {ok, _, _} = emqtt:subscribe(Client, <<"t/+/a">>, 1),
     ?assertEqual(
@@ -616,7 +616,6 @@ t_handover_more_batches(_Config) ->
 t_handover_nack(_Config) ->
     store_qos1_messages(),
     ok = snabbkaffe:start_trace(),
-    emqx_common_test_helpers:on_exit(fun snabbkaffe:stop/0),
     {Client, Channel} = connect(#{receive_maximum => 1}),
     {ok, _, _} = emqtt:subscribe(Client, <<"t/+/a">>, 1),
 
@@ -648,7 +647,6 @@ t_handover_room(_Config) ->
     ok = emqx_extsub:set_max_unacked(1),
     emqx_common_test_helpers:on_exit(fun() -> emqx_extsub:set_max_unacked(?EXTSUB_MAX_UNACKED) end),
     ok = snabbkaffe:start_trace(),
-    emqx_common_test_helpers:on_exit(fun snabbkaffe:stop/0),
     {Client, _Channel} = connect(#{receive_maximum => 1}),
     {ok, _, _} = emqtt:subscribe(Client, <<"t/+/a">>, 1),
     ?assertEqual(
