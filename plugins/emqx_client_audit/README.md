@@ -18,8 +18,8 @@ enable the plugin, set a retention period and decide who can read the records.
 | `connected` | A client completed CONNECT | `listener`, `protocol`, `proto_ver` |
 | `disconnected` | A client disconnected | `reason`, `publishes_over_topic_cap` |
 | `subscribed` | A client subscribed. One line for each topic filter | `topic_filter`, `qos` |
-| `published` | The first publish to each topic of a connection | `topic` |
-| `topic_cap_reached` | The first publish over the topic cap of a connection | `topic`, `max_topics` |
+| `published` | The first publish to each topic of a connection. See [Topics](#topics) | `topic` |
+| `topic_cap_reached` | The first publish to a new topic when the topic set of a connection is full | `topic`, `max_topics` |
 
 Common fields: `log` (always `client_audit`), `event`, `time` (UTC), `node`, `clientid`,
 `username`, `peerhost`, `peerport`.
@@ -54,6 +54,11 @@ Common fields: `log` (always `client_audit`), `event`, `time` (UTC), `node`, `cl
   topic before. `peerhost` and `peerport` are `null`, because the address is not known at that
   point. `clientid` and `username` are those of the CONNECT packet, so `clientid` is empty when the
   broker assigned the ID.
+- A connection has a set of at most `max_topics_per_connection` topics that are already logged. When
+  the set is full, publishes to other topics are only counted. When the full set is older than
+  `topic_set_reset_minutes`, the next publish to another topic starts a new set, and all topics are
+  logged again. A set that is not full is never reset, so a client with few topics logs each topic
+  once.
 - Each QUIC data stream has its own topic set and cap. `publishes_over_topic_cap` covers only the
   control stream.
 - After a restart of the plugin, the topics of connected clients are logged again.
@@ -65,6 +70,7 @@ Common fields: `log` (always `client_audit`), `event`, `time` (UTC), `node`, `cl
 ```hocon
 events { connected = true, disconnected = true, subscribed = true, published = true }
 max_topics_per_connection = 1024
+topic_set_reset_minutes = 10
 file { path = "${EMQX_LOG_DIR}/client_audit.log", max_size_mb = 100, max_files = 10 }
 max_queue_bytes = 16777216
 ```

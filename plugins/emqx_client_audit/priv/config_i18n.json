@@ -60,8 +60,16 @@
     "zh": "每个连接的主题数"
   },
   "$max_topics_per_connection_desc": {
-    "en": "Maximum number of distinct topics logged for one connection.",
-    "zh": "每个连接最多记录的不同主题数量。"
+    "en": "Maximum number of distinct topics that are tracked for one connection.",
+    "zh": "每个连接最多跟踪的不同主题数量。"
+  },
+  "$topic_set_reset_minutes_label": {
+    "en": "Topic set reset (minutes)",
+    "zh": "主题集合重置间隔（分钟）"
+  },
+  "$topic_set_reset_minutes_desc": {
+    "en": "When a connection reached its topic limit, start a new topic set after this time.",
+    "zh": "连接达到主题数量上限后，经过该时间会开始新的主题集合。"
   },
   "$max_queue_bytes_label": {
     "en": "Queue size (bytes)",

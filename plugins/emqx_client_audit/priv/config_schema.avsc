@@ -78,6 +78,18 @@
       }
     },
     {
+      "name": "topic_set_reset_minutes",
+      "type": "int",
+      "default": 10,
+      "$ui": {
+        "component": "input-number",
+        "flex": 12,
+        "required": true,
+        "label": "$topic_set_reset_minutes_label",
+        "description": "$topic_set_reset_minutes_desc"
+      }
+    },
+    {
       "name": "file",
       "type": {
         "type": "record",

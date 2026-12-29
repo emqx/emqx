@@ -33,9 +33,13 @@ dictionary holds the set of topics that the connection published to.
 -record(topics, {
     %% The plugin start that created the set
     epoch :: non_neg_integer(),
+    %% Monotonic time in milliseconds
+    started_at :: integer(),
     %% Topic hashes. A binary with 4 bytes for each hash after the disconnect.
     seen = #{} :: #{non_neg_integer() => []} | binary(),
-    %% Number of publishes to topics that are not in the full set
+    %% The `topic_cap_reached' line of this set is logged
+    cap_logged = false :: boolean(),
+    %% Number of publishes of the connection to topics that were not in a full set
     over_cap = 0 :: non_neg_integer()
 }).
 
@@ -197,8 +201,21 @@ check_topic(#message{topic = Topic} = Msg, Peer, Settings) ->
             case is_delayed_republish() of
                 true -> ok;
                 false when map_size(Seen) < Max -> log_new_topic(Msg, Peer, Hash, Topics);
-                false -> over_cap(Msg, Peer, Max, Topics)
+                false -> set_full(Msg, Peer, Hash, Settings, Topics)
             end
+    end.
+
+%% Start a new set when the full one is old enough. A set that is not full stays, so that
+%% a client with few topics does not log them again.
+set_full(Msg, Peer, Hash, Settings, #topics{started_at = StartedAt} = Topics) ->
+    #{max_topics := Max, topic_set_reset_ms := ResetMs} = Settings,
+    Now = erlang:monotonic_time(millisecond),
+    case Now - StartedAt >= ResetMs of
+        true ->
+            NewSet = Topics#topics{started_at = Now, seen = #{}, cap_logged = false},
+            log_new_topic(Msg, Peer, Hash, NewSet);
+        false ->
+            over_cap(Msg, Peer, Max, Topics)
     end.
 
 get_topics(Epoch) ->
@@ -208,7 +225,7 @@ get_topics(Epoch) ->
         #topics{epoch = Epoch} = Topics ->
             Topics;
         _ ->
-            #topics{epoch = Epoch}
+            #topics{epoch = Epoch, started_at = erlang:monotonic_time(millisecond)}
     end.
 
 %% `emqx_delayed' publishes a delayed message a second time, from an `emqx_pool' worker,
@@ -227,12 +244,12 @@ log_new_topic(Msg, Peer, Hash, #topics{seen = Seen} = Topics) ->
         _ -> put_topics(Topics#topics{seen = Seen#{Hash => []}})
     end.
 
-over_cap(Msg, Peer, Max, #topics{over_cap = Count} = Topics) ->
-    _ =
-        Count =:= 0 andalso
-            log_publish(topic_cap_reached, Msg, Peer, [{<<"max_topics">>, Max}]),
+over_cap(Msg, Peer, Max, #topics{over_cap = Count, cap_logged = CapLogged} = Topics) ->
+    NewCapLogged =
+        CapLogged orelse
+            log_publish(topic_cap_reached, Msg, Peer, [{<<"max_topics">>, Max}]) =/= dropped,
     ok = emqx_client_audit_queue:count_over_cap(),
-    put_topics(Topics#topics{over_cap = Count + 1}).
+    put_topics(Topics#topics{over_cap = Count + 1, cap_logged = NewCapLogged}).
 
 put_topics(Topics) ->
     _ =

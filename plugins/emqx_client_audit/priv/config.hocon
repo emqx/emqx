@@ -5,6 +5,7 @@ events {
   published = true
 }
 max_topics_per_connection = 1024
+topic_set_reset_minutes = 10
 file {
   path = "${EMQX_LOG_DIR}/client_audit.log"
   max_size_mb = 100

@@ -196,6 +196,41 @@ t_topic_cap(Config) ->
     ),
     ?assertMatch(#{publishes_over_topic_cap := 3}, ?QUEUE:info()).
 
+-doc """
+A client that keeps publishing to new topics gets a new topic set after the reset time.
+The count of publishes over the cap is for the whole connection.
+""".
+t_topic_set_reset(Config) ->
+    ok = configure(#{<<"max_topics_per_connection">> => 2}, ?config(path, Config)),
+    ok = set_topic_set_reset_ms(1_000),
+    C = connect(<<"reset">>),
+    Publish = fun(T) -> {ok, _} = emqtt:publish(C, T, <<"x">>, 1) end,
+    lists:foreach(Publish, [<<"1">>, <<"2">>, <<"3">>, <<"4">>]),
+    timer:sleep(1_100),
+    %% The old set stays until a publish to a topic that is not in it.
+    lists:foreach(Publish, [<<"1">>, <<"5">>, <<"1">>, <<"1">>, <<"6">>]),
+    ok = emqtt:disconnect(C),
+    [Disconnected] = wait_events(Config, <<"disconnected">>, 1),
+    ?assertMatch(#{<<"publishes_over_topic_cap">> := 3}, Disconnected),
+    ?assertEqual([<<"1">>, <<"2">>, <<"5">>, <<"1">>], topics(published(Config))),
+    ?assertEqual([<<"3">>, <<"6">>], topics(events(Config, <<"topic_cap_reached">>))).
+
+-doc "A topic set that is not full is not reset, so a client with few topics logs each once.".
+t_topic_set_no_reset_when_not_full(Config) ->
+    ok = configure(#{<<"max_topics_per_connection">> => 3}, ?config(path, Config)),
+    ok = set_topic_set_reset_ms(1),
+    C = connect(<<"few">>),
+    lists:foreach(
+        fun(T) ->
+            {ok, _} = emqtt:publish(C, T, <<"x">>, 1),
+            timer:sleep(5)
+        end,
+        [<<"1">>, <<"2">>, <<"1">>, <<"3">>, <<"1">>, <<"2">>, <<"3">>]
+    ),
+    ok = emqtt:disconnect(C),
+    _ = wait_events(Config, <<"disconnected">>, 1),
+    ?assertEqual([<<"1">>, <<"2">>, <<"3">>], topics(published(Config))).
+
 -doc "The payload of a publish or a will message is never in the log.".
 t_no_payload(Config) ->
     Secret = <<"SECRET-PAYLOAD">>,
@@ -743,6 +778,7 @@ t_refuse_config(Config) ->
         fun(Conf) -> ?assertMatch({error, #{reason := _}}, Update(Conf)) end,
         [
             #{<<"max_topics_per_connection">> => 0},
+            #{<<"topic_set_reset_minutes">> => 0},
             #{<<"max_queue_bytes">> => 1},
             #{<<"events">> => #{<<"connected">> => 1}},
             #{<<"file">> => #{<<"max_files">> => 0}},
@@ -777,7 +813,12 @@ t_packaged_config(_Config) ->
     ?assertMatch({ok, _}, emqx_plugins_serde:decode(NameVsn, Avsc, emqx_utils_json:encode(Conf))),
     ?assertEqual(ok, emqx_client_audit_app:on_config_changed(#{}, Conf)),
     ?assertMatch(
-        #{output := #{max_files := 10}, max_topics := 1024, max_queue_bytes := 16777216},
+        #{
+            output := #{max_files := 10},
+            max_topics := 1024,
+            topic_set_reset_ms := 600_000,
+            max_queue_bytes := 16777216
+        },
         emqx_client_audit_config:settings()
     ).
 
@@ -949,6 +990,11 @@ configure(Overrides, Path) ->
         Overrides
     ),
     emqx_client_audit_app:on_config_changed(#{}, Conf).
+
+%% The config has minutes, which is too long for a test.
+set_topic_set_reset_ms(Ms) ->
+    Settings = emqx_client_audit_config:settings(),
+    persistent_term:put(emqx_client_audit_config, Settings#{topic_set_reset_ms := Ms}).
 
 file_config(Path, File) ->
     configure(#{<<"file">> => File#{<<"path">> => iolist_to_binary(Path)}}, Path).

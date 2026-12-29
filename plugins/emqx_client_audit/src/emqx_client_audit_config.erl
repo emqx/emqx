@@ -18,6 +18,7 @@ Parse and check the plugin config, and keep the result in a persistent term.
     subscribed := boolean(),
     published := boolean(),
     max_topics := pos_integer(),
+    topic_set_reset_ms := pos_integer(),
     max_queue_bytes := pos_integer(),
     output := output(),
     %% Identifies one start of the plugin. A connection drops the topic set
@@ -66,6 +67,8 @@ parse(Raw) ->
         subscribed => bool(<<"subscribed">>, Events),
         published => bool(<<"published">>, Events),
         max_topics => int(<<"max_topics_per_connection">>, Raw, 1024, 1, 65536),
+        topic_set_reset_ms =>
+            60_000 * int(<<"topic_set_reset_minutes">>, Raw, 10, 1, 525600),
         max_queue_bytes => int(<<"max_queue_bytes">>, Raw, 16 * ?MB, 2 * ?MB, ?MAX_INT32),
         output => output(maps:get(<<"file">>, Raw, #{}))
     }.
