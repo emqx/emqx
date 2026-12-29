@@ -267,7 +267,7 @@
         %% No subscriber, but a `message.publish' hook callback marked
         %% the message consumed, see `emqx_message:mark_consumed/1'.
         | consumed
-    ].        
+    ].
 -type publish_result() ::
     publish_routes()
     %% If schema validation failure action is set to `disconnect'.
