@@ -95,7 +95,7 @@ t_retained_zero_expiry_replaces_transformed(_) ->
         %% Poll until the transformed replacement has been stored: the
         %% exact-topic read returns the old value before that, and the
         %% expired replacement must not be returned afterwards.
-        ?retry(100, 50, ?assertEqual([], emqx_retainer:read_message(OutTopic))),
+        ?retry(100, 50, ?assertEqual({ok, []}, emqx_retainer:read_message(OutTopic))),
         {ok, Sub} = emqtt:start_link([{proto_ver, v5}]),
         {ok, _} = emqtt:connect(Sub),
         {ok, _, _} = emqtt:subscribe(Sub, OutTopic, 1),
