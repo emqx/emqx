@@ -55,10 +55,10 @@ Common fields: `log` (always `client_audit`), `event`, `time` (UTC), `node`, `cl
   point. `clientid` and `username` are those of the CONNECT packet, so `clientid` is empty when the
   broker assigned the ID.
 - A connection has a set of at most `max_topics_per_connection` topics that are already logged. When
-  the set is full, publishes to other topics are only counted. When the full set is older than
-  `topic_set_reset_minutes`, the next publish to another topic starts a new set, and all topics are
-  logged again. A set that is not full is never reset, so a client with few topics logs each topic
-  once.
+  the set is full, publishes to other topics are only counted. When a full set is at least
+  `topic_set_reset_minutes` old, counted from its first topic, the next topic that is not in it
+  starts a new set, and all topics are logged again. A set that is not full is never reset, so a
+  client with few topics logs each topic once.
 - Each QUIC data stream has its own topic set and cap. `publishes_over_topic_cap` covers only the
   control stream.
 - After a restart of the plugin, the topics of connected clients are logged again.
@@ -104,8 +104,8 @@ emqx ctl client_audit status
 The command shows the counters of one node since plugin start. `active output` differs from
 `configured output` while the writer still waits for the old file after a config change. `dropped`
 is the number of lines lost to a full queue or a file error. A `published` line that is lost to a
-file error is not written again for the same connection. `failed` is the number of lines that the
-plugin could not encode, and must stay 0.
+file error is not written again while its topic stays in the topic set of the connection. `failed` is
+the number of lines that the plugin could not encode, and must stay 0.
 
 ## Cost
 

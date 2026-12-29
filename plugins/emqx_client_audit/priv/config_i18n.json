@@ -68,8 +68,8 @@
     "zh": "主题集合重置间隔（分钟）"
   },
   "$topic_set_reset_minutes_desc": {
-    "en": "When a connection reached its topic limit, start a new topic set after this time.",
-    "zh": "连接达到主题数量上限后，经过该时间会开始新的主题集合。"
+    "en": "When the topic set of a connection is full and at least this old, the next topic that is not in it starts a new set. The age counts from the first topic in the set.",
+    "zh": "当连接的主题集合已满且存在时间达到该值时，下一个不在集合中的主题会开始新的集合。时间从集合中的第一个主题开始计算。"
   },
   "$max_queue_bytes_label": {
     "en": "Queue size (bytes)",
