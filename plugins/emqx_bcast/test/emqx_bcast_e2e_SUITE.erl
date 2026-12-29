@@ -542,7 +542,7 @@ t_batch_pub_change_wildcard_qos(_Config) ->
     check_qos_change(<<"change_wildcard">>, <<"/default/+/user/get">>).
 
 check_qos_change(DN, Filter) ->
-    C = connect(DN, [{proto_ver, v5}]),
+    C = connect(DN, [{proto_ver, v5}, {auto_ack, false}]),
     Parent = self(),
     Gate = atomics:new(1, []),
     Pause = fun(Id) ->
@@ -580,8 +580,14 @@ check_qos_change(DN, Filter) ->
                     end
             after 4000 -> ct:fail(no_send)
             end,
-            ?assertMatch([#{qos := 1, payload := <<"one">>, properties := Props}], recv(1)),
+            [#{qos := 1, payload := <<"one">>, properties := Props, packet_id := Id}] = recv(1),
             _ = publish_expiring(DN, 60, <<"two">>),
+            wait_pending(DN, 2),
+            receive
+                {publish, Msg} -> ct:fail({delivered_before_puback, Msg})
+            after 100 -> ok
+            end,
+            ok = emqtt:puback(C, Id),
             ?assertMatch(
                 [
                     #{

@@ -706,12 +706,11 @@ parallel_map(Fun, List) ->
     ].
 
 release_claim(PK, DN, Did) ->
-    safe_route(shard_of({PK, DN}), {release_claim, PK, DN, Did}),
+    safe_route(shard_of({PK, DN}), {release_claim, PK, DN, {node(), Did}}),
     ok.
 
 release_client_claims(PK, DN, Tag) ->
-    safe_route(shard_of({PK, DN}), {release_client_claims, PK, DN, Tag}),
-    ok.
+    release_client_claims_sync([{PK, DN, Tag}]).
 
 %% Single-shard sync release with the worker-protection semantics of
 %% release_client_claims_sync/1.
@@ -1380,13 +1379,13 @@ handle_call({ack_index, Acks}, _From, State = #{active := true}) ->
 handle_call({release_claim, PK, DN, Did}, _From, State = #{active := true}) ->
     {reply, ok, release_claim_local(PK, DN, Did, unsent, State)};
 handle_call({release_client_claims, PK, DN, Tag}, _From, State = #{active := true}) ->
-    {reply, ok, release_client_claims_local(PK, DN, Tag, State)};
+    {reply, ok, release_claim_local(PK, DN, Tag, tag, State)};
 handle_call({release_client_claims_batch, Entries}, _From, State = #{active := true}) ->
     %% Batched tag release with a synchronous reply: used by release-then-
     %% restage recovery paths that must not race a new claim round against
     %% a still-inflight release cast.
     State2 = lists:foldl(
-        fun({PK, DN, Tag}, St) -> release_client_claims_local(PK, DN, Tag, St) end,
+        fun({PK, DN, Tag}, St) -> release_claim_local(PK, DN, Tag, tag, St) end,
         State,
         Entries
     ),
@@ -1528,12 +1527,10 @@ handle_cast({release_batch, Releases}, State = #{active := true}) ->
     State2 = lists:foldl(
         fun(Entry, St) ->
             case normalize_release(Entry) of
-                {claim, PK, DN, {unsent, Did}} ->
-                    release_claim_local(PK, DN, Did, unsent, St);
                 {claim, PK, DN, Did} ->
                     release_claim_local(PK, DN, Did, sent, St);
                 {tag, PK, DN, Tag} ->
-                    release_client_claims_local(PK, DN, Tag, St);
+                    release_claim_local(PK, DN, Tag, tag, St);
                 Other ->
                     ?SLOG(warning, #{
                         msg => "bcast_release_batch_unknown_entry", entry => Other
@@ -3281,10 +3278,11 @@ do_claim_one(E, PK, DN, State) ->
     State0 = maybe_restage_device(Key, maps:get(restage, E, false), State),
     %% Expired in-flight claims become claimable again (at-least-once).
     State1 = release_expired_inflights(Key, State0),
-    %% Window size is one. A full window drains on ACK.
+    %% A pull with a free local window can race a delayed or lost release.
+    %% Keep it on the bounded retry sweep until the claim clears or expires.
     case maps:get(Key, maps:get(inflights, State1), #{}) of
         Inflight when map_size(Inflight) > 0 ->
-            {no_more, 0, State1};
+            {no_more, map_size(Inflight), State1};
         _ ->
             case maps:get(Key, maps:get(queues, State1), queue:new()) of
                 {scan, Topics, Skipped, Retry, Q} ->
@@ -3296,8 +3294,7 @@ do_claim_one(E, PK, DN, State) ->
 
 %% A client's first claim after a reconnect/takeover can arrive while the old
 %% generation still owns the sole in-flight slot. Retire that claim before
-%% claiming the FIFO head; otherwise the core reports no_more with residual 0
-%% and the one-shot trigger has nothing left to wake.
+%% claiming the FIFO head so the new session need not wait for the lease.
 maybe_restage_device(_Key, false, State) ->
     State;
 maybe_restage_device(Key, true, State) ->
@@ -4369,9 +4366,14 @@ queued_remaining(State, Key) ->
 %% Releases
 %%--------------------------------------------------------------------
 
-%% A tag identifies a pull that never committed its send window. A disconnect
-%% releases a window entry by ID and must retain the possible send attempt.
-release_client_claims_local(PK, DN, Tag, State) ->
+%% Both a tag and an ACK timeout for the same delivery can arrive from
+%% the previous node after the client has moved to a new holder.
+release_claim_local(PK, DN, {Origin, Id}, Kind, State) ->
+    case maps:get({PK, DN}, maps:get(holders, State), undefined) of
+        Origin -> release_claim_local(PK, DN, Id, Kind, State);
+        _ -> State
+    end;
+release_claim_local(PK, DN, Tag, tag, State) ->
     Infl = maps:get({PK, DN}, maps:get(inflights, State), #{}),
     maps:fold(
         fun
@@ -4382,8 +4384,7 @@ release_client_claims_local(PK, DN, Tag, State) ->
         end,
         State,
         Infl
-    ).
-
+    );
 release_claim_local(PK, DN, Did, Status, State) ->
     Key = {PK, DN},
     Key3 = {PK, DN, Did},
@@ -4418,50 +4419,43 @@ release_attempt(unsent, Key, {Ts, N}, State) ->
 %% is the backstop for a lost cast. Releases grouped this way cost one
 %% cast per shard per flush, not one spawn per release.
 release_claims_async(Claims) ->
-    lists:foreach(
-        fun({Shard, Sub}) ->
-            cast_shard(Shard, {release_batch, [{claim, PK, DN, Did} || {PK, DN, Did} <- Sub]})
-        end,
-        group_entries([{PK, DN, Did} || {PK, DN, Did} <- Claims])
-    ),
-    ok.
+    cast_releases(claim, Claims).
 
 release_client_claims_async(Tags) ->
-    lists:foreach(
-        fun({Shard, Sub}) ->
-            cast_shard(Shard, {release_batch, [{tag, PK, DN, Tag} || {PK, DN, Tag} <- Sub]})
-        end,
-        group_entries([{PK, DN, Tag} || {PK, DN, Tag} <- Tags])
-    ),
+    cast_releases(tag, Tags).
+
+group_releases(Entries) ->
+    group_entries([{PK, DN, {node(), Id}} || {PK, DN, Id} <- Entries]).
+
+cast_releases(Kind, Entries) ->
+    lists:foreach(fun(Group) -> cast_release(Kind, Group) end, group_releases(Entries)).
+
+cast_release(Kind, {Shard, Sub}) ->
+    Batch = [{Kind, PK, DN, Id} || {PK, DN, Id} <- Sub],
+    %% A route failure must leave the worker free to rearm the client.
+    _ = catch cast_shard(Shard, {release_batch, Batch}),
     ok.
 
-%% Synchronous release of client claims by tag (used when the caller needs
-%% the release applied before the next claim round - e.g. release-then-
-%% restage recovery paths). Routes per shard in parallel with a bounded
-%% timeout; a failed leg is left to the claim lease.
+%% A failed synchronous leg gets one idempotent cast. If both are lost,
+%% the pull sweep revisits the device after cleanup or lease expiry.
 release_client_claims_sync(Tags) ->
     lists:foreach(
-        fun({Shard, Sub}) ->
-            %% The release runs in a pull worker; a route exit (timeout /
-            %% shard restarting) must not kill the worker, or the caller's
-            %% re-stage signaling is lost. The claim lease is the backstop
-            %% for a release that never lands.
-            try route(Shard, {release_client_claims_batch, Sub}, ?SYNC_TIMEOUT_MS) of
-                _ -> ok
-            catch
-                Error:Reason ->
+        fun({Shard, Sub} = Group) ->
+            case catch route(Shard, {release_client_claims_batch, Sub}, ?SYNC_TIMEOUT_MS) of
+                ok ->
+                    ok;
+                Failure ->
                     ?SLOG(warning, #{
                         msg => "bcast_release_sync_leg_failed",
                         shard => Shard,
-                        exception => Error,
-                        reason => Reason,
+                        reason => Failure,
                         entries => length(Sub)
-                    })
+                    }),
+                    cast_release(tag, Group)
             end
         end,
-        group_entries([{PK, DN, Tag} || {PK, DN, Tag} <- Tags])
-    ),
-    ok.
+        group_releases(Tags)
+    ).
 
 %% Runs on the shard-owner node: cast straight into the local shard
 %% gen_server (exported for emqx_rpc:cast).

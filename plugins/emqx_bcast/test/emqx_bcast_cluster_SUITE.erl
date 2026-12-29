@@ -96,7 +96,8 @@ wait_until(Fun, Attempts) when Attempts > 0 ->
         true ->
             true;
         _ ->
-            ct:sleep(100),
+            %% Peer nodes run without a Common Test controller.
+            timer:sleep(100),
             wait_until(Fun, Attempts - 1)
     end;
 wait_until(_Fun, 0) ->
@@ -1440,3 +1441,161 @@ t_expired_remote_pull_after_timeout(Config) ->
     ),
     ?assertEqual([], recv(1, 500)),
     emqtt:stop(C).
+
+-doc "A delayed release from the previous node cannot cancel a reused local claim tag.".
+t_claim_tag_after_node_change(Config) ->
+    check_delayed_release(Config, tag).
+
+-doc "An old node timing out an ACK must not release the new node's pending delivery.".
+t_claim_release_after_node_change(Config) ->
+    check_delayed_release(Config, delivery).
+
+check_delayed_release(Config, Kind) ->
+    [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([N1, N2]),
+    PK = <<"default">>,
+    DN = device_on_node(N1, N1, PK, 0),
+    Key = {PK, DN},
+    Owner = emqx_bcast_index_owner,
+    ok = publish_message(N1, PK, [DN], undefined, 1),
+    ?assert(wait_until(fun() -> erpc:call(N1, Owner, pending_count_for, [Key]) =:= 1 end, 100)),
+    Tag = 41,
+    Claim = #{product_key => PK, clientid => DN, topics => [{topic(DN), 1}], claim_tag => Tag},
+    Take = fun(Node) ->
+        [{DN, {ok, [#{delivery_id := Id}]}}] =
+            erpc:call(Node, emqx_bcast_storage, claim_want_next_batch, [[Claim#{restage => true}]]),
+        Id
+    end,
+    Did = Take(N1),
+    Did = Take(N2),
+    ok = erpc:call(N1, fun() ->
+        case Kind of
+            tag ->
+                Entries = [{PK, DN, Tag}],
+                ok = Owner:release_client_claims_async(Entries),
+                ok = Owner:release_client_claims_sync(Entries),
+                Owner:release_client_claims(PK, DN, Tag);
+            delivery ->
+                ok = Owner:release_claims_async([{PK, DN, Did}]),
+                ?assertMatch(
+                    {ok, [{Did, {pending, _, Tag}}]}, Owner:device_delivery_entries(Key)
+                ),
+                Owner:release_claim(PK, DN, Did)
+        end
+    end),
+    ?assertMatch(
+        {ok, [{Did, {pending, _, Tag}}]}, erpc:call(N1, Owner, device_delivery_entries, [Key])
+    ),
+    ok = erpc:call(N2, Owner, release_client_claims_sync, [[{PK, DN, Tag}]]),
+    ?assertEqual({ok, [{Did, stored}]}, erpc:call(N1, Owner, device_delivery_entries, [Key])).
+
+-doc "An RPC timeout before the release reaches the owner falls back to a tagged cast.".
+t_remote_release_timeout(Config) ->
+    check_release_timeout(Config, false).
+
+-doc "Losing both remote release attempts does not prevent the pull worker from rearming.".
+t_remote_release_fallback_failure(Config) ->
+    check_release_timeout(Config, true).
+
+check_release_timeout(Config, LoseCast) ->
+    [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([N1, N2]),
+    PK = <<"default">>,
+    DN = device_on_node(N1, N1, PK, 0),
+    Key = {PK, DN},
+    Owner = emqx_bcast_index_owner,
+    ok = publish_message(N1, PK, [DN], undefined, 1),
+    ?assert(wait_until(fun() -> erpc:call(N1, Owner, pending_count_for, [Key]) =:= 1 end, 100)),
+    Claim = #{product_key => PK, clientid => DN, topics => [{topic(DN), 1}], claim_tag => 41},
+    [{DN, {ok, [#{delivery_id := Did}]}}] =
+        erpc:call(N2, emqx_bcast_storage, claim_want_next_batch, [[Claim]]),
+    ok = erpc:call(N2, fun() ->
+        Caller = self(),
+        ok = meck:new(emqx_rpc, [passthrough, no_link]),
+        try
+            ok = meck:expect(emqx_rpc, call, fun
+                (
+                    _,
+                    Node,
+                    emqx_bcast_index_owner,
+                    local_handle,
+                    [_, {release_client_claims_batch, _}, _],
+                    _
+                ) when
+                    Node =:= N1
+                ->
+                    Caller ! timeout_injected,
+                    {badrpc, timeout};
+                (M, Node, Mod, F, Args, Timeout) ->
+                    meck:passthrough([M, Node, Mod, F, Args, Timeout])
+            end),
+            case LoseCast of
+                false ->
+                    ok = Owner:release_client_claims_sync([{PK, DN, 41}]);
+                true ->
+                    ok = meck:expect(emqx_rpc, cast, fun
+                        (Node, emqx_bcast_index_owner, local_cast, [_, {release_batch, _}]) when
+                            Node =:= N1
+                        ->
+                            Caller ! cast_failed,
+                            meck:exception(error, injected_cast_failure);
+                        (Node, M, F, Args) ->
+                            meck:passthrough([Node, M, F, Args])
+                    end),
+                    check_release_rearm(PK, DN),
+                    receive
+                        cast_failed -> ok
+                    after 0 -> error(no_fallback_cast)
+                    end
+            end,
+            receive
+                timeout_injected -> ok
+            after 0 -> error(no_release_rpc)
+            end
+        after
+            meck:unload(emqx_rpc)
+        end
+    end),
+    case LoseCast of
+        true ->
+            ?assertMatch(
+                {ok, [{Did, {pending, _, 41}}]},
+                erpc:call(N1, Owner, device_delivery_entries, [Key])
+            );
+        false ->
+            ?assert(
+                wait_until(
+                    fun() ->
+                        erpc:call(N1, Owner, device_delivery_entries, [Key]) =:=
+                            {ok, [{Did, stored}]}
+                    end,
+                    40
+                )
+            )
+    end.
+
+check_release_rearm(PK, DN) ->
+    Shard = emqx_bcast_pull_shard:shard_of(PK, DN),
+    Tab = emqx_bcast_pull_shard:tab(Shard, bcast_client_state),
+    Key = {PK, DN},
+    _ = emqx_bcast:register_device(PK, DN, self()),
+    try
+        true = ets:insert(Tab, #bcast_client_state{
+            key = Key, clientid = DN, product_key = PK, pid = self(), topics = [{topic(DN), 1}]
+        }),
+        ok = emqx_bcast_pull_shard:do_release_tags_confirm(Shard, [{DN, 41, PK}]),
+        ?assert(
+            wait_until(
+                fun() ->
+                    case ets:lookup(Tab, Key) of
+                        [#bcast_client_state{rearm_at = {_, residual}}] -> true;
+                        _ -> false
+                    end
+                end,
+                40
+            )
+        )
+    after
+        emqx_bcast:unregister_device(PK, DN, self()),
+        ets:delete(Tab, Key)
+    end.

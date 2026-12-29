@@ -39,6 +39,10 @@
     deliver_results_remote/3
 ]).
 
+-ifdef(TEST).
+-export([sweep_stale_marks/1]).
+-endif.
+
 %% Worker tasks.
 -export([
     do_want_next/3,
@@ -504,7 +508,7 @@ deliver_pending_one(
         pid := Pid,
         attempts := Attempts,
         sub_id := SubId
-    }
+    } = Entry
 ) ->
     case session_holds_channel(ClientId, Pid) andalso is_process_alive(Pid) of
         true ->
@@ -520,7 +524,7 @@ deliver_pending_one(
             send_capped(Pid, Msg, SubId),
             count_send(Attempts);
         false ->
-            fail_pending_delivery(ClientId, Did, PK)
+            fail_pending_delivery(Entry)
     end.
 
 count_send(Attempts) ->
@@ -541,12 +545,10 @@ send_capped(Pid, Msg, SubId) ->
         undefined
     ).
 
-fail_pending_delivery(ClientId, DeliveryId, ProductKey) ->
-    gen_server:cast(
-        shard_name(shard_of(ProductKey, ClientId)),
-        {deliver_failed, ProductKey, ClientId, DeliveryId}
-    ),
-    ok.
+fail_pending_delivery(#{
+    clientid := DN, product_key := PK, pid := Pid, delivery_id := Did, claim_tag := Tag
+}) ->
+    cast_client(PK, DN, {deliver_failed, PK, DN, Pid, Did, Tag}).
 
 -type qos0_target() :: {pid(), binary(), binary(), binary(), binary(), map()}.
 -spec do_deliver_qos0([qos0_target() | {pid(), binary(), binary(), binary(), binary()}]) -> ok.
@@ -666,7 +668,7 @@ deliver_auto_ack(
             Tag = maps:get(claim_tag, Entry),
             emqx_bcast_index_owner:release_client_claims_async([{ProductKey, ClientId, Tag}]);
         false ->
-            fail_pending_delivery(ClientId, DeliveryId, ProductKey)
+            ok
     end.
 
 -spec do_release_claim(binary(), binary(), binary()) -> ok.
@@ -917,19 +919,7 @@ handle_cast({worker_pools_restarted, Marks}, State) ->
     %% workers may have been killed mid-RPC. Release those generations by
     %% tag and re-claim after the release has completed on core, so the
     %% replay claim cannot see the old entry still pending.
-    Shard = State#state.shard,
-    Live = [
-        Mark
-     || Mark = {C, Tag, PK} <- Marks,
-        clear_row_claim(PK, C, Tag) =:= ok
-    ],
-    case Live of
-        [] ->
-            ok;
-        _ ->
-            submit_to_worker(fun() -> do_release_tags_confirm(Shard, Live) end)
-    end,
-    State1 = maybe_replay_deferred(State0),
+    State1 = maybe_replay_deferred(release_rounds(Marks, State0)),
     {noreply, maybe_flush_buffer3(State1)};
 handle_cast({abort_pools_restart}, State = #state{pools_restarting = true}) ->
     %% Reset a begin_pools_restart that was aborted because a sibling
@@ -969,27 +959,17 @@ handle_cast({claim_released_batch, Clients}, State) ->
         Clients
     ),
     {noreply, State1};
-handle_cast({deliver_failed, ProductKey, ClientId, DeliveryId}, State) ->
-    %% The deliver worker found the channel pid dead: drop the window
-    %% entry (if it is still the same delivery) and release the core
-    %% claim so it does not sit as an unacked tombstone blocking the
-    %% window forever.
-    Shard = State#state.shard,
-    case ets:lookup(?TAB_STATE(Shard), {ProductKey, ClientId}) of
-        [#bcast_client_state{} = Row] ->
-            case lists:keytake(DeliveryId, 1, Row#bcast_client_state.inflight) of
-                {value, {DeliveryId, false}, Rest} ->
-                    State1 = release_claims_later(
-                        State, [{ProductKey, ClientId, {unsent, DeliveryId}}]
-                    ),
-                    row_put(Shard, Row#bcast_client_state{inflight = Rest}),
-                    {noreply, State1};
-                _ ->
-                    {noreply, State}
-            end;
-        [] ->
-            {noreply, State}
-    end;
+handle_cast({deliver_failed, PK, DN, Pid, Did, Tag}, State = #state{shard = Shard}) ->
+    %% Disconnect can remove the window before the worker reports failure.
+    %% A new channel can already be waiting for an ACK for this same delivery.
+    Tab = ?TAB_STATE(Shard),
+    case ets:lookup(Tab, {PK, DN}) of
+        [#bcast_client_state{pid = Pid, inflight = [{Did, false}]}] ->
+            ets:update_element(Tab, {PK, DN}, {#bcast_client_state.inflight, []});
+        _ ->
+            ok
+    end,
+    {noreply, release_tags_later(State, [{PK, DN, Tag}])};
 handle_cast({retry_client, ClientId, ProductKey}, State) ->
     %% A delivery could not be committed (payload lag, session race): its
     %% claim was released synchronously by the worker; re-claim the
@@ -1904,22 +1884,7 @@ clear_restage(Rearm) ->
 dispatch_deliver_results(Results, Marks, State) ->
     Shard = State#state.shard,
     {FreshResults, ReleaseMarks} = split_deliver_results(Shard, Results, Marks),
-    State1 =
-        case ReleaseMarks of
-            [] ->
-                State;
-            _ ->
-                case
-                    submit_to_worker(fun() ->
-                        do_release_tags_confirm(Shard, ReleaseMarks)
-                    end)
-                of
-                    ok ->
-                        State;
-                    {error, _} ->
-                        State
-                end
-        end,
+    State1 = submit_release(ReleaseMarks, State),
     case FreshResults of
         [] ->
             State1;
@@ -1992,10 +1957,9 @@ commit_delivery_result(Shard, ClientId, {ok, ClaimMaps}, PK, Tag) ->
             %% Client disconnected/cleaned up while the claim was in
             %% flight: the cleanup already released the round by tag.
             ok;
-        [#bcast_client_state{claim = {Tag, _Ts}} = Row] ->
-            {Added, Sends} = prepare_sends(Shard, PK, ClientId, ClaimMaps),
-            OldInflight = Row#bcast_client_state.inflight,
-            case commit_window_update(Shard, PK, ClientId, Tag, OldInflight, Added) of
+        [#bcast_client_state{claim = {Tag, _Ts}, pid = Pid} = Row] ->
+            {Added, Sends} = prepare_sends(Shard, PK, ClientId, Pid, Tag, ClaimMaps),
+            case commit_window_update(Shard, PK, ClientId, Tag, Row, Added) of
                 true ->
                     bump_claim(Shard, -1),
                     send_or_retry(Shard, PK, ClientId, Sends);
@@ -2026,17 +1990,15 @@ send_or_retry(_Shard, _PK, _ClientId, Sends) ->
     lists:foreach(fun run_send/1, Sends).
 
 %% Release failed claims synchronously before opening the window for retries.
-prepare_sends(Shard, PK, ClientId, ClaimMaps) ->
+prepare_sends(Shard, PK, ClientId, Pid, Tag, ClaimMaps) ->
     Sends = lists:filtermap(
         fun(Map) ->
-            case prepare_delivery_entry(Shard, PK, ClientId, Map) of
-                {fail, Did} ->
-                    ok = emqx_bcast_index_owner:release_claim(PK, ClientId, Did),
+            case prepare_delivery_entry(Shard, PK, ClientId, Pid, Map) of
+                fail ->
+                    ok = do_release_client_claims(PK, ClientId, Tag),
                     false;
-                {pending, Entry} ->
-                    {true, {qos1, Entry}};
-                {qos0, Entry} ->
-                    {true, {qos0, Entry#{claim_tag => maps:get(claim_tag, Map)}}}
+                {Kind, Entry} ->
+                    {true, {Kind, Entry#{claim_tag => Tag}}}
             end
         end,
         ClaimMaps
@@ -2050,30 +2012,32 @@ prepare_sends(Shard, PK, ClientId, ClaimMaps) ->
 %% would clobber fields owned by the shard gen_server or other writers
 %% (topics from subscribe/unsubscribe hooks, pid, an ack that landed
 %% mid-commit); the guarded replace preserves them.
-commit_window_update(Shard, PK, ClientId, Tag, OldInflight, Added) ->
+commit_window_update(Shard, PK, ClientId, Tag, Row, Added) ->
+    #bcast_client_state{pid = Pid, inflight = OldInflight} = Row,
     Tab = ?TAB_STATE(Shard),
     NewInflight = OldInflight ++ Added,
     %% Match-spec bodies cannot hold literal tuples (a tuple in expression
     %% position is parsed as a BIF call), so each inflight entry is
     %% emitted with tuple-construction syntax.
     InflightExpr = [{{Did, Acked}} || {Did, Acked} <- NewInflight],
-    %% Successful claims consume both the first-claim and wake-on-empty marks.
+    %% The registered channel can change before the shard adopts its new row.
+    %% Commit only the PID that owned the claim and its subscription snapshot.
     MS = [
         {
             #bcast_client_state{
                 key = {PK, ClientId},
                 product_key = '_',
                 clientid = '_',
-                pid = '$1',
-                claim = {Tag, '$3'},
+                pid = Pid,
+                claim = {Tag, '$2'},
                 inflight = OldInflight,
-                topics = '$2',
+                topics = '$1',
                 rearm_at = '_'
             },
-            [{is_integer, '$3'}],
+            [{is_integer, '$2'}],
             [
-                {{bcast_client_state, {{PK, ClientId}}, PK, ClientId, '$1', undefined, InflightExpr,
-                    '$2', undefined}}
+                {{bcast_client_state, {{PK, ClientId}}, PK, ClientId, Pid, undefined, InflightExpr,
+                    '$1', undefined}}
             ]
         }
     ],
@@ -2099,7 +2063,7 @@ run_send({qos0, Entry}) ->
     deliver_auto_ack(Entry).
 
 %% A later batch may retain a shared payload. Check the deadline after the read.
-prepare_delivery_entry(Shard, PK, ClientId, ClaimMap) ->
+prepare_delivery_entry(Shard, PK, ClientId, Pid, ClaimMap) ->
     Did = maps:get(delivery_id, ClaimMap),
     End = maps:get(expires_at, ClaimMap, infinity),
     maybe
@@ -2112,7 +2076,7 @@ prepare_delivery_entry(Shard, PK, ClientId, ClaimMap) ->
         Kind =
             case maps:get(sub_qos, ClaimMap, 1) of
                 0 -> qos0;
-                _ -> pending
+                _ -> qos1
             end,
         {Kind, #{
             clientid => ClientId,
@@ -2127,9 +2091,9 @@ prepare_delivery_entry(Shard, PK, ClientId, ClaimMap) ->
     else
         true ->
             emqx_bcast_log_throttle:pull_timeout(PK, ClientId, Did, End),
-            {fail, Did};
+            fail;
         _ ->
-            {fail, Did}
+            fail
     end.
 
 %% Payload for a claimed delivery: read the local mria copy of
@@ -2199,13 +2163,14 @@ deliver_entry_committed(
         Error:Reason:Stacktrace ->
             ?SLOG(warning, #{
                 msg => "bcast_deliver_entry_committed_failed",
+                product_key => ProductKey,
                 exception => Error,
                 reason => Reason,
                 stacktrace => Stacktrace,
                 clientid => ClientId,
                 delivery_id => DeliveryId
             }),
-            fail_pending_delivery(ClientId, DeliveryId, ProductKey)
+            fail_pending_delivery(Entry)
     end.
 
 %% Results are consumed only for marks whose generation is still current.
@@ -2465,8 +2430,12 @@ sweep_stale_marks(State) ->
         ),
         cnt_put(Shard, claim, Claimed),
         State1 = expire_ack_in_flight(Shard, lists:reverse(ExpiredRev), State),
-        release_stale_claims(Shard, StaleRev),
-        safe_drain_deferred_claims(Shard, RearmRev, State1)
+        case StaleRev of
+            [] -> ok;
+            _ -> ?SLOG(warning, #{msg => "bcast_stale_claim_released", marks => length(StaleRev)})
+        end,
+        State2 = release_rounds(lists:reverse(StaleRev), State1),
+        safe_drain_deferred_claims(Shard, RearmRev, State2)
     catch
         error:badarg ->
             State;
@@ -2518,17 +2487,36 @@ sweep_row(
             {Count + 1, Stale, Expired1, Rearm}
     end.
 
-release_stale_claims(Shard, Stale) ->
-    Live = [
-        Mark
-     || Mark = {DN, Tag, PK} <- lists:reverse(Stale), clear_row_claim(PK, DN, Tag) =:= ok
-    ],
-    case Live of
-        [] ->
-            ok;
-        _ ->
-            ?SLOG(warning, #{msg => "bcast_stale_claim_released", marks => length(Live)}),
-            submit_to_worker(fun() -> do_release_tags_confirm(Shard, Live) end)
+release_rounds(Marks, State) ->
+    Live = [M || M = {DN, Tag, PK} <- Marks, clear_row_claim(PK, DN, Tag) =:= ok],
+    submit_release(Live, State).
+
+submit_release([], State) ->
+    State;
+submit_release(Marks, State = #state{shard = Shard}) ->
+    case submit_to_worker(fun() -> do_release_tags_confirm(Shard, Marks) end) of
+        ok ->
+            State;
+        {error, _} ->
+            %% Keep the release and the retry when no worker can confirm it.
+            %% A newer claim, pending ACK or session gate owns its own wakeup.
+            Tab = ?TAB_STATE(Shard),
+            lists:foreach(
+                fun({DN, _, PK}) ->
+                    case ets:lookup(Tab, {PK, DN}) of
+                        [
+                            #bcast_client_state{
+                                claim = undefined, inflight = [], rearm_at = undefined
+                            }
+                        ] ->
+                            note_claim_deferred(Shard, PK, DN);
+                        _ ->
+                            ok
+                    end
+                end,
+                Marks
+            ),
+            release_tags_later(State, [{PK, DN, Tag} || {DN, Tag, PK} <- Marks])
     end.
 
 %% The deferred-claim drain is the last phase of the sweep, so its failure must

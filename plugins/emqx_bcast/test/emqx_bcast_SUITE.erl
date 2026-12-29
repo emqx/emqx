@@ -5119,6 +5119,10 @@ seed_window(PK, DN, DeliveryId, AckInFlight) ->
     ets:insert(state_tab(PK, DN), Row),
     ok.
 
+sweep_once(Name) ->
+    _ = sys:replace_state(Name, fun emqx_bcast_pull_shard:sweep_stale_marks/1),
+    ok.
+
 seed_claim_row(PK, DN, Tag, Ts, Shard) ->
     Row = #bcast_client_state{
         key = {PK, DN},
@@ -5565,13 +5569,13 @@ t_pull_ack_in_flight_ttl_reclaims_window(_Config) ->
     },
     ets:insert(Tab, Row),
     %% trigger the sweep directly instead of waiting for the periodic tick
-    _ = whereis(Name) ! sweep_stale_claims,
+    sweep_once(Name),
     _ = sys:get_state(Name),
     ?assertEqual([], (row_lookup(PK, DN))#bcast_client_state.inflight),
     %% a fresh ack-in-flight marker survives the sweep
     Fresh = {emqx_bcast_utils:gen_guid(), {true, erlang:system_time(millisecond)}},
     ets:insert(Tab, Row#bcast_client_state{inflight = [Fresh]}),
-    _ = whereis(Name) ! sweep_stale_claims,
+    sweep_once(Name),
     _ = sys:get_state(Name),
     ?assertEqual([Fresh], (row_lookup(PK, DN))#bcast_client_state.inflight),
     cleanup_row(PK, DN).
@@ -5608,7 +5612,7 @@ t_pull_ack_in_flight_expiry_logs_are_aggregated(_Config) ->
         DNs
     ),
     Reports = emqx_cth_log_capture:capture(fun() ->
-        Name ! sweep_stale_claims,
+        sweep_once(Name),
         _ = sys:get_state(Name)
     end),
     ExpiredReports = [
@@ -5992,20 +5996,177 @@ t_pull_unsent_tag_release(_Config) ->
     ok = emqx_bcast_index_owner:release_client_claims_sync([{<<"P1">>, DN, 41}]),
     ?assertMatch({ok, [#{delivery_id := Did, attempt := 1}]}, expiry_claim(DN, Topics, 42)).
 
+-doc "A worker cannot use the previous session's claim for a newly registered channel.".
+t_pull_takeover_during_commit(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"takeover_commit">>,
+    #{delivery_id := Did} = Claim = create_tagged_claim(PK, DN, 123),
+    with_online_device(PK, DN, fun(Shard) ->
+        %% Registration has advanced to self(), while adoption of the new row is pending.
+        ok = seed_claim_row(PK, DN, 123, erlang:system_time(millisecond), Shard),
+        Old = whereis(emqx_bcast_pull_shard:shard_name(Shard)),
+        true = ets:update_element(state_tab(PK, DN), {PK, DN}, {#bcast_client_state.pid, Old}),
+        ok = sys:suspend(Old),
+        try
+            ok = emqx_bcast_pull_shard:do_commit_deliveries(Shard, [
+                {DN, {ok, [Claim]}, {DN, 123, PK}}
+            ]),
+            true = ets:update_element(state_tab(PK, DN), {PK, DN}, [
+                {#bcast_client_state.pid, self()}, {#bcast_client_state.rearm_at, await_ping}
+            ])
+        after
+            ok = sys:resume(Old)
+        end,
+        _ = sys:get_state(Old),
+        ?assertMatch(
+            #bcast_client_state{rearm_at = await_ping, claim = undefined}, row_lookup(PK, DN)
+        ),
+        receive
+            #deliver{message = #message{id = Did}} -> ct:fail(sent_to_new_channel)
+        after 0 -> ok
+        end,
+        wait_stored(PK, DN, Did)
+    end).
+
+-doc "The next sweep retries a stale claim when the release worker is unavailable.".
+t_pull_stale_release_pool_unavailable(_Config) ->
+    check_release_retry(sweep).
+
+-doc "A failed claim result remains recoverable if its release task is refused.".
+t_pull_failed_release_pool_unavailable(_Config) ->
+    check_release_retry(result).
+
+-doc "A restart that fails to submit a release leaves a retry for the client.".
+t_pull_restart_release_pool_unavailable(_Config) ->
+    check_release_retry(restart).
+
+check_release_retry(Source) ->
+    PK = <<"P1">>,
+    DN = atom_to_binary(Source),
+    Tag = 31371,
+    #{delivery_id := Did} = create_tagged_claim(PK, DN, Tag),
+    with_online_device(PK, DN, fun(Shard) ->
+        Name = emqx_bcast_pull_shard:shard_name(Shard),
+        Pid = whereis(Name),
+        Parent = self(),
+        Reject = fun
+            (emqx_bcast_pull_worker_pool, _) when self() =:= Pid ->
+                Parent ! release_refused,
+                {error, pool_unavailable};
+            (Pool, Work) ->
+                meck:passthrough([Pool, Work])
+        end,
+        emqx_common_test_helpers:with_mock(emqx_bcast_utils, submit_pool, Reject, fun() ->
+            Ts = erlang:system_time(millisecond) - 20000,
+            ok = seed_claim_row(PK, DN, Tag, Ts, Shard),
+            true = ets:update_element(
+                state_tab(PK, DN), {PK, DN}, {#bcast_client_state.topics, [{<<"tpl">>, 1}]}
+            ),
+            Marks = [{DN, Tag, PK}],
+            case Source of
+                sweep -> sweep_once(Name);
+                result -> gen_server:cast(Name, {deliver_results, [], Marks});
+                restart -> gen_server:cast(Name, {worker_pools_restarted, Marks})
+            end,
+            _ = sys:get_state(Name),
+            receive
+                release_refused -> ok
+            after 0 -> ct:fail(missing_release)
+            end
+        end),
+        Name ! flush_releases,
+        _ = sys:get_state(Name),
+        sweep_once(Name),
+        assert_delivery(Did)
+    end).
+
 -doc "A channel lost before the send leaves the first actual attempt at one.".
 t_pull_unsent_window_release(_Config) ->
+    check_failed_send(stale).
+
+-doc "A send failure still releases the original claim after disconnect removed its window.".
+t_pull_send_failure_after_disconnect(_Config) ->
+    check_failed_send(disconnected).
+
+-doc "A delayed send failure cannot revoke the next session's window for the same delivery.".
+t_pull_send_failure_after_reconnect(_Config) ->
+    check_failed_send(reconnected).
+
+check_failed_send(Phase) ->
     PK = <<"P1">>,
-    DN = <<"unsent_window">>,
-    Topics = [{<<"tpl">>, 1}],
-    #bcast_msg{delivery_id = Did} = expiry_fixture(DN, emqx_bcast_utils:now_sec() + 60),
-    {ok, [#{attempt := 1}]} = expiry_claim(DN, Topics, 41),
-    seed_window(PK, DN, Did, false),
+    DN = atom_to_binary(Phase),
+    Shard = emqx_bcast_pull_shard:shard_of(PK, DN),
+    Name = emqx_bcast_pull_shard:shard_name(Shard),
+    #{delivery_id := Did} = Claim = create_tagged_claim(PK, DN, 123),
+    Client = self(),
+    New = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    _ = emqx_bcast:register_device(PK, DN, Client),
+    Check = fun
+        (Pid) when Pid =:= Client ->
+            ?assertMatch(#bcast_client_state{inflight = [{Did, _}]}, row_lookup(PK, DN)),
+            case Phase of
+                stale ->
+                    ok;
+                _ ->
+                    gen_server:cast(Name, {client_disconnected, DN, Client, PK}),
+                    _ = sys:get_state(Name),
+                    ?assertEqual(undefined, row_lookup(PK, DN))
+            end,
+            case Phase of
+                reconnected ->
+                    [{DN, {ok, [#{delivery_id := Did}]}}] = emqx_bcast_storage:claim_want_next_batch(
+                        [
+                            #{
+                                clientid => DN,
+                                product_key => PK,
+                                topics => [{<<"tpl">>, 1}],
+                                restage => true,
+                                claim_tag => 124
+                            }
+                        ]
+                    ),
+                    seed_window(PK, DN, Did, false),
+                    ets:update_element(state_tab(PK, DN), {PK, DN}, {#bcast_client_state.pid, New});
+                _ ->
+                    ok
+            end,
+            Client ! {failed_send_checked, Phase},
+            false;
+        (Pid) ->
+            meck:passthrough([Pid])
+    end,
     try
-        emqx_bcast_pull_shard:cast_client(PK, DN, {deliver_failed, PK, DN, Did}),
-        wait_stored(PK, DN, Did),
-        ?assertMatch({ok, [#{attempt := 1}]}, expiry_claim(DN, Topics, 42))
+        emqx_common_test_helpers:with_mock(emqx_cm, is_channel_connected, Check, fun() ->
+            commit_test_claim(PK, DN, Shard, Claim),
+            ?assert(meck:validate(emqx_cm)),
+            receive
+                {failed_send_checked, Phase} -> ok
+            after 0 -> ct:fail(missing_send_check)
+            end
+        end),
+        Name ! flush_releases,
+        _ = sys:get_state(Name),
+        case Phase of
+            reconnected ->
+                ?assertMatch(
+                    #bcast_client_state{pid = New, inflight = [{Did, _}]}, row_lookup(PK, DN)
+                ),
+                ?assertMatch(
+                    {ok, [{Did, {pending, _, 124}}]},
+                    emqx_bcast_index_owner:device_delivery_entries({PK, DN})
+                );
+            _ ->
+                wait_stored(PK, DN, Did),
+                ?assertMatch({ok, [#{attempt := 1}]}, expiry_claim(DN, [{<<"tpl">>, 1}], 125))
+        end
     after
-        cleanup_row(PK, DN)
+        New ! stop,
+        cleanup_row(PK, DN),
+        emqx_bcast:unregister_device(PK, DN, Client)
     end.
 
 wait_stored(PK, DN, Did) ->
@@ -6028,6 +6189,34 @@ t_pull_unsent_fifo(_Config) ->
     ok = emqx_bcast_index_owner:release_client_claims_sync([{<<"P1">>, DN, 41}]),
     ?assertMatch({ok, [#{delivery_id := First}]}, expiry_claim(DN, [{<<"#">>, 1}], 42)).
 
+-doc "A retry blocked by a lost release continues after cleanup without a new publish.".
+t_pull_lost_release_during_grace(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"lost_release">>,
+    Now = emqx_bcast_utils:now_sec(),
+    with_cleanup_paused(fun() ->
+        Old = expiry_fixture(DN, Now + 60),
+        {ok, [_]} = expiry_claim(DN, [{<<"tpl">>, 1}], 42),
+        #bcast_msg{delivery_id = Next} = expiry_fixture(DN, Now + 60),
+        ok = mnesia:dirty_write(Old#bcast_msg{expires_at = Now - 61}),
+        with_online_device(PK, DN, fun(Shard) ->
+            Name = emqx_bcast_pull_shard:shard_name(Shard),
+            %% The pull worker has dropped its mark but the core still owns the old claim.
+            true = ets:insert(state_tab(PK, DN), #bcast_client_state{
+                key = {PK, DN},
+                product_key = PK,
+                clientid = DN,
+                pid = self(),
+                topics = [{<<"tpl">>, 1, Now - 62}]
+            }),
+            gen_server:cast(Name, {retry_client, DN, PK}),
+            ?assert(wait_until(fun() -> is_integer(rearm_at_of(PK, DN)) end, 30)),
+            ok = emqx_bcast_storage:cleanup_expired(),
+            sweep_once(Name),
+            assert_delivery(Next)
+        end)
+    end).
+
 -doc "A lost claim result cannot block a publish waiting for the same device.".
 t_pull_lost_result_wakeup(_Config) ->
     PK = <<"P1">>,
@@ -6038,7 +6227,7 @@ t_pull_lost_result_wakeup(_Config) ->
         Name = emqx_bcast_pull_shard:shard_name(Shard),
         seed_restage_claim_row(PK, DN, 424244, erlang:system_time(millisecond) - 20000, Shard),
         trigger_publish(PK, DN, Name, Now),
-        Name ! sweep_stale_claims,
+        sweep_once(Name),
         assert_delivery(Did)
     end).
 
@@ -6061,7 +6250,7 @@ t_pull_lost_result_unsubscribed(_Config) ->
             {PK, DN},
             {#bcast_client_state.claim, {Tag, {stale, Ts - 20000}}}
         ),
-        Name ! sweep_stale_claims,
+        sweep_once(Name),
         wait_stored(PK, DN, Did),
         ?assertNotMatch({Tag, _}, row_claim_of(PK, DN))
     end).
@@ -6251,7 +6440,7 @@ t_sweep_survives_an_unexpected_error(_Config) ->
     ?assertEqual(undefined, row_claim_of(PK, DN)),
     ?assert(is_integer(rearm_at_of(PK, DN))),
     Reports = emqx_cth_log_capture:capture(fun() ->
-        Name ! sweep_stale_claims,
+        sweep_once(Name),
         %% Barrier: the sweep has finished when the shard answers this.
         _ = catch sys:get_state(Name)
     end),
