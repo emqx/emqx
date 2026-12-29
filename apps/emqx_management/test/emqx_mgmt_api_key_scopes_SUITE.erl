@@ -510,6 +510,40 @@ t_scopes_doc_lists_each_declared_scope(Config) ->
     ],
     ?assert(length(Expected) > 100),
     ?assertEqual([], Expected -- Rows),
+    %% The reference covers both kinds of caller. It marks the scopes that
+    %% an API key cannot hold, and the paths that need no scope.
+    HasLine = fun(Line) -> lists:member(iolist_to_binary(Line), scopes_doc_lines(Content)) end,
+    ?assert(HasLine("# API scopes for Dashboard users and API keys")),
+    ?assertEqual(
+        [],
+        [S || S <- ?LOGIN_ONLY_SCOPES, not HasLine(["## `", S, "` (Dashboard login only)"])]
+    ),
+    ?assert(HasLine(["## `", ?SCOPE_CONNECTIONS, "`"])),
+    ?assert(HasLine(["## `", ?SCOPE_PUBLIC, "` (no scope required)"])),
+    %% The counts of the header are counts of scopes that a caller can hold
+    %% and of distinct paths.
+    Assignable = [
+        {Scope, Path}
+     || {Scope, Path, _Module} <- Rows, Scope =/= ?SCOPE_PUBLIC, Scope =/= ?SCOPE_DENY_API_KEY
+    ],
+    ?assert(
+        HasLine(
+            io_lib:format(
+                "**~p scopes** covering **~p endpoints**. "
+                "~p of the scopes are for Dashboard login users only. "
+                "~p endpoints need no scope. "
+                "~p denied endpoints (not accessible via API keys).",
+                [
+                    length(lists:usort([Scope || {Scope, _Path} <- Assignable])),
+                    length(lists:usort([Path || {_Scope, Path} <- Assignable])),
+                    length(?LOGIN_ONLY_SCOPES),
+                    length([Path || {?SCOPE_PUBLIC, Path, _} <- Rows]),
+                    length([Path || {?SCOPE_DENY_API_KEY, Path, _} <- Rows])
+                ]
+            )
+        ),
+        hd(binary:split(Content, <<"## ">>))
+    ),
     %% The retainer settings can be read with either scope. The retained
     %% messages need `connections'.
     ?assertEqual(
@@ -533,12 +567,18 @@ t_scopes_doc_lists_each_declared_scope(Config) ->
         ]),
         lists:usort([{Method, Module} || {unrestricted_admin, Method, _Path, Module} <- Rows])
     ),
+    %% The rule of this section applies to global callers.
+    ?assertMatch({_, _}, binary:match(Content, <<"For global callers, these operations require">>)),
+    ?assertMatch({_, _}, binary:match(Content, <<"Namespaced administrators keep their">>)),
     ?assert(lists:member({<<"PUT">>, <<"/mqtt/retainer">>}, Operations)),
     ?assertNot(lists:member({<<"GET">>, <<"/mqtt/retainer">>}, Operations)).
 
 declared_scopes(Path, #{} = Scopes) -> declared_scopes(Path, maps:get(Path, Scopes, []));
 declared_scopes(_Path, Scope) when is_binary(Scope) -> [Scope];
 declared_scopes(_Path, Scopes) when is_list(Scopes) -> Scopes.
+
+scopes_doc_lines(Content) ->
+    binary:split(Content, <<"\n">>, [global]).
 
 %% `{Scope, Path, Module}' for a row of a scope section, and
 %% `{unrestricted_admin, Method, Path, Module}' for a row of the last section.
@@ -559,7 +599,7 @@ scopes_doc_rows(Content) ->
             end
         end,
         {undefined, []},
-        binary:split(Content, <<"\n">>, [global])
+        scopes_doc_lines(Content)
     ),
     Rows.
 
