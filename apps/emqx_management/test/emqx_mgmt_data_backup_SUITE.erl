@@ -783,6 +783,93 @@ t_namespaced_import_skips_global_roots(Config) ->
     ),
     ok.
 
+-doc """
+Each config file of an archive must be self-contained. The upload and the import
+refuse the archive before they apply any part of it.
+""".
+t_archive_config_is_self_contained(Config) ->
+    PrivDir = ?config(priv_dir, Config),
+    Existing = filename:join(PrivDir, "other.hocon"),
+    ok = file:write_file(Existing, <<"max_awaiting_rel = 4321">>),
+    Missing = filename:join(PrivDir, "missing.hocon"),
+    MqttPath = [<<"mqtt">>, <<"max_awaiting_rel">>],
+    MqttBefore = emqx:get_raw_config(MqttPath),
+    Expected = {error, config_not_self_contained},
+    lists:foreach(
+        fun({N, {ConfigFile, Target}}) ->
+            BaseName = "export-self-contained-" ++ integer_to_list(N),
+            Include = iolist_to_binary(["mqtt { include \"", Target, "\" }\n"]),
+            Files0 = #{
+                "META.hocon" => backup_meta(),
+                "cluster.hocon" => <<"mqtt { max_awaiting_rel = 1234 }\n">>
+            },
+            Files = maps:update_with(
+                ConfigFile, fun(Text) -> <<Text/binary, "\n", Include/binary>> end, Include, Files0
+            ),
+            BackupFile = create_archive(Config, BaseName, Files),
+            {ok, Content} = file:read_file(BackupFile),
+            Comment = {ConfigFile, Target},
+            ?assertEqual(
+                Expected, emqx_mgmt_data_backup:upload(basename(BackupFile), Content), Comment
+            ),
+            ?assertEqual(Expected, emqx_mgmt_data_backup:import_local(BackupFile), Comment),
+            ?assertEqual(MqttBefore, emqx:get_raw_config(MqttPath), Comment)
+        end,
+        lists:enumerate([
+            {ConfigFile, Target}
+         || ConfigFile <- ["META.hocon", "cluster.hocon", "ns/ns1/cluster.hocon"],
+            Target <- [Existing, Missing]
+        ])
+    ),
+    ?assertMatch([_ | _], emqx_mgmt_data_backup:format_error(config_not_self_contained)).
+
+-doc """
+An exported archive imports again, for the global scope and for a namespace,
+when a config value contains the word `include`.
+""".
+t_export_import_include_in_value(Config) ->
+    Namespace = <<"ns1">>,
+    Rule = #{
+        <<"sql">> => <<"SELECT 'include' as include FROM \"include/#\"">>,
+        <<"description">> => <<"include \"other.hocon\"\ninclude required(\"other.hocon\")">>,
+        <<"actions">> => []
+    },
+    RulePath = [<<"rule_engine">>, <<"rules">>, <<"include_rule">>],
+    AssertRule = fun(Conf) ->
+        ?assertEqual(Rule, maps:with(maps:keys(Rule), emqx_utils_maps:deep_get(RulePath, Conf)))
+    end,
+    Ok = {ok, #{db_errors => #{}, config_errors => #{}}},
+
+    %% Global scope.
+    {ok, _} = emqx_conf:update([rule_engine, rules, <<"include_rule">>], Rule, #{}),
+    {ok, #{filename := GlobalFile}} = emqx_mgmt_data_backup:export(),
+    {ok, _} = emqx_conf:remove([rule_engine, rules, <<"include_rule">>], #{}),
+    ?assertEqual(Ok, emqx_mgmt_data_backup:import(basename(GlobalFile))),
+    AssertRule(emqx:get_raw_config([])),
+
+    %% Namespace. The first archive creates the config, the second is an export.
+    NsConf = hocon_pp:do(emqx_utils_maps:deep_put(RulePath, #{}, Rule), #{}),
+    NsFile = create_archive(Config, "export-include-in-value", #{
+        "META.hocon" => backup_meta(),
+        "ns/ns1/cluster.hocon" => iolist_to_binary(NsConf)
+    }),
+    Opts = #{namespace => Namespace},
+    ?assertEqual(Ok, emqx_mgmt_data_backup:import_local(NsFile, Opts)),
+    AssertRule(emqx_config:get_all_roots_from_namespace(Namespace)),
+    {ok, #{filename := NsExport}} = emqx_mgmt_data_backup:export(Opts),
+    ?assertEqual(Ok, emqx_mgmt_data_backup:import(basename(NsExport), Opts)),
+    AssertRule(emqx_config:get_all_roots_from_namespace(Namespace)).
+
+backup_meta() ->
+    Meta = #{edition => emqx_release:edition(), version => emqx_release:version()},
+    iolist_to_binary(hocon_pp:do(Meta, #{})).
+
+create_archive(Config, BaseName, Files) ->
+    BackupFile = filename:join(?config(priv_dir, Config), BaseName ++ ".tar.gz"),
+    Entries = [{BaseName ++ "/" ++ Name, Text} || {Name, Text} <- maps:to_list(Files)],
+    ok = erl_tar:create(BackupFile, Entries, [compressed]),
+    BackupFile.
+
 t_cluster_links(_Config) ->
     Link = #{
         <<"name">> => <<"emqxcl_backup_test">>,
