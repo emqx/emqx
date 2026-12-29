@@ -1,7 +1,7 @@
 %%--------------------------------------------------------------------
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 %%--------------------------------------------------------------------
--module(emqx_shared_sub_proto_v2).
+-module(emqx_shared_sub_feedback_proto_v1).
 
 -behaviour(emqx_bpapi).
 

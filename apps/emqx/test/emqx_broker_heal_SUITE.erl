@@ -268,24 +268,40 @@ t_stale_member_with_ack(Config) ->
     ?assertEqual([], wait_shared_members(0, [Sender])).
 
 t_shared_sub_mixed_versions(Config) ->
-    [Sender, Owner | _] = Nodes = emqx_cth_cluster:start(?config(cluster, Config)),
-    Conn = connect(Owner),
-    {ok, _, [0]} = emqtt:subscribe(Conn, ?SHARE, 0),
-    [_] = wait_shared_members(1, Nodes),
-    Key = {Owner, emqx_shared_sub},
-    [V2 = #bpapi{version = 2}] = erpc:call(Sender, ets, lookup, [bpapi, Key]),
-    %% Both v1 and unannounced peers still receive deliveries via v1.
-    true = erpc:call(Sender, ets, insert, [bpapi, V2#bpapi{version = 1}]),
-    check_delivery(Sender),
+    {[Sender, Owner | _] = Nodes, Conn, Live} = start_shared_subscriber(Config),
+    Key = {Owner, emqx_shared_sub_feedback},
+    [Feedback = #bpapi{version = 1}] = erpc:call(Sender, ets, lookup, [bpapi, Key]),
     true = erpc:call(Sender, ets, delete, [bpapi, Key]),
     check_delivery(Sender),
-    true = erpc:call(Sender, ets, insert, [bpapi, V2]),
+    true = erpc:call(Sender, ets, insert, [bpapi, Feedback]),
     check_delivery(Sender),
-    [Live] = wait_shared_members(1, Nodes),
     insert_local_member(dead_pid(Owner), [Sender]),
     ?assertEqual({ok, 1}, dispatch_except(Sender, 0, [Live])),
     ?assertEqual([Live], wait_shared_members(1, Nodes)),
     ok = emqtt:stop(Conn).
+
+t_shared_sub_v2_without_feedback(Config) ->
+    {[Sender, Owner | _], Conn, Live} = start_shared_subscriber(Config),
+    %% A peer can support two-tier dispatch without supporting delivery feedback.
+    V2 = #bpapi{key = {Owner, emqx_shared_sub}, version = 2},
+    true = erpc:call(Sender, ets, insert, [bpapi, V2]),
+    true = erpc:call(Sender, ets, delete, [bpapi, {Owner, emqx_shared_sub_feedback}]),
+    Proto = emqx_shared_sub_proto_v1,
+    ok = erpc:call(Sender, meck, new, [Proto, [passthrough, no_link]]),
+    try
+        check_delivery(Sender),
+        ?assert(erpc:call(Sender, meck, called, [Proto, send, [Owner, Live, ?TOPIC, '_']]))
+    after
+        ok = erpc:call(Sender, meck, unload, [Proto]),
+        ok = emqtt:stop(Conn)
+    end.
+
+start_shared_subscriber(Config) ->
+    [_, Owner | _] = Nodes = emqx_cth_cluster:start(?config(cluster, Config)),
+    Conn = connect(Owner),
+    {ok, _, [0]} = emqtt:subscribe(Conn, ?SHARE, 0),
+    [Live] = wait_shared_members(1, Nodes),
+    {Nodes, Conn, Live}.
 
 check_delivery(Sender) ->
     ?assertEqual({ok, 1}, dispatch_except(Sender, 0, [])),

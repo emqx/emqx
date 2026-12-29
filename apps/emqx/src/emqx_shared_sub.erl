@@ -464,7 +464,7 @@ do_pick_subscriber(Group, Topic, round_robin_per_group, _ClientId, _SourceTopic,
 
 %% Select ETS table to get all subscriber pids which are not down, and which
 %% are not on a node that is down or has left the cluster.
-%% With protocol v2, the owner checks the selected PID on delivery.
+%% Owners that support feedback check the selected PID on delivery.
 subscribers(Group, Topic, FailedSubs) ->
     Unreachable = emqx_router_helper:unreachable_nodes(),
     lists:filter(
@@ -534,9 +534,9 @@ send(Pid, Group, Topic, Msg) when node(Pid) =:= node() ->
     send_local(node(), Pid, Group, Topic, Msg);
 send(Pid, Group, Topic, Msg) ->
     Node = node(Pid),
-    case emqx_bpapi:supported_version(Node, ?MODULE) of
-        Vsn when is_integer(Vsn), Vsn >= 2 ->
-            emqx_shared_sub_proto_v2:send(Node, node(), Pid, Group, Topic, Msg);
+    case emqx_bpapi:supported_version(Node, emqx_shared_sub_feedback) of
+        Vsn when is_integer(Vsn), Vsn >= 1 ->
+            emqx_shared_sub_feedback_proto_v1:send(Node, node(), Pid, Group, Topic, Msg);
         _ ->
             emqx_shared_sub_proto_v1:send(Node, Pid, Topic, {deliver, Topic, Msg})
     end,
@@ -553,7 +553,7 @@ send_local(Sender, Pid, Group, Topic, Msg) when node(Pid) =:= node() ->
         false ->
             case Sender =:= node() of
                 true -> unsubscribe_down(Group, Topic, Pid);
-                false -> emqx_shared_sub_proto_v2:delete_member(Sender, Pid, Group, Topic)
+                false -> emqx_shared_sub_feedback_proto_v1:delete_member(Sender, Pid, Group, Topic)
             end,
             {error, ?SUBSCRIBER_DOWN}
     end.
