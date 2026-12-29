@@ -28,8 +28,8 @@
     "zh": "记录首次发布"
   },
   "$published_desc": {
-    "en": "Log the first publish to each topic of a connection.",
-    "zh": "记录每个连接对每个主题的首次发布。"
+    "en": "Log the first publish to each topic of a connection. A topic can be logged again after the topic set is reset.",
+    "zh": "记录每个连接对每个主题的首次发布。主题集合重置后，同一主题可能会再次记录。"
   },
   "$path_label": {
     "en": "File path",

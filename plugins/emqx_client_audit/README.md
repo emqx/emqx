@@ -18,7 +18,7 @@ enable the plugin, set a retention period and decide who can read the records.
 | `connected` | A client completed CONNECT | `listener`, `protocol`, `proto_ver` |
 | `disconnected` | A client disconnected | `reason`, `publishes_over_topic_cap` |
 | `subscribed` | A client subscribed. One line for each topic filter | `topic_filter`, `qos` |
-| `published` | The first publish to each topic of a connection. See [Topics](#topics) | `topic` |
+| `published` | A client published to a topic that is not in the topic set of its connection. See [Topics](#topics) | `topic` |
 | `topic_cap_reached` | The first publish to a new topic when the topic set of a connection is full | `topic`, `max_topics` |
 
 Common fields: `log` (always `client_audit`), `event`, `time` (UTC), `node`, `clientid`,
