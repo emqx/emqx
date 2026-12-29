@@ -263,15 +263,17 @@
         {node(), topic(), deliver_result()}
         | {share, topic(), deliver_result()}
         | {emqx_external_broker:dest(), topic(), deliver_result()}
+        | persisted
+        %% No subscriber, but a `message.publish' hook callback marked
+        %% the message consumed, see `emqx_message:mark_consumed/1'.
+        | consumed
     ].        
 -type publish_result() ::
     publish_routes()
     %% If schema validation failure action is set to `disconnect'.
     | disconnect
     %% If caller specifies `hook_prohibition_as_error => true'.
-    | {blocked, message()}
-    | persisted
-    | consumed.
+    | {blocked, message()}.
 -type publish_result2() ::
     {ok, publish_routes(), message()}
     %% If schema validation failure action is set to `disconnect'.
