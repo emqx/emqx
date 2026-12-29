@@ -8,7 +8,8 @@ Check that each REST API handler that writes the configuration is classified.
 
 A handler that changes the configuration of a whole feature belongs in
 `emqx_dashboard_rbac:unrestricted_admin_handlers/0`. A handler that keeps its
-feature scope belongs in `feature_scope_handlers/0` of this suite.
+feature scope belongs in `feature_scope_handlers/0` of this suite. A handler
+whose path declares only the `system` scope belongs in `system_scope_handlers/0`.
 
 The suite finds the handlers with a static call graph of all EMQX applications.
 A handler writes the configuration when a chain of calls leads from it to
@@ -55,19 +56,32 @@ end_per_suite(Config) ->
 %%--------------------------------------------------------------------
 
 -doc """
-Each handler that writes the configuration under a scope other than `system`
-must be classified. When this case fails for a new handler, read the handler
-and add it to one of the two lists.
+Each handler that writes the configuration must be classified. When this case
+fails for a new handler, read the handler and add it to one of the three lists.
 """.
 t_config_writers_are_classified(Config) ->
     Detected = [
         Handler
-     || {{Module, _Method, Function} = Handler, Scopes} <- ?config(handlers, Config),
-        Scopes =/= [?SCOPE_SYSTEM],
+     || {{Module, _Method, Function} = Handler, _Scopes} <- ?config(handlers, Config),
         is_config_writer(Module, Function, Config)
     ],
-    Classified = emqx_dashboard_rbac:unrestricted_admin_handlers() ++ feature_scope_handlers(),
-    ?assertEqual([], Detected -- Classified).
+    ?assertEqual([], Detected -- classified_handlers()).
+
+-doc """
+A handler in `system_scope_handlers/0` must declare the `system` scope and no
+other scope. When this case fails, the scope of the handler has changed, so
+read the handler and classify it again.
+""".
+t_system_scope_handlers_declare_only_system(Config) ->
+    Scopes = maps:from_list(?config(handlers, Config)),
+    ?assertEqual(
+        [],
+        [
+            {Handler, maps:get(Handler, Scopes)}
+         || Handler <- system_scope_handlers(),
+            maps:get(Handler, Scopes) =/= [?SCOPE_SYSTEM]
+        ]
+    ).
 
 -doc """
 Each classified handler must exist. An entry that names a removed or renamed
@@ -75,13 +89,12 @@ handler has no effect, so a renamed handler would lose its rule.
 """.
 t_classified_handlers_exist(Config) ->
     Handlers = [Handler || {Handler, _Scopes} <- ?config(handlers, Config)],
-    ?assertEqual([], emqx_dashboard_rbac:unrestricted_admin_handlers() -- Handlers),
-    ?assertEqual([], feature_scope_handlers() -- Handlers).
+    ?assertEqual([], classified_handlers() -- Handlers).
 
--doc "A handler must not be in both lists.".
+-doc "A handler must be in one list only.".
 t_classification_is_unambiguous(_Config) ->
-    Unrestricted = emqx_dashboard_rbac:unrestricted_admin_handlers(),
-    ?assertEqual([], [H || H <- feature_scope_handlers(), lists:member(H, Unrestricted)]).
+    Classified = classified_handlers(),
+    ?assertEqual([], Classified -- lists:usort(Classified)).
 
 -doc """
 The call graph must find each handler that is known to write the configuration.
@@ -91,18 +104,66 @@ modules have no debug information.
 t_known_config_writers_are_detected(Config) ->
     %% This handler reads the complete configuration and writes nothing.
     ReadOnly = [{emqx_mt_api, post, '/mt/bulk_export_ns_configs'}],
-    Known =
-        (emqx_dashboard_rbac:unrestricted_admin_handlers() -- ReadOnly) ++
-            feature_scope_handlers(),
+    Known = classified_handlers() -- ReadOnly,
     Missed = [
         H
      || {Module, _, Function} = H <- Known, not is_config_writer(Module, Function, Config)
     ],
     ?assertEqual([], Missed).
 
+-doc """
+The call graph must follow a call to an imported function. Such a call has no
+module name in the source.
+""".
+t_imported_calls_are_followed(Config) ->
+    Module = emqx_dashboard_rbac_config_write_fixture,
+    Dir = ?config(priv_dir, Config),
+    Source = filename:join(Dir, atom_to_list(Module) ++ ".erl"),
+    ok = file:write_file(
+        Source,
+        ~"""
+    -module(emqx_dashboard_rbac_config_write_fixture).
+    -export([qualified/0, imported/0, via_local/0, no_write/0]).
+    -import(emqx_conf, [update/3]).
+    qualified() -> emqx_conf:update([root], #{}, #{}).
+    imported() -> update([root], #{}, #{}).
+    via_local() -> imported().
+    no_write() -> ok.
+    """
+    ),
+    {ok, Module} = compile:file(Source, [debug_info, {outdir, Dir}]),
+    Writers = config_writers([filename:join(Dir, atom_to_list(Module) ++ ".beam")]),
+    ?assertEqual(
+        [imported, qualified, via_local],
+        lists:sort([Function || {M, Function, 0} <- maps:keys(Writers), M =:= Module])
+    ).
+
 %%--------------------------------------------------------------------
 %% Classification
 %%--------------------------------------------------------------------
+
+classified_handlers() ->
+    emqx_dashboard_rbac:unrestricted_admin_handlers() ++
+        feature_scope_handlers() ++
+        system_scope_handlers().
+
+%% The path of these handlers declares only the `system' scope. The scope check
+%% already limits them to a caller with no scope list or with `system'.
+system_scope_handlers() ->
+    [
+        {emqx_mgmt_api_listeners, delete, crud_listeners_by_id},
+        {emqx_mgmt_api_listeners, post, crud_listeners_by_id},
+        {emqx_mgmt_api_listeners, post, list_listeners},
+        {emqx_mgmt_api_listeners, post, restart_listeners_by_id},
+        {emqx_mgmt_api_listeners, post, start_listeners_by_id},
+        {emqx_mgmt_api_listeners, post, stop_listeners_by_id},
+        {emqx_mgmt_api_listeners, put, crud_listeners_by_id},
+        {emqx_mgmt_api_plugins, post, sync_plugin},
+        {emqx_mgmt_api_plugins, post, update_boot_order},
+        {emqx_mgmt_api_plugins, put, update_plugin},
+        {emqx_otel_api, put, config},
+        {emqx_prometheus_api, put, setting}
+    ].
 
 %% These handlers write the configuration and keep the scope that their path
 %% declares.
@@ -260,21 +321,33 @@ add_callers(Beam, Acc0) ->
         [
             {Callee, {Module, Name, Arity}}
          || {function, _, Name, Arity, Clauses} <- Forms,
-            Callee <- lists:usort(callees(Clauses, Module, []))
+            Callee <- lists:usort(callees(Clauses, {Module, imports(Forms)}, []))
         ]
     ).
 
-callees({call, _, {remote, _, {atom, _, M}, {atom, _, F}}, Args}, Module, Acc) ->
-    callees(Args, Module, [{M, F, length(Args)} | Acc]);
-callees({call, _, {atom, _, F}, Args}, Module, Acc) ->
-    callees(Args, Module, [{Module, F, length(Args)} | Acc]);
-callees({'fun', _, {function, {atom, _, M}, {atom, _, F}, {integer, _, A}}}, _Module, Acc) ->
+%% A call without a module name is a call to an imported function or to a
+%% function of the same module.
+imports(Forms) ->
+    maps:from_list([
+        {NameArity, Module}
+     || {attribute, _, import, {Module, NameArities}} <- Forms, NameArity <- NameArities
+    ]).
+
+local_or_imported(Name, Arity, {Module, Imports}) ->
+    {maps:get({Name, Arity}, Imports, Module), Name, Arity}.
+
+callees({call, _, {remote, _, {atom, _, M}, {atom, _, F}}, Args}, Scope, Acc) ->
+    callees(Args, Scope, [{M, F, length(Args)} | Acc]);
+callees({call, _, {atom, _, F}, Args}, Scope, Acc) ->
+    callees(Args, Scope, [local_or_imported(F, length(Args), Scope) | Acc]);
+callees({'fun', _, {function, {atom, _, M}, {atom, _, F}, {integer, _, A}}}, _Scope, Acc) ->
     [{M, F, A} | Acc];
-callees({'fun', _, {function, F, A}}, Module, Acc) ->
+callees({'fun', _, {function, F, A}}, {Module, _Imports}, Acc) ->
+    %% `fun F/A' cannot refer to an imported function.
     [{Module, F, A} | Acc];
-callees(Form, Module, Acc) when is_tuple(Form) ->
-    callees(tuple_to_list(Form), Module, Acc);
-callees([Form | Rest], Module, Acc) ->
-    callees(Rest, Module, callees(Form, Module, Acc));
-callees(_Form, _Module, Acc) ->
+callees(Form, Scope, Acc) when is_tuple(Form) ->
+    callees(tuple_to_list(Form), Scope, Acc);
+callees([Form | Rest], Scope, Acc) ->
+    callees(Rest, Scope, callees(Form, Scope, Acc));
+callees(_Form, _Scope, Acc) ->
     Acc.
