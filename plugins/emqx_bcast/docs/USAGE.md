@@ -88,28 +88,70 @@ The message reaches all online devices of product `P1`. Offline devices do not r
 
 ### Scenario 3: QoS=1 with Offline Replay
 
-QoS=1 messages are stored for `msg_ttl` (default 15 days) and survive a single
-core failure: the delivery state lives in mria `ram_copies` tables replicated
+For QoS 1, `msg_ttl` (default 15 days) sets the default subscription deadline.
+Cleanup retains expired batches for at least 60 more seconds to let eligible pulls finish.
+Messages survive a single core failure because mria replicates the `ram_copies` tables
 across the cores. A **full cluster restart** does not preserve them — storage is
 in memory by design, so replay from the producer rather than relying on the
 cluster to come back with its backlog. Changing `msg_ttl` only affects messages
 stored after the change; it is not applied retroactively to rows already in the
 tables.
 
-When an offline device reconnects, the plugin automatically replays pending messages in FIFO order.
+Set `MessageExpiryInterval` to the number of seconds after acceptance that
+devices have to subscribe. The plugin replays eligible batches in FIFO order.
+For example, if a batch expires at 12:05:00, a device that subscribed at
+12:04:59 can still pull it through 12:06:00. A device that first subscribes
+at 12:05:00 cannot. Cleanup at 12:05:01 only removes batches that expired
+before 12:04:01. Pending quota remains in use until acknowledgement or cleanup.
+
+A confirmed subscription starts a pull for a clean session. Each device
+has one pull at a time, even when one SUBSCRIBE contains several filters. If a
+subscription changes during a pull, the plugin records it and waits for the
+next ping, subscription or acknowledgement to pull again. New batches can
+still wake the device. When several timely subscriptions match, the plugin
+uses the highest matching QoS, capped at the batch QoS. Once the plugin
+commits a send, resubscribing cannot change that send's QoS or MQTT 5
+subscription identifier. The plugin is the publisher, so MQTT 5 No Local
+subscriptions can receive these messages.
+
+If an eligible pull misses the 60-second grace period, the plugin skips
+the batch and logs `bcast_expired_pull_timeout` at error level. The plugin
+limits repeated errors per node.
 
 ```bash
 # Device list includes both online and offline devices
 curl -su "$API_KEY" \
   -X POST "$HOST/api/v5/plugin_api/emqx_bcast/pub" \
   -H "Content-Type: application/json" \
-  -d '{"Action":"BatchPub","ProductKey":"P1","DeviceName":["online_device","offline_device"],"MessageContent":"SGVsbG8=","Qos":1}'
+  -d '{"Action":"BatchPub","ProductKey":"P1","DeviceName":["online_device","offline_device"],"MessageContent":"SGVsbG8=","Qos":1,"MessageExpiryInterval":60}'
 ```
 
 - `online_device` -- the core broadcasts a trigger, the node serving the device pulls the delivery and waits for PUBACK
-- `offline_device` -- stored in core Mnesia, pulled and delivered when the device reconnects and subscribes
+- `offline_device` can receive this batch if it reconnects and subscribes before the 60 seconds expire.
 
 The delivery record is automatically deleted once all devices have acknowledged. A `200` response means the request was accepted into the node-local intake queue; the promoter commits the QoS=1 message and delivery rows to mria asynchronously (that mria commit is the durability point, and a QoS=1 request queued but not yet committed can be lost if its node crashes), and actual delivery completes after that. BatchPub QoS=1 is at-least-once, so clients should tolerate duplicate delivery around reconnect/takeover windows.
+
+#### Session requirements
+
+For a resumed session or a connection with a nonzero session expiry, the
+plugin waits for the first MQTT PINGREQ before it pulls QoS 1 batches.
+This includes MQTT 3.1.1 clients with `Clean Session=false` under the
+default broker settings. If the plugin restarts while the connection stays
+open, send another PINGREQ after startup to resume delivery.
+
+The plugin compares the time the subscription took effect with `ExpiresAt`.
+For a restored subscription it uses the time the session resumed. If the
+subscription was already active when the plugin started, it uses the time
+it first observed that subscription after startup. This must be before
+`ExpiresAt`. The 60-second grace period gives eligible clients time to
+finish pulling. Sending a PINGREQ does not extend either deadline.
+
+**Known limitation with Durable Sessions.** Use in-memory sessions for
+BatchPub QoS 1. With `durable_sessions.enable = true`, a client using the
+Durable Sessions engine can receive the first message but stall on the
+next one. Its PUBACK hook does not carry the original delivery ID, so
+the plugin cannot match the acknowledgement. PINGREQ does not acknowledge
+messages. In-memory sessions can resume with Durable Sessions disabled.
 
 ### Scenario 4: QoS=0 Fire-and-Forget
 
@@ -155,7 +197,7 @@ durable commit point, `ttl_expired`/`canceled` close the ledger):
 |-----------|---------|-------------|
 | `broadcast_topic` | `/sys/broadcast/${productKey}` | Topic template for PubBroadcast |
 | `batch_topic` | `/${productKey}/${deviceName}/user/get` | Default topic template for BatchPub |
-| `msg_ttl` | `15d` | Message expiry (delivery record TTL) |
+| `msg_ttl` | `15d` | Default message lifetime and maximum BatchPub `MessageExpiryInterval` |
 | `cleanup_interval` | `60s` | How often to scan for expired records |
 | `max_device_count` | `10000` | Max DeviceName list size per BatchPub call |
 | `max_message_size_broadcast` | `65536` | Max PubBroadcast payload (bytes, 64 KiB) |
@@ -200,15 +242,21 @@ way to change behaviour through them.
 
 **"BAD_API_KEY_OR_SECRET"**: Verify the API key exists and has administrator role. For bootstrap files, restart EMQX after creating the file.
 
-**Messages not delivered to offline devices**: Check that `msg_ttl` hasn't expired. Verify the device's `ProductKey` and `DeviceName` match between the API call and MQTT client connection.
+**Missing messages after reconnect**
 
-**High pending count**: If the live backlog (`sum(queued) + sum(inflight)`)
-grows steadily, check that offline devices reconnect within the TTL
-window (`msg_ttl`); devices that never return are accounted for by
-`ttl_expired` once their TTL passes. If the live gauges
-(`queued`+`inflight`) stall while `wanted` keeps growing, the delivery
-pipeline (pull pools, index owner) is not draining - check node health
-rather than `msg_ttl`.
+Check that the device subscribed before `ExpiresAt` and that its
+`ProductKey` and `DeviceName` match the request. If the request omitted
+`MessageExpiryInterval`, the batch uses the `msg_ttl` in effect at admission.
+For a resumed or persistent session, check the first PINGREQ and the
+[session requirements](#session-requirements).
+
+**High pending count**
+
+If the live backlog (`sum(queued) + sum(inflight)`) grows steadily, check
+whether devices reconnect and subscribe before the batch deadline. Cleanup
+counts unconfirmed deliveries in `ttl_expired` when it reclaims them after
+the 60-second grace period. If the live gauges stall while `wanted` keeps
+growing, check node health and the pull pools and index owners.
 
 
 ## Cluster-wide upgrades and operations

@@ -2,19 +2,37 @@
 
 All notable changes to the emqx_bcast plugin since version `0.1.0` are documented here.
 
-## 0.5.0
+## 0.5.0 (Unreleased)
+
+### Added
+
+- BatchPub accepts an optional [`MessageExpiryInterval`](API.md#action-batchpub) in
+  whole seconds from 1 through `msg_ttl`. For QoS 1, the interval starts
+  after admission. When the request specifies an interval, the response
+  includes it and the batch deadline, `ExpiresAt`, in Unix seconds.
+  Batches that reuse a `MessageId` have independent deadlines. QoS 0
+  validates the interval and ignores it.
 
 ### Changed
 
+- A device qualifies for a QoS 1 batch if a matching subscription became
+  active before the batch deadline. Eligible devices have up to 60 extra
+  seconds to finish pulling. Cleanup retains expired batches during this
+  period, including batches that use the default `msg_ttl`. Pending quota
+  can remain in use until cleanup runs.
+- For resumed sessions and connections with a nonzero session expiry,
+  BatchPub waits for the first PINGREQ the plugin observes on the connection.
+  If the connection stays open across a plugin restart, send another
+  PINGREQ after startup. The plugin uses the time it first observes each
+  existing subscription after startup to determine eligibility.
 - QoS 1 BatchPub no longer waits for each device shard to check capacity.
   A batch can cross the global limit. Further requests receive `429 QuotaExceeded`
   until usage falls below the limit. A full device blocks the entire batch,
   but concurrent requests can exceed the device limit before the index catches up.
-- Batch acknowledgements by delivery. After a restart, replay only targets
-  without stored acknowledgement evidence. The management API's `PendingCount`
+- The plugin groups acknowledgements by delivery. After a restart it skips
+  devices with stored acknowledgements. The management API's `PendingCount`
   can lag until the batch commits.
-- Retry waiting online devices as claim slots open instead of waiting for
-  the next periodic sweep.
+- Online devices waiting for delivery can retry as soon as a claim slot opens.
 
 ### Upgrade notes
 
@@ -22,6 +40,12 @@ Stop and uninstall the old plugin on all nodes before installing 0.5.0.
 Do not mix plugin versions in one cluster. After restart, devices may receive
 QoS 1 messages again if their acknowledgements were still pending at shutdown.
 See the [cluster upgrade procedure](USAGE.md#cluster-wide-upgrades-and-operations).
+
+### Known limitations
+
+- Use in-memory sessions for BatchPub QoS 1. With Durable Sessions, the plugin
+  cannot match PUBACKs to the original delivery, so subsequent messages can
+  stall. See [session requirements](USAGE.md#session-requirements).
 
 ## 0.4.5
 

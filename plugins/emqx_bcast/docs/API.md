@@ -68,7 +68,7 @@ Publishes messages to a specified list of devices, up to 10,000 per call (config
 
 > Messages are delivered directly to the target client processes via internal channels, bypassing ACL checks. Delivery is gated by the device's MQTT subscription: a device that is not subscribed to the delivery topic does not receive the message.
 
-> Delivery is asynchronous: a `200` response means the request was accepted, not that all devices have received the message. For QoS=1, messages to offline devices are stored on core and delivered when the device reconnects.
+> Delivery is asynchronous. A `200` response confirms acceptance. Core nodes store QoS 1 messages for offline devices that reconnect and subscribe before the batch deadline.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
@@ -77,7 +77,8 @@ Publishes messages to a specified list of devices, up to 10,000 per call (config
 | `DeviceName` | [String] | Yes | Target device list, max 10,000 (configurable), must not contain duplicates |
 | `MessageContent` | String | Conditional | Base64-encoded, max 10 KiB binary (API input limit: 13,656 characters). Mutually exclusive with `MessageId` |
 | `MessageId` | String | Conditional | UUID string: hash-derived for newly registered messages and QoS=1 inline content; existing messages retain their stored IDs. Mutually exclusive with `MessageContent` |
-| `Qos` | Integer | No | 0 (default, online only) or 1 (online + offline storage). QoS=1 state lives in `ram_copies` tables: it survives a single core failure but **not** a full cluster restart; entries expire after `msg_ttl` (default 15 days) |
+| `Qos` | Integer | No | 0 (default, online only) or 1 (online + offline storage). QoS 1 state in `ram_copies` survives a single core failure but is lost on a full cluster restart. |
+| `MessageExpiryInterval` | Integer | No | Lifetime of this batch in seconds, from 1 through the configured `msg_ttl` (default 1,296,000 seconds). Defaults to `msg_ttl`. QoS 0 validates the value and ignores it. |
 | `TopicShortName` | String | No | Custom topic suffix |
 | `TopicTemplateName` | String | No | Custom topic template. Higher priority than `TopicShortName` |
 
@@ -86,14 +87,36 @@ Publishes messages to a specified list of devices, up to 10,000 per call (config
 | QoS | Online Devices | Offline Devices | Storage | ACK Tracking |
 |-----|---------------|-----------------|---------|-------------|
 | 0 | Deliver | Skip | None | None |
-| 1 | Deliver + wait PUBACK | Store, replay on reconnect | TTL = `msg_ttl` (default 15 days) | Deleted atomically with its ACK rows when a flush confirms every target device ACKed |
+| 1 | Deliver + wait PUBACK | Replay if subscribed before expiry | `MessageExpiryInterval` or `msg_ttl` plus 60 seconds for pending pulls | Deleted atomically with its ACK rows when a flush confirms every target device ACKed |
 
-For QoS=1 `MessageId` reuse, the admission lookup reads the stored payload from
-the message table and does not change its TTL. A successful promotion extends
-the message expiry to
-`max(current_expiry, request_admission_time + msg_ttl)`. There is no message
-content or TTL cache: configuration is read live, while message state is read
-from the replicated Mnesia tables.
+When a QoS 1 request includes `MessageExpiryInterval`, the response echoes it
+and returns `ExpiresAt` in Unix seconds. All targets share the same deadline,
+calculated after quota admission, just before the plugin queues the batch.
+Omitting the field or using QoS 0 keeps the standard three-field response.
+
+A matching subscription must be active strictly before the batch deadline.
+Subscribing at the deadline is too late, even if the device connected earlier.
+The plugin records each filter separately. A restored subscription becomes
+active when the session resumes. For subscriptions already active when the
+plugin starts, it uses the time it first observes the subscription.
+
+For a resumed session or a connection with a nonzero session expiry,
+QoS 1 pulls wait for the first PINGREQ the plugin observes on that connection.
+If the connection stays open across a plugin restart, the plugin must see
+another PINGREQ after startup. Neither the batch deadline nor the 60-second
+grace period changes. See the
+[session requirements](USAGE.md#session-requirements).
+
+Eligible devices can finish pulling a batch for up to 60 seconds after its
+deadline. This grace period also applies to the default `msg_ttl`.
+Cleanup reclaims batches and shared payloads whose expiry is more than
+60 seconds in the past. Pending quota can stay in use until that sweep.
+
+Reusing a `MessageId` leaves earlier batches' deadlines unchanged. The plugin
+retains the shared payload until the latest expiry, so its expiry in
+`GET /messages/:messageId` can be later than the batch's `ExpiresAt`.
+The interval only controls eligibility for delivery in the plugin. It does
+not set the MQTT 5 Message Expiry Interval property.
 
 ```json
 // Request (inline MessageContent)
@@ -103,15 +126,20 @@ from the replicated Mnesia tables.
   "MessageContent": "SGVsbG8=", "Qos": 1
 }
 
-// Request (MessageId reuse)
+// Request (MessageId reuse with a one-minute lifetime)
 {
   "Action": "BatchPub", "ProductKey": "P1",
   "DeviceName": ["D4", "D5", "D6"],
-  "MessageId": "550e8400-e29b-41d4-a716-446655440000", "Qos": 1
+  "MessageId": "550e8400-e29b-41d4-a716-446655440000", "Qos": 1,
+  "MessageExpiryInterval": 60
 }
 
-// Response
-{ "Success": true, "RequestId": "550e8400-e29b-41d4-a716-446655440000", "MessageId": "550e8400-e29b-41d4-a716-446655440000" }
+// Response to the second request
+{
+  "Success": true, "RequestId": "da6897e1-d025-414c-8db5-a2f3a96ce4a0",
+  "MessageId": "550e8400-e29b-41d4-a716-446655440000",
+  "MessageExpiryInterval": 60, "ExpiresAt": 1797086460
+}
 ```
 
 QoS=1 BatchPub checks the global pending count before charging the batch.
@@ -254,10 +282,10 @@ first page; a malformed non-empty cursor is a client error and returns
 GET /api/v5/plugin_api/emqx_bcast/messages/:messageId
 ```
 
-Returns the same fields as the list, plus `DeliveryCount` (the number of
-still-outstanding delivery records referencing the message, i.e. pending
-deliveries; completed and expired deliveries are not counted). 404
-`MessageNotFound` if unknown.
+Returns the list fields plus `DeliveryCount`, the number of delivery records
+that still reference the message. This includes batches past the subscription
+deadline during the 60-second grace period and until cleanup removes them.
+An unknown message returns 404 `MessageNotFound`.
 
 ### Delete Message
 
@@ -357,6 +385,7 @@ unknown.
 | `MessageNotFound` | 400/404 | MessageId does not exist (400 for refresh or reuse on `POST /pub`; 404 on management endpoints) |
 | `MessageIdContentConflict` | 400 | Both MessageContent and MessageId provided, or neither |
 | `InvalidQos` | 400 | Qos value is not 0 or 1 |
+| `InvalidMessageExpiryInterval` | 400 | BatchPub requires a JSON integer from 1 through `msg_ttl` in seconds. Values such as `0`, `60.0`, `"60"` and `null` are invalid. |
 | `MissingAction` | 400 | Request body does not contain an Action field |
 | `UnknownAction` | 400 | Action value is not recognized |
 | `MessageContentRequired` | 400 | `PubBroadcast` was sent without a `MessageContent` (a broadcast has no `MessageId` to fall back on) |
@@ -422,7 +451,7 @@ its own `delivered` and `acked` even when the cluster has drained.
 |--------|-------|-------------|
 | `bcast_batch_pub_qos1_wanted` | intake | Logical deliveries durably committed to mria (promotion). Ledger base; incremented once per committed device of every batch this node accepted, NOT at API acceptance |
 | `bcast_batch_pub_qos1_delivered` | device | Actual PUBLISH sends by this node (includes redeliveries and the QoS0-subscription auto path) |
-| `bcast_batch_pub_qos1_redelivered` | device | Sends whose core claim attempt number was >= 2 (same logical delivery attempted before: lease expiry, disconnect, unsubscribe, claim-race release) |
+| `bcast_batch_pub_qos1_redelivered` | device | Sends on the second or later claim attempt. A release that reaches the index before the next claim rolls back an unsent attempt. |
 | `bcast_batch_pub_qos1_acked` | device | Matched PUBACKs counted when the core confirms it applied the ACK to the device index. Persistence follows asynchronously. |
 | `bcast_batch_pub_qos1_auto_acked` | device | One automatic confirmation per PUBLISH sent to a QoS 0 subscription, including replays |
 | `bcast_batch_pub_qos1_ttl_expired` | index | Logical deliveries abandoned because the delivery TTL expired before confirmation; counted on the core that reclaims them |
@@ -446,7 +475,11 @@ Recovery skips devices with durable ACKs.
 For example, a batch of two devices can finish with `wanted = 2`, `acked = 3`
 and no backlog after one such replay. The extra count persists until reset.
 Use **`queued + inflight`** for the live backlog. Each node resets its own
-counters on restart. Derive first sends as `delivered - redelivered`.
+counters on restart. Estimate first sends as `delivered - redelivered`.
+If a new connection claims a delivery before the previous worker reports
+a failed send, the index cannot tell whether the first send reached the
+client. The new send counts as a redelivery even if the old worker never
+sent the packet. The late report leaves the new claim intact.
 
 ### Admission counters (request level)
 
