@@ -55,6 +55,8 @@ Common fields: `log` (always `client_activity`), `event`, `time` (UTC), `node`, 
 - Each QUIC data stream has its own topic set and cap. `publishes_over_topic_cap` covers only the
   control stream.
 - After a restart of the plugin, the topics of connected clients are logged again.
+- The plugin tracks topics by a 32-bit hash to limit memory use. If two topics have the same
+  hash, the second one is treated as a repeat.
 
 ## Configuration
 
@@ -78,7 +80,8 @@ rotated, the plugin drops and counts the lines, and tries again after one second
 The lines do not go through the EMQX log. The log level and the log handlers do not affect them,
 and they do not appear in `emqx.log`.
 
-A config change applies at runtime. The plugin refuses a file that it cannot open.
+A config change applies at runtime. The writer sends lines queued before an output change to the
+previous output. The plugin refuses a file that it cannot open.
 
 Build with `make plugin-emqx_client_activity_log`. To pin the plugin, extract the package into the
 plugin install directory, set `node.pinned_plugins = ["emqx_client_activity_log-1.0.0"]`, and

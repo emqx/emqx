@@ -188,7 +188,7 @@ parse_peername(Peername) ->
 check_topic(#message{topic = Topic} = Msg, Peer, Settings) ->
     #{epoch := Epoch, max_topics := Max} = Settings,
     #topics{seen = Seen} = Topics = get_topics(Epoch),
-    %% The random epoch is a salt: a client cannot select two topics with the same hash.
+    %% Use a different salt for each plugin start.
     Hash = erlang:phash2({Epoch, Topic}, ?HASH_RANGE),
     case Seen of
         #{Hash := _} ->
