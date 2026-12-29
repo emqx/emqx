@@ -36,8 +36,8 @@
     "zh": "文件路径"
   },
   "$path_desc": {
-    "en": "Path of the log file. Used when the output is file.",
-    "zh": "日志文件路径，仅在输出为 file 时使用。"
+    "en": "Path of the log file.",
+    "zh": "日志文件路径。"
   },
   "$max_size_mb_label": {
     "en": "File size (MB)",
@@ -63,20 +63,12 @@
     "en": "Maximum number of distinct topics logged for one connection.",
     "zh": "每个连接最多记录的不同主题数量。"
   },
-  "$output_label": {
-    "en": "Output",
-    "zh": "输出"
-  },
-  "$output_desc": {
-    "en": "Where to write the lines.",
-    "zh": "日志行的输出位置。"
-  },
   "$max_queue_bytes_label": {
     "en": "Queue size (bytes)",
     "zh": "队列大小（字节）"
   },
   "$max_queue_bytes_desc": {
-    "en": "Drop events when the lines that wait for output use more bytes than this.",
-    "zh": "等待输出的日志行超过该字节数时丢弃事件。"
+    "en": "Drop events when the lines that wait for the file use more bytes than this.",
+    "zh": "等待写入文件的日志行超过该字节数时丢弃事件。"
   }
 }

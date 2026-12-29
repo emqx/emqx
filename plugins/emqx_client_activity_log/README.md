@@ -63,16 +63,11 @@ Common fields: `log` (always `client_activity`), `event`, `time` (UTC), `node`, 
 ```hocon
 events { connected = true, disconnected = true, subscribed = true, published = true }
 max_topics_per_connection = 1024
-output = "stdout"
 file { path = "${EMQX_LOG_DIR}/client_activity.log", max_size_mb = 100, max_files = 10 }
 max_queue_bytes = 16777216
 ```
 
-`output = "stdout"` writes to the standard output of the node, next to the console log. A log
-collector can select the lines by `"log":"client_activity"`. Use it with a container or with
-`emqx foreground`. `emqx start` sends the standard output to `erlang.log.*`.
-
-`output = "file"` writes to `path`. The older files are `path.1`, `path.2` and so on, up to
+The plugin writes to `file.path`. The older files are `path.1`, `path.2` and so on, up to
 `max_files` files in total. An external tool can also move the file. A file is larger than
 `max_size_mb` only when it holds one line that is larger. When the file cannot be opened, written or
 rotated, the plugin drops and counts the lines, and tries again after one second.
@@ -80,8 +75,8 @@ rotated, the plugin drops and counts the lines, and tries again after one second
 The lines do not go through the EMQX log. The log level and the log handlers do not affect them,
 and they do not appear in `emqx.log`.
 
-A config change applies at runtime. The writer sends lines queued before an output change to the
-previous output. The plugin refuses a file that it cannot open.
+A config change applies at runtime. Lines queued before a path change go to the previous
+file. The plugin refuses a file that it cannot open.
 
 Build with `make plugin-emqx_client_activity_log`. To pin the plugin, extract the package into the
 plugin install directory, set `node.pinned_plugins = ["emqx_client_activity_log-1.0.0"]`, and
@@ -89,8 +84,8 @@ override the defaults in `etc/plugins/emqx_client_activity_log.hocon`.
 
 ## Overload
 
-Clients never wait for the output. The lines wait in a queue of at most `max_queue_bytes`. When the
-output is too slow and the queue is full, the plugin drops new lines and counts them. If the line
+Clients never wait for the file. The lines wait in a queue of at most `max_queue_bytes`. When the
+disk is too slow and the queue is full, the plugin drops new lines and counts them. If the line
 for a new topic is dropped, the next publish to that topic is logged instead. One client that
 subscribes at a high rate can fill the queue and cause drops for other clients.
 
@@ -99,9 +94,9 @@ emqx ctl client_activity_log status
 ```
 
 The command shows the counters of one node since plugin start. `active output` differs from
-`configured output` while the writer still waits for the old output after a config change. `dropped`
-is the number of lines lost to a full queue or an output error. A `published` line that is lost to an
-output error is not written again for the same connection. `failed` is the number of lines that the
+`configured output` while the writer still waits for the old file after a config change. `dropped`
+is the number of lines lost to a full queue or a file error. A `published` line that is lost to a
+file error is not written again for the same connection. `failed` is the number of lines that the
 plugin could not encode, and must stay 0.
 
 ## Cost

@@ -20,6 +20,8 @@ all() ->
     emqx_common_test_helpers:all(?MODULE).
 
 init_per_suite(Config) ->
+    %% The plugin starts with the default path.
+    true = os:putenv("EMQX_LOG_DIR", ?config(priv_dir, Config)),
     Apps = emqx_cth_suite:start(
         [
             emqx_conf,
@@ -42,6 +44,7 @@ init_per_suite(Config) ->
     [{apps, Apps} | Config].
 
 end_per_suite(Config) ->
+    true = os:unsetenv("EMQX_LOG_DIR"),
     emqx_cth_suite:stop(?config(apps, Config)).
 
 init_per_testcase(Case, Config) ->
@@ -532,25 +535,6 @@ t_encode_failure(Config) ->
 %% Output
 %%--------------------------------------------------------------------
 
--doc "The stdout output writes complete JSON lines.".
-t_stdout(Config) ->
-    with_fake_stdout(fun(Device) ->
-        ok = configure(#{<<"output">> => <<"stdout">>}, ?config(path, Config)),
-        C = connect(<<"out">>),
-        ok = emqtt:disconnect(C),
-        ?retry(
-            100,
-            50,
-            ?assertMatch(
-                [
-                    #{<<"log">> := <<"client_activity">>, <<"event">> := <<"connected">>},
-                    #{<<"log">> := <<"client_activity">>, <<"event">> := <<"disconnected">>}
-                ],
-                decode_lines(fake_stdout_output(Device))
-            )
-        )
-    end).
-
 -doc "The writer rotates the file by size and keeps the configured number of files.".
 t_rotation(Config) ->
     Path = ?config(path, Config),
@@ -733,34 +717,20 @@ A config update returns while the writer is blocked. The status shows the old ou
 as the active one until the writer is free.
 """.
 t_change_blocked_output(Config) ->
-    with_fake_stdout(fun(Device) ->
-        Path = ?config(path, Config),
-        ok = configure(#{<<"output">> => <<"stdout">>}, Path),
-        ok = fake_stdout_block(Device),
-        push_numbered(1, 1, 10),
-        ok = configure(#{}, Path),
-        push_numbered(2, 2, 10),
-        ?assertMatch(#{output := #{}}, emqx_client_activity_log_config:settings()),
-        ?assertEqual(stdout, ?WRITER:active_output()),
-        ok = fake_stdout_unblock(Device),
-        ?assertMatch([#{<<"n">> := 2}], wait_lines(Config, 1)),
-        ?assertMatch(#{path := _}, ?WRITER:active_output()),
-        ?assertMatch([#{<<"n">> := 1}], decode_lines(fake_stdout_output(Device)))
-    end).
-
--doc "When the stdout device is gone, the lines are dropped and the writer stays alive.".
-t_stdout_gone(Config) ->
-    Writer = whereis(?WRITER),
-    with_fake_stdout(fun(Device) ->
-        ok = configure(#{<<"output">> => <<"stdout">>}, ?config(path, Config)),
-        _ = sys:get_state(Writer),
-        unlink(Device),
-        exit(Device, kill),
-        push_numbered(1, 3, 10),
-        ?assertMatch(#{queued_bytes := 0}, idle_info()),
-        ?assertMatch(#{dropped := 3, logged := 0}, counters(published)),
-        ?assertEqual(Writer, whereis(?WRITER))
-    end).
+    Path = ?config(path, Config),
+    Path2 = Path ++ "2",
+    _ = sys:get_state(?WRITER),
+    ok = sys:suspend(?WRITER),
+    push_numbered(1, 1, 10),
+    ok = configure(#{}, Path2),
+    push_numbered(2, 2, 10),
+    ?assertMatch(#{output := #{path := Path2}}, emqx_client_activity_log_config:settings()),
+    ?assertMatch(#{path := Path}, ?WRITER:active_output()),
+    ok = sys:resume(?WRITER),
+    ?assertMatch(#{queued_bytes := 0}, idle_info()),
+    ?assertMatch(#{path := Path2}, ?WRITER:active_output()),
+    ?assertMatch([#{<<"n">> := 1}], read_lines(Path)),
+    ?assertMatch([#{<<"n">> := 2}], read_lines(Path2)).
 
 -doc "A config that is not valid is refused, and the settings do not change.".
 t_refuse_config(Config) ->
@@ -774,10 +744,9 @@ t_refuse_config(Config) ->
         [
             #{<<"max_topics_per_connection">> => 0},
             #{<<"max_queue_bytes">> => 1},
-            #{<<"output">> => <<"syslog">>},
             #{<<"events">> => #{<<"connected">> => 1}},
-            #{<<"output">> => <<"file">>, <<"file">> => #{<<"max_files">> => 0}},
-            #{<<"output">> => <<"file">>, <<"file">> => #{<<"path">> => list_to_binary(NotADir)}}
+            #{<<"file">> => #{<<"max_files">> => 0}},
+            #{<<"file">> => #{<<"path">> => list_to_binary(NotADir)}}
         ]
     ),
     ?assertEqual(Before, emqx_client_activity_log_config:settings()).
@@ -788,7 +757,7 @@ t_default_path(Config) ->
     Dir = filename:join(?config(priv_dir, Config), "default_log_dir"),
     true = os:putenv("EMQX_LOG_DIR", Dir),
     try
-        ok = emqx_client_activity_log_app:on_config_changed(#{}, #{<<"output">> => <<"file">>}),
+        ok = emqx_client_activity_log_app:on_config_changed(#{}, #{}),
         #{output := #{path := Path}} = emqx_client_activity_log_config:settings(),
         ?assertEqual(filename:join(Dir, "client_activity.log"), Path)
     after
@@ -808,7 +777,7 @@ t_packaged_config(_Config) ->
     ?assertMatch({ok, _}, emqx_plugins_serde:decode(NameVsn, Avsc, emqx_utils_json:encode(Conf))),
     ?assertEqual(ok, emqx_client_activity_log_app:on_config_changed(#{}, Conf)),
     ?assertMatch(
-        #{output := stdout, max_topics := 1024, max_queue_bytes := 16777216},
+        #{output := #{max_files := 10}, max_topics := 1024, max_queue_bytes := 16777216},
         emqx_client_activity_log_config:settings()
     ).
 
@@ -850,39 +819,33 @@ t_stop_writes_queue(Config) ->
 %%--------------------------------------------------------------------
 
 -doc """
-A blocked stdout does not slow down clients. The queue stays inside its limit,
+A blocked writer does not slow down clients. The queue stays inside its limit,
 the drops are counted, and a dropped topic is logged at its next publish.
 """.
 t_overload(Config) ->
-    with_fake_stdout(fun(Device) ->
-        ok = configure(
-            #{<<"output">> => <<"stdout">>, <<"max_queue_bytes">> => 2097152}, ?config(path, Config)
-        ),
-        ok = fake_stdout_block(Device),
-        C = connect(<<"over">>),
-        %% Fill the queue.
-        push_numbered(1, 30, 100_000),
-        #{dropped := Dropped0} = counters(published),
-        ?assert(Dropped0 > 0),
-        #{queued_bytes := Queued} = ?QUEUE:info(),
-        ?assert(Queued =< 2097152),
-        push_numbered(31, 31, 2097152 - Queued - 100),
-        %% The client gets each PUBACK while the writer is blocked.
-        {Time, _} = timer:tc(fun() ->
-            [{ok, _} = emqtt:publish(C, topic(N), <<"x">>, 1) || N <- lists:seq(1, 100)]
-        end),
-        ?assert(Time < 5_000_000),
-        #{dropped := Dropped1} = counters(published),
-        ?assert(Dropped1 - Dropped0 >= 99),
-        ok = fake_stdout_unblock(Device),
-        ?assertMatch(#{queued_bytes := 0}, idle_info()),
-        {ok, _} = emqtt:publish(C, topic(100), <<"x">>, 1),
-        ?retry(100, 50, begin
-            Topics = [T || #{<<"topic">> := T} <- decode_lines(fake_stdout_output(Device))],
-            ?assert(lists:member(topic(100), Topics))
-        end),
-        ok = emqtt:disconnect(C)
-    end).
+    ok = configure(#{<<"max_queue_bytes">> => 2097152}, ?config(path, Config)),
+    _ = sys:get_state(?WRITER),
+    ok = sys:suspend(?WRITER),
+    C = connect(<<"over">>),
+    %% Fill the queue.
+    push_numbered(1, 30, 100_000),
+    #{dropped := Dropped0} = counters(published),
+    ?assert(Dropped0 > 0),
+    #{queued_bytes := Queued} = ?QUEUE:info(),
+    ?assert(Queued =< 2097152),
+    push_numbered(31, 31, 2097152 - Queued - 100),
+    %% The client gets each PUBACK while the writer is blocked.
+    {Time, _} = timer:tc(fun() ->
+        [{ok, _} = emqtt:publish(C, topic(N), <<"x">>, 1) || N <- lists:seq(1, 100)]
+    end),
+    ?assert(Time < 5_000_000),
+    #{dropped := Dropped1} = counters(published),
+    ?assert(Dropped1 - Dropped0 >= 99),
+    ok = sys:resume(?WRITER),
+    ?assertMatch(#{queued_bytes := 0}, idle_info()),
+    {ok, _} = emqtt:publish(C, topic(100), <<"x">>, 1),
+    ?retry(100, 50, ?assert(lists:member(topic(100), topics(lines(Config))))),
+    ok = emqtt:disconnect(C).
 
 -doc "A line is not encoded when the queue has almost no free space.".
 t_full_queue_skips_encoding(Config) ->
@@ -932,7 +895,6 @@ t_no_writer(_Config) ->
 -doc "The topic set of a connection at the default cap stays small.".
 t_topic_set_memory(Config) ->
     ok = emqx_client_activity_log_app:on_config_changed(#{}, #{
-        <<"output">> => <<"file">>,
         <<"file">> => #{<<"path">> => list_to_binary(?config(path, Config))}
     }),
     [ok = ?APP:on_publish(message(<<"mem">>, topic(N))) || N <- lists:seq(1, 1024)],
@@ -983,7 +945,7 @@ on_exit(Fun) ->
 
 configure(Overrides, Path) ->
     Conf = maps:merge(
-        #{<<"output">> => <<"file">>, <<"file">> => #{<<"path">> => iolist_to_binary(Path)}},
+        #{<<"file">> => #{<<"path">> => iolist_to_binary(Path)}},
         Overrides
     ),
     emqx_client_activity_log_app:on_config_changed(#{}, Conf).
@@ -1081,47 +1043,4 @@ collect_out() ->
     receive
         {out, Data} -> [Data | collect_out()]
     after 0 -> []
-    end.
-
-%% Point the stdout output at a process that keeps what the writer prints.
-with_fake_stdout(Fun) ->
-    Fake = spawn_link(fun() -> fake_stdout_loop(#{out => <<>>, blocked => false}) end),
-    ok = application:set_env(?APP, stdout_device, Fake),
-    try
-        Fun(Fake)
-    after
-        ok = application:unset_env(?APP, stdout_device),
-        unlink(Fake),
-        exit(Fake, kill)
-    end.
-
-fake_stdout_loop(#{out := Out, blocked := Blocked} = St) ->
-    receive
-        {io_request, From, Ref, Request} when not Blocked ->
-            Data = element(3, Request),
-            From ! {io_reply, Ref, ok},
-            fake_stdout_loop(St#{out := iolist_to_binary([Out, Data])});
-        {get, From} ->
-            From ! {out, self(), Out},
-            fake_stdout_loop(St);
-        {block, From, Value} ->
-            From ! {blocked, self()},
-            fake_stdout_loop(St#{blocked := Value})
-    end.
-
-fake_stdout_output(Device) ->
-    Device ! {get, self()},
-    receive
-        {out, Device, Out} -> Out
-    after 5_000 -> error(timeout)
-    end.
-
-fake_stdout_block(Device) -> fake_stdout_set_blocked(Device, true).
-fake_stdout_unblock(Device) -> fake_stdout_set_blocked(Device, false).
-
-fake_stdout_set_blocked(Device, Value) ->
-    Device ! {block, self(), Value},
-    receive
-        {blocked, Device} -> ok
-    after 5_000 -> error(timeout)
     end.

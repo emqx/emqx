@@ -3,9 +3,9 @@
 -module(emqx_client_activity_log_writer).
 
 -moduledoc """
-Write the queued lines to stdout or to a file, and rotate the file.
+Write the queued lines to a file, and rotate the file.
 
-A slow or stalled output blocks only this process. The queue then fills, and
+A slow or stalled disk blocks only this process. The queue then fills, and
 the client processes drop their lines.
 """.
 
@@ -63,8 +63,6 @@ active_output() ->
 
 -doc "Check that the output can be opened. This creates a missing file.".
 -spec check_output(emqx_client_activity_log_config:output()) -> ok | {error, map()}.
-check_output(stdout) ->
-    ok;
 check_output(#{path := Path}) ->
     maybe
         {ok, Fd} ?= open(Path),
@@ -113,8 +111,6 @@ new_state(Output) ->
     ok = application:set_env(?APP, active_output, Output),
     #{
         output => Output,
-        %% Only tests set this env
-        stdout => application:get_env(?APP, stdout_device, user),
         fd => undefined,
         size => 0,
         inode => undefined,
@@ -170,13 +166,6 @@ collect(Types, Lines, Count, Bytes) when Count < ?BATCH_LINES, Bytes < ?BATCH_BY
 collect(Types, Lines, _Count, Bytes) ->
     {Types, lists:reverse(Lines), Bytes, none}.
 
-write(Lines, _Bytes, #{output := stdout, stdout := Device} = State) ->
-    try io:put_chars(Device, Lines) of
-        ok -> {ok, State};
-        {error, Reason} -> {error, Reason, State}
-    catch
-        _:Reason -> {error, Reason, State}
-    end;
 write(Lines, Bytes, State0) ->
     case prepare_file(Bytes, State0) of
         #{fd := undefined, file_error := Reason} = State ->

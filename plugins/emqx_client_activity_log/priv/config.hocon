@@ -5,7 +5,6 @@ events {
   published = true
 }
 max_topics_per_connection = 1024
-output = "stdout"
 file {
   path = "${EMQX_LOG_DIR}/client_activity.log"
   max_size_mb = 100

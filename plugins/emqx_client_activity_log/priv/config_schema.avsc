@@ -78,35 +78,6 @@
       }
     },
     {
-      "name": "output",
-      "type": {
-        "type": "enum",
-        "name": "Output",
-        "symbols": [
-          "stdout",
-          "file"
-        ]
-      },
-      "default": "stdout",
-      "$ui": {
-        "component": "select",
-        "flex": 12,
-        "required": true,
-        "label": "$output_label",
-        "description": "$output_desc",
-        "options": [
-          {
-            "label": "stdout",
-            "value": "stdout"
-          },
-          {
-            "label": "file",
-            "value": "file"
-          }
-        ]
-      }
-    },
-    {
       "name": "file",
       "type": {
         "type": "record",

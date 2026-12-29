@@ -18,6 +18,8 @@ all() ->
     emqx_common_test_helpers:all(?MODULE).
 
 init_per_suite(Config) ->
+    %% The plugin starts with the default path.
+    true = os:putenv("EMQX_LOG_DIR", ?config(priv_dir, Config)),
     Conf = #{
         durable_sessions => #{enable => true},
         listeners => #{
@@ -34,13 +36,14 @@ init_per_suite(Config) ->
     [{apps, Apps} | Config].
 
 end_per_suite(Config) ->
+    true = os:unsetenv("EMQX_LOG_DIR"),
     emqx_cth_suite:stop(?config(apps, Config)).
 
 init_per_testcase(Case, Config) ->
     {ok, _} = application:ensure_all_started(?APP),
     Path = filename:join([?config(priv_dir, Config), Case, "activity.log"]),
     ok = emqx_client_activity_log_app:on_config_changed(#{}, #{
-        <<"output">> => <<"file">>, <<"file">> => #{<<"path">> => list_to_binary(Path)}
+        <<"file">> => #{<<"path">> => list_to_binary(Path)}
     }),
     [{path, Path} | Config].
 

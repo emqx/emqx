@@ -11,8 +11,7 @@ Parse and check the plugin config, and keep the result in a persistent term.
 -export_type([settings/0, output/0]).
 
 -type output() ::
-    stdout
-    | #{path := file:filename_all(), max_bytes := pos_integer(), max_files := pos_integer()}.
+    #{path := file:filename_all(), max_bytes := pos_integer(), max_files := pos_integer()}.
 -type settings() :: #{
     connected := boolean(),
     disconnected := boolean(),
@@ -68,20 +67,15 @@ parse(Raw) ->
         published => bool(<<"published">>, Events),
         max_topics => int(<<"max_topics_per_connection">>, Raw, 1024, 1, 65536),
         max_queue_bytes => int(<<"max_queue_bytes">>, Raw, 16 * ?MB, 2 * ?MB, ?MAX_INT32),
-        output => output(maps:get(<<"output">>, Raw, <<"stdout">>), Raw)
+        output => output(maps:get(<<"file">>, Raw, #{}))
     }.
 
-output(<<"stdout">>, _Raw) ->
-    stdout;
-output(<<"file">>, Raw) ->
-    File = maps:get(<<"file">>, Raw, #{}),
+output(File) ->
     #{
         path => path(maps:get(<<"path">>, File, ?DEFAULT_PATH)),
         max_bytes => ?MB * int(<<"max_size_mb">>, File, 100, 1, 1024 * 1024),
         max_files => int(<<"max_files">>, File, 10, 1, 1000)
-    };
-output(Other, _Raw) ->
-    throw(#{reason => invalid_config, field => <<"output">>, value => Other}).
+    }.
 
 path(<<>>) ->
     path(?DEFAULT_PATH);
