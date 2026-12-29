@@ -184,8 +184,6 @@ start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 -spec get_expiry_time(message()) -> non_neg_integer().
-get_expiry_time(#message{headers = #{properties := #{'Message-Expiry-Interval' := 0}}}) ->
-    0;
 get_expiry_time(#message{
     headers = #{properties := #{'Message-Expiry-Interval' := Interval}},
     timestamp = Ts

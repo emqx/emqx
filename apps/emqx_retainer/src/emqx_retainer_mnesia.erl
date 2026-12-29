@@ -591,7 +591,7 @@ read_messages(Topic) ->
         [] ->
             [];
         [#retained_message{msg = Msg, expiry_time = Et}] ->
-            case Et =:= 0 orelse Et >= erlang:system_time(millisecond) of
+            case Et =:= 0 orelse Et > erlang:system_time(millisecond) of
                 true -> [Msg];
                 false -> []
             end
