@@ -238,17 +238,9 @@ make_bad_req_reply(Reason) ->
 
 -spec is_ok_deliver(
     {_NodeOrShare, _MatchedTopic, emqx_types:deliver_result()}
-    | persisted
-    | consumed
-    | expired
 ) -> boolean().
 is_ok_deliver({_NodeOrShare, _MatchedTopic, ok}) -> true;
 is_ok_deliver({_NodeOrShare, _MatchedTopic, {ok, _}}) -> true;
-is_ok_deliver(persisted) -> true;
-is_ok_deliver(consumed) -> true;
-%% Zero Message Expiry Interval: dropped as expired, but the publish
-%% itself succeeded, mirroring the MQTT acknowledgement.
-is_ok_deliver(expired) -> true;
 is_ok_deliver({_NodeOrShare, _MatchedTopic, {error, _}}) -> false.
 
 %% @hidden Map MQTT publish result reason code to HTTP status code.
@@ -285,7 +277,7 @@ publish_result_to_http_reply(_Message, {error, Reason, _PublishedMsg}) ->
 publish_result_to_http_reply(Message, {ok, PublishResult, _PublishedMsg}) ->
     case lists:any(fun is_ok_deliver/1, PublishResult) of
         true ->
-            %% delivered to at least one subscriber, persisted or consumed
+            %% delivered to at least one subscriber
             OkBody = make_publish_response(Message),
             {?ALL_IS_WELL, OkBody};
         false ->

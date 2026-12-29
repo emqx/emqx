@@ -115,25 +115,6 @@ t_delayed_message(_) ->
     EmptyKey = mnesia:dirty_all_keys(emqx_delayed),
     ?assertEqual([], EmptyKey).
 
--doc """
-A delayed publish with a zero Message Expiry Interval has already
-expired, so `emqx_broker:publish2/2' drops it before the
-`message.publish' chain and it is not stored for delayed publish.
-`emqx_delayed' needs no zero-expiry special case of its own.
-""".
-t_delayed_zero_message_expiry_interval(_) ->
-    Msg0 = emqx_message:make(?MODULE, 1, <<"publish">>, <<"expired">>),
-    Msg1 = emqx_message:set_headers(
-        #{
-            properties => #{'Message-Expiry-Interval' => 0},
-            delayed => #{delay => {interval, 10}}
-        },
-        Msg0
-    ),
-    Msg = emqx_message:set_flag(retain, true, Msg1),
-    ?assertMatch({ok, [expired], #message{topic = <<"publish">>}}, emqx_broker:publish2(Msg)),
-    ?assertEqual([], ets:tab2list(emqx_delayed)).
-
 t_delayed_message_abs_time(_) ->
     Ts0 = integer_to_binary(erlang:system_time(second) + 1),
     DelayedMsg0 = emqx_message:make(

@@ -263,15 +263,7 @@
         {node(), topic(), deliver_result()}
         | {share, topic(), deliver_result()}
         | {emqx_external_broker:dest(), topic(), deliver_result()}
-        | persisted
-        %% No subscriber, but a `message.publish' hook callback marked
-        %% the message consumed, see `emqx_message:mark_consumed/1'.
-        | consumed
-        %% The message had a zero Message Expiry Interval and expired on
-        %% receipt. It was dropped without dispatch, but the publish is
-        %% still acknowledged as MQTT success.
-        | expired
-    ].
+    ].        
 -type publish_result() ::
     publish_routes()
     %% If schema validation failure action is set to `disconnect'.

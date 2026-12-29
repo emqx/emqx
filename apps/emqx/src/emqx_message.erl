@@ -365,7 +365,7 @@ is_expired(
     },
     _
 ) ->
-    Interval =:= 0 orelse elapsed(CreatedAt) > timer:seconds(Interval);
+    elapsed(CreatedAt) > timer:seconds(Interval);
 is_expired(#message{timestamp = CreatedAt}, Zone) ->
     case emqx_config:get_zone_conf(Zone, [mqtt, message_expiry_interval], infinity) of
         infinity -> false;

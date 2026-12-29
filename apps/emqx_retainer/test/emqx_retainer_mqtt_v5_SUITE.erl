@@ -8,6 +8,9 @@
 -compile(nowarn_export_all).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("emqx/include/asserts.hrl").
+-include_lib("emqx/include/emqx.hrl").
+-include_lib("emqx/include/emqx_hooks.hrl").
 -include_lib("common_test/include/ct.hrl").
 
 all() -> emqx_common_test_helpers:all(?MODULE).
@@ -59,63 +62,57 @@ clean_retained(Topic) ->
 %%--------------------------------------------------------------------
 
 -doc """
-A retained publish with a zero Message Expiry Interval is acknowledged as
-success, is not dispatched to a live subscriber, is not stored, and
-deletes the retained message it would have replaced, for both a
-non-empty and an empty payload. A non-retained zero-expiry QoS 2
-publish is likewise acknowledged and not dispatched.
+A retained publish with a zero Message Expiry Interval replaces the
+retained message on the transformed topic, but is already expired,
+so neither an exact-topic nor a wildcard late subscriber replays
+the old value or the expired replacement. Live delivery is not
+affected by this retainer-only expiry handling.
 """.
-t_retained_zero_message_expiry_interval(_) ->
-    Topic = <<"Topic/ZeroExpiry">>,
-    clean_retained(Topic),
-    {ok, Pub} = emqtt:start_link([{proto_ver, v5}]),
-    {ok, _} = emqtt:connect(Pub),
-    {ok, _} = emqtt:publish(
-        Pub, Topic, #{}, <<"old retained">>, [{qos, 1}, {retain, true}]
+t_retained_zero_expiry_replaces_transformed(_) ->
+    InTopic = <<"in/a">>,
+    OutTopic = <<"out/a">>,
+    clean_retained(OutTopic),
+    ok = emqx_hooks:add(
+        'message.publish', {?MODULE, transform_topic, []}, ?HP_MESSAGE_TRANSFORMATION
     ),
-    {ok, Sub} = emqtt:start_link([{proto_ver, v5}]),
-    {ok, _} = emqtt:connect(Sub),
-    {ok, _, _} = emqtt:subscribe(Sub, Topic, 1),
-    [Old] = receive_messages(1),
-    ?assertEqual(<<"old retained">>, maps:get(payload, Old)),
-    {ok, _} = emqtt:publish(
-        Pub,
-        Topic,
-        #{'Message-Expiry-Interval' => 0},
-        <<"expired retained">>,
-        [{qos, 1}, {retain, true}]
-    ),
-    {ok, _} = emqtt:publish(
-        Pub,
-        Topic,
-        #{'Message-Expiry-Interval' => 0},
-        <<"expired live">>,
-        [{qos, 2}, {retain, false}]
-    ),
-    ?assertEqual([], receive_messages(1)),
-    %% Store a retained message again, then clear it with an empty
-    %% zero-expiry retained publish: it must delete the retained
-    %% message without being dispatched to the live subscriber.
-    {ok, _} = emqtt:publish(
-        Pub, Topic, #{}, <<"old retained again">>, [{qos, 1}, {retain, true}]
-    ),
-    [OldAgain] = receive_messages(1),
-    ?assertEqual(<<"old retained again">>, maps:get(payload, OldAgain)),
-    {ok, _} = emqtt:publish(
-        Pub,
-        Topic,
-        #{'Message-Expiry-Interval' => 0},
-        <<>>,
-        [{qos, 1}, {retain, true}]
-    ),
-    ?assertEqual([], receive_messages(1)),
-    ok = emqtt:disconnect(Pub),
-    ok = emqtt:disconnect(Sub),
-    {ok, Sub2} = emqtt:start_link([{proto_ver, v5}]),
-    {ok, _} = emqtt:connect(Sub2),
-    {ok, _, _} = emqtt:subscribe(Sub2, Topic, 1),
-    ?assertEqual([], receive_messages(1)),
-    ok = emqtt:disconnect(Sub2).
+    try
+        {ok, Pub} = emqtt:start_link([{proto_ver, v5}]),
+        {ok, _} = emqtt:connect(Pub),
+        {ok, _} = emqtt:publish(
+            Pub,
+            OutTopic,
+            #{'Message-Expiry-Interval' => 3600},
+            <<"old retained">>,
+            [{qos, 1}, {retain, true}]
+        ),
+        {ok, _} = emqtt:publish(
+            Pub,
+            InTopic,
+            #{'Message-Expiry-Interval' => 0},
+            <<"expired retained">>,
+            [{qos, 1}, {retain, true}]
+        ),
+        %% Poll until the transformed replacement has been stored: the
+        %% exact-topic read returns the old value before that, and the
+        %% expired replacement must not be returned afterwards.
+        ?retry(100, 50, ?assertEqual([], emqx_retainer:read_message(OutTopic))),
+        {ok, Sub} = emqtt:start_link([{proto_ver, v5}]),
+        {ok, _} = emqtt:connect(Sub),
+        {ok, _, _} = emqtt:subscribe(Sub, OutTopic, 1),
+        ?assertEqual([], receive_messages(1)),
+        {ok, _, _} = emqtt:subscribe(Sub, <<"out/#">>, 1),
+        ?assertEqual([], receive_messages(1)),
+        ok = emqtt:disconnect(Pub),
+        ok = emqtt:disconnect(Sub)
+    after
+        ok = emqx_hooks:del('message.publish', {?MODULE, transform_topic}),
+        clean_retained(OutTopic)
+    end.
+
+transform_topic(#message{topic = <<"in/a">>} = Msg) ->
+    {ok, Msg#message{topic = <<"out/a">>}};
+transform_topic(_Msg) ->
+    ok.
 
 t_publish_retain_message(_) ->
     Topic = <<"Topic/A">>,
