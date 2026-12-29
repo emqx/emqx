@@ -39,12 +39,19 @@ start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 -doc """
-Use the output of the current settings. The lines that are already queued go to
-the old output. This call does not wait: the writer can be blocked in a write.
+Queue the new output after any lines that still use the old output.
+The caller can continue while the writer waits for a write to finish.
 """.
 -spec reconfigure() -> ok.
 reconfigure() ->
-    gen_server:cast(?MODULE, reconfigure).
+    #{output := Output} = emqx_client_activity_log_config:settings(),
+    case whereis(?MODULE) of
+        undefined ->
+            ok;
+        Pid ->
+            Pid ! {reconfigure, Output},
+            ok
+    end.
 
 -doc """
 The output that the writer uses now. It differs from the configured output while the
@@ -75,19 +82,19 @@ init([]) ->
     process_flag(trap_exit, true),
     %% The mailbox is the queue. Off the heap, a garbage collection does not copy it.
     process_flag(message_queue_data, off_heap),
-    {ok, new_state()}.
+    #{output := Output} = emqx_client_activity_log_config:settings(),
+    {ok, new_state(Output)}.
 
 handle_call(_Request, _From, State) ->
     {reply, {error, unexpected_call}, State}.
 
-handle_cast(reconfigure, State) ->
-    ok = close(State),
-    {noreply, new_state()};
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
 handle_info({line, Type, Line}, State) ->
     {noreply, write_batch(Type, Line, State)};
+handle_info({reconfigure, Output}, State) ->
+    {noreply, switch_output(Output, State)};
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -98,8 +105,11 @@ terminate(_Reason, State) ->
 %% Internal functions
 %%--------------------------------------------------------------------
 
-new_state() ->
-    #{output := Output} = emqx_client_activity_log_config:settings(),
+switch_output(Output, State) ->
+    ok = close(State),
+    new_state(Output).
+
+new_state(Output) ->
     ok = application:set_env(?APP, active_output, Output),
     #{
         output => Output,
@@ -117,7 +127,8 @@ new_state() ->
 
 drain(State) ->
     receive
-        {line, Type, Line} -> drain(write_batch(Type, Line, State))
+        {line, Type, Line} -> drain(write_batch(Type, Line, State));
+        {reconfigure, Output} -> drain(switch_output(Output, State))
     after 0 -> State
     end.
 
@@ -127,7 +138,9 @@ write_batch(Type, Line, State0) ->
     case Next of
         none ->
             State;
-        {NextType, NextLine} ->
+        {reconfigure, Output} ->
+            switch_output(Output, State);
+        {line, NextType, NextLine} ->
             %% Do not collect again: the writer must return to its other messages.
             write_lines([NextType], [NextLine], byte_size(NextLine), State)
     end.
@@ -142,14 +155,16 @@ write_lines(Types, Lines, Bytes, State0) ->
             log_error("client_activity_log_write_failed", Reason, State)
     end.
 
-%% Take the lines that are already in the mailbox, up to the batch limits. The last line
-%% that does not fit is returned separately. A line larger than the limit is written alone.
+%% A batch ends at the next output change or at either batch limit.
+%% Write a line larger than the limit on its own.
 collect(Types, Lines, Count, Bytes) when Count < ?BATCH_LINES, Bytes < ?BATCH_BYTES ->
     receive
         {line, Type, Line} when Bytes + byte_size(Line) =< ?BATCH_BYTES ->
             collect([Type | Types], [Line | Lines], Count + 1, Bytes + byte_size(Line));
-        {line, Type, Line} ->
-            {Types, lists:reverse(Lines), Bytes, {Type, Line}}
+        {line, _, _} = Next ->
+            {Types, lists:reverse(Lines), Bytes, Next};
+        {reconfigure, _} = Change ->
+            {Types, lists:reverse(Lines), Bytes, Change}
     after 0 -> {Types, lists:reverse(Lines), Bytes, none}
     end;
 collect(Types, Lines, _Count, Bytes) ->
@@ -262,6 +277,8 @@ free_slot(Path, N, Last) ->
             ok;
         {error, Reason} ->
             {error, {File, Reason}};
+        {ok, #file_info{type = Type}} when Type =/= regular ->
+            {error, {File, Type}};
         {ok, _} when N =:= Last ->
             file_result(File, file:delete(File, [raw]));
         {ok, _} ->

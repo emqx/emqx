@@ -298,7 +298,6 @@ t_will_long_clientid_override(Config) ->
 
 -doc "The line of a will message has the username of the connection, not of the CONNECT packet.".
 t_will_replaced_username(Config) ->
-    on_exit(fun() -> erase() end),
     ClientInfo = #{
         protocol => mqtt,
         clientid => <<"c">>,
@@ -649,6 +648,19 @@ t_disk_full(Config) ->
     ?assertMatch(#{queued_bytes := 0}, idle_info()),
     ?assertMatch(#{logged := 0, dropped := 3}, counters(published)).
 
+-doc "A directory at a rotation path stays in place.".
+t_rotation_directory(Config) ->
+    Path = ?config(path, Config),
+    ok = file_config(Path, #{<<"max_size_mb">> => 1, <<"max_files">> => 3}),
+    ok = file:make_dir(Path ++ ".1"),
+    push_numbered(1, 1, 600_000),
+    _ = idle_info(),
+    push_numbered(2, 2, 600_000),
+    _ = idle_info(),
+    ?assert(filelib:is_dir(Path ++ ".1")),
+    ?assertNot(filelib:is_dir(Path ++ ".2")),
+    ?assertMatch(#{logged := 1, dropped := 1}, counters(published)).
+
 -doc "The writer opens a new file after another program moved the file.".
 t_file_moved(Config) ->
     Path = ?config(path, Config),
@@ -683,6 +695,27 @@ t_file_error(Config) ->
 %%--------------------------------------------------------------------
 %% Runtime changes
 %%--------------------------------------------------------------------
+
+-doc "A batch stops at each output change, even when the writer has a backlog.".
+t_output_backlog(Config) ->
+    Path = ?config(path, Config),
+    Path2 = Path ++ ".second",
+    Path3 = Path ++ ".third",
+    _ = sys:get_state(?WRITER),
+    ok = sys:suspend(?WRITER),
+    try
+        push_numbered(1, 1, 10),
+        ok = configure(#{}, Path2),
+        push_numbered(2, 2, 10),
+        ok = configure(#{}, Path3),
+        push_numbered(3, 3, 10)
+    after
+        ok = sys:resume(?WRITER)
+    end,
+    ?assertMatch(#{queued_bytes := 0}, idle_info()),
+    ?assertMatch([#{<<"n">> := 1}], read_lines(Path)),
+    ?assertMatch([#{<<"n">> := 2}], read_lines(Path2)),
+    ?assertMatch([#{<<"n">> := 3}], read_lines(Path3)).
 
 -doc "A config update changes the output of a running plugin.".
 t_change_output(Config) ->
