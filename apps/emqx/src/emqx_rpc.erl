@@ -76,9 +76,9 @@ allow_client_connection(Node) ->
             true;
         false ->
             ?SLOG_THROTTLE(warning, #{
-                msg => rpc_connection_refused,
+                msg => gen_rpc_dial_out_refused,
                 node => Node,
-                reason => no_visible_dist_connection
+                reason => "no_visible_dist_connection"
             }),
             false
     end.
