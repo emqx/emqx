@@ -3796,11 +3796,15 @@ t_batch_pub_qos0_inline(_Config) ->
         <<"ProductKey">> => <<"P1">>,
         <<"DeviceName">> => [<<"D1">>, <<"D2">>],
         <<"MessageContent">> => <<"aGVsbG8=">>,
-        <<"Qos">> => 0
+        <<"Qos">> => 0,
+        <<"MessageExpiryInterval">> => 1
     },
     Request = #{body => Body},
     {ok, 200, _, Resp} = emqx_bcast_api:handle(post, [<<"pub">>], Request),
     ?assert(maps:get(<<"Success">>, Resp)),
+    ?assertEqual(3, map_size(Resp)),
+    ?assertEqual(0, emqx_bcast_index_owner:pending_count()),
+    ?assertEqual([], mnesia:dirty_all_keys(bcast_msg)),
     ?assert(is_binary(maps:get(<<"MessageId">>, Resp))).
 
 -doc "QoS=1 inline BatchPub is accepted.".
@@ -3815,6 +3819,117 @@ t_batch_pub_qos1_inline(_Config) ->
     Request = #{body => Body},
     {ok, 200, _, Resp} = emqx_bcast_api:handle(post, [<<"pub">>], Request),
     ?assert(maps:get(<<"Success">>, Resp)).
+
+-doc "Reject invalid expiry intervals before admitting a QoS 1 batch.".
+t_batch_pub_expiry_validation(_Config) ->
+    try
+        ok = emqx_bcast_config:update(#{<<"msg_ttl">> => <<"60s">>}),
+        lists:foreach(
+            fun(Interval) ->
+                ?assertMatch(
+                    {ok, 400, _, #{<<"Code">> := <<"InvalidMessageExpiryInterval">>}},
+                    expiry_pub(1, <<"invalid">>, #{<<"MessageExpiryInterval">> => Interval})
+                )
+            end,
+            [0, -1, 61, 60.0, <<"60">>, null, false, 1 bsl 100]
+        ),
+        ?assertEqual(0, emqx_bcast_index_owner:pending_count())
+    after
+        init_test_config()
+    end.
+
+-doc "QoS 1 accepts an interval equal to the configured message TTL.".
+t_batch_pub_expiry_max(_Config) ->
+    TTL = emqx_bcast_utils:ttl(),
+    {ok, 200, _, Resp} = expiry_pub(1, <<"limit">>, #{<<"MessageExpiryInterval">> => TTL}),
+    ?assertMatch(#{<<"MessageExpiryInterval">> := TTL, <<"ExpiresAt">> := _}, Resp).
+
+-doc "QoS 0 rejects an invalid expiry interval.".
+t_batch_pub_expiry_qos0_validation(_Config) ->
+    ?assertMatch(
+        {ok, 400, _, #{<<"Code">> := <<"InvalidMessageExpiryInterval">>}},
+        expiry_pub(0, <<"online">>, #{<<"MessageExpiryInterval">> => 0})
+    ).
+
+-doc "Time spent waiting for quota admission does not consume the batch lifetime.".
+t_batch_pub_expiry_after_admit(_Config) ->
+    Caller = self(),
+    Now = emqx_bcast_utils:now_sec(),
+    %% Advance the request clock at admission without delaying the owner.
+    emqx_common_test_helpers:with_mock(
+        emqx_bcast_utils,
+        now_sec,
+        fun
+            () when self() =:= Caller ->
+                case emqx_bcast_intake:charged_ids() of
+                    [] -> Now - 2;
+                    _ -> Now
+                end;
+            () ->
+                meck:passthrough([])
+        end,
+        fun() ->
+            {ok, 200, _, Resp} = expiry_pub(1, <<"admit">>, #{<<"MessageExpiryInterval">> => 1}),
+            ?assertEqual(Now + 1, maps:get(<<"ExpiresAt">>, Resp))
+        end
+    ).
+
+-doc "Omitting the interval uses the effective TTL captured before the payload is decoded.".
+t_batch_pub_expiry_default(_Config) ->
+    ok = meck:new(emqx_bcast_utils, [passthrough, no_link]),
+    try
+        ok = emqx_bcast_config:update(#{<<"msg_ttl">> => <<"0s">>}),
+        ok = meck:expect(emqx_bcast_utils, decode_base64, fun(Content) ->
+            ok = emqx_bcast_config:update(#{<<"msg_ttl">> => <<"60s">>}),
+            meck:passthrough([Content])
+        end),
+        {ok, 200, _, Resp} = expiry_pub(1, <<"default">>, #{}),
+        ?assertEqual(3, map_size(Resp)),
+        #bcast_msg{created_at = Created, expires_at = Expires} = expiry_delivery(<<"default">>),
+        ?assertEqual(15 * 86400, Expires - Created)
+    after
+        meck:unload(emqx_bcast_utils),
+        init_test_config()
+    end.
+
+-doc "Reusing a MessageId gives each batch its own deadline and retains the shared payload.".
+t_batch_pub_expiry_reuse(_Config) ->
+    {ok, 200, _, Resp} = expiry_pub(1, <<"first">>, #{<<"MessageExpiryInterval">> => 120}),
+    #{<<"MessageId">> := Id, <<"MessageExpiryInterval">> := 120, <<"ExpiresAt">> := End} = Resp,
+    First = #bcast_msg{msg_id = Guid, created_at = Start} = expiry_delivery(<<"first">>),
+    ?assertEqual(Start + 120, End),
+    ?assertEqual(End, First#bcast_msg.expires_at),
+    {ok, 200, _, Reused} = expiry_pub(1, <<"second">>, #{
+        <<"MessageId">> => Id, <<"MessageExpiryInterval">> => 1
+    }),
+    #{<<"MessageId">> := Id, <<"MessageExpiryInterval">> := 1, <<"ExpiresAt">> := Short} = Reused,
+    #bcast_msg{msg_id = Guid, created_at = Later, expires_at = Short} = expiry_delivery(
+        <<"second">>
+    ),
+    ?assertEqual(Later + 1, Short),
+    ?assertEqual(First, expiry_delivery(<<"first">>)),
+    ?assertMatch({ok, #bcast_message{expires_at = End}}, emqx_bcast_storage:lookup_message(Guid)).
+
+expiry_pub(Qos, DN, Fields) ->
+    Content =
+        case is_map_key(<<"MessageId">>, Fields) of
+            true -> Fields;
+            false -> Fields#{<<"MessageContent">> => <<"aGVsbG8=">>}
+        end,
+    Body = Content#{
+        <<"Action">> => <<"BatchPub">>,
+        <<"ProductKey">> => <<"P1">>,
+        <<"DeviceName">> => [DN],
+        <<"Qos">> => Qos,
+        <<"TopicTemplateName">> => <<"tpl">>
+    },
+    emqx_bcast_api:handle(post, [<<"pub">>], #{body => Body}).
+
+expiry_delivery(DN) ->
+    ?assert(wait_until(fun() -> indexed_deliveries(<<"P1">>, DN) =/= [] end, 100)),
+    [Did] = indexed_deliveries(<<"P1">>, DN),
+    [Delivery] = mnesia:dirty_read(bcast_msg, Did),
+    Delivery.
 
 -doc "BatchPub by MessageId reuses the stored payload and returns the id.".
 t_batch_pub_messageid_reuse(_Config) ->
@@ -6656,14 +6771,14 @@ t_empty_acked_evidence_skips_device_partitioning(_Config) ->
     end,
     ?assertEqual(0, atomics:get(Calls, 1)).
 
--doc "A claim reads only the message ID and topic template from the delivery row.".
+-doc "A claim reads only the message ID, topic template and expiry from the delivery row.".
 t_claim_projection_avoids_full_canonical_lookup(_Config) ->
     PK = <<"PCLAIMPROJ">>,
     [DN] = same_shard_dns(PK, 7, 1),
     {_ApiMsgId, MsgGuid} = create_test_msg(<<"claim projection">>),
     Did = emqx_bcast_utils:gen_guid(),
     DeviceNames = [DN | [<<"unused-", (integer_to_binary(I))/binary>> || I <- lists:seq(1, 10000)]],
-    {ok, _} = create_tpl_delivery(Did, MsgGuid, PK, DeviceNames),
+    {ok, #bcast_msg{expires_at = ExpiresAt}} = create_tpl_delivery(Did, MsgGuid, PK, DeviceNames),
     ClaimPid = whereis(index_shard_name(emqx_bcast_index_owner:shard_of({PK, DN}))),
     Parent = self(),
     Tracer = spawn(fun() -> claim_projection_tracer(Parent) end),
@@ -6681,7 +6796,7 @@ t_claim_projection_avoids_full_canonical_lookup(_Config) ->
             {projection_calls, Calls} ->
                 ?assertEqual([], [Args || {lookup, [bcast_msg, _] = Args} <- Calls]),
                 ?assertMatch(
-                    [[[MsgGuid, <<"tpl">>]]],
+                    [[[MsgGuid, <<"tpl">>, ExpiresAt]]],
                     [Result || {return_from, {ets, select, 2}, Result} <- Calls]
                 )
         after 5000 -> ct:fail(missing_claim_projection_trace)

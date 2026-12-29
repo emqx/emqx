@@ -3410,14 +3410,18 @@ claim_check(State, Key, Did, Key3, Ts, Now, Topics, PK, DN, Tag) ->
                 delivery_id = Did,
                 msg_id = '$1',
                 topic_template = '$2',
+                expires_at = '$3',
                 _ = '_'
             },
             [],
-            [['$1', '$2']]
+            [['$1', '$2', '$3']]
         }
     ],
     case ets:select(?TAB_MSG_REC, Projection) of
-        [[MsgId, Tpl]] ->
+        [[_, _, ExpiresAt]] when ExpiresAt =< Now div 1000 ->
+            %% Skip this batch until cleanup releases its quota and counts the expiry.
+            {retry, State};
+        [[MsgId, Tpl, _]] ->
             Topic = emqx_bcast_utils:expand_topic(Tpl, PK, DN),
             case topics_match(Topic, Topics) of
                 false ->
