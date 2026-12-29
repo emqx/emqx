@@ -910,6 +910,7 @@ expected_conn_conf(Listener, Zone) ->
         active_n = ActiveN,
         sendq_watermark = Watermark,
         hibernate_after = emqx_config:get_zone_conf(Zone, [mqtt, hibernate_after]),
+        minor_gc_every = emqx_config:get_zone_conf(Zone, [mqtt, minor_gc_every]),
         minor_gc_after = emqx_config:get_zone_conf(Zone, [mqtt, minor_gc_after]),
         force_gc =
             case emqx_config:get_zone_conf(Zone, [force_gc]) of

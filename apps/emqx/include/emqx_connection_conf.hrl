@@ -19,6 +19,8 @@
     sendq_watermark :: non_neg_integer(),
     %% Hibernate connection process if inactive for
     hibernate_after :: integer() | infinity,
+    %% Run a minor GC after the connection has handled this many messages
+    minor_gc_every :: pos_integer() | infinity,
     %% Run a minor GC after this period of mailbox inactivity
     minor_gc_after :: non_neg_integer() | infinity,
     %% Forced GC thresholds, `false` if disabled

@@ -112,7 +112,8 @@ groups() ->
         ]},
         {subscribe, [parallel], [
             t_serialize_parse_subscribe,
-            t_serialize_parse_subscribe_v5
+            t_serialize_parse_subscribe_v5,
+            t_parse_subscribe_truncated_topic_filter
         ]},
         {suback, [parallel], [
             t_serialize_parse_suback,
@@ -120,7 +121,8 @@ groups() ->
         ]},
         {unsubscribe, [parallel], [
             t_serialize_parse_unsubscribe,
-            t_serialize_parse_unsubscribe_v5
+            t_serialize_parse_unsubscribe_v5,
+            t_parse_unsubscribe_truncated_topic_filter
         ]},
         {unsuback, [parallel], [
             t_serialize_parse_unsuback,
@@ -1373,6 +1375,39 @@ t_serialize_parse_subscribe_v5(_) ->
     Packet = ?SUBSCRIBE_PACKET(3, #{'Subscription-Identifier' => 16#FFFFFFF}, TopicFilters),
     ?assertEqual(Packet, parse_serialize(Packet, #{version => ?MQTT_PROTO_V5})).
 
+-doc """
+A SUBSCRIBE whose last topic filter entry is cut short is malformed, in MQTT
+3.1.1 and 5, with and without strict mode. The entries before it are not
+returned on their own.
+""".
+t_parse_subscribe_truncated_topic_filter(_) ->
+    %% packet id 1, then filter "a" with QoS 0
+    Filter = <<0, 1, $a, 0>>,
+    Tails = [
+        %% the length says 10 bytes, 2 follow
+        <<0, 10, $b, $c>>,
+        %% the topic is complete, the options byte is missing
+        <<0, 1, $b>>,
+        %% half of a length
+        <<0>>
+    ],
+    lists:foreach(
+        fun({Opts, Tail}) ->
+            Body = <<0, 1, (properties_prefix(Opts))/binary, Filter/binary>>,
+            ?assertMatch(
+                #mqtt_packet{
+                    variable = #mqtt_packet_subscribe{topic_filters = [{<<"a">>, #{qos := 0}}]}
+                },
+                parse_to_packet(short_frame(16#82, Body), Opts)
+            ),
+            ?ASSERT_FRAME_THROW(
+                #{cause := malformed_topic_filter},
+                parse_to_packet(short_frame(16#82, <<Body/binary, Tail/binary>>), Opts)
+            )
+        end,
+        [{Opts, Tail} || Opts <- truncated_topic_filter_opts(), Tail <- Tails]
+    ).
+
 t_serialize_parse_suback(_) ->
     Packet = ?SUBACK_PACKET(10, [?QOS_0, ?QOS_1, 128]),
     ?assertEqual(Packet, parse_serialize(Packet)),
@@ -1412,6 +1447,49 @@ t_serialize_parse_unsubscribe_v5(_) ->
     Props = #{'User-Property' => [{<<"key">>, <<"val">>}]},
     Packet = ?UNSUBSCRIBE_PACKET(10, Props, [<<"Topic1">>, <<"Topic2">>]),
     ?assertEqual(Packet, parse_serialize(Packet, #{version => ?MQTT_PROTO_V5})).
+
+-doc """
+An UNSUBSCRIBE whose last topic filter entry is cut short is malformed, in MQTT
+3.1.1 and 5, with and without strict mode. The entries before it are not
+returned on their own.
+""".
+t_parse_unsubscribe_truncated_topic_filter(_) ->
+    %% packet id 1, then filter "a"
+    Filter = <<0, 1, $a>>,
+    Tails = [
+        %% the length says 10 bytes, 2 follow
+        <<0, 10, $b, $c>>,
+        %% half of a length
+        <<0>>
+    ],
+    lists:foreach(
+        fun({Opts, Tail}) ->
+            Body = <<0, 1, (properties_prefix(Opts))/binary, Filter/binary>>,
+            ?assertMatch(
+                #mqtt_packet{variable = #mqtt_packet_unsubscribe{topic_filters = [<<"a">>]}},
+                parse_to_packet(short_frame(16#A2, Body), Opts)
+            ),
+            ?ASSERT_FRAME_THROW(
+                #{cause := malformed_topic_filter},
+                parse_to_packet(short_frame(16#A2, <<Body/binary, Tail/binary>>), Opts)
+            )
+        end,
+        [{Opts, Tail} || Opts <- truncated_topic_filter_opts(), Tail <- Tails]
+    ).
+
+truncated_topic_filter_opts() ->
+    [
+        #{strict_mode => StrictMode, version => Ver}
+     || Ver <- [?MQTT_PROTO_V4, ?MQTT_PROTO_V5], StrictMode <- [true, false]
+    ].
+
+%% An empty property list in MQTT 5, nothing before.
+properties_prefix(#{version := ?MQTT_PROTO_V5}) -> <<0>>;
+properties_prefix(_) -> <<>>.
+
+%% A packet with a Remaining Length below 128, so it fits in one byte.
+short_frame(FirstByte, Body) when byte_size(Body) < 128 ->
+    <<FirstByte, (byte_size(Body)), Body/binary>>.
 
 t_serialize_parse_unsuback(_) ->
     Packet = ?UNSUBACK_PACKET(10),

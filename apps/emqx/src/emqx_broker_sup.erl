@@ -17,7 +17,6 @@
 -define(dispatcher_pool, dispatcher_pool).
 
 start_link() ->
-    ok = mria:wait_for_tables(emqx_shared_sub:create_tables()),
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
 get_broker_pool_workers() ->
@@ -84,20 +83,11 @@ init([]) ->
     ]),
 
     %% Shared subscription
-    SharedSub = #{
-        id => shared_sub,
-        start => {emqx_shared_sub, start_link, []},
-        restart => permanent,
-        shutdown => 2000,
-        type => worker,
-        modules => [emqx_shared_sub]
-    },
-    SharedSubPostStart = #{
-        id => shared_sub_post_start,
-        start => {emqx_shared_sub, post_start, []},
-        restart => transient,
-        shutdown => brutal_kill,
-        type => worker
+    SharedSubSup = #{
+        id => emqx_shared_sub_sup,
+        start => {emqx_shared_sub_sup, start_link, []},
+        shutdown => infinity,
+        type => supervisor
     },
 
     %% Broker helper
@@ -132,8 +122,7 @@ init([]) ->
             SyncerPool,
             BrokerPool,
             DispatcherPool,
-            SharedSub,
-            SharedSubPostStart,
+            SharedSubSup,
             Helper,
             ExclusiveSub
         ]}}.

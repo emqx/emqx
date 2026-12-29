@@ -4388,11 +4388,20 @@ mqtt_general() ->
                     desc => ?DESC(mqtt_min_heap_size)
                 }
             )},
+        {"minor_gc_every",
+            sc(
+                hoconsc:union([infinity, pos_integer()]),
+                #{
+                    default => 4,
+                    importance => ?IMPORTANCE_LOW,
+                    desc => ?DESC(mqtt_minor_gc_every)
+                }
+            )},
         {"minor_gc_after",
             sc(
                 hoconsc:union([infinity, timeout_duration_ms()]),
                 #{
-                    default => <<"10ms">>,
+                    default => infinity,
                     importance => ?IMPORTANCE_LOW,
                     desc => ?DESC(mqtt_minor_gc_after)
                 }
