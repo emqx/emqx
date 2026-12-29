@@ -36,6 +36,10 @@ A caller never waits for the writer.
 
 -define(ERROR_LOG_INTERVAL_S, 60).
 
+%% The queue counts as full when less space is free. Most lines are shorter. Without this
+%% margin, each new line is encoded and then dropped when the free space is a bit too small.
+-define(MIN_FREE_BYTES, 1024).
+
 -doc "Create the counters, or set them to zero at a restart of the plugin.".
 -spec create() -> ok.
 create() ->
@@ -56,7 +60,7 @@ is full. A crash of `Encode` is counted and does not reach the caller.
 push(Type, Encode) ->
     Ref = ref(),
     #{max_queue_bytes := Max} = emqx_client_activity_log_config:settings(),
-    case atomics:get(Ref, ?BYTES) >= Max of
+    case atomics:get(Ref, ?BYTES) > Max - ?MIN_FREE_BYTES of
         true -> drop(Ref, Type);
         false -> encode_and_send(Ref, Type, Encode, Max)
     end.

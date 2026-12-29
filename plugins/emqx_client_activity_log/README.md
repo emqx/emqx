@@ -47,9 +47,11 @@ Common fields: `log` (always `client_activity`), `event`, `time` (UTC), `node`, 
   message transformation. `topic_filter` is the filter after topic rewrite. A message can still be
   dropped after it is logged, for example by schema validation.
 - A delayed publish is logged once, when the client sends it, without the `$delayed` prefix.
-- A will message is logged as a publish. The line can come after the `disconnected` line. For a
-  durable session the address is not known at that point, so `peerhost` and `peerport` are `null`,
-  and `clientid` is the one in the CONNECT packet, which is empty when the broker assigned the ID.
+- A will message is logged as a publish. The line can come after the `disconnected` line.
+- For a durable session, each will message is logged, also when the connection published to the
+  topic before. `peerhost` and `peerport` are `null`, because the address is not known at that
+  point. `clientid` and `username` are those of the CONNECT packet, so `clientid` is empty when the
+  broker assigned the ID.
 - Each QUIC data stream has its own topic set and cap. `publishes_over_topic_cap` covers only the
   control stream.
 - After a restart of the plugin, the topics of connected clients are logged again.
@@ -69,7 +71,9 @@ collector can select the lines by `"log":"client_activity"`. Use it with a conta
 `emqx foreground`. `emqx start` sends the standard output to `erlang.log.*`.
 
 `output = "file"` writes to `path`. The older files are `path.1`, `path.2` and so on, up to
-`max_files` files in total. An external tool can also move the file.
+`max_files` files in total. An external tool can also move the file. A file is larger than
+`max_size_mb` only when it holds one line that is larger. When the file cannot be opened, written or
+rotated, the plugin drops and counts the lines, and tries again after one second.
 
 The lines do not go through the EMQX log. The log level and the log handlers do not affect them,
 and they do not appear in `emqx.log`.
@@ -92,9 +96,10 @@ emqx ctl client_activity_log status
 ```
 
 The command shows the counters of one node since plugin start. `active output` differs from
-`configured output` while the writer still waits for the old output after a config change. `dropped` is the number of lines
-lost to a full queue or a write error. `failed` is the number of lines that the plugin could not
-encode, and must stay 0.
+`configured output` while the writer still waits for the old output after a config change. `dropped`
+is the number of lines lost to a full queue or an output error. A `published` line that is lost to an
+output error is not written again for the same connection. `failed` is the number of lines that the
+plugin could not encode, and must stay 0.
 
 ## Cost
 
@@ -103,12 +108,13 @@ the topic in the set of the connection.
 
 | Build and plugin state | QoS 1 publish to a topic already seen (reductions/msg, lower is better) | QoS 1 publish to a new topic (reductions/msg, lower is better) |
 |---|---|---|
-| EMQX 6.3.4-rc.3, hooks removed (baseline) | 889 | 882 |
-| EMQX 6.3.4-rc.3, plugin 1.0.0, only `published` enabled | 905 | 1213 |
-| EMQX 6.3.4-rc.3, plugin 1.0.0, all events enabled | 905 | 1207 |
+| EMQX 6.3.4, hooks removed (baseline) | 915 | 907 |
+| EMQX 6.3.4, plugin 1.0.0, only `published` enabled | 934 | 1253 |
+| EMQX 6.3.4, plugin 1.0.0, all events enabled | 934 | 1247 |
 
 The table shows the work of the connection process: the median of 5 runs, with a spread of at most
-2 reductions/msg. It does not include the writer process.
+7 reductions/msg. It does not include the writer process.
 
 Each distinct topic of a connection uses about 30 bytes, and no copy of the topic. The worst case is
 connections × `max_topics_per_connection` × 30 bytes: about 30 KB for a connection at the default cap.
+A disconnected client with a persistent session uses 4 bytes for each topic until its session ends.

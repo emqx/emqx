@@ -245,7 +245,6 @@ t_will_message(Config) ->
 -doc """
 The line of a will message has the client ID of the connection, also when the CONNECT
 packet has no client ID, when the ID is replaced, and when the ID is long.
-topic is not logged again when the connection already published to it.
 """.
 t_will_clientid(Config) ->
     LongId = binary:copy(<<"long">>, 50),
@@ -278,6 +277,84 @@ t_will_clientid(Config) ->
         end,
         lists:enumerate(Cases)
     ).
+
+-doc """
+The line of a will message has the full client ID when the broker replaced it with a
+long one, also when connected events are off.
+""".
+t_will_long_clientid_override(Config) ->
+    {ok, Expression} = emqx_variform:compile(<<"username">>),
+    Override = fun(Value) ->
+        emqx_config:put_zone_conf(default, [mqtt, clientid_override], Value)
+    end,
+    on_exit(fun() -> Override(disabled) end),
+    ok = Override(Expression),
+    ok = configure(#{<<"events">> => #{<<"connected">> => false}}, ?config(path, Config)),
+    Id = binary:copy(<<"q">>, 80),
+    C = connect(<<"orig">>, #{username => Id, will_topic => <<"w">>, will_payload => <<"x">>}),
+    ok = emqtt:disconnect(C, 4),
+    ?assertMatch([#{<<"clientid">> := Id}], wait_events(Config, <<"published">>, 1)),
+    ?assertMatch([#{<<"clientid">> := Id}], wait_events(Config, <<"disconnected">>, 1)).
+
+-doc "The line of a will message has the username of the connection, not of the CONNECT packet.".
+t_will_replaced_username(Config) ->
+    on_exit(fun() -> erase() end),
+    ClientInfo = #{
+        protocol => mqtt,
+        clientid => <<"c">>,
+        username => <<"new">>,
+        peerhost => {127, 0, 0, 1},
+        peerport => 1234
+    },
+    ok = ?APP:on_connected(ClientInfo, #{}),
+    Headers = #{username => <<"old">>, properties => #{}},
+    ok = ?APP:on_publish(emqx_message:make(<<>>, 0, <<"w">>, <<>>, #{}, Headers)),
+    Keys = [<<"clientid">>, <<"username">>, <<"peerhost">>, <<"peerport">>],
+    [Connected, Will] = wait_lines(Config, 2),
+    ?assertMatch(#{<<"username">> := <<"new">>, <<"topic">> := <<"w">>}, Will),
+    ?assertEqual(maps:with(Keys, Connected), maps:with(Keys, Will)).
+
+-doc "The will message of a client that connected before the plugin started is logged.".
+t_will_connected_before_start(Config) ->
+    ok = application:stop(?APP),
+    Id = binary:copy(<<"long">>, 50),
+    C = connect(Id, #{username => <<"u">>, will_topic => <<"w">>, will_payload => <<"x">>}),
+    ok = application:start(?APP),
+    ok = configure(#{}, ?config(path, Config)),
+    ok = emqtt:disconnect(C, 4),
+    [Disconnected] = wait_events(Config, <<"disconnected">>, 1),
+    [Will] = wait_events(Config, <<"published">>, 1),
+    Keys = [<<"clientid">>, <<"username">>, <<"peerhost">>, <<"peerport">>],
+    ?assertMatch(#{<<"clientid">> := Id, <<"topic">> := <<"w">>}, Will),
+    ?assertEqual(maps:with(Keys, Disconnected), maps:with(Keys, Will)).
+
+-doc """
+A delayed will message is published after the disconnect. It is logged only when the
+connection did not publish to the topic before.
+""".
+t_delayed_will(Config) ->
+    Sub = connect(<<"dwsub">>),
+    {ok, _, _} = emqtt:subscribe(Sub, <<"dw/#">>, 1),
+    lists:foreach(
+        fun({N, WillTopic, Expected}) ->
+            C = connect(<<"dw">>, #{
+                will_topic => WillTopic,
+                will_payload => <<"will">>,
+                properties => #{'Session-Expiry-Interval' => 60},
+                will_props => #{'Will-Delay-Interval' => 1}
+            }),
+            {ok, _} = emqtt:publish(C, <<"dw/seen">>, <<"x">>, 1),
+            %% The PUBACK does not wait for the writer. Each connection logs this topic once.
+            Before = length(wait_events(Config, <<"published">>, N)),
+            ok = emqtt:disconnect(C, 4),
+            _ = wait_events(Config, <<"disconnected">>, N),
+            ?assertReceive({publish, #{topic := WillTopic, payload := <<"will">>}}, 10_000),
+            _ = idle_info(),
+            ?assertEqual(Expected, topics(lists:nthtail(Before, published(Config))))
+        end,
+        [{1, <<"dw/seen">>, []}, {2, <<"dw/new">>, [<<"dw/new">>]}]
+    ),
+    ok = emqtt:disconnect(Sub).
 
 -doc "A peer address that cannot be parsed gives a null peer and no crash.".
 t_will_unknown_peer(Config) ->
@@ -479,7 +556,9 @@ t_stdout(Config) ->
 t_rotation(Config) ->
     Path = ?config(path, Config),
     ok = file_config(Path, #{<<"max_size_mb">> => 1, <<"max_files">> => 3}),
+    ok = sys:suspend(?WRITER),
     push_numbered(1, 60, 100_000),
+    ok = sys:resume(?WRITER),
     ?retry(100, 50, ?assertMatch(#{logged := 60}, counters(published))),
     ?assertEqual(["activity.log", "activity.log.1", "activity.log.2"], list_dir(Path)),
     [?assert(filelib:file_size(F) =< 1048576) || F <- [Path, Path ++ ".1", Path ++ ".2"]],
@@ -493,6 +572,82 @@ t_rotation(Config) ->
     ok = file_config(Path, #{<<"max_size_mb">> => 1, <<"max_files">> => 1}),
     push_numbered(61, 61, 10),
     ?retry(100, 50, ?assertEqual(["activity.log"], list_dir(Path))).
+
+-doc "A batch of queued lines does not make the file larger than its limit.".
+t_rotation_batch_limit(Config) ->
+    Path = ?config(path, Config),
+    ok = file_config(Path, #{<<"max_size_mb">> => 1, <<"max_files">> => 3}),
+    ok = sys:suspend(?WRITER),
+    push_numbered(1, 21, 50_000),
+    ok = sys:resume(?WRITER),
+    ?assertMatch(#{queued_bytes := 0}, idle_info()),
+    ?assertMatch(#{logged := 21, dropped := 0}, counters(published)),
+    ?assertEqual(["activity.log", "activity.log.1"], list_dir(Path)),
+    [?assert(filelib:file_size(F) =< 1048576) || F <- [Path, Path ++ ".1"]],
+    ?assertEqual(
+        lists:seq(1, 21),
+        [N || F <- [Path ++ ".1", Path], #{<<"n">> := N} <- read_lines(F)]
+    ).
+
+-doc "A line larger than the file limit is written, alone in its file.".
+t_rotation_oversize_line(Config) ->
+    Path = ?config(path, Config),
+    ok = file_config(Path, #{<<"max_size_mb">> => 1, <<"max_files">> => 3}),
+    ok = sys:suspend(?WRITER),
+    push_numbered(1, 1, 10),
+    push_numbered(2, 2, 1_100_000),
+    push_numbered(3, 3, 10),
+    ok = sys:resume(?WRITER),
+    ?assertMatch(#{queued_bytes := 0}, idle_info()),
+    ?assertEqual(
+        [[1], [2], [3]],
+        [[N || #{<<"n">> := N} <- read_lines(F)] || F <- [Path ++ ".2", Path ++ ".1", Path]]
+    ).
+
+-doc """
+When a rotation fails, the file does not grow over its limit, the lines are dropped and
+counted, and no rotated file is lost. The rotation works again after the cause is gone.
+""".
+t_rotation_error(Config) ->
+    Path = ?config(path, Config),
+    Blocker = Path ++ ".2",
+    ok = filelib:ensure_path(Blocker),
+    ok = file:write_file(Path ++ ".1", <<"{\"n\":0}\n">>),
+    ok = file_config(Path, #{<<"max_size_mb">> => 1, <<"max_files">> => 3}),
+    lists:foreach(
+        fun(N) ->
+            push_numbered(N, N, 60_000),
+            _ = idle_info()
+        end,
+        lists:seq(1, 50)
+    ),
+    #{logged := Logged, dropped := Dropped} = counters(published),
+    ?assertEqual({17, 33}, {Logged, Dropped}),
+    ?assertMatch(#{queued_bytes := 0}, ?QUEUE:info()),
+    ?assert(filelib:file_size(Path) =< 1048576),
+    %% The writer tries again once per second, and still fails.
+    timer:sleep(1_100),
+    push_numbered(51, 51, 60_000),
+    ?assertMatch(#{queued_bytes := 0}, idle_info()),
+    ?assertMatch(#{logged := 17, dropped := 34}, counters(published)),
+    ?assertEqual([#{<<"n">> => 0}], read_lines(Path ++ ".1")),
+    ?assertEqual(lists:seq(1, 17), [N || #{<<"n">> := N} <- read_lines(Path)]),
+    ok = file:del_dir(Blocker),
+    ?retry(200, 20, begin
+        push_numbered(52, 52, 60_000),
+        ?assertMatch([#{<<"n">> := 52} | _], read_lines(Path))
+    end),
+    ?assertEqual([#{<<"n">> => 0}], read_lines(Path ++ ".2")),
+    ?assertEqual(lists:seq(1, 17), [N || #{<<"n">> := N} <- read_lines(Path ++ ".1")]).
+
+-doc "Lines are dropped and counted when the disk is full.".
+t_disk_full(Config) ->
+    Path = ?config(path, Config) ++ ".full",
+    ok = file:make_symlink("/dev/full", Path),
+    ok = configure(#{}, Path),
+    push_numbered(1, 3, 10),
+    ?assertMatch(#{queued_bytes := 0}, idle_info()),
+    ?assertMatch(#{logged := 0, dropped := 3}, counters(published)).
 
 -doc "The writer opens a new file after another program moved the file.".
 t_file_moved(Config) ->
@@ -696,6 +851,26 @@ t_overload(Config) ->
         ok = emqtt:disconnect(C)
     end).
 
+-doc "A line is not encoded when the queue has almost no free space.".
+t_full_queue_skips_encoding(Config) ->
+    Max = 2097152,
+    ok = configure(#{<<"max_queue_bytes">> => Max}, ?config(path, Config)),
+    ok = sys:suspend(?WRITER),
+    ok = ?QUEUE:push(published, fun() -> binary:copy(<<"\n">>, Max - 52) end),
+    Self = self(),
+    Encode = fun() ->
+        Self ! encoded,
+        binary:copy(<<"x">>, 300)
+    end,
+    [?assertEqual(dropped, ?QUEUE:push(published, Encode)) || _ <- lists:seq(1, 1000)],
+    ?assertNotReceive(encoded, 0),
+    ?assertMatch(#{queued_bytes := B} when B =:= Max - 52, ?QUEUE:info()),
+    ?assertMatch(#{dropped := 1000}, counters(published)),
+    ok = sys:resume(?WRITER),
+    ?assertMatch(#{queued_bytes := 0}, idle_info()),
+    ok = ?QUEUE:push(published, Encode),
+    ?assertReceive(encoded).
+
 -doc "After a crash of the writer, its lost lines count as dropped and the queue is empty.".
 t_writer_crash(Config) ->
     Writer = whereis(?WRITER),
@@ -731,6 +906,21 @@ t_topic_set_memory(Config) ->
     Bytes = erts_debug:flat_size(get(?APP)) * erlang:system_info(wordsize),
     ct:pal("topic set: ~b bytes for 1024 topics, ~.1f bytes per topic", [Bytes, Bytes / 1024]),
     ?assert(Bytes < 48 * 1024),
+    %% After the disconnect, the set is packed.
+    ClientInfo = #{
+        protocol => mqtt,
+        clientid => <<"mem">>,
+        username => undefined,
+        peerhost => {127, 0, 0, 1},
+        peerport => 1234
+    },
+    ok = ?APP:on_disconnected(ClientInfo, normal, #{}),
+    ?assert(erlang:external_size(get(?APP)) < 5 * 1024),
+    %% The packed set still has all topics.
+    _ = wait_lines(Config, 1025),
+    [ok = ?APP:on_publish(message(<<"mem">>, topic(N))) || N <- lists:seq(1, 1024)],
+    _ = idle_info(),
+    ?assertEqual(1025, length(lines(Config))),
     erase(?APP).
 
 -doc "The status command prints the output and the counters.".
