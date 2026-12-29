@@ -39,6 +39,9 @@
     terminate/3
 ]).
 
+%% Shared with the gateway WebSocket connections
+-export([parse_cookies/1]).
+
 %% Export for CT
 -export([set_field/3]).
 
@@ -329,9 +332,18 @@ get_force_gc(Zone) ->
         GcPolicy -> emqx_gc:init(GcPolicy)
     end.
 
+-doc """
+Parse the cookies of a WebSocket upgrade request, to be kept in the client info.
+The `emqx_auth` cookie is left out, because only the HTTP API uses it. Other cookies
+are kept for plugins and hooks.
+""".
+-spec parse_cookies(cowboy_req:req()) -> [{binary(), binary()}].
+parse_cookies(Req) ->
+    [Cookie || {Name, _} = Cookie <- cowboy_req:parse_cookies(Req), Name =/= <<"emqx_auth">>].
+
 get_ws_cookie(Req) ->
     try
-        cowboy_req:parse_cookies(Req)
+        parse_cookies(Req)
     catch
         error:badarg ->
             ?SLOG(error, #{msg => "bad_cookie"}),

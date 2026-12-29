@@ -232,7 +232,7 @@ init_state_and_channel([Req, Opts, _WsOpts], _State = undefined) ->
     Sockname = cowboy_req:sock(Req),
     WsCookie =
         try
-            cowboy_req:parse_cookies(Req)
+            emqx_ws_connection:parse_cookies(Req)
         catch
             error:badarg ->
                 ?SLOG(error, #{tag => ?TAG, msg => "bad_cookie"}),

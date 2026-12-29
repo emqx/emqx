@@ -1918,7 +1918,8 @@ with_client_info_fields(ClientInfoMap, all) ->
             zone,
             %% session_id, defined in emqx_session.erl
             id,
-            acl
+            acl,
+            ws_cookie
         ],
     maps:without(RemoveList, ClientInfoMap);
 with_client_info_fields(ClientInfoMap, RequestedFields) when is_list(RequestedFields) ->
