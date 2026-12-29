@@ -35,4 +35,5 @@ cmd(_) ->
     ]).
 
 format_output(undefined) -> "none";
+format_output(stdout) -> "stdout";
 format_output(#{path := Path}) -> ["file ", Path].

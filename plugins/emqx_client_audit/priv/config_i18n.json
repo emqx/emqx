@@ -36,8 +36,8 @@
     "zh": "文件路径"
   },
   "$path_desc": {
-    "en": "Path of the log file.",
-    "zh": "日志文件路径。"
+    "en": "Path of the log file. Used when the output is file.",
+    "zh": "日志文件路径，仅在输出为 file 时使用。"
   },
   "$max_size_mb_label": {
     "en": "File size (MB)",
@@ -71,12 +71,20 @@
     "en": "When the topic set of a connection is full and at least this old, the next topic that is not in it starts a new set. The age counts from the first topic in the set.",
     "zh": "当连接的主题集合已满且存在时间达到该值时，下一个不在集合中的主题会开始新的集合。时间从集合中的第一个主题开始计算。"
   },
+  "$output_label": {
+    "en": "Output",
+    "zh": "输出"
+  },
+  "$output_desc": {
+    "en": "Where to write the lines: a rotating file, or the standard output of the node for a container log collector.",
+    "zh": "日志行的输出位置：轮转文件，或节点的标准输出（供容器日志采集器使用）。"
+  },
   "$max_queue_bytes_label": {
     "en": "Queue size (bytes)",
     "zh": "队列大小（字节）"
   },
   "$max_queue_bytes_desc": {
-    "en": "Drop events when the lines that wait for the file use more bytes than this.",
-    "zh": "等待写入文件的日志行超过该字节数时丢弃事件。"
+    "en": "Drop events when the lines that wait for output use more bytes than this.",
+    "zh": "等待输出的日志行超过该字节数时丢弃事件。"
   }
 }

@@ -90,6 +90,28 @@
       }
     },
     {
+      "name": "output",
+      "type": "string",
+      "default": "file",
+      "$ui": {
+        "component": "select",
+        "flex": 12,
+        "required": true,
+        "label": "$output_label",
+        "description": "$output_desc",
+        "options": [
+          {
+            "label": "file",
+            "value": "file"
+          },
+          {
+            "label": "stdout",
+            "value": "stdout"
+          }
+        ]
+      }
+    },
+    {
       "name": "file",
       "type": {
         "type": "record",

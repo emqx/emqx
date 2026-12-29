@@ -594,6 +594,68 @@ t_encode_failure(Config) ->
 %% Output
 %%--------------------------------------------------------------------
 
+-doc "The stdout output writes complete JSON lines, and nothing to the file.".
+t_stdout(Config) ->
+    with_fake_stdout(fun(Device) ->
+        ok = configure(#{<<"output">> => <<"stdout">>}, ?config(path, Config)),
+        ?assertMatch(#{queued_bytes := 0}, idle_info()),
+        FileBefore = lines(Config),
+        C = connect(<<"out">>),
+        {ok, _} = emqtt:publish(C, <<"t/é"/utf8>>, <<"secret">>, 1),
+        ok = emqtt:disconnect(C),
+        ?retry(
+            100,
+            50,
+            ?assertMatch(
+                [
+                    #{<<"log">> := <<"client_audit">>, <<"event">> := <<"connected">>},
+                    #{<<"event">> := <<"published">>, <<"topic">> := <<"t/é"/utf8>>},
+                    #{<<"event">> := <<"disconnected">>}
+                ],
+                stdout_lines(Device)
+            )
+        ),
+        ?assertEqual(FileBefore, lines(Config)),
+        Status = cli_status(),
+        ?assertMatch({match, _}, re:run(Status, "configured output: stdout")),
+        ?assertMatch({match, _}, re:run(Status, "active output: stdout"))
+    end).
+
+-doc "When stdout returns an error, the lines are dropped. Later lines are written.".
+t_stdout_error(Config) ->
+    with_fake_stdout(fun(Device) ->
+        ok = configure(#{<<"output">> => <<"stdout">>}, ?config(path, Config)),
+        ok = set_fake_stdout(Device, error),
+        push_numbered(1, 3, 10),
+        ?assertMatch(#{queued_bytes := 0}, idle_info()),
+        ?assertMatch(#{dropped := 3, logged := 0}, counters(published)),
+        ok = set_fake_stdout(Device, ok),
+        push_numbered(4, 4, 10),
+        ?assertMatch(#{queued_bytes := 0}, idle_info()),
+        ?assertMatch(#{dropped := 3, logged := 1}, counters(published)),
+        ?assertMatch([#{<<"n">> := 4}], stdout_lines(Device))
+    end).
+
+-doc """
+When the stdout device is gone, the lines are dropped and the writer stays alive. A change
+to the file output then works.
+""".
+t_stdout_gone(Config) ->
+    Writer = whereis(?WRITER),
+    with_fake_stdout(fun(Device) ->
+        ok = configure(#{<<"output">> => <<"stdout">>}, ?config(path, Config)),
+        _ = sys:get_state(Writer),
+        unlink(Device),
+        exit(Device, kill),
+        push_numbered(1, 3, 10),
+        ?assertMatch(#{queued_bytes := 0}, idle_info()),
+        ?assertMatch(#{dropped := 3, logged := 0}, counters(published)),
+        ok = configure(#{}, ?config(path, Config)),
+        push_numbered(4, 4, 10),
+        ?assertMatch([#{<<"n">> := 4}], wait_lines(Config, 1)),
+        ?assertEqual(Writer, whereis(?WRITER))
+    end).
+
 -doc "The writer rotates the file by size and keeps the configured number of files.".
 t_rotation(Config) ->
     Path = ?config(path, Config),
@@ -791,6 +853,50 @@ t_change_blocked_output(Config) ->
     ?assertMatch([#{<<"n">> := 1}], read_lines(Path)),
     ?assertMatch([#{<<"n">> := 2}], read_lines(Path2)).
 
+-doc "Queued lines go to the output of their time when it changes to stdout and back.".
+t_switch_stdout_backlog(Config) ->
+    Path = ?config(path, Config),
+    Stdout = #{<<"output">> => <<"stdout">>},
+    with_fake_stdout(fun(Device) ->
+        _ = sys:get_state(?WRITER),
+        ok = sys:suspend(?WRITER),
+        push_numbered(1, 2, 10),
+        ok = configure(Stdout, Path),
+        push_numbered(3, 4, 10),
+        ok = configure(#{}, Path),
+        push_numbered(5, 6, 10),
+        ok = configure(Stdout, Path),
+        push_numbered(7, 8, 10),
+        ok = sys:resume(?WRITER),
+        ?assertMatch(#{queued_bytes := 0}, idle_info()),
+        ?assertEqual([1, 2, 5, 6], numbers(lines(Config))),
+        ?assertEqual([3, 4, 7, 8], numbers(stdout_lines(Device))),
+        ?assertEqual(stdout, ?WRITER:active_output()),
+        ?assertMatch(#{logged := 8, dropped := 0}, counters(published))
+    end).
+
+-doc """
+A change from a blocked stdout to the file returns at once. The writer changes to the file
+when stdout accepts the lines before the change.
+""".
+t_change_blocked_stdout(Config) ->
+    Path = ?config(path, Config),
+    with_fake_stdout(fun(Device) ->
+        ok = configure(#{<<"output">> => <<"stdout">>}, Path),
+        _ = sys:get_state(?WRITER),
+        ok = set_fake_stdout(Device, blocked),
+        push_numbered(1, 1, 10),
+        ok = configure(#{}, Path),
+        push_numbered(2, 2, 10),
+        ?assertMatch(#{output := #{path := Path}}, emqx_client_audit_config:settings()),
+        ?assertEqual(stdout, ?WRITER:active_output()),
+        ?assertEqual([], lines(Config)),
+        ok = set_fake_stdout(Device, ok),
+        ?assertMatch([#{<<"n">> := 2}], wait_lines(Config, 1)),
+        ?assertMatch(#{path := Path}, ?WRITER:active_output()),
+        ?assertMatch([#{<<"n">> := 1}], stdout_lines(Device))
+    end).
+
 -doc "A config that is not valid is refused, and the settings do not change.".
 t_refuse_config(Config) ->
     Before = emqx_client_audit_config:settings(),
@@ -804,6 +910,7 @@ t_refuse_config(Config) ->
             #{<<"max_topics_per_connection">> => 0},
             #{<<"topic_set_reset_minutes">> => 0},
             #{<<"max_queue_bytes">> => 1},
+            #{<<"output">> => <<"syslog">>},
             #{<<"events">> => #{<<"connected">> => 1}},
             #{<<"file">> => #{<<"max_files">> => 0}},
             #{<<"file">> => #{<<"path">> => list_to_binary(NotADir)}}
@@ -832,6 +939,16 @@ t_packaged_config(_Config) ->
     NameVsn = <<"emqx_client_audit-1.0.0">>,
     ?assertEqual(ok, emqx_plugins_serde:check_schema(NameVsn, Avsc)),
     ?assertMatch({ok, _}, emqx_plugins_serde:decode(NameVsn, Avsc, emqx_utils_json:encode(Conf))),
+    Stdout = emqx_utils_json:encode(Conf#{<<"output">> := <<"stdout">>}),
+    ?assertMatch({ok, _}, emqx_plugins_serde:decode(NameVsn, Avsc, Stdout)),
+    %% The defaults are not merged into a config that the API saved for a pinned plugin. Such a
+    %% config from an earlier version has no `output'.
+    NoOutput = maps:remove(<<"output">>, Conf),
+    ?assertMatch(
+        {ok, _}, emqx_plugins_serde:decode(NameVsn, Avsc, emqx_utils_json:encode(NoOutput))
+    ),
+    ?assertEqual(ok, emqx_client_audit_app:on_config_changed(#{}, NoOutput)),
+    ?assertMatch(#{output := #{path := _}}, emqx_client_audit_config:settings()),
     ?assertEqual(ok, emqx_client_audit_app:on_config_changed(#{}, Conf)),
     ?assertMatch(
         #{
@@ -887,7 +1004,22 @@ the drops are counted, and a dropped topic is logged at its next publish.
 t_overload(Config) ->
     ok = configure(#{<<"max_queue_bytes">> => 2097152}, ?config(path, Config)),
     _ = sys:get_state(?WRITER),
-    ok = sys:suspend(?WRITER),
+    Block = fun() -> sys:suspend(?WRITER) end,
+    Unblock = fun() -> sys:resume(?WRITER) end,
+    overload(Block, Unblock, fun() -> lines(Config) end).
+
+-doc "The same as `t_overload`, with a blocked stdout.".
+t_overload_stdout(Config) ->
+    with_fake_stdout(fun(Device) ->
+        Conf = #{<<"output">> => <<"stdout">>, <<"max_queue_bytes">> => 2097152},
+        ok = configure(Conf, ?config(path, Config)),
+        Block = fun() -> set_fake_stdout(Device, blocked) end,
+        Unblock = fun() -> set_fake_stdout(Device, ok) end,
+        overload(Block, Unblock, fun() -> stdout_lines(Device) end)
+    end).
+
+overload(Block, Unblock, Lines) ->
+    ok = Block(),
     C = connect(<<"over">>),
     %% Fill the queue.
     push_numbered(1, 30, 100_000),
@@ -903,10 +1035,10 @@ t_overload(Config) ->
     ?assert(Time < 5_000_000),
     #{dropped := Dropped1} = counters(published),
     ?assert(Dropped1 - Dropped0 >= 99),
-    ok = sys:resume(?WRITER),
+    ok = Unblock(),
     ?assertMatch(#{queued_bytes := 0}, idle_info()),
     {ok, _} = emqtt:publish(C, topic(100), <<"x">>, 1),
-    ?retry(100, 50, ?assert(lists:member(topic(100), topics(lines(Config))))),
+    ?retry(100, 50, ?assert(lists:member(topic(100), topics(Lines())))),
     ok = emqtt:disconnect(C).
 
 -doc "A line is not encoded when the queue has almost no free space.".
@@ -984,6 +1116,12 @@ t_topic_set_memory(Config) ->
 t_cli_status(Config) ->
     push_numbered(1, 3, 10),
     _ = wait_lines(Config, 3),
+    Out = cli_status(),
+    ?assertMatch({match, _}, re:run(Out, "configured output: file .*activity.log")),
+    ?assertMatch({match, _}, re:run(Out, "active output: file .*activity.log")),
+    ?assertMatch({match, _}, re:run(Out, "published +3 +0 +0")).
+
+cli_status() ->
     ok = meck:new(emqx_ctl, [passthrough, no_link]),
     on_exit(fun() -> meck:unload(emqx_ctl) end),
     Self = self(),
@@ -994,9 +1132,7 @@ t_cli_status(Config) ->
     ok = emqx_ctl:run_command(["client_audit", "status"]),
     Out = iolist_to_binary(collect_out()),
     ct:pal("~ts", [Out]),
-    ?assertMatch({match, _}, re:run(Out, "configured output: file .*activity.log")),
-    ?assertMatch({match, _}, re:run(Out, "active output: file .*activity.log")),
-    ?assertMatch({match, _}, re:run(Out, "published +3 +0 +0")).
+    Out.
 
 %%--------------------------------------------------------------------
 %% Helpers
@@ -1099,6 +1235,9 @@ events(Config, Event) ->
 published(Config) ->
     events(Config, <<"published">>).
 
+numbers(Lines) ->
+    [N || #{<<"n">> := N} <- Lines].
+
 topics(Lines) ->
     [T || #{<<"topic">> := T} <- Lines].
 
@@ -1124,4 +1263,46 @@ collect_out() ->
     receive
         {out, Data} -> [Data | collect_out()]
     after 0 -> []
+    end.
+
+%% Point the stdout output at a process that keeps what the writer prints. In the mode
+%% `blocked', the process does not answer. In the mode `error', it answers with an error.
+with_fake_stdout(Fun) ->
+    Device = spawn_link(fun() -> fake_stdout_loop(ok, <<>>) end),
+    ok = application:set_env(?APP, stdout_device, Device),
+    try
+        Fun(Device)
+    after
+        ok = application:unset_env(?APP, stdout_device),
+        unlink(Device),
+        exit(Device, kill)
+    end.
+
+fake_stdout_loop(Mode, Out) ->
+    receive
+        {io_request, From, Ref, {put_chars, unicode, Data}} when Mode =:= ok ->
+            From ! {io_reply, Ref, ok},
+            fake_stdout_loop(Mode, iolist_to_binary([Out, Data]));
+        {io_request, From, Ref, _Request} when Mode =:= error ->
+            From ! {io_reply, Ref, {error, eio}},
+            fake_stdout_loop(Mode, Out);
+        {get, From} ->
+            From ! {self(), Out},
+            fake_stdout_loop(Mode, Out);
+        {set, From, NewMode} ->
+            From ! {self(), ok},
+            fake_stdout_loop(NewMode, Out)
+    end.
+
+stdout_lines(Device) ->
+    decode_lines(call_fake_stdout(Device, {get, self()})).
+
+set_fake_stdout(Device, Mode) ->
+    call_fake_stdout(Device, {set, self(), Mode}).
+
+call_fake_stdout(Device, Request) ->
+    Device ! Request,
+    receive
+        {Device, Reply} -> Reply
+    after 5_000 -> error(timeout)
     end.
