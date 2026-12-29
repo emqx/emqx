@@ -4,10 +4,13 @@
 
 -module(emqx_rpc).
 
+-include("logger.hrl").
+
 %% Note: please don't forget to add new API functions to
 %% `emqx_bpapi_trans:extract_mfa'
 
 -export([
+    allow_client_connection/1,
     call/4,
     call/5,
     call/6,
@@ -64,6 +67,21 @@
     | {error, {erpc, _Reason}}.
 
 -type erpc_multicall(Ret) :: [erpc(Ret)].
+
+-doc "Check the target of a new gen_rpc client before it opens a connection.".
+-spec allow_client_connection(node()) -> boolean().
+allow_client_connection(Node) ->
+    case Node =:= node() orelse lists:member(Node, erlang:nodes()) of
+        true ->
+            true;
+        false ->
+            ?SLOG_THROTTLE(warning, #{
+                msg => rpc_connection_refused,
+                node => Node,
+                reason => no_visible_dist_connection
+            }),
+            false
+    end.
 
 -spec call(node(), module(), atom(), list()) -> call_result().
 call(Node, Mod, Fun, Args) ->

@@ -979,6 +979,14 @@ tls_connection_tree_owner_test_() ->
             )}
     ].
 
+rpc_client_connect_check_test() ->
+    Check = proplists:get_value(client_connect_check, gen_rpc_env("")),
+    ?assertEqual(fun emqx_rpc:allow_client_connection/1, Check),
+    ?assert(Check(node())),
+    ?assertNot(Check('disconnected@127.0.0.1')),
+    Direct = gen_rpc_env("rpc.require_dist_connection = false"),
+    ?assertEqual(disabled, proplists:get_value(client_connect_check, Direct)).
+
 rpc_compress_defaults_test() ->
     GenRpcEnv = gen_rpc_env(""),
     ?assertEqual(0, proplists:get_value(compress, GenRpcEnv)),

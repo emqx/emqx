@@ -160,6 +160,7 @@
     retained_fetch_rate_limit_exceeded,
     retained_read_dropped,
     retained_delete_failed_for_rate_exceeded_limit,
+    rpc_connection_refused,
     session_buffer_high_watermark,
     socket_receive_paused_by_rate_limit,
     streams_message_db_key_expression_error,
@@ -1124,6 +1125,14 @@ fields("rpc") ->
                     desc => ?DESC(rpc_client_num)
                 }
             )},
+        {"require_dist_connection",
+            sc(
+                boolean(),
+                #{
+                    default => true,
+                    desc => ?DESC(rpc_require_dist_connection)
+                }
+            )},
         {"connect_timeout",
             sc(
                 emqx_schema:duration(),
@@ -1577,6 +1586,7 @@ translation("emqx") ->
 translation("gen_rpc") ->
     [
         {"default_client_driver", fun tr_gen_rpc_default_client_driver/1},
+        {"client_connect_check", fun tr_gen_rpc_client_connect_check/1},
         {"tcp_server_port", fun tr_gen_rpc_port/1},
         {"ssl_server_port", fun tr_gen_rpc_port/1},
         {"tcp_client_port", fun tr_gen_rpc_port/1},
@@ -1842,6 +1852,12 @@ tr_kernel_inet_dist_listen_options(Conf) ->
 
 tr_gen_rpc_default_client_driver(Conf) ->
     conf_get("rpc.protocol", Conf).
+
+tr_gen_rpc_client_connect_check(Conf) ->
+    case conf_get("rpc.require_dist_connection", Conf, true) of
+        true -> fun emqx_rpc:allow_client_connection/1;
+        false -> disabled
+    end.
 
 tr_gen_rpc_port(Conf) ->
     conf_get("rpc.server_port", Conf).
