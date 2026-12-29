@@ -33,6 +33,8 @@
 
 %% Internal exports (RPC)
 -export([
+    do_store_retained/3,
+    do_delete_message/1,
     do_populate_index_meta/1,
     do_reindex_batch/2,
     active_indices/0
@@ -220,7 +222,7 @@ store_retained(State, Msg = #message{topic = Topic}) ->
             ),
             ok;
         false ->
-            do_store_retained(Msg, Tokens, ExpiryTime),
+            ok = write_on_core(fun ?MODULE:do_store_retained/3, [Msg, Tokens, ExpiryTime]),
             ?tp(message_retained, #{topic => Topic}),
             ok
     end.
@@ -274,8 +276,7 @@ delete_message(_State, Topic) ->
     Tokens = topic_to_tokens(Topic),
     case emqx_topic:wildcard(Topic) of
         false ->
-            {DirtyWriteIndices, _WIncarnation} = dirty_indices(write),
-            ok = delete_message_by_topic(Tokens, DirtyWriteIndices);
+            ok = write_on_core(fun ?MODULE:do_delete_message/1, [Tokens]);
         true ->
             S = search_stream(Tokens, 0),
             {DirtyWriteIndices, _WIncarnation} = dirty_indices(write),
@@ -436,9 +437,10 @@ reindex_status() ->
     end.
 
 %%--------------------------------------------------------------------
-%% Internal functions
+%% Internal exports (RPC)
 %%--------------------------------------------------------------------
 
+%% Runs on a core node, see `write_on_core/2'.
 do_store_retained(Msg, TopicTokens, ExpiryTime) ->
     %% Retained message is stored syncronously on all core nodes
     %%
@@ -450,7 +452,7 @@ do_store_retained(Msg, TopicTokens, ExpiryTime) ->
     %% Since retained message was stored syncronously on all core nodes,
     %% now we are sure that
     %% * either we will write correct indices
-    %% * or if we a replicant with outdated write indices due to reindexing,
+    %% * or if this core has outdated write indices due to reindexing,
     %%   the correct indices will be added by reindexing
     %%
     %% No transacation as well, meaning that concurrent writes in the cluster
@@ -458,6 +460,23 @@ do_store_retained(Msg, TopicTokens, ExpiryTime) ->
     %% inconsistent query results, where index entry has different expiry time
     %% than the message it points to.
     ok = do_store_retained_indices(TopicTokens, ExpiryTime).
+
+%% Runs on a core node, see `write_on_core/2'. A replicant may not have received the
+%% message yet, so the core looks for it.
+do_delete_message(TopicTokens) ->
+    {Indices, _WIncarnation} = dirty_indices(write),
+    delete_message_by_topic(TopicTokens, Indices).
+
+%%--------------------------------------------------------------------
+%% Internal functions
+%%--------------------------------------------------------------------
+
+%% On a replicant, each mria write is a blocking call to the upstream core of the shard.
+%% Send the whole operation to that core instead, so that it takes one call. On a core,
+%% the function runs locally. mria can repeat a failed call, so it must be safe to run
+%% `Fun' again.
+write_on_core(Fun, Args) ->
+    mria:async_dirty(?RETAINER_SHARD, Fun, Args).
 
 do_store_retained_message(Msg, TopicTokens, ExpiryTime) ->
     RetainedMessage = #retained_message{
@@ -469,13 +488,11 @@ do_store_retained_message(Msg, TopicTokens, ExpiryTime) ->
 
 do_store_retained_indices(TopicTokens, ExpiryTime) ->
     {Indices, _WIncarnation} = dirty_indices(write),
-    ok = mria:async_dirty(?RETAINER_SHARD, fun() ->
-        emqx_retainer_index:foreach_index_key(
-            fun(Key) -> do_store_retained_index(Key, ExpiryTime) end,
-            Indices,
-            TopicTokens
-        )
-    end).
+    emqx_retainer_index:foreach_index_key(
+        fun(Key) -> do_store_retained_index(Key, ExpiryTime) end,
+        Indices,
+        TopicTokens
+    ).
 
 do_store_retained_index(Key, ExpiryTime) ->
     RetainedIndex = #retained_index{

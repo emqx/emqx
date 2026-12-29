@@ -60,7 +60,8 @@ fields(validation) ->
             )},
         {topics,
             mk(
-                hoconsc:union([binary(), hoconsc:array(binary())]),
+                %% Preserve [] in the serializable pass so validation can reject it.
+                hoconsc:union([hoconsc:array(binary()), binary()]),
                 #{
                     desc => ?DESC("topics"),
                     converter => fun ensure_array/2,
@@ -299,7 +300,10 @@ validate_unique_topics(Topics) ->
         Topics
     ),
     DuplicatedMap = maps:filter(
-        fun(_T, Ts) -> length(Ts) > 1 end,
+        fun
+            (_T, [_, _ | _]) -> true;
+            (_T, _) -> false
+        end,
         Grouped
     ),
     case maps:keys(DuplicatedMap) of

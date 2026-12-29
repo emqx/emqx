@@ -46,6 +46,8 @@ groups() ->
 persistent_only_tcs() ->
     [
         t_mixed_persistent_sessions,
+        t_mixed_persistent_sessions_node_down,
+        t_mixed_persistent_sessions_node_down_interleaved,
         t_many_persistent_sessions
     ].
 
@@ -199,6 +201,48 @@ t_mixed_persistent_sessions(Config) ->
 
     ok.
 
+%% When the in-memory query fails after the count, the merged query returns NODE_DOWN.
+t_mixed_persistent_sessions_node_down(Config) ->
+    mixed_persistent_sessions_node_down(Config, #{page => "1", limit => "1"}).
+
+%% With `match_topic', the in-memory row count is unknown, so the merged query
+%% interleaves the pages of both queries. A failed page read still returns NODE_DOWN.
+t_mixed_persistent_sessions_node_down_interleaved(Config) ->
+    mixed_persistent_sessions_node_down(Config, #{limit => "10", match_topic => "t/#"}).
+
+mixed_persistent_sessions_node_down(Config, QS) ->
+    ClientConfig = ?config(client_config, Config),
+    PersistentClient = ?config(client, Config),
+    {ok, MemClient} = emqtt:start_link(ClientConfig#{clientid => <<"mem">>, properties => #{}}),
+    {ok, _} = emqtt:connect(MemClient),
+    {ok, _, [?RC_GRANTED_QOS_1]} = emqtt:subscribe(PersistentClient, <<"t/1">>, 1),
+    {ok, _, [?RC_GRANTED_QOS_1]} = emqtt:subscribe(MemClient, <<"t/1">>, 1),
+    ok = emqx_persistent_session_ds:sync(?CLIENTID),
+    Calls = atomics:new(1, []),
+    ok = meck:new(emqx_mgmt_api, [passthrough, no_history, no_link]),
+    try
+        %% The first call counts the rows; the second reads the page.
+        ok = meck:expect(
+            emqx_mgmt_api,
+            node_query,
+            fun(Node, Tab, QString, QSchema, MsFun, FmtFun, Opts) ->
+                case atomics:add_get(Calls, 1, 1) of
+                    1 -> meck:passthrough([Node, Tab, QString, QSchema, MsFun, FmtFun, Opts]);
+                    _ -> {error, Node, {badrpc, nodedown}}
+                end
+            end
+        ),
+        ?assertMatch(
+            {error, {{_, 500, _}, _, #{<<"code">> := <<"NODE_DOWN">>}}},
+            get_subs(QS#{node => atom_to_list(node())})
+        ),
+        ?assertEqual(2, atomics:get(Calls, 1))
+    after
+        meck:unload(emqx_mgmt_api),
+        emqtt:disconnect(MemClient)
+    end,
+    ok.
+
 t_many_persistent_sessions(Config) ->
     ClientConfig = ?config(client_config, Config),
     Clients = lists:map(
@@ -314,6 +358,55 @@ t_list_with_shared_sub(_Config) ->
     ),
 
     ok.
+
+%% A node name that is not an existing atom returns 400 and creates no atom, on every path
+%% that reads the `node' filter. A durable-only query does not read it.
+t_list_unknown_node(_Config) ->
+    Unknown = <<"t_list_unknown_node_never_exists@127.0.1.2">>,
+    ?assertError(badarg, binary_to_existing_atom(Unknown)),
+    ?assertMatch(
+        {400, #{<<"code">> := <<"INVALID_PARAMETER">>}}, list_subs([{<<"node">>, Unknown}])
+    ),
+    ?assertMatch(
+        {400, #{<<"code">> := <<"INVALID_PARAMETER">>}},
+        list_subs([{<<"node">>, Unknown}, {<<"durable">>, <<"false">>}])
+    ),
+    DurableOnly = list_subs([{<<"node">>, Unknown}, {<<"durable">>, <<"true">>}]),
+    case emqx_persistent_message:is_persistence_enabled() of
+        true -> ?assertMatch({200, _}, DurableOnly);
+        false -> ?assertMatch({400, #{<<"code">> := <<"INVALID_PARAMETER">>}}, DurableOnly)
+    end,
+    ?assertError(badarg, binary_to_existing_atom(Unknown)).
+
+%% A node name that is an existing atom but not a running node returns NODE_DOWN.
+t_list_node_down(_Config) ->
+    %% `invalid_query_string_param' is an existing atom, and also the error tag of the
+    %% query helper.
+    lists:foreach(
+        fun(NodeAtom) ->
+            Node = atom_to_binary(NodeAtom),
+            ?assertMatch(
+                {500, #{<<"code">> := <<"NODE_DOWN">>}}, list_subs([{<<"node">>, Node}])
+            ),
+            ?assertMatch(
+                {500, #{<<"code">> := <<"NODE_DOWN">>}},
+                list_subs([{<<"node">>, Node}, {<<"durable">>, <<"false">>}])
+            )
+        end,
+        [invalid_query_string_param, 'not_running@127.0.0.1']
+    ).
+
+list_subs(QS) ->
+    Headers = emqx_mgmt_api_test_util:auth_header_(),
+    Opts = #{return_all => true},
+    case
+        emqx_mgmt_api_test_util:request_api(
+            get, path(), uri_string:compose_query(QS), Headers, [], Opts
+        )
+    of
+        {ok, {{_, Status, _}, _, Body}} -> {Status, emqx_utils_json:decode(Body)};
+        {error, {{_, Status, _}, _, Body}} -> {Status, emqx_utils_json:decode(Body)}
+    end.
 
 t_list_with_invalid_match_topic(Config) ->
     Client = proplists:get_value(client, Config),

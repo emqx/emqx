@@ -143,7 +143,6 @@ do_on_start(ConnResId, #{server := Server} = Conf) ->
         connector => ConnResId,
         config => emqx_utils:redact(Conf)
     }),
-    check_password(Conf),
     maybe_warn_bridge_mode_v5(ConnResId, Conf),
     %% Resolve the TLS options before anything is allocated: this can fail.
     maybe

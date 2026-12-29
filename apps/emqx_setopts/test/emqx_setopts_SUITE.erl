@@ -23,7 +23,7 @@ init_per_suite(Config) ->
                     tcp.default.bind = 1883
                     ssl.default = marked_for_deletion
                     quic.default = marked_for_deletion
-                    ws.default = marked_for_deletion
+                    ws.default.bind = "127.0.0.1:8083"
                     wss.default = marked_for_deletion
                 }
             """},
@@ -35,6 +35,59 @@ init_per_suite(Config) ->
 
 end_per_suite(Config) ->
     emqx_cth_suite:stop(?config(apps, Config)).
+
+-doc "Verify a WebSocket client can extend its keepalive timer via $SETOPTS/mqtt/keepalive.".
+t_dynamic_keepalive_update_websocket_extend(_) ->
+    emqx_config:put_zone_conf(default, [mqtt, keepalive_multiplier], 1.5),
+    emqx_config:put_zone_conf(default, [mqtt, keepalive_check_interval], 1000),
+    erlang:process_flag(trap_exit, true),
+    ClientId = <<"dynamic_ws_extend">>,
+    {ok, C} = emqtt:start_link([{port, 8083}, {keepalive, 2}, {clientid, ClientId}]),
+    try
+        {ok, _} = emqtt:ws_connect(C),
+        ?assertMatch(
+            #{conninfo := #{conn_mod := emqx_ws_connection, keepalive := 2}},
+            wait_for_keepalive(ClientId, 2, 2000)
+        ),
+        emqtt:pause(C),
+        [ChannelPid] = emqx_cm:lookup_channels(ClientId),
+        erlang:link(ChannelPid),
+        ct:sleep(1100),
+        ok = publish_keepalive_self(C, 10),
+        ?assertMatch(#{conninfo := #{keepalive := 10}}, wait_for_keepalive(ClientId, 10, 2000)),
+        ?assertEqual(
+            no_keepalive_timeout_received,
+            receive_ws_timeout_in_time(ChannelPid, C, 2500)
+        ),
+        ?assert(erlang:is_process_alive(ChannelPid)),
+        ?assertEqual(pong, emqtt:ping(C))
+    after
+        catch emqtt:stop(C)
+    end.
+
+-doc "Verify a WebSocket client keepalive timer can be shortened via $SETOPTS/mqtt/keepalive-bulk.".
+t_dynamic_keepalive_update_websocket_shorten(_) ->
+    emqx_config:put_zone_conf(default, [mqtt, keepalive_multiplier], 1.5),
+    emqx_config:put_zone_conf(default, [mqtt, keepalive_check_interval], 1000),
+    erlang:process_flag(trap_exit, true),
+    ClientId = <<"dynamic_ws_shorten">>,
+    {ok, C} = emqtt:start_link([{port, 8083}, {keepalive, 10}, {clientid, ClientId}]),
+    try
+        {ok, _} = emqtt:ws_connect(C),
+        ?assertMatch(
+            #{conninfo := #{conn_mod := emqx_ws_connection, keepalive := 10}},
+            wait_for_keepalive(ClientId, 10, 2000)
+        ),
+        emqtt:pause(C),
+        [ChannelPid] = emqx_cm:lookup_channels(ClientId),
+        erlang:link(ChannelPid),
+        ct:sleep(2500),
+        ok = publish_keepalive_update([#{clientid => ClientId, keepalive => 1}]),
+        ?assertMatch(#{conninfo := #{keepalive := 1}}, wait_for_keepalive(ClientId, 1, 2000)),
+        ?assertEqual(ok, receive_ws_timeout_in_time(ChannelPid, C, 4000))
+    after
+        catch emqtt:stop(C)
+    end.
 
 t_dynamic_keepalive_update_extend(_) ->
     emqx_config:put_zone_conf(default, [mqtt, keepalive_multiplier], 1.5),
@@ -362,6 +415,26 @@ receive_msg_in_time(ChannelPid, C, Timeout) ->
             end
     after Timeout ->
         no_keepalive_timeout_received
+    end.
+
+receive_ws_timeout_in_time(ChannelPid, C, Timeout) ->
+    receive
+        {'EXIT', ChannelPid, {shutdown, <<"keepalive_timeout">>}} ->
+            wait_ws_client_closed(C);
+        {'EXIT', ChannelPid, OtherReason} ->
+            {unexpected_channel_exit, OtherReason}
+    after Timeout ->
+        no_keepalive_timeout_received
+    end.
+
+wait_ws_client_closed(C) ->
+    receive
+        {'EXIT', C, {shutdown, {websocket_down, _}}} ->
+            ok;
+        {'EXIT', C, OtherReason} ->
+            {unexpected_client_exit, OtherReason}
+    after 1000 ->
+        throw(no_ws_closed_from_mqtt_client)
     end.
 
 publish_keepalive_update(Update) ->

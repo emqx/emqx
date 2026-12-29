@@ -206,7 +206,7 @@ t_shared_topics_invalid(_Config) ->
         get, Path, QS, Headers, [], #{return_all => true}
     ),
     ?assertMatch(
-        #{<<"code">> := <<"INVALID_PARAMTER">>, <<"message">> := <<"topic_filter_invalid">>},
+        #{<<"code">> := <<"INVALID_PARAMETER">>, <<"message">> := <<"topic_filter_invalid">>},
         emqx_utils_json:decode(Body)
     ).
 

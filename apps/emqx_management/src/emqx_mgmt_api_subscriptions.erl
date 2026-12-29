@@ -147,15 +147,18 @@ parameters() ->
 
 subscriptions(get, #{query_string := QString}) ->
     Response =
-        case check_match_topic(QString) of
-            ok -> do_subscriptions_query(QString);
-            {error, _} = Err -> Err
+        maybe
+            ok ?= check_match_topic(QString),
+            do_subscriptions_query(QString)
         end,
     case Response of
         {error, invalid_match_topic} ->
             {400, #{code => <<"INVALID_PARAMETER">>, message => <<"match_topic_invalid">>}};
         {error, page_limit_invalid} ->
             {400, #{code => <<"INVALID_PARAMETER">>, message => <<"page_limit_invalid">>}};
+        {error, invalid_query_string_param, {_Key, _Type, _Value} = Reason} ->
+            Message = emqx_mgmt_api:format_bad_value_type(Reason),
+            {400, #{code => <<"INVALID_PARAMETER">>, message => Message}};
         {error, Node, {badrpc, R}} ->
             Message = list_to_binary(io_lib:format("bad rpc call ~p, Reason ~p", [Node, R])),
             {500, #{code => <<"NODE_DOWN">>, message => Message}};
@@ -200,19 +203,37 @@ check_match_topic(#{<<"match_topic">> := MatchTopic}) ->
 check_match_topic(_) ->
     ok.
 
+%% A node name that is not an existing atom names no cluster node.
+check_node(#{<<"node">> := Node}) ->
+    case emqx_utils:safe_to_existing_atom(Node) of
+        {ok, _} -> ok;
+        {error, _} -> {error, invalid_query_string_param, {<<"node">>, atom, Node}}
+    end;
+check_node(_) ->
+    ok.
+
 do_subscriptions_query(QString0) ->
     {IsDurable, QString} = maps:take(
         <<"durable">>, maps:merge(#{<<"durable">> => undefined}, QString0)
     ),
+    %% Only the in-memory query reads the `node' filter, so only its paths check it.
     case emqx_persistent_message:is_persistence_enabled() andalso IsDurable of
         false ->
-            do_subscriptions_query_mem(QString);
+            maybe
+                ok ?= check_node(QString),
+                do_subscriptions_query_mem(QString)
+            end;
         true ->
             do_subscriptions_query_persistent(QString);
         undefined ->
-            merge_queries(
-                QString, fun do_subscriptions_query_mem/1, fun do_subscriptions_query_persistent/1
-            )
+            maybe
+                ok ?= check_node(QString),
+                merge_queries(
+                    QString,
+                    fun do_subscriptions_query_mem/1,
+                    fun do_subscriptions_query_persistent/1
+                )
+            end
     end.
 
 do_subscriptions_query_mem(QString) ->
@@ -387,9 +408,14 @@ consume_n(N, S0, Acc) ->
 %% Ideally, the dashboard must be split between durable and mem
 %% subscriptions, and this function should be removed for good.
 merge_queries(QString0, Q1, Q2) ->
+    maybe
+        {ok, C1} ?= resp_count(QString0, Q1),
+        {ok, C2} ?= resp_count(QString0, Q2),
+        merge_queries(QString0, Q1, Q2, C1, C2)
+    end.
+
+merge_queries(QString0, Q1, Q2, C1, C2) ->
     #{<<"limit">> := Limit, <<"page">> := Page} = QString0,
-    C1 = resp_count(QString0, Q1),
-    C2 = resp_count(QString0, Q2),
     Meta =
         case is_number(C1) andalso is_number(C2) of
             true ->
@@ -423,16 +449,19 @@ merge_queries(QString0, Q1, Q2) ->
             Q2Page = ceil(C1 / Limit),
             case Page =< Q2Page of
                 true ->
-                    #{data := Data1, meta := #{hasnext := HN1}} = Q1(QString0),
-                    maybe_fetch_from_second_query(#{
-                        rows1 => Data1,
-                        limit => Limit,
-                        hasnext1 => HN1,
-                        meta => Meta,
-                        count2 => C2,
-                        query2 => Q2,
-                        query_string => QString0
-                    });
+                    %% `Q1' can return an RPC error; it is returned as is.
+                    maybe
+                        #{data := Data1, meta := #{hasnext := HN1}} ?= Q1(QString0),
+                        maybe_fetch_from_second_query(#{
+                            rows1 => Data1,
+                            limit => Limit,
+                            hasnext1 => HN1,
+                            meta => Meta,
+                            count2 => C2,
+                            query2 => Q2,
+                            query_string => QString0
+                        })
+                    end;
                 false ->
                     QString = QString0#{<<"page">> => Page - Q2Page},
                     #{data := Data, meta := #{hasnext := HN}} = Q2(QString),
@@ -445,12 +474,14 @@ merge_queries(QString0, Q1, Q2) ->
             %% to interleave the queries. This may produce less
             %% results per page than `Limit'.
             QString = QString0#{<<"limit">> => ceil(Limit / 2)},
-            #{data := D1, meta := #{hasnext := HN1}} = Q1(QString),
-            #{data := D2, meta := #{hasnext := HN2}} = Q2(QString),
-            #{
-                meta => Meta#{hasnext => HN1 or HN2},
-                data => D1 ++ D2
-            }
+            maybe
+                #{data := D1, meta := #{hasnext := HN1}} ?= Q1(QString),
+                #{data := D2, meta := #{hasnext := HN2}} = Q2(QString),
+                #{
+                    meta => Meta#{hasnext => HN1 or HN2},
+                    data => D1 ++ D2
+                }
+            end
     end.
 
 maybe_fetch_from_second_query(Params) ->
@@ -478,9 +509,12 @@ maybe_fetch_from_second_query(Params) ->
         meta => Meta#{hasnext => HN}
     }.
 
+%% Returns the error of the query, such as an RPC error, as is.
 resp_count(Query, QFun) ->
-    #{meta := Meta} = QFun(Query#{<<"limit">> => 1, <<"page">> => 1}),
-    maps:get(count, Meta, undefined).
+    case QFun(Query#{<<"limit">> => 1, <<"page">> => 1}) of
+        #{meta := Meta} -> {ok, maps:get(count, Meta, undefined)};
+        Error -> Error
+    end.
 
 %%--------------------------------------------------------------------
 %% QueryString to MatchSpec (mem sessions)

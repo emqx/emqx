@@ -1086,13 +1086,24 @@ parse_variable_byte_integer(<<0:1, D1:7, Rest/binary>>) ->
 parse_variable_byte_integer(_) ->
     ?PARSE_ERR(malformed_variable_byte_integer).
 
-parse_topic_filters(subscribe, Bin) ->
-    [
-        {Topic, #{rh => Rh, rap => Rap, nl => Nl, qos => QoS}}
-     || <<Len:16/big, Topic:Len/binary, _:2, Rh:2, Rap:1, Nl:1, QoS:2>> <= Bin
-    ];
-parse_topic_filters(unsubscribe, Bin) ->
-    [Topic || <<Len:16/big, Topic:Len/binary>> <= Bin].
+%% A binary comprehension would stop at the first entry that does not match
+%% and drop the rest of the payload, so a truncated last entry would go
+%% unnoticed. Every byte must belong to a complete entry.
+parse_topic_filters(
+    subscribe,
+    <<Len:16/big, Topic:Len/binary, _:2, Rh:2, Rap:1, Nl:1, QoS:2, Rest/binary>>
+) ->
+    TopicFilter = {Topic, #{rh => Rh, rap => Rap, nl => Nl, qos => QoS}},
+    [TopicFilter | parse_topic_filters(subscribe, Rest)];
+parse_topic_filters(unsubscribe, <<Len:16/big, Topic:Len/binary, Rest/binary>>) ->
+    [Topic | parse_topic_filters(unsubscribe, Rest)];
+parse_topic_filters(_Type, <<>>) ->
+    [];
+parse_topic_filters(_Type, Bin) ->
+    ?PARSE_ERR(#{
+        cause => malformed_topic_filter,
+        remaining_bytes_length => byte_size(Bin)
+    }).
 
 parse_reason_codes(Bin) ->
     [Code || <<Code>> <= Bin].

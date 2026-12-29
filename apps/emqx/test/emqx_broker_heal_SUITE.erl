@@ -19,21 +19,67 @@
 
 suite() -> [{timetrap, {minutes, 2}}].
 
-all() -> emqx_common_test_helpers:all(?MODULE).
+all() ->
+    [
+        {group, channel_registry},
+        {group, legacy_shared_membership}
+    ].
 
+groups() ->
+    [
+        {channel_registry, [], [
+            t_heal_on_core_partition,
+            t_heal_on_replicant_bootstrap,
+            t_heal_survives_mass_unregister,
+            t_heal_ends_while_clients_reconnect
+        ]},
+        {legacy_shared_membership, [], [
+            t_heal_shared_sub_on_core_partition,
+            t_heal_shared_sub_on_replicant_bootstrap
+        ]}
+    ].
+
+init_per_group(channel_registry, Config) ->
+    [{core_apps, [emqx]} | Config];
+init_per_group(legacy_shared_membership, Config) ->
+    [
+        {core_apps, [
+            %% NOTE
+            %% Create v1 table before EMQX starts so schema discovery selects legacy v1 schema
+            %% for shared subscriptions.
+            {mria, #{after_start => fun() -> emqx_shared_sub:create_tables(v1) end}},
+            emqx
+        ]}
+        | Config
+    ].
+
+end_per_group(_, _Config) ->
+    ok.
+
+init_per_testcase(Name, Config) when
+    Name =:= t_heal_survives_mass_unregister;
+    Name =:= t_heal_ends_while_clients_reconnect
+->
+    Apps = emqx_cth_suite:start([emqx], #{work_dir => emqx_cth_suite:work_dir(Name, Config)}),
+    [{apps, Apps} | Config];
 init_per_testcase(Name, Config) ->
-    Apps = [emqx],
+    CoreApps = ?config(core_apps, Config),
     Cluster = emqx_cth_cluster:mk_nodespecs(
         [
-            {core1, #{role => core, apps => Apps}},
-            {core2, #{role => core, apps => Apps}},
-            {repl1, #{role => replicant, apps => Apps}},
-            {repl2, #{role => replicant, apps => Apps}}
+            {core1, #{role => core, apps => CoreApps}},
+            {core2, #{role => core, apps => CoreApps}},
+            {repl1, #{role => replicant, apps => [emqx]}},
+            {repl2, #{role => replicant, apps => [emqx]}}
         ],
         #{work_dir => emqx_cth_suite:work_dir(Name, Config)}
     ),
     [{cluster, Cluster} | Config].
 
+end_per_testcase(Name, Config) when
+    Name =:= t_heal_survives_mass_unregister;
+    Name =:= t_heal_ends_while_clients_reconnect
+->
+    emqx_cth_suite:stop(proplists:get_value(apps, Config));
 end_per_testcase(_, Config) ->
     emqx_cth_cluster:stop(proplists:get_value(cluster, Config)).
 
@@ -174,7 +220,7 @@ t_heal_shared_sub_on_core_partition(Config) ->
     %% 2. Emulate the loss of the members from the cluster:
     ?assertEqual(
         {atomic, ok},
-        erpc:call(N1, mria, clear_table, [?SHARED_SUBSCRIPTION])
+        erpc:call(N1, mria, clear_table, [?SHARED_SUBSCRIPTION_V1])
     ),
     ?assertEqual([], wait_shared_members(0, Nodes)),
     %% 3. Trigger heal:
@@ -213,7 +259,7 @@ t_heal_shared_sub_on_replicant_bootstrap(Config) ->
             %% the purge of the members of a replicant that is down:
             ?assertEqual(
                 {atomic, ok},
-                erpc:call(C1, mria, clear_table, [?SHARED_SUBSCRIPTION])
+                erpc:call(C1, mria, clear_table, [?SHARED_SUBSCRIPTION_V1])
             ),
             ?assertEqual([], wait_shared_members(0, [C1, C2])),
             %% Restart replication. R1 should re-boostrap, and its
@@ -238,6 +284,138 @@ t_heal_shared_sub_on_replicant_bootstrap(Config) ->
         []
     ).
 
+-doc """
+Verify that the heal scan continues when most channels unregister between two
+batches. The case calls the callbacks of `emqx_broker_heal` from the test
+process, so that the deletes happen at a known point of the scan. Each
+remaining channel must get `heal_cluster_partition`, and the scan must stop
+with reason `normal`.
+""".
+t_heal_survives_mass_unregister(_Config) ->
+    NChans = 20_000,
+    BatchSize = 100,
+    emqx_config:put([broker, heal, batch_size], BatchSize),
+    emqx_config:put([broker, heal, interval], 1),
+    Chans = [register_fake_channel(I) || I <- lists:seq(1, NChans)],
+    %% Scan the first half of the channels:
+    {ok, S0, {continue, Continue}} = emqx_broker_heal:init([]),
+    {noreply, S1} = emqx_broker_heal:handle_continue(Continue, S0),
+    S2 = heal_next_batches(NChans div BatchSize div 2 - 1, S1),
+    %% Unregister all channels except each 100th one, as a mass disconnect does:
+    {Kept, Removed} = lists:partition(fun({I, _}) -> I rem 100 =:= 0 end, Chans),
+    lists:foreach(fun unregister_fake_channel/1, Removed),
+    ?assertEqual(length(Kept), ets:info(?CHAN_CONN_TAB, size)),
+    %% The scan must continue to the end of the table:
+    ?assertEqual(normal, heal_until_stop(S2)),
+    ?assertEqual([], [Pid || {_, Pid} <- Kept, not is_healed(Pid)]),
+    process_flag(trap_exit, false),
+    lists:foreach(
+        fun({_, Pid}) ->
+            unlink(Pid),
+            exit(Pid, kill)
+        end,
+        Chans
+    ).
+
+-doc """
+Verify that the heal scan ends while clients keep reconnecting. Before each
+batch, 100 clients reconnect: each gets a new channel with the same client ID.
+The scan must stop within the number of batches that the table had at the
+start, and each stable channel must get `heal_cluster_partition`.
+""".
+t_heal_ends_while_clients_reconnect(_Config) ->
+    NChans = 1_000,
+    BatchSize = 100,
+    emqx_config:put([broker, heal, batch_size], BatchSize),
+    emqx_config:put([broker, heal, interval], 1),
+    Chans = [register_fake_channel(I) || I <- lists:seq(1, NChans)],
+    {Stable, Reconnecting} = lists:split(NChans - BatchSize, Chans),
+    {ok, S0, {continue, Continue}} = emqx_broker_heal:init([]),
+    {noreply, S1} = emqx_broker_heal:handle_continue(Continue, S0),
+    MaxBatches = NChans div BatchSize + 1,
+    {Result, Last} = heal_while_reconnecting(MaxBatches, Reconnecting, S1),
+    ?assertEqual({stop, normal}, Result),
+    ?assertEqual([], [Pid || {_, Pid} <- Stable, not is_healed(Pid)]),
+    lists:foreach(fun kill_fake_channel/1, Stable ++ Last).
+
+%% Before each batch, replace the channels of `Chans` with new ones for the
+%% same client IDs.
+heal_while_reconnecting(0, Chans, _S) ->
+    {not_stopped, Chans};
+heal_while_reconnecting(N, Chans0, S0) ->
+    Chans = [reconnect_fake_channel(C) || C <- Chans0],
+    case emqx_broker_heal:handle_info(to_next, S0) of
+        {noreply, S} ->
+            heal_while_reconnecting(N - 1, Chans, S);
+        {stop, Reason, S} ->
+            ok = emqx_broker_heal:terminate(Reason, S),
+            {{stop, Reason}, Chans}
+    end.
+
+reconnect_fake_channel({I, _} = Chan) ->
+    unregister_fake_channel(Chan),
+    kill_fake_channel(Chan),
+    register_fake_channel(I).
+
+kill_fake_channel({_, Pid}) ->
+    unlink(Pid),
+    exit(Pid, kill).
+
+%% Insert a channel into the local channel tables as `emqx_cm:register_channel/3` does.
+%% The channel process sends `{healed, Pid}` to the test process for each heal request.
+register_fake_channel(I) ->
+    Parent = self(),
+    Pid = spawn_link(fun() -> fake_channel_loop(Parent) end),
+    ClientId = integer_to_binary(I),
+    true = ets:insert(
+        ?CHAN_CONN_TAB, #chan_conn{pid = Pid, mod = emqx_connection, clientid = ClientId}
+    ),
+    true = ets:insert(?CHAN_TAB, {ClientId, Pid}),
+    {I, Pid}.
+
+%% Delete a channel from the local channel tables as `emqx_cm` does on unregister.
+unregister_fake_channel({I, Pid}) ->
+    true = ets:delete(?CHAN_CONN_TAB, Pid),
+    true = ets:delete_object(?CHAN_TAB, {integer_to_binary(I), Pid}).
+
+fake_channel_loop(Parent) ->
+    receive
+        heal_cluster_partition ->
+            Parent ! {healed, self()},
+            fake_channel_loop(Parent);
+        {ping, Ref} ->
+            Parent ! {pong, Ref},
+            fake_channel_loop(Parent)
+    end.
+
+%% The test process sent each heal request before the ping. The channel answers in the
+%% same order, so the `healed` message, if any, is in the mailbox when `pong` arrives.
+is_healed(Pid) ->
+    Ref = make_ref(),
+    Pid ! {ping, Ref},
+    receive
+        {pong, Ref} -> ok
+    end,
+    receive
+        {healed, Pid} -> true
+    after 0 -> false
+    end.
+
+heal_next_batches(0, S) ->
+    S;
+heal_next_batches(N, S0) ->
+    {noreply, S} = emqx_broker_heal:handle_info(to_next, S0),
+    heal_next_batches(N - 1, S).
+
+heal_until_stop(S0) ->
+    case emqx_broker_heal:handle_info(to_next, S0) of
+        {noreply, S} ->
+            heal_until_stop(S);
+        {stop, Reason, S} ->
+            ok = emqx_broker_heal:terminate(Reason, S),
+            Reason
+    end.
+
 connect(Node) ->
     {ok, Conn} = emqtt:start_link([{port, emqx_cth_cluster:get_tcp_mqtt_port(Node)}]),
     {ok, _} = emqtt:connect(Conn),
@@ -249,11 +427,8 @@ wait_shared_members(N, Nodes) ->
         500,
         30,
         begin
-            [Members | _] =
-                All = [
-                    lists:sort(erpc:call(Node, emqx_shared_sub, subscribers, [?GROUP, ?TOPIC]))
-                 || Node <- Nodes
-                ],
+            Replies = erpc:multicall(Nodes, emqx_shared_sub, list_subscribers, [?GROUP, ?TOPIC]),
+            [Members | _] = All = [lists:sort(Pids) || {ok, {ok, Pids}} <:- Replies],
             ?assertEqual(N, length(Members)),
             ?assertEqual([Members || _ <- Nodes], All),
             Members

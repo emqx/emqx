@@ -9,6 +9,7 @@
 -behaviour(emqx_resource).
 
 -include_lib("emqx_resource/include/emqx_resource.hrl").
+-include_lib("emqx_connector/include/emqx_connector.hrl").
 -include_lib("typerefl/include/types.hrl").
 -include_lib("emqx/include/logger.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
@@ -176,7 +177,8 @@ on_start(
                 HostCfg,
                 maps:with([ack_mode, ack_timeout], Config)
             )},
-        {pool_size, PoolSize}
+        {pool_size, PoolSize},
+        {auto_reconnect, ?AUTO_RECONNECT_INTERVAL}
     ],
 
     State = #{
@@ -298,6 +300,9 @@ do_query(
             }),
             case Reason of
                 ecpool_empty ->
+                    {error, {recoverable_error, Reason}};
+                {disconnected, _} ->
+                    %% The pool worker waits to reconnect its client. Nothing was sent.
                     {error, {recoverable_error, Reason}};
                 _ ->
                     Result

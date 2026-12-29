@@ -228,7 +228,7 @@ validate_ciphers_accepts_both_formats_test_() ->
         )
     ].
 
--doc "MQTT connection heap sizes default to 610 words and accept integers of at least 200.".
+-doc "MQTT connection heap sizes default to 233 words and accept integers of at least 200.".
 mqtt_min_heap_size_test() ->
     Schema = #{
         roots => [mqtt],
@@ -237,7 +237,7 @@ mqtt_min_heap_size_test() ->
     Check = fun(Conf) ->
         hocon_tconf:check_plain(Schema, #{<<"mqtt">> => Conf}, #{required => false})
     end,
-    ?assertMatch(#{<<"mqtt">> := #{<<"min_heap_size">> := 610}}, Check(#{})),
+    ?assertMatch(#{<<"mqtt">> := #{<<"min_heap_size">> := 233}}, Check(#{})),
     ?assertMatch(
         #{<<"mqtt">> := #{<<"min_heap_size">> := 1598}},
         Check(#{<<"min_heap_size">> => 1598})
@@ -247,6 +247,37 @@ mqtt_min_heap_size_test() ->
             ?assertThrow(_, Check(#{<<"min_heap_size">> => Value}))
         end,
         [0, -1, 199, 200.5]
+    ).
+
+-doc """
+The minor garbage collection runs every 4 messages by default, and its idle
+timer is off. The count accepts a positive integer or `infinity`.
+""".
+mqtt_minor_gc_test() ->
+    Schema = #{
+        roots => [mqtt],
+        fields => #{mqtt => emqx_schema:fields("mqtt")}
+    },
+    Check = fun(Conf) ->
+        #{<<"mqtt">> := Mqtt} =
+            hocon_tconf:check_plain(Schema, #{<<"mqtt">> => Conf}, #{required => false}),
+        maps:with([<<"minor_gc_every">>, <<"minor_gc_after">>], Mqtt)
+    end,
+    ?assertEqual(
+        #{<<"minor_gc_every">> => 4, <<"minor_gc_after">> => infinity},
+        Check(#{})
+    ),
+    ?assertMatch(#{<<"minor_gc_every">> := 1}, Check(#{<<"minor_gc_every">> => 1})),
+    ?assertMatch(
+        #{<<"minor_gc_every">> := infinity},
+        Check(#{<<"minor_gc_every">> => <<"infinity">>})
+    ),
+    ?assertMatch(#{<<"minor_gc_after">> := 50}, Check(#{<<"minor_gc_after">> => <<"50ms">>})),
+    lists:foreach(
+        fun(Value) ->
+            ?assertThrow(_, Check(#{<<"minor_gc_every">> => Value}))
+        end,
+        [0, -1, 1.5, <<"50ms">>]
     ).
 
 mqtt_tcp_listener_backend_default_test() ->

@@ -7,6 +7,8 @@
 
 -export([
     label_process/2,
+    init_stats_timer/1,
+    start_stats_timer/1,
     sock_error_shutdown/1,
     check_oom/1,
     check_oom/2
@@ -15,6 +17,20 @@
 %%
 
 -type listener() :: {emqx_listeners:listener_type(), _Name :: atom()}.
+
+-doc "Start the first stats timer in the zone selected during authentication.".
+-spec init_stats_timer(emqx_types:zone()) -> disabled | reference() | undefined.
+init_stats_timer(Zone) ->
+    case emqx_config:get_zone_conf(Zone, [stats, enable]) of
+        true -> start_stats_timer(Zone);
+        false -> disabled
+    end.
+
+-doc "Arm the stats timer for a connection with statistics enabled.".
+-spec start_stats_timer(emqx_types:zone()) -> reference() | undefined.
+start_stats_timer(Zone) ->
+    Timeout = emqx_channel:get_mqtt_conf(Zone, stats_emit_interval),
+    emqx_utils:start_timer(Timeout, emit_stats).
 
 -spec label_process(listener(), emqx_types:conninfo()) -> ok.
 label_process(

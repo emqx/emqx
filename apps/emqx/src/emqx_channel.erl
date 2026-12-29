@@ -1334,10 +1334,14 @@ process_disconnect(
     Channel = #channel{conninfo = ConnInfo}
 ) ->
     NConnInfo = ConnInfo#{disconn_props => Properties},
-    NChannel = maybe_clean_will_msg(ReasonCode, Channel#channel{conninfo = NConnInfo}),
-    post_process_disconnect(ReasonCode, Properties, NChannel).
+    post_process_disconnect(ReasonCode, Properties, Channel#channel{conninfo = NConnInfo}).
 
 %% MQTT-v5.0: 3.14.2.2.2 Session Expiry Interval
+%% The server does not treat this DISCONNECT as valid: "If such a non-zero Session
+%% Expiry Interval is received by the Server, it does not treat it as a valid
+%% DISCONNECT packet." It closes the connection with a Protocol Error. The Will
+%% Message is kept, because only a valid DISCONNECT with Reason Code 0x00 discards
+%% it [MQTT-3.1.2-8], [MQTT-3.14.4-3].
 post_process_disconnect(
     _ReasonCode,
     #{'Session-Expiry-Interval' := Interval},
@@ -1346,8 +1350,9 @@ post_process_disconnect(
     Interval > 0
 ->
     handle_out(disconnect, ?RC_PROTOCOL_ERROR, Channel);
-post_process_disconnect(ReasonCode, Properties, Channel) ->
-    NChannel = maybe_update_expiry_interval(Properties, Channel),
+post_process_disconnect(ReasonCode, Properties, Channel0) ->
+    Channel1 = maybe_clean_will_msg(ReasonCode, Channel0),
+    NChannel = maybe_update_expiry_interval(Properties, Channel1),
     {ok, {close, disconnect_reason(ReasonCode)}, NChannel}.
 
 maybe_update_expiry_interval(
@@ -1490,10 +1495,8 @@ do_handle_deliver(
             handle_out(publish, Publishes, NChannel)
     end.
 
-%% Nack delivers from shared subscription, then run the `message.nack` hook for the rest.
 %% The hook context is stashed once for all delivers.
-maybe_nack(Delivers0, ClientInfo, Session) ->
-    Delivers = lists:filter(fun not_nacked_by_shared_sub/1, Delivers0),
+maybe_nack(Delivers, ClientInfo, Session) ->
     ok = emqx_hooks:stash_context('message.nack', #{
         clientinfo => ClientInfo,
         session_info_fn => fun(Prop) -> emqx_session:info(Prop, Session) end
@@ -1501,15 +1504,6 @@ maybe_nack(Delivers0, ClientInfo, Session) ->
     NotNacked = lists:filter(fun not_nacked_by_hook/1, Delivers),
     ok = emqx_hooks:unstash_context('message.nack'),
     NotNacked.
-
-not_nacked_by_shared_sub({deliver, _Topic, Msg}) ->
-    case emqx_shared_sub:is_ack_required(Msg) of
-        true ->
-            ok = emqx_shared_sub:nack_no_connection(Msg),
-            false;
-        false ->
-            true
-    end.
 
 not_nacked_by_hook({deliver, _Topic, Msg}) ->
     %% NOTE if a callback nacks a message, it returns `true`
@@ -3077,7 +3071,7 @@ do_authenticate(Credential, #channel{clientinfo = ClientInfo} = Channel) ->
     end.
 
 %% Runs the 'client.post_authn' hook. The accumulator is a context map
-%% (`emqx_hooks:post_authn_context()'); a callback may return
+%% (`emqx_hookpoints:post_authn_context()'); a callback may return
 %% `{ok, NewContext}' to replace it, or `{stop, {error, Reason}}' to reject
 %% the client (treated like an authn failure). Using a map leaves room to
 %% pass additional inputs/outputs in the future without breaking callbacks.
@@ -4336,7 +4330,7 @@ handle_heal_partition(
             ok;
         _ ->
             emqx_cm_registry:register_channel(ClientId),
-            emqx_broker:heal_subscriptions()
+            emqx_shared_sub:heal_subscriptions(self())
     end.
 
 connect_attrs(Packet, Channel) ->

@@ -310,6 +310,53 @@ dummy_payload_bin(OverrideFn) ->
 %% Test cases
 %%------------------------------------------------------------------------------
 
+-doc "Each TDengine client's HTTP pool must stop when the client exits.".
+t_pool_cleanup(TCConfig) when is_list(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{<<"pool_size">> => 2}),
+    Id = emqx_bridge_v2_testlib:connector_resource_id(TCConfig),
+    [{_, Worker1}, {_, Worker2}] = ecpool:workers(Id),
+    {ok, Client1} = ecpool_worker:client(Worker1),
+    {ok, Client2} = ecpool_worker:client(Worker2),
+    Pool1 = hackney_pool:find_pool({Id, Client1}),
+    Pool2 = hackney_pool:find_pool({Id, Client2}),
+    ?assert(is_pid(Pool1)),
+    ?assert(is_pid(Pool2)),
+    exit(Client1, kill),
+    ?retry(50, 100, ?assertEqual(undefined, hackney_pool:find_pool({Id, Client1}))),
+    ?assertNot(is_process_alive(Pool1)),
+    ?assertEqual(Pool2, hackney_pool:find_pool({Id, Client2})),
+    Name = get_config(connector_name, TCConfig),
+    {ok, {{_, 204, _}, _, _}} = emqx_bridge_v2_testlib:disable_connector_api(?CONNECTOR_TYPE, Name),
+    ?retry(50, 100, ?assertEqual(undefined, hackney_pool:find_pool({Id, Client2}))),
+    ?assertNot(is_process_alive(Pool2)).
+
+-doc """
+When a TDengine client exits, its pool worker must connect a new client, so that the pool
+keeps its size and writes still succeed.
+""".
+t_client_exit_replaced(TCConfig) when is_list(TCConfig) ->
+    ok = emqx_bridge_v2_testlib:t_ecpool_client_exit_replaced(TCConfig),
+    {201, _} = create_action_api(TCConfig, #{}),
+    #{topic := Topic} = simple_create_rule_api(TCConfig),
+    C = start_client(),
+    {ok, _} = emqtt:publish(C, Topic, dummy_payload_bin(), [{qos, 1}]),
+    ?retry(200, 10, ?assertMatch([[<<"HELLO">>], [<<"HELLO">>]], connect_and_get_payload())),
+    ok.
+
+-doc """
+A message sent while the only pool worker waits to reconnect its client must be retried and
+written, not dropped.
+""".
+t_write_while_reconnecting(TCConfig) when is_list(TCConfig) ->
+    emqx_bridge_v2_testlib:t_ecpool_write_while_reconnecting(TCConfig, #{
+        payload_fn => fun dummy_payload_bin/0,
+        post_publish_fn => fun(_Payload) ->
+            ?retry(
+                200, 10, ?assertMatch([[<<"HELLO">>], [<<"HELLO">>]], connect_and_get_payload())
+            )
+        end
+    }).
+
 t_start_stop(TCConfig) when is_list(TCConfig) ->
     emqx_bridge_v2_testlib:t_start_stop(TCConfig, tdengine_connector_stop).
 

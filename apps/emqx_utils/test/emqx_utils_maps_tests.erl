@@ -183,7 +183,7 @@ printable_props_test() ->
         peername => {{127, 0, 0, 1}, 9980},
         sockname => {{127, 0, 0, 1}, 1883},
         redispatch_to => {<<"group">>, <<"sub/topic/+">>},
-        shared_dispatch_ack => {self(), ref}
+        internal_header => {self(), ref}
     },
     Converted = emqx_utils_maps:printable_props(Headers),
     ?assertMatch(
@@ -195,5 +195,5 @@ printable_props_test() ->
         Converted
     ),
     ?assertNot(maps:is_key(redispatch_to, Converted)),
-    ?assertNot(maps:is_key(shared_dispatch_ack, Converted)),
+    ?assertNot(maps:is_key(internal_header, Converted)),
     ok.

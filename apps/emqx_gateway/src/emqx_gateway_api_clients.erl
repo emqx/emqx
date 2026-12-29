@@ -118,13 +118,13 @@ clients(get, #{
                             QStringWithoutNode = maps:without([<<"node">>], QString),
                             node_query(Node1, TabName, QStringWithoutNode);
                         {error, _} ->
-                            {error, Node0, {badrpc, <<"invalid node">>}}
+                            {error, invalid_query_string_param, {<<"node">>, atom, Node0}}
                     end
             end,
         case Result of
             {error, page_limit_invalid} ->
                 {400, #{code => <<"INVALID_PARAMETER">>, message => <<"page_limit_invalid">>}};
-            {error, invalid_query_string_param, Reason} ->
+            {error, invalid_query_string_param, {_Key, _Type, _Value} = Reason} ->
                 Message = emqx_mgmt_api:format_bad_value_type(Reason),
                 {400, #{code => ?BAD_REQUEST, message => Message}};
             {error, Node, Error} ->

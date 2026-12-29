@@ -78,7 +78,8 @@ fields(transformation) ->
             )},
         {topics,
             mk(
-                hoconsc:union([binary(), hoconsc:array(binary())]),
+                %% Preserve [] in the serializable pass so validation can reject it.
+                hoconsc:union([hoconsc:array(binary()), binary()]),
                 #{
                     desc => ?DESC("topics"),
                     converter => fun ensure_array/2,

@@ -2078,8 +2078,10 @@ t_namespaced_crud(TCConfig0) when is_list(TCConfig0) ->
         create(ConfigNS2, TCConfigNS2)
     ),
 
-    %% Global admin sees all namespaces by default
+    %% Global admin sees all namespaces by default, and with `only_global=false'
     {200, #{<<"data">> := ListAll0}} = list(TCConfigGlobal),
+    {200, #{<<"data">> := ListAllExplicit}} = list(TCConfigGlobal, #{only_global => false}),
+    ?assertEqual(lists:sort(ListAll0), lists:sort(ListAllExplicit)),
     ?assertMatch(
         [
             #{
