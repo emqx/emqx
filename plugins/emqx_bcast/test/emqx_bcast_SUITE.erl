@@ -1834,7 +1834,7 @@ t_unconfirmed_delivery_ack_requeues_source_entry(_Config) ->
         ?assertEqual({ok, [Did]}, emqx_bcast_storage:get_device_deliveries({PK, A})),
         ?assert(emqx_bcast_storage:pending_delivery_count_for({PK, A}) >= PendingBefore),
         receive
-            #deliver{topic = <<"tpl">>, message = #message{id = Did, qos = 1}} -> ok
+            #deliver{message = #message{topic = <<"tpl">>, id = Did, qos = 1}} -> ok
         after 5000 ->
             ct:fail(no_redelivery_after_ack_retry)
         end,
@@ -2084,9 +2084,6 @@ t_ack_retry_restore_keeps_reservation_and_fifo(_Config) ->
         [{DNB, {ok, [#{delivery_id := B1, attempt := 2}]}}] =
             emqx_bcast_storage:claim_want_next_batch([Claim]),
         ok = emqx_bcast_storage:release_claim(PK, DNB, B1),
-        ?assertNot(
-            maps:is_key({PK, DNB}, maps:get(reorder_on_release, owner_state(DeviceShard), #{}))
-        ),
         ?assertEqual([B1, B2, B3], device_order(PK, DNB)),
         %% Restore added one unit per entry and kept the reservation.
         ?assertEqual(Base + 6, emqx_bcast_index_owner:pending_count()),
@@ -3393,7 +3390,7 @@ t_commit_preserves_concurrent_topics_update(_Config) ->
     }),
     NewTopics = [{<<"new/filter">>, 1}],
     %% Land the topics update between the worker's row read and its write:
-    %% the interposer runs inside prepare_and_commit (after the lookup,
+    %% the interposer runs inside prepare_sends (after the lookup,
     %% before the commit) exactly where the race window lives.
     meck:new(emqx_bcast, [passthrough, no_link]),
     meck:expect(emqx_bcast, lookup_device, fun(Key) ->
@@ -3909,6 +3906,365 @@ t_batch_pub_expiry_reuse(_Config) ->
     ?assertEqual(Later + 1, Short),
     ?assertEqual(First, expiry_delivery(<<"first">>)),
     ?assertMatch({ok, #bcast_message{expires_at = End}}, emqx_bcast_storage:lookup_message(Guid)).
+
+-doc "A matching subscription at the deadline is too late.".
+t_batch_pub_subscription_expiry(_Config) ->
+    DN = <<"sub_time">>,
+    End = emqx_bcast_utils:now_sec() - 2,
+    expiry_fixture(DN, End),
+    ?assertEqual({no_more, 0}, expiry_claim(DN, [{<<"tpl">>, 1, End}, {<<"other">>, 1, End - 1}])).
+
+-doc "A late exact match cannot raise the QoS of a timely wildcard subscription.".
+t_batch_pub_expiry_wildcard_qos(_Config) ->
+    DN = <<"wildcard_qos">>,
+    End = emqx_bcast_utils:now_sec() - 2,
+    #bcast_msg{delivery_id = Did} = expiry_fixture(DN, End),
+    ?assertMatch(
+        {ok, [#{delivery_id := Did, sub_qos := 0}]},
+        expiry_claim(DN, [{<<"tpl">>, 1, End + 1}, {<<"#">>, 0, End - 1}])
+    ).
+
+-doc "The highest timely QoS and its subscription identifier win in either filter order.".
+t_batch_pub_highest_timely_qos(_Config) ->
+    End = emqx_bcast_utils:now_sec() - 1,
+    Low = {<<"tpl">>, 0, End - 1},
+    High = {<<"#">>, 1, End - 1, 7},
+    Late = {<<"+">>, 2, End, 8},
+    lists:foreach(
+        fun({DN, Topics}) ->
+            #bcast_msg{delivery_id = Did} = expiry_fixture(DN, End),
+            ?assertMatch(
+                {ok, [#{delivery_id := Did, sub_qos := 1, sub_id := 7}]}, expiry_claim(DN, Topics)
+            )
+        end,
+        [{<<"low_first">>, [Low, High, Late]}, {<<"high_first">>, [Late, High, Low]}]
+    ).
+
+-doc "Cleanup retains the batch and payload during grace, then charges expiry once.".
+t_batch_pub_cleanup_grace(_Config) ->
+    DN = <<"grace">>,
+    End = emqx_bcast_utils:now_sec() - 1,
+    #bcast_msg{delivery_id = Did, msg_id = Id} = D = expiry_fixture(DN, End),
+    expire_payload(Id, End),
+    meck:new(emqx_bcast_utils, [passthrough, no_link]),
+    try
+        cleanup_at(End + 1),
+        ?assertEqual([D], mnesia:dirty_read(bcast_msg, Did)),
+        cleanup_at(End + 60),
+        ?assertEqual([D], mnesia:dirty_read(bcast_msg, Did)),
+        ?assertMatch([_], mnesia:dirty_read(bcast_message, Id)),
+        ?assertEqual(1, emqx_bcast_index_owner:pending_count()),
+        cleanup_at(End + 61)
+    after
+        meck:unload(emqx_bcast_utils)
+    end,
+    ?assertEqual([], mnesia:dirty_read(bcast_msg, Did)),
+    ?assertEqual([], mnesia:dirty_read(bcast_message, Id)),
+    ?assertEqual(0, emqx_bcast_index_owner:pending_count()),
+    ?assertEqual(1, metric(<<"batch_pub_qos1_ttl_expired">>)).
+
+cleanup_at(Time) ->
+    meck:expect(emqx_bcast_utils, now_sec, fun() -> Time end),
+    ok = emqx_bcast_storage:cleanup_expired().
+
+expire_payload(Id, End) ->
+    [M] = mnesia:dirty_read(bcast_message, Id),
+    ok = mnesia:dirty_write(M#bcast_message{expires_at = End}).
+
+-doc "Cleanup counts every expired delivery when a shared payload spans two sweeps.".
+t_batch_pub_expiry_reuse_cleanup_budget(_Config) ->
+    PK = <<"P1">>,
+    Shard = 7,
+    %% One more delivery than the sweep can remove. Each is its device's FIFO head.
+    [First | Rest] = Devices = same_shard_dns(PK, Shard, ?CLEANUP_BUDGET + 1),
+    with_cleanup_paused(fun() ->
+        End = emqx_bcast_utils:now_sec() - 61,
+        #bcast_msg{msg_id = Id} = Row = expiry_fixture(First, End),
+        expire_payload(Id, End),
+        Entries = lists:map(
+            fun(DN) ->
+                Did = emqx_bcast_utils:gen_guid(),
+                ok = mnesia:dirty_write(Row#bcast_msg{delivery_id = Did, device_names = [DN]}),
+                {PK, DN, Did}
+            end,
+            Rest
+        ),
+        ok = emqx_bcast_index_owner:append_batch(Entries),
+        backdate_shard_entries(Shard),
+        ok = emqx_bcast_storage:cleanup_expired(),
+        ?assertEqual(1, mnesia:table_info(bcast_msg, size)),
+        ok = emqx_bcast_storage:cleanup_expired(),
+        ?assertEqual(length(Devices), metric(<<"batch_pub_qos1_ttl_expired">>)),
+        ?assertEqual(0, emqx_bcast_index_owner:pending_count())
+    end).
+
+%% Make the remaining FIFO head old enough for the orphan scan.
+backdate_shard_entries(Shard) ->
+    Age = fun(_, {_Ts, Attempts}) -> {0, Attempts} end,
+    _ = sys:replace_state(index_shard_name(Shard), fun(State = #{entries := Entries}) ->
+        State#{entries := maps:map(Age, Entries)}
+    end),
+    ok.
+
+-doc "One cleanup sweep waits only once for a stalled shard across expiry chunks.".
+t_batch_pub_cleanup_shard_timeout(_Config) ->
+    DN = <<"slow_index">>,
+    with_cleanup_paused(fun() ->
+        Row = expiry_fixture(DN, emqx_bcast_utils:now_sec() - 61),
+        _ = append_copies(DN, Row, 200),
+        assert_single_cleanup_wait(index_shard_pid(<<"P1">>, DN)),
+        ok = emqx_bcast_storage:cleanup_expired(),
+        ?assertEqual(0, mnesia:table_info(bcast_msg, size)),
+        ?assertEqual(0, emqx_bcast_index_owner:pending_count()),
+        ?assertEqual(201, metric(<<"batch_pub_qos1_ttl_expired">>))
+    end).
+
+assert_single_cleanup_wait(Owner) ->
+    ok = sys:suspend(Owner),
+    {Pid, Ref} = spawn_monitor(fun() -> ok = emqx_bcast_index_owner:cleanup_expired() end),
+    try
+        ?assert(
+            wait_until(fun() -> not is_process_alive(Pid) orelse cleanup_calls(Owner) > 1 end, 200)
+        ),
+        ?assertEqual(1, cleanup_calls(Owner))
+    after
+        ok = sys:resume(Owner),
+        receive
+            {'DOWN', Ref, process, Pid, normal} -> ok;
+            {'DOWN', Ref, process, Pid, Reason} -> ct:fail({cleanup_failed, Reason})
+        after 10000 -> ct:fail(cleanup_stuck)
+        end
+    end.
+
+cleanup_calls(Owner) ->
+    {messages, Messages} = process_info(Owner, messages),
+    length([
+        ok
+     || {'$gen_call', _, Request} <- Messages,
+        is_tuple(Request),
+        lists:member(element(1, Request), [expire_batch, remove_batch, cleanup_local])
+    ]).
+
+with_cleanup_paused(Fun) ->
+    ok = sys:suspend(emqx_bcast_cleanup),
+    try
+        Fun()
+    after
+        ok = sys:resume(emqx_bcast_cleanup)
+    end.
+
+-doc "An eligible pull past the grace deadline reports a timeout and stops retrying.".
+t_batch_pub_expiry_timeout(_Config) ->
+    DN = <<"timeout">>,
+    End = emqx_bcast_utils:now_sec() - 61,
+    with_cleanup_paused(fun() ->
+        #bcast_msg{delivery_id = Did} = expiry_fixture(DN, End),
+        assert_pull_timeout(DN, Did, End, fun() ->
+            ?assertEqual({no_more, 0}, expiry_claim(DN, [{<<"tpl">>, 1, End - 1}]))
+        end)
+    end).
+
+assert_pull_timeout(DN, Did, End, Fun) ->
+    Events = emqx_cth_log_capture:capture_events(error, Fun),
+    Reports = [
+        Report
+     || #{level := error, msg := {report, #{msg := "bcast_expired_pull_timeout"} = Report}} <-
+            Events
+    ],
+    ?assertMatch([#{clientid := DN, delivery_id := Did, expires_at := End}], Reports).
+
+-doc "A pull started during grace can still send at exactly ExpiresAt + 60.".
+t_batch_pub_grace_boundary(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"grace_boundary">>,
+    End = emqx_bcast_utils:now_sec() - 1,
+    #bcast_msg{delivery_id = Did} = expiry_fixture(DN, End),
+    {ok, [Claim]} = expiry_claim(DN, [{<<"tpl">>, 1, End - 1}]),
+    meck:new(emqx_bcast_utils, [passthrough, no_link]),
+    try
+        meck:expect(emqx_bcast_utils, now_sec, fun() -> End + 60 end),
+        with_online_device(PK, DN, fun(Shard) ->
+            commit_test_claim(PK, DN, Shard, Claim),
+            assert_delivery(Did)
+        end)
+    after
+        meck:unload(emqx_bcast_utils)
+    end.
+
+-doc "A delayed claim cannot send a shared payload after the batch grace period.".
+t_batch_pub_expiry_delayed_result(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"delayed_result">>,
+    Did = emqx_bcast_utils:gen_guid(),
+    End = emqx_bcast_utils:now_sec() - 61,
+    Claim = #{
+        delivery_id => Did,
+        msg_id => make_msg(<<"shared payload">>),
+        topic_template => <<"tpl">>,
+        expires_at => End
+    },
+    with_online_device(PK, DN, fun(Shard) ->
+        assert_pull_timeout(DN, Did, End, fun() -> commit_test_claim(PK, DN, Shard, Claim) end),
+        ?assertMatch(#bcast_client_state{inflight = []}, row_lookup(PK, DN))
+    end).
+
+commit_test_claim(PK, DN, Shard, Claim) ->
+    Tag = 123,
+    seed_claim_row(PK, DN, Tag, erlang:system_time(millisecond), Shard),
+    ok = emqx_bcast_pull_shard:do_commit_deliveries(Shard, [{DN, {ok, [Claim]}, {DN, Tag, PK}}]).
+
+assert_delivery(Did) ->
+    receive
+        #deliver{message = #message{id = Id}} -> ?assertEqual(Did, Id)
+    after 2000 -> ct:fail({missing_delivery, Did})
+    end.
+
+-doc "An empty scan saves progress past lazily removed entries even with an expired head.".
+t_batch_pub_expiry_scan_budget(_Config) ->
+    DN = <<"budget">>,
+    End = emqx_bcast_utils:now_sec() - 1,
+    expiry_fixture(DN, End),
+    append_removed(DN, ?CLAIM_SCAN_BUDGET),
+    #bcast_msg{delivery_id = Live} = expiry_fixture(DN, End + 100),
+    Topics = [{<<"tpl">>, 1}],
+    ?assertMatch({no_more, N} when N > 0, expiry_claim(DN, Topics)),
+    ?assertMatch({ok, [#{delivery_id := Live}]}, expiry_claim(DN, Topics)).
+
+-doc "Hitting the scan budget before a subscription arrives keeps the original FIFO head.".
+t_batch_pub_expiry_scan_fifo(_Config) ->
+    DN = <<"budget_fifo">>,
+    Now = emqx_bcast_utils:now_sec(),
+    #bcast_msg{delivery_id = First} = expiry_fixture(DN, Now + 120),
+    append_removed(DN, ?CLAIM_SCAN_BUDGET - 1),
+    #bcast_msg{delivery_id = Last} = expiry_fixture(DN, Now + 120),
+    ?assertEqual({no_more, 2}, expiry_claim(DN, [])),
+    ?assertEqual([First, Last], indexed_deliveries(<<"P1">>, DN)),
+    ?assertMatch({ok, [#{delivery_id := First}]}, expiry_claim(DN, [{<<"tpl">>, 1, Now}])).
+
+-doc "An over-quota backlog can progress past a full scan of unmatched live entries.".
+t_batch_pub_expiry_scan_overflow(_Config) ->
+    DN = <<"scan_overflow">>,
+    Now = emqx_bcast_utils:now_sec(),
+    First = expiry_fixture(DN, Now + 120),
+    _ = append_copies(DN, First, ?CLAIM_SCAN_BUDGET - 1),
+    Last = expiry_fixture(DN, Now + 120),
+    ok = mnesia:dirty_write(Last#bcast_msg{topic_template = <<"other">>}),
+    Topics = [{<<"other">>, 1, Now}],
+    Before = indexed_deliveries(<<"P1">>, DN),
+    ?assertMatch({no_more, N} when N > 0, expiry_claim(DN, Topics)),
+    ?assertEqual(Before, indexed_deliveries(<<"P1">>, DN)),
+    {ok, [#{delivery_id := Got}]} = expiry_claim(DN, Topics),
+    ?assertEqual(Last#bcast_msg.delivery_id, Got).
+
+-doc "A row that becomes visible between scans retains its FIFO position.".
+t_batch_pub_scan_replication_lag(_Config) ->
+    check_missing_head(<<"scan_lag">>, ?CLAIM_SCAN_BUDGET).
+
+-doc "A second matching delivery must wait for the first delivery to replicate.".
+t_batch_pub_fifo_missing_head(_Config) ->
+    check_missing_head(<<"lag_pair">>, 0).
+
+check_missing_head(DN, Unmatched) ->
+    End = emqx_bcast_utils:now_sec() + 120,
+    #bcast_msg{delivery_id = Did} = First = expiry_fixture(DN, End),
+    _ = append_copies(DN, First#bcast_msg{topic_template = <<"other">>}, Unmatched),
+    _ = append_copies(DN, First, 1),
+    Topics = [{<<"tpl">>, 1}],
+    ok = mnesia:dirty_delete(bcast_msg, Did),
+    try
+        ?assertMatch({no_more, N} when N > 0, expiry_claim(DN, Topics))
+    after
+        ok = mnesia:dirty_write(First)
+    end,
+    ?assertMatch({ok, [#{delivery_id := Did}]}, expiry_claim(DN, Topics)).
+
+-doc "Draining a matching tail reads the unmatched FIFO prefix only once.".
+t_batch_pub_scan_cost(_Config) ->
+    DN = <<"scan_cost">>,
+    PK = <<"P1">>,
+    First = expiry_fixture(DN, emqx_bcast_utils:now_sec() + 120),
+    Other = First#bcast_msg{topic_template = <<"other">>},
+    ok = mnesia:dirty_write(Other),
+    _ = append_copies(DN, Other, 49),
+    Matches = append_copies(DN, First, 50),
+    Pid = index_shard_pid(PK, DN),
+    Parent = self(),
+    Tracer = spawn(fun() -> claim_projection_tracer(Parent) end),
+    try
+        1 = erlang:trace(Pid, true, [call, {tracer, Tracer}]),
+        1 = erlang:trace_pattern({ets, select, 2}, true, [local]),
+        lists:foreach(
+            fun(Did) ->
+                {ok, [#{delivery_id := Did}]} = expiry_claim(DN, [{<<"tpl">>, 1}]),
+                _ = emqx_bcast_index_owner:ack_batch([{PK, DN, Did}])
+            end,
+            Matches
+        ),
+        Ref = erlang:trace_delivered(Pid),
+        receive
+            {trace_delivered, Pid, Ref} -> ok
+        after 3000 -> ct:fail(no_trace)
+        end,
+        Tracer ! {collect, self()},
+        receive
+            {projection_calls, Calls} ->
+                ?assertEqual(100, length([ok || {select, [bcast_msg, _]} <- Calls]))
+        after 3000 -> ct:fail(no_projections)
+        end
+    after
+        erlang:trace(Pid, false, [call]),
+        erlang:trace_pattern({ets, select, 2}, false, [local]),
+        Tracer ! stop
+    end.
+
+append_copies(DN, Row, Count) ->
+    Ids = [emqx_bcast_utils:gen_guid() || _ <- lists:seq(1, Count)],
+    lists:foreach(fun(Id) -> mnesia:dirty_write(Row#bcast_msg{delivery_id = Id}) end, Ids),
+    ok = emqx_bcast_index_owner:append_batch([{<<"P1">>, DN, Id} || Id <- Ids]),
+    Ids.
+
+append_removed(DN, Count) ->
+    Removed = [{<<"P1">>, DN, emqx_bcast_utils:gen_guid()} || _ <- lists:seq(1, Count)],
+    ok = emqx_bcast_index_owner:append_batch(Removed),
+    Count = emqx_bcast_index_owner:remove_batch(Removed).
+
+expiry_fixture(DN, End) ->
+    Guid = make_msg(emqx_bcast_utils:gen_guid()),
+    {ok, D} = create_tpl_delivery(emqx_bcast_utils:gen_guid(), Guid, <<"P1">>, [DN]),
+    Row = D#bcast_msg{created_at = End - 120, expires_at = End},
+    ok = mnesia:dirty_write(Row),
+    Row.
+
+expiry_claim(DN, Topics) ->
+    expiry_claim(DN, Topics, undefined).
+
+expiry_claim(DN, Topics, Tag) ->
+    [{DN, Result}] = emqx_bcast_storage:claim_want_next_batch([
+        #{
+            residual => true,
+            clientid => DN,
+            product_key => <<"P1">>,
+            topics => Topics,
+            claim_tag => Tag
+        }
+    ]),
+    Result.
+
+-doc "A device can claim a later live batch while an expired batch still awaits cleanup.".
+t_batch_pub_expiry_before_cleanup(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"backlog">>,
+    {ok, 200, _, #{<<"MessageId">> := Id}} = expiry_pub(1, DN, #{<<"MessageExpiryInterval">> => 1}),
+    First = expiry_delivery(DN),
+    ok = mnesia:dirty_write(First#bcast_msg{expires_at = emqx_bcast_utils:now_sec()}),
+    {ok, 200, _, _} = expiry_pub(1, DN, #{<<"MessageId">> => Id}),
+    ?assert(wait_until(fun() -> length(indexed_deliveries(PK, DN)) =:= 2 end, 100)),
+    [_, Live] = indexed_deliveries(PK, DN),
+    ?assertMatch({ok, [#{delivery_id := Live}]}, expiry_claim(DN, [{<<"tpl">>, 1}])),
+    ok = mnesia:dirty_write(First#bcast_msg{expires_at = emqx_bcast_utils:now_sec() - 61}),
+    ok = emqx_bcast_storage:cleanup_expired(),
+    ?assertEqual(1, metric(<<"batch_pub_qos1_ttl_expired">>)),
+    ?assertEqual(1, emqx_bcast_index_owner:pending_count()).
 
 expiry_pub(Qos, DN, Fields) ->
     Content =
@@ -5000,9 +5356,67 @@ t_session_subscribed_without_qos_is_not_qos0(_Config) ->
     %% A well-formed subscribe still updates the cache.
     ok = emqx_bcast:on_session_subscribed(ClientInfo, Filter, #{qos => 0}),
     _ = sys:get_state(emqx_bcast_pull_shard:shard_name(emqx_bcast_pull_shard:shard_of(PK, DN))),
-    ?assertEqual([{Filter, 0}], row_topics_of(PK, DN)),
+    ?assertMatch([{Filter, 0, _}], row_topics_of(PK, DN)),
     cleanup_row(PK, DN),
     emqx_bcast:unregister_device(PK, DN, self()).
+
+-doc "Client connection applies the resume timestamp only to filters in the session snapshot.".
+t_resume_subscription_snapshot(_Config) ->
+    PK = <<"default">>,
+    DN = <<"resume_snapshot">>,
+    Name = emqx_bcast_pull_shard:shard_name(emqx_bcast_pull_shard:shard_of(PK, DN)),
+    Client = #{clientid => DN},
+    Later = emqx_bcast_utils:now_sec() + 60,
+    Subs = #{<<"mem">> => #{qos => 1}, <<"ds">> => #{subopts => #{qos => 0}}},
+    meck:new(emqx_broker, [passthrough, no_link]),
+    try
+        meck:expect(emqx_broker, subscriptions, fun(_) -> [{<<"tpl">>, #{qos => 1}}] end),
+        ok = emqx_bcast:on_session_resumed(Client, #{subscriptions => Subs}),
+        _ = sys:get_state(Name),
+        ?assertEqual({error, not_found}, emqx_bcast:lookup_device({PK, DN})),
+        {ok, Client} = emqx_bcast:on_client_connected(Client, #{}),
+        gen_server:cast(Name, {topic_added, DN, self(), PK, <<"tpl">>, 1, Later}),
+        _ = sys:get_state(Name),
+        ?assertMatch(
+            [{<<"ds">>, 0, At}, {<<"mem">>, 1, At}, {<<"tpl">>, 1, Later}] when At < Later,
+            lists:sort(row_topics_of(PK, DN))
+        ),
+        ok = emqx_bcast:on_session_resumed(Client, #{subscriptions => #{}}),
+        {ok, Client} = emqx_bcast:on_client_connected(Client, #{}),
+        _ = sys:get_state(Name),
+        ?assertEqual([], row_topics_of(PK, DN))
+    after
+        meck:unload(emqx_broker),
+        cleanup_row(PK, DN),
+        emqx_bcast:unregister_device(PK, DN, self())
+    end.
+
+-doc "A tracked client cannot claim with a filter still awaiting session.subscribed.".
+t_pull_ignores_uncommitted_subscription(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"pending_sub">>,
+    Shard = emqx_bcast_pull_shard:shard_of(PK, DN),
+    Name = emqx_bcast_pull_shard:shard_name(Shard),
+    Entry = #{clientid => DN, product_key => PK, pid => self(), claim_tag => 1},
+    meck:new(emqx_broker, [passthrough, no_link]),
+    meck:new(emqx_bcast_pull_server_pool, [passthrough, no_link]),
+    try
+        gen_server:cast(Name, {client_connected, DN, self(), PK}),
+        _ = sys:get_state(Name),
+        meck:expect(emqx_broker, subscriptions, fun(_) -> [{<<"tpl">>, #{qos => 1}}] end),
+        meck:expect(emqx_bcast_pull_server_pool, want_next_async, fun(_, _, [E], _) ->
+            self() ! {claim_topics, maps:get(topics, E)}
+        end),
+        ok = emqx_bcast_pull_shard:do_want_next(Shard, node(), [Entry]),
+        receive
+            {claim_topics, Topics} -> ?assertEqual([], Topics)
+        after 1000 -> ct:fail(no_claim)
+        end
+    after
+        meck:unload(emqx_bcast_pull_server_pool),
+        meck:unload(emqx_broker),
+        gen_server:cast(Name, {client_disconnected, DN, self(), PK})
+    end.
 
 -doc "A resumed session re-syncs its cached filters from EMQX's tables. A read\n"
 "that catches the broker between its two writes (the topic is listed, the\n"
@@ -5028,12 +5442,12 @@ t_resume_resync_keeps_filters_when_qos_is_unknown(_Config) ->
         meck:expect(emqx_broker, subscriptions, fun(_Pid) -> [{Filter, #{}}] end),
         gen_server:cast(Name, {resume, DN, self(), PK}),
         _ = sys:get_state(Name),
-        ?assertEqual([{Filter, 1}], row_topics_of(PK, DN)),
+        ?assertMatch([{Filter, 1, _}], row_topics_of(PK, DN)),
         %% When the options are visible again the resync takes over.
         meck:expect(emqx_broker, subscriptions, fun(_Pid) -> [{Filter, #{qos => 0}}] end),
         gen_server:cast(Name, {resume, DN, self(), PK}),
         _ = sys:get_state(Name),
-        ?assertEqual([{Filter, 0}], row_topics_of(PK, DN))
+        ?assertMatch([{Filter, 0, _}], row_topics_of(PK, DN))
     after
         meck:unload(emqx_broker)
     end,
@@ -5067,7 +5481,7 @@ t_resume_new_pid_resync_keeps_filters_when_qos_is_unknown(_Config) ->
         gen_server:cast(Name, {resume, DN, NewPid, PK}),
         _ = sys:get_state(Name),
         ?assertMatch(#bcast_client_state{pid = NewPid}, row_lookup(PK, DN)),
-        ?assertEqual([{Filter, 1}], row_topics_of(PK, DN))
+        ?assertMatch([{Filter, 1, _}], row_topics_of(PK, DN))
     after
         meck:unload(emqx_broker),
         cleanup_row(PK, DN),
@@ -5238,6 +5652,29 @@ t_ping_does_not_claim_idle_client(_Config) ->
     ?assertEqual([], ets:lookup(state_tab(PK, DN), {PK, DN})),
     emqx_bcast:unregister_device(PK, DN, self()).
 
+-doc "A capped first ping saves the subscriptions observed after plugin startup.".
+t_ping_keeps_first_observation(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"first_ping">>,
+    Shard = emqx_bcast_pull_shard:shard_of(PK, DN),
+    Name = emqx_bcast_pull_shard:shard_name(Shard),
+    Cnt = emqx_bcast_pull_shard:tab(Shard, bcast_pull_counters),
+    Claim0 = ets:lookup_element(Cnt, claim, 2),
+    meck:new(emqx_broker, [passthrough, no_link]),
+    try
+        meck:expect(emqx_broker, subscriptions, fun(_) -> [{<<"tpl">>, #{qos => 1}}] end),
+        true = ets:insert(Cnt, {claim, ?CLAIM_ROUND_CAP}),
+        gen_server:cast(Name, {ping, DN, self(), PK}),
+        _ = sys:get_state(Name),
+        ?assertEqual(undefined, row_claim_of(PK, DN)),
+        ?assertMatch([{<<"tpl">>, 1, At}] when is_integer(At), row_topics_of(PK, DN))
+    after
+        cleanup_row(PK, DN),
+        emqx_bcast:unregister_device(PK, DN, self()),
+        true = ets:insert(Cnt, {claim, Claim0}),
+        meck:unload(emqx_broker)
+    end.
+
 -doc "A capped claim resumes when capacity returns, before the five-second sweep.".
 t_pull_claim_resumes_below_cap(_Config) ->
     PK = <<"PCAPRETRY">>,
@@ -5250,7 +5687,7 @@ t_pull_claim_resumes_below_cap(_Config) ->
     PrePid = whereis(emqx_bcast_pull_shard:shard_name(Shard)),
     _ = emqx_bcast:register_device(PK, DN, self()),
     %% Saturate the cap so the subscribe claim has to be refused.
-    true = ets:insert(Cnt, {claim, 2000}),
+    true = ets:insert(Cnt, {claim, ?CLAIM_ROUND_CAP}),
     emqx_bcast_pull_shard:cast_client(PK, DN, {topic_added, DN, self(), PK, <<"#">>, 1}),
     _ = sys:get_state(emqx_bcast_pull_shard:shard_name(Shard)),
     %% Refused, but remembered on the row itself: no round was opened, and the
@@ -5416,7 +5853,25 @@ t_pull_topic_added_adopts_verified_generation_without_registry(_Config) ->
         exit(OldPid, kill)
     end.
 
+with_online_device(PK, DN, Fun) ->
+    Self = self(),
+    meck:new(emqx_cm, [passthrough, no_link]),
+    try
+        mock_local_channel(PK, DN, Self),
+        meck:expect(emqx_cm, lookup_channels, fun
+            (ClientId) when ClientId =:= DN -> [Self];
+            (ClientId) -> meck:passthrough([ClientId])
+        end),
+        _ = emqx_bcast:register_device(PK, DN, Self),
+        Fun(emqx_bcast_pull_shard:shard_of(PK, DN))
+    after
+        meck:unload(emqx_cm),
+        cleanup_row(PK, DN),
+        emqx_bcast:unregister_device(PK, DN, Self)
+    end.
+
 mock_local_channel(PK, DN, Pid) ->
+    meck:expect(emqx_cm, is_channel_connected, fun(P) -> P =:= Pid end),
     meck:expect(emqx_cm, lookup_channels, fun
         (local, ChannelClientId) when ChannelClientId =:= DN -> [Pid];
         (Scope, ClientId) -> meck:passthrough([Scope, ClientId])
@@ -5458,6 +5913,246 @@ t_pull_no_more_residual_rearms_only_when_entries_remain(_Config) ->
     ?assertEqual(undefined, rearm_at_of(PK, DN2)),
     cleanup_row(PK, DN1),
     cleanup_row(PK, DN2).
+
+-doc "Replacing a subscription releases the old claim and waits for ping to pull the next batch.".
+t_pull_replaced_subscription(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"replace_filter">>,
+    End = emqx_bcast_utils:now_sec() - 1,
+    Tag = 424245,
+    #bcast_msg{delivery_id = OldDid} = expiry_fixture(DN, End),
+    {ok, [Old]} = expiry_claim(DN, [{<<"tpl">>, 1, End - 1}], Tag),
+    #bcast_msg{delivery_id = Next} = expiry_fixture(DN, End + 60),
+    with_online_device(PK, DN, fun(Shard) ->
+        Name = emqx_bcast_pull_shard:shard_name(Shard),
+        seed_claim_row(PK, DN, Tag, erlang:system_time(millisecond), Shard),
+        gen_server:cast(Name, {topic_added, DN, self(), PK, <<"tpl">>, 1, End - 1}),
+        gen_server:cast(Name, {topic_removed, DN, self(), PK, <<"tpl">>}),
+        gen_server:cast(Name, {topic_added, DN, self(), PK, <<"tpl">>, 1, End}),
+        gen_server:cast(Name, {deliver_results, [{DN, {ok, [Old]}}], [{DN, Tag, PK}]}),
+        ?assert(
+            wait_until(
+                fun() ->
+                    {ok, Entries} = emqx_bcast_storage:get_device_delivery_entries({PK, DN}),
+                    lists:member({OldDid, stored}, Entries)
+                end,
+                40
+            )
+        ),
+        assert_delivery_after_ping(PK, DN, Name, Next)
+    end).
+
+-doc "A subscription that overlaps an empty claim waits for ping before pulling during grace.".
+t_pull_subscribe_during_claim(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"subscribe">>,
+    End = emqx_bcast_utils:now_sec() - 1,
+    #bcast_msg{delivery_id = Did} = expiry_fixture(DN, End),
+    with_online_device(PK, DN, fun(Shard) ->
+        Name = emqx_bcast_pull_shard:shard_name(Shard),
+        Tag = 424244,
+        seed_claim_row(PK, DN, Tag, erlang:system_time(millisecond), Shard),
+        gen_server:cast(Name, {topic_added, DN, self(), PK, <<"tpl">>, 1, End - 1}),
+        gen_server:cast(Name, {deliver_results, [{DN, {no_more, 0}}], [{DN, Tag, PK}]}),
+        assert_delivery_after_ping(PK, DN, Name, Did)
+    end).
+
+assert_delivery_after_ping(PK, DN, Name, Did) ->
+    ?assert(wait_until(fun() -> row_claim_of(PK, DN) =:= undefined end, 40)),
+    receive
+        #deliver{message = #message{id = Id}} -> ct:fail({delivered_before_ping, Id})
+    after 100 -> ok
+    end,
+    ?assertMatch(#bcast_client_state{claim = undefined, inflight = []}, row_lookup(PK, DN)),
+    gen_server:cast(Name, {ping, DN, self(), PK}),
+    assert_delivery(Did).
+
+-doc "A subscription received during ACK processing waits for confirmation to refill the window.".
+t_pull_subscribe_during_ack(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"subscribe_ack">>,
+    Old = emqx_bcast_utils:gen_guid(),
+    #bcast_msg{delivery_id = Did} = expiry_fixture(DN, emqx_bcast_utils:now_sec() + 60),
+    with_online_device(PK, DN, fun(Shard) ->
+        Name = emqx_bcast_pull_shard:shard_name(Shard),
+        seed_window(PK, DN, Old, true),
+        gen_server:cast(Name, {topic_added, DN, self(), PK, <<"tpl">>, 1}),
+        _ = sys:get_state(Name),
+        ?assertEqual(undefined, row_claim_of(PK, DN)),
+        gen_server:cast(Name, {ack_applied_batch, [{DN, PK, Old, false}]}),
+        assert_delivery(Did)
+    end).
+
+-doc "Releasing a stale subscription snapshot before sending does not count as a delivery attempt.".
+t_pull_unsent_tag_release(_Config) ->
+    DN = <<"release_sub">>,
+    Topics = [{<<"tpl">>, 1}],
+    #bcast_msg{delivery_id = Did} = expiry_fixture(DN, emqx_bcast_utils:now_sec() + 60),
+    {ok, [#{attempt := 1}]} = expiry_claim(DN, Topics, 41),
+    ok = emqx_bcast_index_owner:release_client_claims_sync([{<<"P1">>, DN, 41}]),
+    ?assertMatch({ok, [#{delivery_id := Did, attempt := 1}]}, expiry_claim(DN, Topics, 42)).
+
+-doc "A channel lost before the send leaves the first actual attempt at one.".
+t_pull_unsent_window_release(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"unsent_window">>,
+    Topics = [{<<"tpl">>, 1}],
+    #bcast_msg{delivery_id = Did} = expiry_fixture(DN, emqx_bcast_utils:now_sec() + 60),
+    {ok, [#{attempt := 1}]} = expiry_claim(DN, Topics, 41),
+    seed_window(PK, DN, Did, false),
+    try
+        emqx_bcast_pull_shard:cast_client(PK, DN, {deliver_failed, PK, DN, Did}),
+        wait_stored(PK, DN, Did),
+        ?assertMatch({ok, [#{attempt := 1}]}, expiry_claim(DN, Topics, 42))
+    after
+        cleanup_row(PK, DN)
+    end.
+
+wait_stored(PK, DN, Did) ->
+    ?assert(
+        wait_until(
+            fun() ->
+                emqx_bcast_index_owner:device_delivery_entries({PK, DN}) =:=
+                    {ok, [{Did, stored}]}
+            end,
+            40
+        )
+    ).
+
+-doc "A released claim stays behind earlier messages when a subscription expands.".
+t_pull_unsent_fifo(_Config) ->
+    DN = <<"unsent_fifo">>,
+    #bcast_msg{delivery_id = First} = Row = expiry_fixture(DN, emqx_bcast_utils:now_sec() + 60),
+    [Second] = append_copies(DN, Row#bcast_msg{topic_template = <<"other">>}, 1),
+    {ok, [#{delivery_id := Second}]} = expiry_claim(DN, [{<<"other">>, 1}], 41),
+    ok = emqx_bcast_index_owner:release_client_claims_sync([{<<"P1">>, DN, 41}]),
+    ?assertMatch({ok, [#{delivery_id := First}]}, expiry_claim(DN, [{<<"#">>, 1}], 42)).
+
+-doc "A lost claim result cannot block a publish waiting for the same device.".
+t_pull_lost_result_wakeup(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"lost_wake">>,
+    Now = emqx_bcast_utils:now_sec(),
+    #bcast_msg{delivery_id = Did} = expiry_fixture(DN, Now + 60),
+    with_online_device(PK, DN, fun(Shard) ->
+        Name = emqx_bcast_pull_shard:shard_name(Shard),
+        seed_restage_claim_row(PK, DN, 424244, erlang:system_time(millisecond) - 20000, Shard),
+        trigger_publish(PK, DN, Name, Now),
+        Name ! sweep_stale_claims,
+        assert_delivery(Did)
+    end).
+
+-doc "The sweep releases a claim invalidated by an unsubscribe even if its result never arrives.".
+t_pull_lost_result_unsubscribed(_Config) ->
+    PK = <<"P1">>,
+    DN = <<"lost_unsub">>,
+    Tag = 31373,
+    #{delivery_id := Did} = create_tagged_claim(PK, DN, Tag),
+    with_online_device(PK, DN, fun(Shard) ->
+        Name = emqx_bcast_pull_shard:shard_name(Shard),
+        Ts = erlang:system_time(millisecond),
+        seed_claim_row(PK, DN, Tag, Ts, Shard),
+        gen_server:cast(Name, {topic_added, DN, self(), PK, <<"tpl">>, 1}),
+        gen_server:cast(Name, {topic_removed, DN, self(), PK, <<"tpl">>}),
+        _ = sys:get_state(Name),
+        ?assertEqual({Tag, {stale, Ts}}, row_claim_of(PK, DN)),
+        true = ets:update_element(
+            state_tab(PK, DN),
+            {PK, DN},
+            {#bcast_client_state.claim, {Tag, {stale, Ts - 20000}}}
+        ),
+        Name ! sweep_stale_claims,
+        wait_stored(PK, DN, Did),
+        ?assertNotMatch({Tag, _}, row_claim_of(PK, DN))
+    end).
+
+-doc "A disconnect before the send worker starts releases the unsent claim.".
+t_pull_disconnect_before_send(_Config) ->
+    check_unsent_cleanup(disconnect).
+
+-doc "The channel monitor releases an unsent claim when no disconnect hook runs.".
+t_pull_down_before_send(_Config) ->
+    check_unsent_cleanup(down).
+
+check_unsent_cleanup(Event) ->
+    PK = <<"P1">>,
+    DN = atom_to_binary(Event),
+    Tag = 31376,
+    #{delivery_id := Did, attempt := 1} = create_tagged_claim(PK, DN, Tag),
+    Shard = emqx_bcast_pull_shard:shard_of(PK, DN),
+    Name = emqx_bcast_pull_shard:shard_name(Shard),
+    Client = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    try
+        gen_server:cast(Name, {client_connected, DN, Client, PK}),
+        _ = sys:get_state(Name),
+        true = ets:update_element(
+            state_tab(PK, DN),
+            {PK, DN},
+            {#bcast_client_state.claim, {Tag, erlang:system_time(millisecond)}}
+        ),
+        case Event of
+            disconnect -> gen_server:cast(Name, {client_disconnected, DN, Client, PK});
+            down -> Client ! stop
+        end,
+        wait_stored(PK, DN, Did),
+        ?assertEqual(undefined, row_lookup(PK, DN)),
+        ?assertMatch(
+            {ok, [#{delivery_id := Did, attempt := 1}]}, expiry_claim(DN, [{<<"tpl">>, 1}], Tag + 1)
+        )
+    after
+        Client ! stop
+    end.
+
+-doc "A new publish wakes the device even if an older claim returns only expired entries.".
+t_pull_publish_during_claim(_Config) ->
+    pull_wakeup(publish).
+
+-doc "A publish after the core applies PUBACK wakes the device on confirmation.".
+t_pull_publish_during_ack(_Config) ->
+    pull_wakeup(ack).
+
+-doc "Duplicate ACK confirmation also consumes an overlapping publish trigger.".
+t_pull_publish_during_duplicate_ack(_Config) ->
+    pull_wakeup(duplicate).
+
+pull_wakeup(Event) ->
+    PK = <<"P1">>,
+    DN = atom_to_binary(Event),
+    Now = emqx_bcast_utils:now_sec(),
+    #bcast_msg{delivery_id = Did} = expiry_fixture(DN, Now + 60),
+    with_online_device(PK, DN, fun(Shard) ->
+        Name = emqx_bcast_pull_shard:shard_name(Shard),
+        Result = seed_pending_result(Event, PK, DN, Shard),
+        trigger_publish(PK, DN, Name, Now),
+        gen_server:cast(Name, Result),
+        assert_delivery(Did)
+    end).
+
+seed_pending_result(publish, PK, DN, Shard) ->
+    Tag = 424244,
+    seed_restage_claim_row(PK, DN, Tag, erlang:system_time(millisecond), Shard),
+    {deliver_results, [{DN, {no_more, 0, restage_acked}}], [{DN, Tag, PK}]};
+seed_pending_result(Event, PK, DN, _Shard) ->
+    Old = emqx_bcast_utils:gen_guid(),
+    seed_window(PK, DN, Old, true),
+    Ack =
+        case Event of
+            ack -> Old;
+            duplicate -> {duplicate, Old}
+        end,
+    {ack_applied_batch, [{DN, PK, Ack, false}]}.
+
+trigger_publish(PK, DN, Name, Now) ->
+    true = ets:update_element(
+        state_tab(PK, DN),
+        {PK, DN},
+        {#bcast_client_state.topics, [{<<"tpl">>, 1, Now}]}
+    ),
+    gen_server:cast(Name, {qos1_core_trigger, PK, [DN], <<"tpl">>}).
 
 -doc "A restage marker can only be cleared when the core acknowledges the\n"
 "capability. An older core ignores the restage request and may still hold the\n"
@@ -5592,6 +6287,7 @@ t_metrics_auto_ack_path_counts_local(_Config) ->
     %% counters, so make this process the holder.
     ok = meck:new(emqx_cm, [passthrough, no_link]),
     try
+        meck:expect(emqx_cm, is_channel_connected, fun(_) -> true end),
         ok = meck:expect(emqx_cm, lookup_channels, fun(_ClientId) -> [self()] end),
         ok = emqx_bcast_pull_shard:do_deliver_qos0_and_ack(
             DN, self(), <<"tpl">>, <<"auto payload">>, Did, PK, 1
@@ -6884,7 +7580,7 @@ run_delete_lock_order_case(Mode) ->
     case Mode of
         expiry ->
             {atomic, ok} = mnesia:transaction(fun() ->
-                mnesia:write(Delivery#bcast_msg{expires_at = emqx_bcast_utils:now_sec() - 1})
+                mnesia:write(Delivery#bcast_msg{expires_at = emqx_bcast_utils:now_sec() - 61})
             end);
         legacy_completed ->
             ok = mnesia:dirty_write(#bcast_msg_acked{delivery_id = Did, device_names = [DN]}),
@@ -8392,6 +9088,8 @@ t_reuse_accepted_at_ttl_edge_is_dropped_not_nomore(_Config) ->
             emqx_bcast_storage:lookup_message(MsgId)
         ),
         Reports = emqx_cth_log_capture:capture(debug, fun() ->
+            [Row] = mnesia:dirty_read(bcast_message, MsgId),
+            ok = mnesia:dirty_write(Row#bcast_message{expires_at = ExpiredAt - 60}),
             ok = emqx_bcast_storage:cleanup_expired(),
             ?assertEqual(
                 {error, not_found},
@@ -10503,47 +11201,27 @@ t_storage_tables_cover_the_copy_repair_list(_Config) ->
     %% The management list pages through the local order table.
     ?assertNotEqual(undefined, ets:info(bcast_message_order)).
 
--doc "A QoS0-subscription delivery is self-confirmed (auto-acked), so it must\n"
-"not be sent to a channel the client no longer owns: a takeover between the\n"
-"claim and the send would count the delivery as delivered and take it out of\n"
-"the index, and the current session would never receive it. The claim is\n"
-"released instead.".
+-doc "Losing the channel before an auto-ACK leaves the delivery available at attempt one.".
 t_qos0_auto_ack_skips_a_stale_channel(_Config) ->
-    PK = <<"PQOS0STALE">>,
-    DN = <<"DQOS0STALE">>,
+    PK = <<"P1">>,
+    DN = <<"stale_auto_ack">>,
+    Topics = [{<<"tpl">>, 0}],
     Shard = emqx_bcast_pull_shard:shard_of(PK, DN),
-    Name = emqx_bcast_pull_shard:shard_name(Shard),
-    Did = emqx_bcast_utils:gen_guid(),
-    Stale = spawn(fun() ->
-        receive
-            stop -> ok
-        end
-    end),
-    %% The window entry the auto-ack would complete.
-    ets:insert(emqx_bcast_pull_shard:tab(Shard, bcast_client_state), #bcast_client_state{
-        key = {PK, DN},
-        product_key = PK,
-        clientid = DN,
-        pid = Stale,
-        claim = {erlang:unique_integer([positive]), erlang:system_time(millisecond)},
-        inflight = [{Did, false}]
-    }),
-    %% The client's channel moved to another pid: emqx_cm no longer lists this
-    %% one as the holder.
-    ok = meck:new(emqx_cm, [passthrough, no_link]),
+    #bcast_msg{delivery_id = Did} = expiry_fixture(DN, emqx_bcast_utils:now_sec() + 60),
+    {ok, [#{sub_qos := 0} = Claim]} = expiry_claim(DN, Topics, 123),
+    %% The plugin still knows the pid but EMQX no longer owns a channel for it.
+    _ = emqx_bcast:register_device(PK, DN, self()),
     try
-        ok = meck:expect(emqx_cm, lookup_channels, fun(_ClientId) -> [] end),
-        ok = emqx_bcast_pull_shard:do_deliver_qos0_and_ack(
-            DN, Stale, <<"t/stale">>, <<"payload">>, Did, PK, 1
-        ),
-        ?assertEqual([], element(2, erlang:process_info(Stale, messages))),
-        %% The shard released the window entry instead of self-confirming it,
-        %% so the delivery stays claimable for the current session.
-        _ = sys:get_state(Name),
-        ?assertEqual([], (row_lookup(PK, DN))#bcast_client_state.inflight)
+        commit_test_claim(PK, DN, Shard, Claim),
+        wait_stored(PK, DN, Did),
+        ?assertMatch({ok, [#{delivery_id := Did, attempt := 1}]}, expiry_claim(DN, Topics, 124)),
+        receive
+            #deliver{} -> ct:fail(sent_to_stale_channel)
+        after 0 -> ok
+        end
     after
-        meck:unload(emqx_cm),
-        exit(Stale, kill)
+        cleanup_row(PK, DN),
+        _ = emqx_bcast:unregister_device(PK, DN, self())
     end.
 
 -doc "The expiry scan is a snapshot: a create or re-send that extended the\n"

@@ -12,6 +12,23 @@
 -define(BCAST_DELIVERY_ID, bcast_delivery_id).
 -define(BCAST_PRODUCT_KEY, bcast_product_key).
 -define(BCAST_REGISTRY, bcast).
+-define(BCAST_EXPIRY_GRACE_S, 60).
+-define(BCAST_EXPIRY_CUTOFF(Now), ((Now) - ?BCAST_EXPIRY_GRACE_S)).
+-define(BCAST_PAST_GRACE(End, Now), ((End) < ?BCAST_EXPIRY_CUTOFF(Now))).
+
+%% Ceiling on outstanding claim rounds per shard (rows with a claim set):
+%% claim_next refuses new claims at this cap, so the core server pool
+%% never receives more claim tasks than it can digest - the mailbox
+%% backlog that wedged the pool under load is bounded by design.
+-define(CLAIM_ROUND_CAP, 2000).
+
+%% Max expired deliveries the cleanup tick scans and removes. The
+%% dirty_select limit bounds both the scan (projection) and the deletion
+%% work per 60s tick, so a huge expiry backlog is drained across ticks
+%% instead of one cleanup run holding the tables for minutes.
+-define(CLEANUP_BUDGET, 10000).
+
+-define(CLAIM_SCAN_BUDGET, 512).
 
 -define(TAB_MSG, bcast_message).
 -define(TAB_MSG_API_ID, bcast_message_api_id).
@@ -100,11 +117,8 @@
 %%   bcast_client_state_<S> -- per-client pull state (claim round /
 %%                             unacked window) for pull_shard partition S
 %%
-%% Subscription filters are cached per client in its pull state row
-%% (topic_added/topic_removed from the session.subscribed /
-%% session.unsubscribed hooks; fully re-read from emqx_broker on
-%% session.resumed). The claim path reads the cache and falls back to
-%% emqx_broker:subscriptions(ChannelPid) when the cache is empty.
+%% Session hooks maintain the cached filters, including the resume snapshot.
+%% A client already online at plugin startup is seeded on first observation.
 
 -record(bcast_message, {
     msg_id :: binary(),
@@ -260,19 +274,22 @@
     pid :: pid(),
     %% claim round: {Tag, TsMillis}; at most one per client. Written
     %% directly on trigger/refill and cleared on commit/release.
-    claim = undefined :: undefined | {pos_integer(), non_neg_integer()},
+    claim = undefined ::
+        undefined | {pos_integer(), non_neg_integer() | {stale, non_neg_integer()}},
     %% committed-but-unacked deliveries in send order:
-    %% [{DeliveryId, false | {true, TsMillis}}] with length <= 1
+    %% [{DeliveryId, false | {true | wake, TsMillis}}] with length <= 1
     %% (window=1). The ack-in-flight mark carries the mark timestamp so
     %% the periodic sweep can expire one whose core-applied confirmation
     %% was lost (dropped cast, core crash between the ack application and
     %% the confirmation) instead of holding the window closed forever.
-    inflight = [] :: [{binary(), false | {true, non_neg_integer()}}],
-    %% cached subscription filters [{TopicFilter, Qos}], maintained by the
-    %% session.subscribed / session.unsubscribed / session.resumed hooks so
-    %% the claim path reads them from this row instead of calling
-    %% emqx_broker:subscriptions/1 per claim.
-    topics = [] :: [{binary(), non_neg_integer()}],
+    inflight = [] :: [{binary(), false | {true | wake, non_neg_integer()}}],
+    %% Cached filters carry QoS, subscription time and an optional MQTT 5 identifier.
+    %% Session hooks maintain this snapshot to avoid a broker lookup per claim.
+    topics = [] :: [
+        {binary(), non_neg_integer(), non_neg_integer(), pos_integer()}
+        | {binary(), non_neg_integer(), non_neg_integer()}
+        | {binary(), non_neg_integer()}
+    ],
     %% Set when a claim round could not be submitted (the per-shard round cap
     %% is saturated) or when the core reported live entries while the window
     %% came back empty, and the client therefore needs another visit from the
@@ -283,7 +300,14 @@
     %% `restage` marks the first claim after a new client generation; the core
     %% retires an in-flight claim left by the previous session before claiming
     %% the next queued delivery.
-    rearm_at = undefined :: undefined | {non_neg_integer(), cap | residual | restage}
+    %% Only publishes wake an empty claim immediately. A concurrent subscription
+    %% waits for the next ping, subscription or ACK and is invisible to the sweep.
+    rearm_at = undefined ::
+        undefined
+        | await_ping
+        | subscribe
+        | subscribe_restage
+        | {non_neg_integer(), cap | residual | restage | wake | wake_restage}
 }).
 
 -endif.

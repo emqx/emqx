@@ -22,6 +22,7 @@
     lookup_devices_by_product/1,
     on_client_connected/2,
     on_client_disconnected/3,
+    on_client_subscribe/3,
     on_session_subscribed/3,
     on_session_unsubscribed/3,
     on_session_resumed/2,
@@ -307,6 +308,7 @@ rpc_core_cast(Mod, Fun, Args) ->
 hook() ->
     ok = emqx_hooks:put('client.connected', {?MODULE, on_client_connected, []}, ?HP_HIGHEST),
     ok = emqx_hooks:put('client.disconnected', {?MODULE, on_client_disconnected, []}, ?HP_HIGHEST),
+    ok = emqx_hooks:put('client.subscribe', {?MODULE, on_client_subscribe, []}, ?HP_HIGHEST),
     ok = emqx_hooks:put('session.subscribed', {?MODULE, on_session_subscribed, []}, ?HP_HIGHEST),
     ok = emqx_hooks:put(
         'session.unsubscribed', {?MODULE, on_session_unsubscribed, []}, ?HP_HIGHEST
@@ -319,6 +321,7 @@ hook() ->
 unhook() ->
     ok = emqx_hooks:del('client.connected', {?MODULE, on_client_connected}),
     ok = emqx_hooks:del('client.disconnected', {?MODULE, on_client_disconnected}),
+    ok = emqx_hooks:del('client.subscribe', {?MODULE, on_client_subscribe}),
     ok = emqx_hooks:del('session.subscribed', {?MODULE, on_session_subscribed}),
     ok = emqx_hooks:del('session.unsubscribed', {?MODULE, on_session_unsubscribed}),
     ok = emqx_hooks:del('session.resumed', {?MODULE, on_session_resumed}),
@@ -834,14 +837,22 @@ lookup_devices_by_product(ProductKey) ->
 %%--------------------------------------------------------------------
 
 -spec on_client_connected(map(), term()) -> {ok, map()}.
-on_client_connected(ClientInfo, _ConnInfo) ->
+on_client_connected(ClientInfo, ConnInfo) ->
     safe_hook(fun() ->
         #{clientid := ClientId} = ClientInfo,
         Pid = self(),
         ProductKey = get_product_key(ClientInfo),
-        emqx_bcast_pull_shard:cast_client(
-            ProductKey, ClientId, {client_connected, ClientId, Pid, ProductKey}
-        )
+        Persistent = maps:get(expiry_interval, ConnInfo, 0) > 0,
+        Event =
+            case erase({?MODULE, resume}) of
+                {ClientId, ProductKey, At, Subs} ->
+                    {client_connected, ClientId, Pid, ProductKey, At, Subs};
+                _ when Persistent ->
+                    {client_connected, ClientId, Pid, ProductKey, emqx_bcast_utils:now_sec(), #{}};
+                _ ->
+                    {client_connected, ClientId, Pid, ProductKey}
+            end,
+        emqx_bcast_pull_shard:cast_client(ProductKey, ClientId, Event)
     end),
     {ok, ClientInfo}.
 
@@ -857,6 +868,15 @@ on_client_disconnected(ClientInfo, _Reason, _ConnInfo) ->
         emqx_bcast_ack_shard:client_down(ProductKey, ClientId)
     end),
     ok.
+
+-spec on_client_subscribe(map(), term(), list()) -> {ok, list()}.
+on_client_subscribe(ClientInfo, _Props, Filters) ->
+    safe_hook(fun() ->
+        emqx_bcast_pull_shard:before_subscribe(
+            get_product_key(ClientInfo), maps:get(clientid, ClientInfo)
+        )
+    end),
+    {ok, Filters}.
 
 -spec on_session_subscribed(map(), emqx_types:topic() | emqx_types:share(), map()) -> ok.
 on_session_subscribed(ClientInfo, TopicFilter, SubOpts) ->
@@ -874,7 +894,8 @@ on_session_subscribed(ClientInfo, TopicFilter, SubOpts) ->
                 emqx_bcast_pull_shard:cast_client(
                     ProductKey,
                     ClientId,
-                    {topic_added, ClientId, Pid, ProductKey, TopicFilter, Qos}
+                    {topic_added, ClientId, Pid, ProductKey, TopicFilter, Qos,
+                        emqx_bcast_utils:now_sec(), maps:get(sub_props, SubOpts, #{})}
                 );
             unknown ->
                 ?SLOG(warning, #{
@@ -904,20 +925,15 @@ on_session_unsubscribed(ClientInfo, TopicFilter, _SubOpts) ->
     ok.
 
 -spec on_session_resumed(map(), term()) -> ok.
-on_session_resumed(ClientInfo, _SessionInfo) ->
+on_session_resumed(ClientInfo, SessionInfo) ->
     safe_hook(fun() ->
         #{clientid := ClientId} = ClientInfo,
-        Pid = self(),
         ProductKey = get_product_key(ClientInfo),
-        %% Completeness: the pools are sharded by clientid; casting to
-        %% the old single registered name would hit a non-existent process
-        %% and silently drop the resume signal (session resume would never
-        %% re-arm a want_next). Resume restores the session's
-        %% subscriptions without re-firing session.subscribed, so the pull
-        %% shard re-syncs its cached filters here.
-        emqx_bcast_pull_shard:cast_client(
-            ProductKey, ClientId, {resume, ClientId, Pid, ProductKey}
-        )
+        At = emqx_bcast_utils:now_sec(),
+        %% The channel registers after session.resumed. Preserve the time and
+        %% filters until client.connected registers this channel.
+        Subs = maps:get(subscriptions, SessionInfo, undefined),
+        put({?MODULE, resume}, {ClientId, ProductKey, At, Subs})
     end),
     ok.
 

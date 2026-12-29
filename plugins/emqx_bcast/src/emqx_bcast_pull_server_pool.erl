@@ -14,6 +14,7 @@
     ack_batch/2,
     qos0_broadcast/4,
     qos1_trigger/3,
+    check_expired/2,
     qos0_fanout_nodes/1
 ]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
@@ -84,6 +85,22 @@ qos0_broadcast(ProductKey, DeviceNames, TopicTemplate, Payload) ->
 %% on the node that actually hosts it.
 qos1_trigger(ProductKey, DeviceNames, TopicTemplate) ->
     broadcast_to_pull_pools({qos1_core_trigger_local, [ProductKey, DeviceNames, TopicTemplate]}).
+
+check_expired(Batch, Names) ->
+    %% A failed diagnostic must not prevent the cleanup transaction.
+    try
+        case emqx_bcast:plugin_running_nodes() of
+            [Local] when Local =:= node() ->
+                emqx_bcast_pull_shard:check_expired_local(Batch, Names);
+            _ ->
+                broadcast_to_pull_pools_on(
+                    qos0_fanout_nodes(Names),
+                    {check_expired_local, [Batch, Names]}
+                )
+        end
+    catch
+        _:_ -> ok
+    end.
 
 %%--------------------------------------------------------------------
 %% gen_server callbacks
@@ -343,6 +360,7 @@ qos0_fanout_nodes(DeviceNames) ->
             emqx:running_nodes()
     end.
 
+local_cast_fun(check_expired_local) -> check_expired_local;
 local_cast_fun(qos0_deliver_local) -> qos0_deliver_local;
 local_cast_fun(qos1_core_trigger_local) -> qos1_core_trigger_local.
 

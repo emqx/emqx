@@ -27,9 +27,11 @@
     shard_name/1,
     shard_of/2,
     cast_client/3,
+    before_subscribe/2,
     tab/2,
     qos0_deliver_local/4,
     qos1_core_trigger_local/3,
+    check_expired_local/2,
     inflight_entries/1,
     begin_pools_restart/0,
     worker_pools_restarted/1,
@@ -71,6 +73,8 @@
 %% row is scanned once per sweep). Keep in sync with emqx_bcast_ack_shard
 %% so acks from one pull partition stay together.
 
+-define(WAIT_SUB(Mark), ((Mark) =:= subscribe orelse (Mark) =:= subscribe_restage)).
+-define(WAKE(Origin), ((Origin) =:= wake orelse (Origin) =:= wake_restage)).
 -define(TAB_STATE(Shard), tab(Shard, bcast_client_state)).
 %% Per-shard bookkeeping table for the flush path. Counting claim rounds
 %% by scanning the state table (one row per online client on the
@@ -99,12 +103,6 @@
 %% Claim flush cadence: 2ms (was 10ms). With per-device windows the
 %% ack-to-refill latency is the per-device drain rate limiter.
 -define(FLUSH_MS, 2).
-
-%% Ceiling on outstanding claim rounds per shard (rows with a claim set):
-%% claim_next refuses new claims at this cap, so the core server pool
-%% never receives more claim tasks than it can digest - the mailbox
-%% backlog that wedged the pool under load is bounded by design.
--define(CLAIM_ROUND_CAP, 2000).
 
 %% How many deferred clients one sweep pass retries. The deferrals live on
 %% the client rows themselves (one flag per client), so there is no queue to
@@ -228,6 +226,17 @@ qos1_core_trigger_local(ProductKey, DeviceNames, TopicTemplate) ->
             )
         end,
         group_devices(ProductKey, DeviceNames)
+    ).
+
+%% Queue the check behind subscription events that a delayed shard has
+%% yet to process. The index and payload may already be gone by then.
+check_expired_local(#{product_key := PK} = Batch, Names) ->
+    Local = [DN || DN <- Names, local_channel(DN) =/= error],
+    lists:foreach(
+        fun({Shard, Devices}) ->
+            gen_server:cast(shard_name(Shard), {check_expired, Batch, Devices})
+        end,
+        group_devices(PK, Local)
     ).
 
 %% Split a device list into per-shard groups. undefined (PubBroadcast) is
@@ -398,137 +407,139 @@ do_want_next(Shard, Core, Entries) ->
     end,
     ok.
 
-%% [{TopicFilter, Qos}] read from the per-client state row. The cache is
-%% maintained by the session.subscribed/unsubscribed hooks (incremental)
-%% and re-synced from emqx_broker:subscriptions/1 on session.resumed.
-%%
-%% An empty cache is ambiguous: it can mean "not subscribed yet" or "the
-%% cache lagged the authoritative subscription state" (pre-existing
-%% subscription at plugin start, or a subscribe path that did not fire
-%% session.subscribed). On empty, read the authoritative subscriptions and
-%% write them back into the row (only the topics field) so the next claim
-%% hits the cache instead of re-reading the global subscription tables.
+%% An empty row has no confirmed subscriptions. The broker may already
+%% list a filter while the channel is still processing SUBSCRIBE.
 cached_topics(Shard, #{clientid := ClientId, product_key := ProductKey, pid := Pid}) ->
     case ets:lookup(?TAB_STATE(Shard), {ProductKey, ClientId}) of
-        [#bcast_client_state{topics = []}] ->
-            Topics = subscription_topics(Pid),
-            %% This runs in a claim worker, while the shard owns the table and
-            %% deletes a row on disconnect / takeover. The row can disappear
-            %% between the lookup and this write, and a badarg would kill the
-            %% worker together with every other claim in its batch. The cache
-            %% is only a hint: skipping the write costs one extra subscription
-            %% read on the next claim.
-            _ =
-                try
-                    ets:update_element(
-                        ?TAB_STATE(Shard),
-                        {ProductKey, ClientId},
-                        {#bcast_client_state.topics, Topics}
-                    )
-                catch
-                    error:badarg -> false
-                end,
-            Topics;
-        [#bcast_client_state{topics = Topics}] ->
-            Topics;
-        [] ->
-            subscription_topics(Pid)
+        [#bcast_client_state{pid = Pid, topics = Topics}] -> Topics;
+        _ -> []
     end.
 
-%% Filters to keep for a resumed session. When the live read yields nothing
-%% usable - the options of every filter are missing, which is the shape a read
-%% during the broker's two-step subscription record takes - the filters this
-%% client already had are kept instead of being replaced by an empty list: the
-%% last known QoS is the best answer available, and dropping to "no filters"
-%% would stall the device's backlog until its next subscribe.
-resynced_topics(Pid, PrevTopics) ->
-    case subscription_topics(Pid) of
-        [] -> PrevTopics;
-        Topics -> Topics
+resume_topics(Subs, At, _Pid, _Tab, _Key) when is_map(Subs) ->
+    subscription_topics(maps:to_list(Subs), At);
+resume_topics(undefined, At, Pid, Tab, Key) ->
+    %% Older resume events carry no snapshot. Retain known QoS when
+    %% the broker has no readable options during takeover.
+    case {(observed_row(Key, Pid))#bcast_client_state.topics, ets:lookup(Tab, Key)} of
+        {[], [#bcast_client_state{topics = Prev}]} ->
+            [resume_topic(T, At) || T <- Prev];
+        {Topics, _} ->
+            Topics
     end.
 
-%% [{TopicFilter, Qos}] from EMQX's own subscription tables for a channel
-%% pid. Used only to re-sync the cache on session resume, when the restored
-%% subscriptions do not re-fire session.subscribed.
-%%
-%% A subscription whose options are not visible yet (EMQX writes the topic list
-%% first and the options second, and emqx_broker:subscriptions/1 fills the gap
-%% with an empty map) is skipped rather than read as QoS 0 - see
-%% emqx_bcast_utils:sub_qos/1 for why that matters.
-subscription_topics(Pid) ->
-    case is_process_alive(Pid) of
-        false ->
-            [];
-        true ->
-            lists:filtermap(
-                fun({Filter, SubOpts}) ->
-                    case emqx_bcast_utils:sub_qos(SubOpts) of
-                        {ok, Qos} ->
-                            {true, {Filter, Qos}};
-                        unknown ->
-                            ?SLOG(warning, #{
-                                msg => "bcast_subscription_qos_unknown",
-                                pid => Pid,
-                                topic => Filter,
-                                subopts => SubOpts
-                            }),
-                            false
-                    end
-                end,
+resume_topic({Filter, Qos}, At) -> {Filter, Qos, At};
+resume_topic(Topic, At) -> setelement(3, Topic, At).
+
+%% A client connected before plugin startup has no cached filters. Capture
+%% its confirmed set before the broker exposes an in-progress SUBSCRIBE.
+-spec before_subscribe(binary(), binary()) -> ok.
+before_subscribe(PK, DN) ->
+    Tab = ?TAB_STATE(shard_of(PK, DN)),
+    maybe
+        false ?= ets:member(Tab, {PK, DN}),
+        ok ?= authorize_client_event(PK, DN, self()),
+        ets:insert_new(Tab, observed_row({PK, DN}, self()))
+    end,
+    ok.
+
+%% The channel may have installed its pre-SUBSCRIBE snapshot during the read.
+initial_row(Tab, Key, Pid) ->
+    Observed = observed_row(Key, Pid),
+    case ets:lookup(Tab, Key) of
+        [#bcast_client_state{pid = Pid} = Row] -> Row;
+        _ -> Observed
+    end.
+
+%% A plugin restart can leave a connected client without a cached row.
+observed_row({PK, DN}, Pid) ->
+    Info = emqx_cm:get_chan_info(DN, Pid),
+    Subs =
+        case Info of
+            #{session := #{impl := emqx_persistent_session_ds, subscriptions := Filters}} ->
+                maps:to_list(Filters);
+            _ ->
                 emqx_broker:subscriptions(Pid)
-            )
+        end,
+    Row = new_client_row(PK, DN, Pid, subscription_topics(Subs, emqx_bcast_utils:now_sec())),
+    case Info of
+        #{session := #{is_persistent := true}} -> Row#bcast_client_state{rearm_at = await_ping};
+        _ -> Row
     end.
 
-%% Add or replace one cached subscription filter (keyed on the filter).
-upsert_topic(Filter, Qos, Topics) ->
-    case lists:keyfind(Filter, 1, Topics) of
-        {Filter, _} -> lists:keyreplace(Filter, 1, Topics, {Filter, Qos});
-        false -> [{Filter, Qos} | Topics]
-    end.
+subscription_topics(Subs, At) ->
+    [
+        subscription(Filter, Qos, At, maps:get(sub_props, Opts, #{}))
+     || {Filter, Sub} <- Subs,
+        Opts <- [subscription_options(Sub)],
+        {ok, Qos} <- [emqx_bcast_utils:sub_qos(Opts)]
+    ].
+
+subscription_options(#{subopts := Opts}) -> Opts;
+subscription_options(Opts) -> Opts.
+
+subscription(Filter, Qos, At, #{'Subscription-Identifier' := Id}) ->
+    {Filter, Qos, At, Id};
+subscription(Filter, Qos, At, _) ->
+    {Filter, Qos, At}.
+
+upsert_topic(Filter, Qos, At, Props, Topics) ->
+    Since =
+        case lists:keyfind(Filter, 1, Topics) of
+            Old when tuple_size(Old) >= 3 -> min(element(3, Old), At);
+            _ -> At
+        end,
+    lists:keystore(Filter, 1, Topics, subscription(Filter, Qos, Since, Props)).
 
 %% Deliver one QoS1 delivery descriptor. The descriptor is a transient
 %% worker-side map; the state table only keeps the much smaller unacked
 %% window ({Did, AckInFlight} entries) needed for PUBACK matching and
 %% release.
-deliver_pending_one(#{
-    clientid := ClientId,
-    delivery_id := DeliveryId,
-    product_key := ProductKey,
-    topic := Topic,
-    payload := Payload,
-    pid := Pid,
-    attempts := Attempts
-}) ->
-    case session_holds_channel(ClientId, Pid) of
+deliver_pending_one(
+    #{
+        clientid := ClientId,
+        delivery_id := Did,
+        product_key := PK,
+        topic := Topic,
+        payload := Payload,
+        pid := Pid,
+        attempts := Attempts,
+        sub_id := SubId
+    }
+) ->
+    case session_holds_channel(ClientId, Pid) andalso is_process_alive(Pid) of
         true ->
-            case is_process_alive(Pid) of
-                false ->
-                    fail_pending_delivery(ClientId, DeliveryId, ProductKey);
-                true ->
-                    Msg = emqx_message:make(
-                        DeliveryId,
-                        ClientId,
-                        ?QOS_1,
-                        Topic,
-                        Payload,
-                        #{},
-                        #{
-                            ?BCAST_DELIVERY_ID => DeliveryId,
-                            ?BCAST_PRODUCT_KEY => ProductKey
-                        }
-                    ),
-                    Pid ! #deliver{topic = Topic, message = Msg},
-                    emqx_bcast_metrics:qos1_delivered(),
-                    case Attempts >= 2 of
-                        true -> emqx_bcast_metrics:qos1_redelivered();
-                        false -> ok
-                    end
-            end;
-        _ ->
-            %% Client gone, dead, or taken over by another channel: do not
-            %% count a delivery that cannot reach the current session.
-            fail_pending_delivery(ClientId, DeliveryId, ProductKey)
+            Msg = emqx_message:make(
+                Did,
+                ?APP,
+                ?QOS_1,
+                Topic,
+                Payload,
+                #{},
+                #{?BCAST_DELIVERY_ID => Did, ?BCAST_PRODUCT_KEY => PK}
+            ),
+            send_capped(Pid, Msg, SubId),
+            count_send(Attempts);
+        false ->
+            fail_pending_delivery(ClientId, Did, PK)
     end.
+
+count_send(Attempts) ->
+    emqx_bcast_metrics:qos1_delivered(),
+    case Attempts >= 2 of
+        true -> emqx_bcast_metrics:qos1_redelivered();
+        false -> ok
+    end.
+
+%% The session uses the delivery filter to look up mutable subscription options.
+%% An empty filter preserves the committed QoS and identifier across a resubscribe.
+send_capped(Pid, Msg, undefined) ->
+    Pid ! #deliver{topic = <<>>, message = Msg};
+send_capped(Pid, Msg, SubId) ->
+    send_capped(
+        Pid,
+        emqx_message:set_header(properties, #{'Subscription-Identifier' => SubId}, Msg),
+        undefined
+    ).
 
 fail_pending_delivery(ClientId, DeliveryId, ProductKey) ->
     gen_server:cast(
@@ -537,23 +548,24 @@ fail_pending_delivery(ClientId, DeliveryId, ProductKey) ->
     ),
     ok.
 
--spec do_deliver_qos0([{pid(), binary(), binary(), binary(), binary()}]) -> ok.
+-type qos0_target() :: {pid(), binary(), binary(), binary(), binary(), map()}.
+-spec do_deliver_qos0([qos0_target() | {pid(), binary(), binary(), binary(), binary()}]) -> ok.
 do_deliver_qos0(Targets) ->
-    lists:foreach(
-        fun({Pid, _ProductKey, ClientId, Topic, Payload}) ->
-            case session_holds_channel(ClientId, Pid) of
-                true ->
-                    Msg = emqx_message:make(ClientId, ?QOS_0, Topic, Payload),
-                    Pid ! #deliver{topic = Topic, message = Msg};
-                false ->
-                    %% The session was taken over (or disconnected) after
-                    %% the target scan; only the current channel holder may
-                    %% receive the direct #deliver.
-                    ok
-            end
-        end,
-        Targets
-    ).
+    lists:foreach(fun deliver_qos0/1, Targets).
+
+deliver_qos0({Pid, PK, DN, Topic, Payload}) ->
+    deliver_qos0({Pid, PK, DN, Topic, Payload, #{}});
+deliver_qos0({Pid, _PK, DN, Topic, Payload, Props}) ->
+    case session_holds_channel(DN, Pid) of
+        true ->
+            send_capped(
+                Pid,
+                emqx_message:make(?APP, ?QOS_0, Topic, Payload),
+                maps:get('Subscription-Identifier', Props, undefined)
+            );
+        false ->
+            ok
+    end.
 
 %% Resolve QoS0 fanout targets in a worker: for each target device, look
 %% up its channel pid and check the subscription by reading EMQX's own
@@ -562,7 +574,7 @@ do_deliver_qos0(Targets) ->
 %% handled by ONE shard (group_devices/2 sends it only to shard 0).
 -spec do_find_qos0_targets(
     non_neg_integer(), binary(), [binary()] | undefined, binary(), binary()
-) -> [{pid(), binary(), binary(), binary(), binary()}].
+) -> [qos0_target()].
 do_find_qos0_targets(_Shard, ProductKey, DeviceNames, TopicTemplate, Payload) ->
     Devices =
         case DeviceNames of
@@ -586,8 +598,9 @@ do_find_qos0_targets(_Shard, ProductKey, DeviceNames, TopicTemplate, Payload) ->
         fun({DeviceName, Pid}) ->
             Topic = emqx_bcast_utils:expand_topic_partial(Partial, DeviceName),
             case sub_match(Pid, Topic) of
-                {ok, _SubQos} ->
-                    {true, {Pid, ProductKey, DeviceName, Topic, Payload}};
+                {value, {_, Opts}} ->
+                    Props = maps:get(sub_props, Opts, #{}),
+                    {true, {Pid, ProductKey, DeviceName, Topic, Payload, Props}};
                 false ->
                     false
             end
@@ -600,61 +613,59 @@ do_find_qos0_targets(_Shard, ProductKey, DeviceNames, TopicTemplate, Payload) ->
 %% where the new channel lives on another node while the local device
 %% registry still contains the old pid.
 session_holds_channel(ClientId, Pid) ->
-    lists:member(Pid, emqx_cm:lookup_channels(ClientId)).
+    emqx_cm:is_channel_connected(Pid) andalso lists:member(Pid, emqx_cm:lookup_channels(ClientId)).
 
-%% Subscription check against EMQX's own subscription state. Returns
-%% {ok, Qos} with a matching subscription QoS, or false.
 sub_match(Pid, Topic) ->
-    case is_process_alive(Pid) of
-        false ->
-            false;
-        true ->
-            try
-                lists:foreach(
-                    fun({Filter, SubOpts}) ->
-                        case emqx_topic:match(Topic, Filter) of
-                            true -> throw({bcast_sub_match, maps:get(qos, SubOpts, 0)});
-                            false -> ok
-                        end
-                    end,
-                    emqx_broker:subscriptions(Pid)
-                ),
-                false
-            catch
-                {bcast_sub_match, Qos} -> {ok, Qos}
-            end
-    end.
+    is_process_alive(Pid) andalso
+        lists:search(
+            fun({Filter, _}) -> emqx_topic:match(Topic, Filter) end,
+            emqx_broker:subscriptions(Pid)
+        ).
 
 -spec do_deliver_qos0_and_ack(
     binary(), pid(), binary(), binary(), binary(), binary(), pos_integer()
 ) ->
     ok.
 do_deliver_qos0_and_ack(ClientId, Pid, Topic, Payload, DeliveryId, ProductKey, Attempts) ->
+    deliver_auto_ack(#{
+        clientid => ClientId,
+        pid => Pid,
+        topic => Topic,
+        payload => Payload,
+        delivery_id => DeliveryId,
+        product_key => ProductKey,
+        attempts => Attempts,
+        sub_id => undefined
+    }).
+
+deliver_auto_ack(
+    #{
+        clientid := ClientId,
+        delivery_id := DeliveryId,
+        product_key := ProductKey,
+        topic := Topic,
+        payload := Payload,
+        pid := Pid,
+        attempts := Attempts,
+        sub_id := SubId
+    } = Entry
+) ->
     case session_holds_channel(ClientId, Pid) of
         true ->
-            Msg = emqx_message:make(ClientId, ?QOS_0, Topic, Payload),
-            Pid ! #deliver{topic = Topic, message = Msg},
-            %% The QoS0-subscription delivery is an actual PUBLISH send too, so
-            %% it counts toward delivered (and redelivered when attempt >= 2)
-            %% exactly like the QoS1 send path; auto_acked records the
-            %% self-confirmation.
-            emqx_bcast_metrics:qos1_delivered(),
-            case Attempts >= 2 of
-                true -> emqx_bcast_metrics:qos1_redelivered();
-                false -> ok
-            end,
+            Msg = emqx_message:make(?APP, ?QOS_0, Topic, Payload),
+            send_capped(Pid, Msg, SubId),
+            count_send(Attempts),
             emqx_bcast_metrics:qos1_auto_acked(),
             %% Route through the same pull {ack} entry point: the core-applied
             %% confirmation unblocks the next delivery.
             emqx_bcast_pull_shard:cast_client(
                 ProductKey, ClientId, {ack, ClientId, DeliveryId, ProductKey}
             );
+        false when is_map_key(claim_tag, Entry) ->
+            %% Auto-ACK has no window entry. Release only this claim generation.
+            Tag = maps:get(claim_tag, Entry),
+            emqx_bcast_index_owner:release_client_claims_async([{ProductKey, ClientId, Tag}]);
         false ->
-            %% The session was taken over (or disconnected) between the claim
-            %% and this send. Sending to the stale pid and self-confirming would
-            %% count the delivery as delivered and take it out of the index, so
-            %% the current session would never receive it: release the claim
-            %% instead and let the new session be handed this delivery.
             fail_pending_delivery(ClientId, DeliveryId, ProductKey)
     end.
 
@@ -719,16 +730,29 @@ handle_call(begin_pools_restart, {Caller, _Tag}, State) ->
 handle_call(_Request, _From, State) ->
     {reply, ok, State}.
 
+handle_cast({client_connected, DN, Pid, PK, At, Subs}, State) ->
+    emqx_bcast:register_device(PK, DN, Pid),
+    Tab = ?TAB_STATE(State#state.shard),
+    Topics = resume_topics(Subs, At, Pid, Tab, {PK, DN}),
+    State1 = adopt_client_generation(PK, DN, Pid, State),
+    ets:update_element(Tab, {PK, DN}, [
+        {#bcast_client_state.topics, Topics}, {#bcast_client_state.rearm_at, await_ping}
+    ]),
+    {noreply, monitor_client(DN, Pid, PK, State1)};
 handle_cast({client_connected, ClientId, Pid, ProductKey}, State) ->
     emqx_bcast:register_device(ProductKey, ClientId, Pid),
     State1 = adopt_client_generation(ProductKey, ClientId, Pid, State),
-    Ref = monitor(process, Pid),
-    Mons = maps:put(Ref, {Pid, ClientId, ProductKey}, State#state.mons),
-    {noreply, State1#state{mons = Mons}};
+    {noreply, monitor_client(ClientId, Pid, ProductKey, State1)};
 handle_cast({client_disconnected, ClientId, Pid, ProductKey}, State) ->
-    cleanup_client(ClientId, Pid, ProductKey, State),
-    {noreply, State};
+    {noreply, cleanup_client(ClientId, Pid, ProductKey, State)};
 handle_cast({topic_added, ClientId, Pid, ProductKey, TopicFilter, Qos}, State) ->
+    handle_cast(
+        {topic_added, ClientId, Pid, ProductKey, TopicFilter, Qos, emqx_bcast_utils:now_sec()},
+        State
+    );
+handle_cast({topic_added, DN, Pid, PK, Filter, Qos, At}, State) ->
+    handle_cast({topic_added, DN, Pid, PK, Filter, Qos, At, #{}}, State);
+handle_cast({topic_added, ClientId, Pid, ProductKey, TopicFilter, Qos, At, Props}, State) ->
     %% session.subscribed fired (post-commit): cache the filter so the
     %% claim path no longer reads emqx_broker:subscriptions/1 per claim.
     case accept_client_event(ProductKey, ClientId, Pid, State) of
@@ -738,13 +762,10 @@ handle_cast({topic_added, ClientId, Pid, ProductKey, TopicFilter, Qos}, State) -
             Shard = State#state.shard,
             case ets:lookup(?TAB_STATE(Shard), {ProductKey, ClientId}) of
                 [#bcast_client_state{pid = Pid} = Row] ->
-                    Topics = upsert_topic(TopicFilter, Qos, Row#bcast_client_state.topics),
-                    row_put(Shard, Row#bcast_client_state{topics = Topics}),
-                    %% The pre-commit subscribe hook arms the client before
-                    %% the filter is committed, so a claim round that reaches
-                    %% the core in that window sees no matching subscription
-                    %% and answers no_more. The post-commit filter is the
-                    %% first point where the subscription is visible.
+                    Topics = upsert_topic(
+                        TopicFilter, Qos, At, Props, Row#bcast_client_state.topics
+                    ),
+                    set_topics(Shard, Row, Topics),
                     {noreply, maybe_claim(ProductKey, ClientId, Pid, State1)};
                 _ ->
                     {noreply, State}
@@ -760,54 +781,36 @@ handle_cast({topic_removed, ClientId, Pid, ProductKey, TopicFilter}, State) ->
             case ets:lookup(?TAB_STATE(Shard), {ProductKey, ClientId}) of
                 [#bcast_client_state{pid = Pid} = Row] ->
                     Topics = lists:keydelete(TopicFilter, 1, Row#bcast_client_state.topics),
-                    row_put(Shard, Row#bcast_client_state{topics = Topics});
+                    set_topics(Shard, Row, Topics);
                 _ ->
                     ok
             end
     end,
     {noreply, State};
 handle_cast({resume, ClientId, Pid, ProductKey}, State) ->
-    %% session.resumed: re-register and re-sync the cached filters (resume
-    %% restores subscriptions without re-firing session.subscribed), then
-    %% re-arm a want_next so a resumed backlog keeps draining.
-    emqx_bcast:register_device(ProductKey, ClientId, Pid),
-    PrevTopics =
-        case ets:lookup(?TAB_STATE(State#state.shard), {ProductKey, ClientId}) of
-            [#bcast_client_state{topics = Topics}] -> Topics;
-            [] -> []
-        end,
-    State1 = adopt_client_generation(ProductKey, ClientId, Pid, State),
-    Shard = State#state.shard,
-    Row =
-        case ets:lookup(?TAB_STATE(Shard), {ProductKey, ClientId}) of
-            [#bcast_client_state{} = Restaged] ->
-                Restaged;
-            [] ->
-                ensure_row(ProductKey, ClientId, Pid, Shard),
-                [#bcast_client_state{} = Created] =
-                    ets:lookup(?TAB_STATE(Shard), {ProductKey, ClientId}),
-                Created
-        end,
-    row_put(
-        Shard,
-        Row#bcast_client_state{
-            pid = Pid,
-            topics = resynced_topics(Pid, PrevTopics)
-        }
-    ),
-    {noreply, maybe_claim(ProductKey, ClientId, Pid, State1)};
+    handle_cast(
+        {client_connected, ClientId, Pid, ProductKey, emqx_bcast_utils:now_sec(), undefined}, State
+    );
 handle_cast({ping, ClientId, Pid, ProductKey}, State) ->
-    %% Keepalive pings normally refresh only the device registry. A missing
-    %% row is different: the plugin restarted after this long-lived client
-    %% connected and a durable delivery may have been queued while no
-    %% subscriber existed to receive its one-shot trigger. Claim that client
-    %% once; later pings find the row and remain cheap.
     Tab = ?TAB_STATE(State#state.shard),
-    MissingRow = not ets:member(Tab, {ProductKey, ClientId}),
+    Key = {ProductKey, ClientId},
     emqx_bcast:register_device(ProductKey, ClientId, Pid),
-    case MissingRow andalso subscription_topics(Pid) =/= [] of
-        true -> {noreply, maybe_claim(ProductKey, ClientId, Pid, State)};
-        false -> {noreply, State}
+    %% Keep the common idle ping independent of the number of subscriptions.
+    case ets:lookup_element(Tab, Key, #bcast_client_state.rearm_at, missing) of
+        missing ->
+            {noreply, claim_observed(Tab, Key, Pid, State)};
+        await_ping ->
+            case ets:lookup_element(Tab, Key, #bcast_client_state.pid) of
+                Pid ->
+                    ets:update_element(Tab, Key, {#bcast_client_state.rearm_at, restage_mark()}),
+                    {noreply, maybe_claim(ProductKey, ClientId, Pid, State)};
+                _ ->
+                    {noreply, State}
+            end;
+        Mark when ?WAIT_SUB(Mark) ->
+            {noreply, maybe_claim(ProductKey, ClientId, Pid, State)};
+        _ ->
+            {noreply, State}
     end;
 handle_cast({ack, ClientId, DeliveryId, ProductKey}, State) ->
     %% Pull is the ack entry point and forwards to core only AFTER the
@@ -826,14 +829,17 @@ handle_cast({ack_applied_batch, Pairs}, State) ->
         fun
             ({ClientId, ProductKey, {duplicate, DeliveryId}, RemQueued}, St) ->
                 Taken = take_ack_in_flight(ProductKey, ClientId, DeliveryId),
-                More = RemQueued =:= true orelse (RemQueued =:= unknown andalso Taken =:= counted),
+                More =
+                    Taken =:= wake orelse RemQueued =:= true orelse
+                        (RemQueued =:= unknown andalso Taken =/= false),
                 refill(ProductKey, ClientId, More, Shard, St);
             ({ClientId, ProductKey, DeliveryId, RemQueued}, St) ->
-                case take_ack_in_flight(ProductKey, ClientId, DeliveryId) of
-                    counted -> emqx_bcast_metrics:qos1_acked();
-                    false -> ok
+                Taken = take_ack_in_flight(ProductKey, ClientId, DeliveryId),
+                case Taken of
+                    false -> ok;
+                    _ -> emqx_bcast_metrics:qos1_acked()
                 end,
-                refill(ProductKey, ClientId, RemQueued, Shard, St)
+                refill(ProductKey, ClientId, Taken =:= wake orelse RemQueued, Shard, St)
         end,
         State,
         Pairs
@@ -855,15 +861,31 @@ handle_cast({qos0_deliver, ProductKey, DeviceNames, TopicTemplate, Payload}, Sta
         end
     end),
     {noreply, State};
+handle_cast({check_expired, Batch, Devices}, State) ->
+    #{product_key := PK, delivery_id := Did, topic_template := Tpl, expires_at := End} = Batch,
+    Tab = ?TAB_STATE(State#state.shard),
+    lists:foreach(
+        fun(DN) ->
+            maybe
+                [#bcast_client_state{pid = Pid, topics = Topics}] ?= ets:lookup(Tab, {PK, DN}),
+                true ?= emqx_cm:is_channel_connected(Pid),
+                Topic = emqx_bcast_utils:expand_topic(Tpl, PK, DN),
+                true ?= emqx_bcast_index_owner:subscribed_before(Topic, Topics, End),
+                emqx_bcast_log_throttle:pull_timeout(PK, DN, Did, End)
+            end
+        end,
+        Devices
+    ),
+    {noreply, State};
 handle_cast({qos1_core_trigger, ProductKey, DeviceNames, _TopicTemplate}, State) ->
     %% Claim want_next from the (PK, DN) list. The only per-device work is
     %% one local device-registry lookup plus one state-row claim update;
     %% subscription matching is intentionally deferred to the claim path.
     State1 = lists:foldl(
         fun(DeviceName, St) ->
-            case trigger_device_pid(ProductKey, DeviceName, St) of
+            case trigger_device_pid(ProductKey, DeviceName) of
                 {ok, Pid} ->
-                    claim_next(DeviceName, Pid, ProductKey, St);
+                    claim_next(DeviceName, Pid, ProductKey, trigger, St);
                 error ->
                     St
             end
@@ -958,7 +980,7 @@ handle_cast({deliver_failed, ProductKey, ClientId, DeliveryId}, State) ->
             case lists:keytake(DeliveryId, 1, Row#bcast_client_state.inflight) of
                 {value, {DeliveryId, false}, Rest} ->
                     State1 = release_claims_later(
-                        State, [{ProductKey, ClientId, DeliveryId}]
+                        State, [{ProductKey, ClientId, {unsent, DeliveryId}}]
                     ),
                     row_put(Shard, Row#bcast_client_state{inflight = Rest}),
                     {noreply, State1};
@@ -1046,9 +1068,9 @@ handle_info(
 handle_info({'DOWN', Ref, process, Pid, _Reason}, State) ->
     case maps:take(Ref, State#state.mons) of
         {{Pid, ClientId, ProductKey}, Mons} ->
-            cleanup_client(ClientId, Pid, ProductKey, State),
+            State1 = cleanup_client(ClientId, Pid, ProductKey, State),
             emqx_bcast_ack_shard:client_down(ProductKey, ClientId),
-            {noreply, State#state{mons = Mons}};
+            {noreply, State1#state{mons = Mons}};
         error ->
             {noreply, State}
     end;
@@ -1179,6 +1201,10 @@ note_claim_deferred(Shard, ProductKey, ClientId, Origin, PendingRow) ->
     Now = erlang:system_time(millisecond),
     Mark = {Now, Origin},
     case ets:lookup(Tab, Key) of
+        [#bcast_client_state{rearm_at = Pending}] when
+            Origin =:= residual, ?WAIT_SUB(Pending)
+        ->
+            ok;
         [#bcast_client_state{rearm_at = {Last, Previous}}] when
             not (Origin =:= cap andalso Previous =:= residual),
             is_integer(Last),
@@ -1292,6 +1318,10 @@ row_rearm_at(Tab, Key) ->
         _ -> undefined
     end.
 
+preserve_restage(subscribe_restage, _Mark) ->
+    restage_mark();
+preserve_restage({Ts, wake_restage}, _Mark) ->
+    {Ts, restage};
 preserve_restage({Ts, restage}, _Mark) ->
     {Ts, restage};
 preserve_restage(_Current, Mark) ->
@@ -1307,24 +1337,30 @@ restage_expired({Ts, restage}, Now) when is_integer(Ts) ->
 restage_expired(_Rearm, _Now) ->
     false.
 
-ensure_row(ProductKey, ClientId, Pid, Shard) ->
-    Key = {ProductKey, ClientId},
-    case ets:member(?TAB_STATE(Shard), Key) of
-        true ->
-            ok;
-        false ->
-            ets:insert_new(
-                ?TAB_STATE(Shard),
-                #bcast_client_state{
-                    key = Key,
-                    product_key = ProductKey,
-                    clientid = ClientId,
-                    pid = Pid,
-                    rearm_at = restage_mark()
-                }
-            ),
-            ok
+monitor_client(DN, Pid, PK, State = #state{mons = Mons}) ->
+    Ref = monitor(process, Pid),
+    State#state{mons = Mons#{Ref => {Pid, DN, PK}}}.
+
+claim_observed(Tab, Key, Pid, State) ->
+    case initial_row(Tab, Key, Pid) of
+        #bcast_client_state{topics = [], rearm_at = await_ping} = Row ->
+            row_put(State#state.shard, Row#bcast_client_state{rearm_at = undefined}),
+            State;
+        #bcast_client_state{topics = []} ->
+            State;
+        Row ->
+            claim_row(State#state.shard, Row#bcast_client_state{rearm_at = restage_mark()}, State)
     end.
+
+new_client_row(ProductKey, ClientId, Pid, Topics) ->
+    #bcast_client_state{
+        key = {ProductKey, ClientId},
+        product_key = ProductKey,
+        clientid = ClientId,
+        pid = Pid,
+        topics = Topics,
+        rearm_at = restage_mark()
+    }.
 
 %% A clean-session reconnect can deliver client.connected/topic_added before
 %% the old channel's asynchronous disconnect event. The old state row then owns
@@ -1338,7 +1374,7 @@ adopt_client_generation(ProductKey, ClientId, NewPid, State) ->
     Key = {ProductKey, ClientId},
     case ets:lookup(Tab, Key) of
         [] ->
-            ensure_row(ProductKey, ClientId, NewPid, Shard),
+            row_put(Shard, new_client_row(ProductKey, ClientId, NewPid, [])),
             State;
         [#bcast_client_state{pid = NewPid}] ->
             State;
@@ -1359,7 +1395,8 @@ accept_client_event(ProductKey, ClientId, Pid, State) ->
         [] ->
             case authorize_client_event(ProductKey, ClientId, Pid) of
                 ok ->
-                    ensure_row(ProductKey, ClientId, Pid, State#state.shard),
+                    Row = initial_row(Tab, {ProductKey, ClientId}, Pid),
+                    row_put(State#state.shard, Row),
                     {ok, State};
                 stale ->
                     stale
@@ -1426,6 +1463,44 @@ row_put(Shard, Row) ->
 restage_mark() ->
     {erlang:system_time(millisecond), restage}.
 
+%% Added filters do not invalidate a match on an existing subscription.
+%% Removing or replacing a filter invalidates the outstanding result.
+set_topics(Shard, Row = #bcast_client_state{claim = {Tag, Ts}, topics = Old}, Topics) when
+    is_integer(Ts), length(Topics) =< length(Old), Old =/= Topics
+->
+    New = Row#bcast_client_state{topics = Topics, claim = {Tag, {stale, Ts}}},
+    case ets:select_replace(?TAB_STATE(Shard), [{Row, [], [{const, New}]}]) of
+        1 -> true;
+        0 -> set_topics(Shard, Row#bcast_client_state{claim = undefined}, Topics)
+    end;
+set_topics(Shard, #bcast_client_state{key = Key}, Topics) ->
+    ets:update_element(?TAB_STATE(Shard), Key, {#bcast_client_state.topics, Topics}).
+
+%% A publish can race an empty scan and needs a new pull immediately.
+%% Overlapping subscriptions only update the cache until the next client event.
+defer_pull(_Shard, #bcast_client_state{rearm_at = {_, Origin}}, _) when
+    ?WAKE(Origin)
+->
+    ok;
+defer_pull(Shard, Row, Reason) ->
+    {_, Ts} = claim_started(Row#bcast_client_state.claim),
+    Mark =
+        case {Reason, row_restage(Row)} of
+            {trigger, true} -> {Ts, wake_restage};
+            {trigger, false} -> {Ts, wake};
+            {subscribe, true} -> subscribe_restage;
+            {subscribe, false} -> subscribe
+        end,
+    New = Row#bcast_client_state{rearm_at = Mark},
+    ets:select_replace(?TAB_STATE(Shard), [{Row, [], [{const, New}]}]).
+
+claim_started({Tag, {stale, Ts}}) -> {Tag, Ts};
+claim_started(Claim) -> Claim.
+
+row_restage(#bcast_client_state{rearm_at = subscribe_restage}) ->
+    true;
+row_restage(#bcast_client_state{rearm_at = {_Ts, wake_restage}}) ->
+    true;
 row_restage(#bcast_client_state{rearm_at = {_Ts, restage}}) ->
     true;
 row_restage(_Row) ->
@@ -1458,7 +1533,7 @@ window_size() ->
 maybe_claim(ProductKey, ClientId, Pid, State) ->
     case is_process_alive(Pid) of
         true ->
-            claim_next(ClientId, Pid, ProductKey, State);
+            claim_next(ClientId, Pid, ProductKey, subscribe, State);
         false ->
             State
     end.
@@ -1466,22 +1541,28 @@ maybe_claim(ProductKey, ClientId, Pid, State) ->
 %% Claim one client (if eligible): write the claim round directly to the
 %% row and queue the entry for the flush to submit. Returns the State with
 %% the entry appended to the pending list when a new claim was recorded.
-claim_next(ClientId, Pid, ProductKey, State) ->
+claim_next(ClientId, Pid, ProductKey, Reason, State) ->
     Shard = State#state.shard,
     Key = {ProductKey, ClientId},
     case ets:lookup(?TAB_STATE(Shard), Key) of
         [] ->
-            claim_row(
-                Shard,
-                #bcast_client_state{
-                    key = Key,
-                    product_key = ProductKey,
-                    clientid = ClientId,
-                    pid = Pid,
-                    rearm_at = restage_mark()
-                },
-                State
-            );
+            Row = initial_row(?TAB_STATE(Shard), Key, Pid),
+            claim_row(Shard, Row, State);
+        [#bcast_client_state{rearm_at = await_ping}] ->
+            State;
+        [#bcast_client_state{pid = Other}] when Reason =:= subscribe, Other =/= Pid ->
+            State;
+        [#bcast_client_state{pid = Pid, claim = {_, _}} = Row] when Reason =/= retry ->
+            defer_pull(Shard, Row, Reason),
+            State;
+        [#bcast_client_state{pid = Pid, inflight = [{Did, {true, Ts}}]}] when Reason =/= retry ->
+            %% The core may already have computed RemQueued before this publish.
+            ets:update_element(
+                ?TAB_STATE(Shard),
+                Key,
+                {#bcast_client_state.inflight, [{Did, {wake, Ts}}]}
+            ),
+            State;
         [Row] ->
             case eligible_to_claim(Row) of
                 true ->
@@ -1491,23 +1572,9 @@ claim_next(ClientId, Pid, ProductKey, State) ->
             end
     end.
 
-%% Resolve the pid a claim trigger should hand to claim_next/4.
-%%
-%% The device registry is written by the client hooks (connect / subscribe /
-%% resume / ping), so a client that connected while this node's plugin was not
-%% running yet has no entry: a node that just joined the cluster and is still
-%% syncing and starting the plugin, or one that received evacuated clients
-%% before its plugin was ready. The trigger used to skip such a device
-%% silently - no log, no metric, no retry - and the deliveries stayed in the
-%% index queue until the client's own next keepalive. At a 600s keepalive that
-%% reads as a permanently frozen drain: clients connected, `queued` growing,
-%% nothing delivered, on every node.
-%%
-%% Ask the authoritative *local* channel state instead. If this node hosts the
-%% client, arm it here and now (registry entry + client state row) so the
-%% claim can proceed; the cached subscription filters are filled from EMQX's
-%% own subscription tables by the first claim (see cached_topics/2).
-trigger_device_pid(ProductKey, DeviceName, State) ->
+%% Recover clients connected before plugin startup from the local channel.
+%% The first claim seeds their missing state row with the current filters.
+trigger_device_pid(ProductKey, DeviceName) ->
     case emqx_bcast:lookup_device({ProductKey, DeviceName}) of
         {ok, Pid} ->
             {ok, Pid};
@@ -1523,7 +1590,6 @@ trigger_device_pid(ProductKey, DeviceName, State) ->
                     case channel_product_key(DeviceName, Pid) of
                         ProductKey ->
                             emqx_bcast:register_device(ProductKey, DeviceName, Pid),
-                            ensure_row(ProductKey, DeviceName, Pid, State#state.shard),
                             emqx_bcast_metrics:qos1_armed_on_trigger(),
                             ?SLOG(debug, #{
                                 msg => "bcast_trigger_armed_unregistered_device",
@@ -1566,12 +1632,11 @@ channel_product_key(DeviceName, Pid) ->
 %% filters, delivery) is node-local: a claim decided here must belong to a
 %% client attached here.
 local_channel(DeviceName) ->
-    try emqx_cm:lookup_channels(local, DeviceName) of
-        [Pid | _] when is_pid(Pid) ->
-            case node(Pid) =:= node() of
-                true -> {ok, Pid};
-                false -> error
-            end;
+    try
+        lists:search(fun emqx_cm:is_channel_connected/1, emqx_cm:lookup_channels(local, DeviceName))
+    of
+        {value, Pid} ->
+            {ok, Pid};
         _ ->
             error
     catch
@@ -1579,6 +1644,9 @@ local_channel(DeviceName) ->
     end.
 
 %% Write the claim round to the row and queue it for submission.
+claim_row(Shard, #bcast_client_state{rearm_at = await_ping} = Row, State) ->
+    row_put(Shard, Row),
+    State;
 claim_row(Shard, Row, State) ->
     case claim_round_count(Shard) >= ?CLAIM_ROUND_CAP of
         true ->
@@ -1654,7 +1722,7 @@ reclaim_online(ProductKey, ClientId, _Shard, State) ->
         {ok, Pid} when is_pid(Pid) ->
             case is_process_alive(Pid) of
                 true ->
-                    claim_next(ClientId, Pid, ProductKey, State);
+                    claim_next(ClientId, Pid, ProductKey, retry, State);
                 false ->
                     State
             end;
@@ -1773,13 +1841,15 @@ flush_buffer3_available(State) ->
 clear_row_claim(ProductKey, ClientId, Tag) ->
     Shard = shard_of(ProductKey, ClientId),
     Tab = ?TAB_STATE(Shard),
-    case ets:lookup(Tab, {ProductKey, ClientId}) of
-        [#bcast_client_state{claim = {Tag, _Ts}} = Row] ->
-            ets:insert(Tab, Row#bcast_client_state{claim = undefined}),
-            bump_claim(Shard, -1),
-            ok;
-        _ ->
-            stale
+    maybe
+        [#bcast_client_state{claim = {Tag, _Ts}} = Row] ?= ets:lookup(Tab, {ProductKey, ClientId}),
+        New = Row#bcast_client_state{claim = undefined},
+        1 ?= ets:select_replace(Tab, [{Row, [], [{const, New}]}]),
+        bump_claim(Shard, -1),
+        ok
+    else
+        0 -> clear_row_claim(ProductKey, ClientId, Tag);
+        _ -> stale
     end.
 
 %% Clear the claim round. Only a core that explicitly acknowledged the
@@ -1790,7 +1860,15 @@ clear_row_claim_after_no_more(ProductKey, ClientId, Tag, ClearRestage) ->
     Shard = shard_of(ProductKey, ClientId),
     Tab = ?TAB_STATE(Shard),
     case ets:lookup(Tab, {ProductKey, ClientId}) of
-        [#bcast_client_state{claim = {Tag, _Ts}, rearm_at = Rearm} = Row] ->
+        [#bcast_client_state{claim = {Tag, _Ts}, rearm_at = Mark} = Row] ->
+            Rearm =
+                case Mark of
+                    {Ts, Origin} when ?WAKE(Origin) ->
+                        gen_server:cast(shard_name(Shard), {retry_client, ClientId, ProductKey}),
+                        preserve_restage({Ts, Origin}, undefined);
+                    _ ->
+                        Mark
+                end,
             ets:insert(Tab, Row#bcast_client_state{
                 claim = undefined,
                 rearm_at =
@@ -1805,6 +1883,8 @@ clear_row_claim_after_no_more(ProductKey, ClientId, Tag, ClearRestage) ->
             stale
     end.
 
+clear_restage(subscribe_restage) ->
+    subscribe;
 clear_restage({_Ts, restage}) ->
     undefined;
 clear_restage(Rearm) ->
@@ -1913,39 +1993,14 @@ commit_delivery_result(Shard, ClientId, {ok, ClaimMaps}, PK, Tag) ->
             %% flight: the cleanup already released the round by tag.
             ok;
         [#bcast_client_state{claim = {Tag, _Ts}} = Row] ->
+            {Added, Sends} = prepare_sends(Shard, PK, ClientId, ClaimMaps),
             OldInflight = Row#bcast_client_state.inflight,
-            case prepare_and_commit(Shard, PK, ClientId, ClaimMaps) of
-                {ok, Added, Sends} ->
-                    case
-                        commit_window_update(
-                            Shard, PK, ClientId, Tag, OldInflight, Added, row_restage(Row)
-                        )
-                    of
-                        true ->
-                            bump_claim(Shard, -1),
-                            %% Send in claim order after the window rows are
-                            %% in place (window invariant: no new claim can
-                            %% open a slot before the sends).
-                            lists:foreach(fun run_send/1, Sends);
-                        false ->
-                            commit_lost_update_fallback(Shard, PK, ClientId, Tag)
-                    end;
-                {retry, Added} ->
-                    %% Payload lag or session race: window entries for the
-                    %% claimable part were committed, the failed dids were
-                    %% released synchronously; re-claim the client for the
-                    %% next round.
-                    case
-                        commit_window_update(
-                            Shard, PK, ClientId, Tag, OldInflight, Added, row_restage(Row)
-                        )
-                    of
-                        true ->
-                            bump_claim(Shard, -1),
-                            gen_server:cast(shard_name(Shard), {retry_client, ClientId, PK});
-                        false ->
-                            commit_lost_update_fallback(Shard, PK, ClientId, Tag)
-                    end
+            case commit_window_update(Shard, PK, ClientId, Tag, OldInflight, Added) of
+                true ->
+                    bump_claim(Shard, -1),
+                    send_or_retry(Shard, PK, ClientId, Sends);
+                false ->
+                    commit_lost_update_fallback(Shard, PK, ClientId, Tag)
             end;
         [#bcast_client_state{}] ->
             %% Stale generation: a newer round owns the row. Release this
@@ -1964,46 +2019,30 @@ commit_delivery_result(_Shard, _ClientId, Other, PK, Tag) ->
         result => Other
     }),
     ok.
-%% Prepare every claimed delivery and commit the claimable part into the
-%% window. Failed dids (offline / dead pid / payload lag / sub race)
-%% release their core claims synchronously BEFORE any retry can claim
-%% them again (FIFO safety). The sends are returned in claim order:
-%% {qos1, EntryMap} for window deliveries, {qos0, ...} for the
-%% auto-acked QoS0-subscription path. Returns {ok, Row2, Sends} when at
-%% least one delivery is ready to send, {retry, Row2} otherwise.
-prepare_and_commit(Shard, PK, ClientId, ClaimMaps) ->
-    {SendsRev, Fails, Any} = lists:foldl(
-        fun(Map, {Sends, Fl, Any1}) ->
+
+send_or_retry(Shard, PK, ClientId, []) ->
+    gen_server:cast(shard_name(Shard), {retry_client, ClientId, PK});
+send_or_retry(_Shard, _PK, _ClientId, Sends) ->
+    lists:foreach(fun run_send/1, Sends).
+
+%% Release failed claims synchronously before opening the window for retries.
+prepare_sends(Shard, PK, ClientId, ClaimMaps) ->
+    Sends = lists:filtermap(
+        fun(Map) ->
             case prepare_delivery_entry(Shard, PK, ClientId, Map) of
-                {pending, Entry} ->
-                    {[{qos1, Entry} | Sends], Fl, true};
-                {qos0, Entry0} ->
-                    {[{qos0, Entry0} | Sends], Fl, true};
                 {fail, Did} ->
-                    %% Release the core claim NOW (synchronously) so a
-                    %% retry claim of the same did cannot race it.
-                    _ = emqx_bcast_index_owner:release_claim(PK, ClientId, Did),
-                    {Sends, [Did | Fl], Any1};
-                {fail_retry, Did} ->
-                    _ = emqx_bcast_index_owner:release_claim(PK, ClientId, Did),
-                    {Sends, [Did | Fl], Any1}
+                    ok = emqx_bcast_index_owner:release_claim(PK, ClientId, Did),
+                    false;
+                {pending, Entry} ->
+                    {true, {qos1, Entry}};
+                {qos0, Entry} ->
+                    {true, {qos0, Entry#{claim_tag => maps:get(claim_tag, Map)}}}
             end
         end,
-        {[], [], false},
         ClaimMaps
     ),
-    _ = {Fails, Shard},
-    Sends = lists:reverse(SendsRev),
-    Added = [
-        {maps:get(delivery_id, E), false}
-     || {qos1, E} <- Sends
-    ],
-    case Any of
-        false ->
-            {retry, Added};
-        true ->
-            {ok, Added, Sends}
-    end.
+    Added = [{maps:get(delivery_id, E), false} || {qos1, E} <- Sends],
+    {Added, Sends}.
 
 %% Atomically close the claim round {Tag, _} and append the new window
 %% entries, but ONLY if the row's claim and inflight are still exactly
@@ -2011,18 +2050,14 @@ prepare_and_commit(Shard, PK, ClientId, ClaimMaps) ->
 %% would clobber fields owned by the shard gen_server or other writers
 %% (topics from subscribe/unsubscribe hooks, pid, an ack that landed
 %% mid-commit); the guarded replace preserves them.
-commit_window_update(Shard, PK, ClientId, Tag, OldInflight, Added, ClearRestage) ->
+commit_window_update(Shard, PK, ClientId, Tag, OldInflight, Added) ->
     Tab = ?TAB_STATE(Shard),
     NewInflight = OldInflight ++ Added,
     %% Match-spec bodies cannot hold literal tuples (a tuple in expression
     %% position is parsed as a BIF call), so each inflight entry is
     %% emitted with tuple-construction syntax.
     InflightExpr = [{{Did, Acked}} || {Did, Acked} <- NewInflight],
-    RearmExpr =
-        case ClearRestage of
-            true -> undefined;
-            false -> '$3'
-        end,
+    %% Successful claims consume both the first-claim and wake-on-empty marks.
     MS = [
         {
             #bcast_client_state{
@@ -2030,18 +2065,15 @@ commit_window_update(Shard, PK, ClientId, Tag, OldInflight, Added, ClearRestage)
                 product_key = '_',
                 clientid = '_',
                 pid = '$1',
-                claim = {Tag, '_'},
+                claim = {Tag, '$3'},
                 inflight = OldInflight,
                 topics = '$2',
-                %% Name every other field explicitly: an unmentioned record
-                %% field expands to its default in the pattern, so a row with
-                %% a deferred-claim mark would silently stop matching here.
-                rearm_at = '$3'
+                rearm_at = '_'
             },
-            [],
+            [{is_integer, '$3'}],
             [
                 {{bcast_client_state, {{PK, ClientId}}, PK, ClientId, '$1', undefined, InflightExpr,
-                    '$2', RearmExpr}}
+                    '$2', undefined}}
             ]
         }
     ],
@@ -2051,76 +2083,55 @@ commit_window_update(Shard, PK, ClientId, Tag, OldInflight, Added, ClearRestage)
 %% cleanup): do not clobber it with a stale write. Release the claim
 %% round by tag (idempotent on the core) and re-claim the client.
 commit_lost_update_fallback(Shard, PK, ClientId, Tag) ->
-    _ = clear_row_claim(PK, ClientId, Tag),
     do_release_client_claims(PK, ClientId, Tag),
-    gen_server:cast(shard_name(Shard), {retry_client, ClientId, PK}),
-    ok.
+    maybe
+        ok ?= clear_row_claim(PK, ClientId, Tag),
+        Mark = row_rearm_at(?TAB_STATE(Shard), {PK, ClientId}),
+        false ?= ?WAIT_SUB(Mark),
+        gen_server:cast(shard_name(Shard), {retry_client, ClientId, PK})
+    else
+        _ -> ok
+    end.
 
 run_send({qos1, Entry}) ->
     deliver_entry_committed(Entry);
-run_send(
-    {qos0, #{
-        clientid := ClientId,
-        delivery_id := DeliveryId,
-        product_key := ProductKey,
-        topic := Topic,
-        payload := Payload,
-        pid := Pid,
-        attempts := Attempts
-    }}
-) ->
-    do_deliver_qos0_and_ack(ClientId, Pid, Topic, Payload, DeliveryId, ProductKey, Attempts).
+run_send({qos0, Entry}) ->
+    deliver_auto_ack(Entry).
 
-%% Prepare one claimed delivery (worker side): expand topic, fetch
-%% payload, session checks. Returns {pending, EntryMap} / {qos0, Map} /
-%% {fail, DeliveryId} / {fail_retry, DeliveryId}.
+%% A later batch may retain a shared payload. Check the deadline after the read.
 prepare_delivery_entry(Shard, PK, ClientId, ClaimMap) ->
-    DeliveryId = maps:get(delivery_id, ClaimMap),
-    Tpl = maps:get(topic_template, ClaimMap),
-    SubQos = maps:get(sub_qos, ClaimMap, 1),
-    Attempts = maps:get(attempt, ClaimMap, 1),
-    case emqx_bcast:lookup_device({PK, ClientId}) of
-        {error, not_found} ->
-            {fail, DeliveryId};
-        {ok, Pid} when is_pid(Pid) ->
-            case is_process_alive(Pid) of
-                false ->
-                    {fail, DeliveryId};
-                true ->
-                    case fetch_payload(Shard, PK, ClientId, maps:get(msg_id, ClaimMap)) of
-                        {ok, Payload} ->
-                            Topic = emqx_bcast_utils:expand_topic(Tpl, PK, ClientId),
-                            case SubQos >= 1 of
-                                true ->
-                                    {pending, #{
-                                        clientid => ClientId,
-                                        delivery_id => DeliveryId,
-                                        product_key => PK,
-                                        topic => Topic,
-                                        payload => Payload,
-                                        pid => Pid,
-                                        attempts => Attempts
-                                    }};
-                                false ->
-                                    {qos0, #{
-                                        clientid => ClientId,
-                                        delivery_id => DeliveryId,
-                                        product_key => PK,
-                                        topic => Topic,
-                                        payload => Payload,
-                                        pid => Pid,
-                                        attempts => Attempts
-                                    }}
-                            end;
-                        {error, payload_unavailable} ->
-                            %% The claim core validated the message row at
-                            %% claim time; the local mria copy lags (or
-                            %% the row disappeared in a race). Release and
-                            %% let the next round retry.
-                            {fail_retry, DeliveryId}
-                    end
-            end
+    Did = maps:get(delivery_id, ClaimMap),
+    End = maps:get(expires_at, ClaimMap, infinity),
+    maybe
+        {ok, Pid} ?= emqx_bcast:lookup_device({PK, ClientId}),
+        true ?= is_process_alive(Pid),
+        Result = fetch_payload(Shard, PK, ClientId, maps:get(msg_id, ClaimMap)),
+        false ?= ?BCAST_PAST_GRACE(End, emqx_bcast_utils:now_sec()),
+        {ok, Payload} ?= Result,
+        Topic = emqx_bcast_utils:expand_topic(maps:get(topic_template, ClaimMap), PK, ClientId),
+        Kind =
+            case maps:get(sub_qos, ClaimMap, 1) of
+                0 -> qos0;
+                _ -> pending
+            end,
+        {Kind, #{
+            clientid => ClientId,
+            delivery_id => Did,
+            product_key => PK,
+            topic => Topic,
+            sub_id => maps:get(sub_id, ClaimMap, undefined),
+            payload => Payload,
+            pid => Pid,
+            attempts => maps:get(attempt, ClaimMap, 1)
+        }}
+    else
+        true ->
+            emqx_bcast_log_throttle:pull_timeout(PK, ClientId, Did, End),
+            {fail, Did};
+        _ ->
+            {fail, Did}
     end.
+
 %% Payload for a claimed delivery: read the local mria copy of
 %% bcast_message (every node - core or replicant - keeps a copy served by
 %% rlog); on a transient miss fall back to the claim core's copy, which
@@ -2317,57 +2328,30 @@ mark_current(ProductKey, ClientId, Tag) ->
 %% Client lifecycle cleanup
 %%--------------------------------------------------------------------
 
-cleanup_client(ClientId, Pid, ProductKey, State) ->
-    Shard = State#state.shard,
-    Key = {ProductKey, ClientId},
-    case ets:lookup(?TAB_STATE(Shard), Key) of
-        [] ->
-            ok;
-        %% A disconnect/DOWN for a pid that no longer owns the row is
-        %% stale (the client already reconnected and the row belongs to
-        %% the new session): do not touch claim/window bookkeeping.
-        [#bcast_client_state{pid = RowPid}] when RowPid =/= Pid ->
-            ok;
-        [#bcast_client_state{} = Row] ->
-            %% Split the window: deliveries whose ack is already in flight
-            %% must keep their row until the core-applied confirmation
-            %% (acked is counted exactly once); everything else is
-            %% released and dropped.
-            {Keep, Release} = lists:partition(
-                %% The predicate must be boolean: an ack-in-flight entry is
-                %% {true, Ts}, not true.
-                fun({_Did, AckInFlight}) -> AckInFlight =/= false end,
-                Row#bcast_client_state.inflight
-            ),
-            State1 = release_claims_later(
-                State, [{ProductKey, ClientId, Did} || {Did, false} <- Release]
-            ),
-            State2 =
-                case Row#bcast_client_state.claim of
-                    undefined ->
-                        State1;
-                    {Tag, _Ts} ->
-                        release_tags_later(State1, [{ProductKey, ClientId, Tag}])
-                end,
-            case Keep of
-                [] ->
-                    _ = row_delete(State2, Row),
-                    ok;
-                _ ->
-                    drop_row_indexes(Shard, Row),
-                    row_put(
-                        Shard,
-                        Row#bcast_client_state{
-                            pid = Pid,
-                            claim = undefined,
-                            inflight = Keep
-                        }
-                    ),
-                    ok
-            end
-    end,
+cleanup_client(ClientId, Pid, ProductKey, State = #state{shard = Shard}) ->
     emqx_bcast:unregister_device(ProductKey, ClientId, Pid),
-    ok.
+    case ets:lookup(?TAB_STATE(Shard), {ProductKey, ClientId}) of
+        [#bcast_client_state{pid = Pid, claim = Claim, inflight = Window} = Row] ->
+            %% A new session restages sent deliveries. Release only an unfinished
+            %% round by tag, so a delayed release cannot revoke a new claim.
+            Next =
+                case Claim of
+                    undefined -> State;
+                    {Tag, _} -> release_tags_later(State, [{ProductKey, ClientId, Tag}])
+                end,
+            case [E || {_, Ack} = E <- Window, Ack =/= false] of
+                [] ->
+                    row_delete(Next, Row);
+                Keep ->
+                    drop_row_indexes(Shard, Row),
+                    row_put(Shard, Row#bcast_client_state{
+                        topics = [], claim = undefined, rearm_at = undefined, inflight = Keep
+                    }),
+                    Next
+            end;
+        _ ->
+            State
+    end.
 
 %%--------------------------------------------------------------------
 %% Ack / window accounting
@@ -2391,7 +2375,7 @@ mark_ack_in_flight(ProductKey, ClientId, DeliveryId) ->
                         {#bcast_client_state.inflight, [{DeliveryId, {true, Now}} | Rest]}
                     ),
                     true;
-                {value, {DeliveryId, {true, _}}, _} ->
+                {value, {DeliveryId, {_, _}}, _} ->
                     pending;
                 _ ->
                     false
@@ -2400,22 +2384,20 @@ mark_ack_in_flight(ProductKey, ClientId, DeliveryId) ->
             false
     end.
 
-%% Core has applied the ack; delete the ack-in-flight entry. Returns
-%% \`counted\` only when this node actually transitioned that delivery to
-%% ack-in-flight (so acked is counted exactly once per logical delivery).
+%% Only a matching ACK opens the window and consumes an overlapping trigger.
 take_ack_in_flight(ProductKey, ClientId, DeliveryId) ->
     Tab = ?TAB_STATE(shard_of(ProductKey, ClientId)),
     case ets:lookup(Tab, {ProductKey, ClientId}) of
         [#bcast_client_state{} = Row] ->
             case lists:keytake(DeliveryId, 1, Row#bcast_client_state.inflight) of
-                {value, {DeliveryId, {true, _Ts}}, Rest} ->
+                {value, {DeliveryId, {Status, _Ts}}, Rest} ->
                     %% Rewrite only the inflight field instead of the whole row.
                     ets:update_element(
                         Tab,
                         {ProductKey, ClientId},
                         {#bcast_client_state.inflight, Rest}
                     ),
-                    counted;
+                    Status;
                 _ ->
                     false
             end;
@@ -2477,97 +2459,14 @@ sweep_stale_marks(State) ->
     Now = erlang:system_time(millisecond),
     try
         {Claimed, StaleRev, ExpiredRev, RearmRev} = ets:foldl(
-            fun(#bcast_client_state{} = Row, {C, Acc, ExpAcc, RAcc}) ->
-                C1 =
-                    case Row#bcast_client_state.claim of
-                        undefined -> C;
-                        _ -> C + 1
-                    end,
-                RAcc1 =
-                    case {Row#bcast_client_state.rearm_at, Row#bcast_client_state.claim} of
-                        {{RearmTs, _Origin}, undefined} when is_integer(RearmTs) ->
-                            [
-                                {
-                                    Row#bcast_client_state.product_key,
-                                    Row#bcast_client_state.clientid
-                                }
-                                | RAcc
-                            ];
-                        _ ->
-                            RAcc
-                    end,
-                Acc1 =
-                    case Row#bcast_client_state.claim of
-                        {Tag, Ts} when Now - Ts > ?CLAIM_STALE_AGE_MS ->
-                            [
-                                {
-                                    Row#bcast_client_state.product_key,
-                                    Row#bcast_client_state.clientid,
-                                    Tag
-                                }
-                                | Acc
-                            ];
-                        _ ->
-                            Acc
-                    end,
-                ExpAcc1 = lists:foldl(
-                    fun
-                        ({Did, {true, ATs} = Mark}, EA) when
-                            Now - ATs > ?ACK_INFLIGHT_TTL_MS
-                        ->
-                            [
-                                {
-                                    Row#bcast_client_state.product_key,
-                                    Row#bcast_client_state.clientid,
-                                    Did,
-                                    Mark
-                                }
-                                | EA
-                            ];
-                        (_, EA) ->
-                            EA
-                    end,
-                    ExpAcc,
-                    Row#bcast_client_state.inflight
-                ),
-                {C1, Acc1, ExpAcc1, RAcc1}
-            end,
+            fun(Row, Acc) -> sweep_row(Row, Now, Acc) end,
             {0, [], [], []},
             ?TAB_STATE(Shard)
         ),
         cnt_put(Shard, claim, Claimed),
         State1 = expire_ack_in_flight(Shard, lists:reverse(ExpiredRev), State),
-        State2 =
-            case StaleRev of
-                [] ->
-                    State1;
-                _ ->
-                    Live = [
-                        Mark
-                     || Mark = {C, Tag, PK} <- lists:reverse(StaleRev),
-                        clear_row_claim(PK, C, Tag) =:= ok
-                    ],
-                    case Live of
-                        [] ->
-                            State1;
-                        _ ->
-                            ?SLOG(warning, #{
-                                msg => "bcast_stale_claim_released",
-                                marks => length(Live)
-                            }),
-                            case
-                                submit_to_worker(fun() ->
-                                    do_release_tags_confirm(Shard, Live)
-                                end)
-                            of
-                                ok ->
-                                    State1;
-                                {error, _} ->
-                                    State1
-                            end
-                    end
-            end,
-        safe_drain_deferred_claims(Shard, RearmRev, State2)
+        release_stale_claims(Shard, StaleRev),
+        safe_drain_deferred_claims(Shard, RearmRev, State1)
     catch
         error:badarg ->
             State;
@@ -2588,6 +2487,48 @@ sweep_stale_marks(State) ->
                 stacktrace => Stacktrace
             }),
             State
+    end.
+
+sweep_row(
+    #bcast_client_state{key = {PK, DN}, claim = Claim, rearm_at = Mark, inflight = Window},
+    Now,
+    {Count, Stale, Expired, Rearm}
+) ->
+    Expired1 = lists:foldl(
+        fun
+            ({Did, {_, Ts} = Ack}, Acc) when Now - Ts > ?ACK_INFLIGHT_TTL_MS ->
+                [{PK, DN, Did, Ack} | Acc];
+            (_, Acc) ->
+                Acc
+        end,
+        Expired,
+        Window
+    ),
+    case claim_started(Claim) of
+        undefined ->
+            Next =
+                case Mark of
+                    {Ts, _} when is_integer(Ts) -> [{PK, DN} | Rearm];
+                    _ -> Rearm
+                end,
+            {Count, Stale, Expired1, Next};
+        {Tag, Ts} when Now - Ts > ?CLAIM_STALE_AGE_MS ->
+            {Count + 1, [{DN, Tag, PK} | Stale], Expired1, Rearm};
+        _ ->
+            {Count + 1, Stale, Expired1, Rearm}
+    end.
+
+release_stale_claims(Shard, Stale) ->
+    Live = [
+        Mark
+     || Mark = {DN, Tag, PK} <- lists:reverse(Stale), clear_row_claim(PK, DN, Tag) =:= ok
+    ],
+    case Live of
+        [] ->
+            ok;
+        _ ->
+            ?SLOG(warning, #{msg => "bcast_stale_claim_released", marks => length(Live)}),
+            submit_to_worker(fun() -> do_release_tags_confirm(Shard, Live) end)
     end.
 
 %% The deferred-claim drain is the last phase of the sweep, so its failure must

@@ -1363,3 +1363,80 @@ publish_message(Node, PK, Devices, MessageId, Qos) ->
         end,
     {ok, 200, _, _} = api_call(Node, Body),
     ok.
+
+-doc "Expiry on the first core reaches the device pull shard on the second core.".
+t_expired_remote_pull_after_timeout(Config) ->
+    [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([N1, N2]),
+    PK = <<"default">>,
+    DN = device_on_node(N1, N1, PK, 0),
+    Key = {PK, DN},
+    C = connect(N2, DN),
+    ?assert(
+        wait_until(
+            fun() ->
+                erpc:call(N1, emqx_cm, lookup_channels, [DN]) =/= [] andalso
+                    erpc:call(N2, emqx_bcast, lookup_device, [Key]) =/= {error, not_found}
+            end,
+            100
+        )
+    ),
+    {ok, 200, _, #{<<"ExpiresAt">> := End}} = api_call(N1, #{
+        <<"Action">> => <<"BatchPub">>,
+        <<"ProductKey">> => PK,
+        <<"DeviceName">> => [DN],
+        <<"MessageContent">> => base64:encode(?PAYLOAD),
+        <<"MessageExpiryInterval">> => 30,
+        <<"Qos">> => 1
+    }),
+    ?assert(
+        wait_until(
+            fun() -> erpc:call(N1, emqx_bcast_index_owner, pending_count_for, [Key]) =:= 1 end, 100
+        )
+    ),
+    Shard = erpc:call(N2, emqx_bcast_pull_shard, shard_of, [PK, DN]),
+    Name = erpc:call(N2, emqx_bcast_pull_shard, shard_name, [Shard]),
+    Index = erpc:call(N1, emqx_bcast_index_owner, shard_of, [Key]),
+    Owner = list_to_atom("emqx_bcast_index_owner_" ++ integer_to_list(Index)),
+    ok = erpc:call(N2, emqx_bcast_log_throttle, init, []),
+    ok = erpc:call(N2, sys, suspend, [Name]),
+    try
+        {ok, _, _} = sub(C, topic(DN)),
+        ?assert(erpc:call(N2, emqx_bcast_utils, now_sec, []) < End),
+        ok = erpc:call(N1, fun() ->
+            ok = meck:new(emqx_bcast_utils, [passthrough, no_link]),
+            try
+                meck:expect(emqx_bcast_utils, now_sec, fun() -> End + 61 end),
+                ok = sys:suspend(Owner),
+                try
+                    ok = emqx_bcast_storage:cleanup_expired(),
+                    1 = mnesia:table_info(bcast_msg, size)
+                after
+                    ok = sys:resume(Owner)
+                end,
+                _ = sys:get_state(Owner),
+                ok = emqx_bcast_storage:cleanup_expired(),
+                0 = mnesia:table_info(bcast_msg, size),
+                ok
+            after
+                meck:unload(emqx_bcast_utils)
+            end
+        end)
+    after
+        ok = erpc:call(N2, sys, resume, [Name])
+    end,
+    ?assert(
+        wait_until(
+            fun() ->
+                erpc:call(N2, fun() ->
+                    Ref = persistent_term:get(
+                        {emqx_bcast_log_throttle, bcast_expired_pull_timeout}
+                    ),
+                    atomics:get(Ref, 1) > 0
+                end)
+            end,
+            50
+        )
+    ),
+    ?assertEqual([], recv(1, 500)),
+    emqtt:stop(C).
