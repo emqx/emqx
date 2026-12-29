@@ -1130,6 +1130,7 @@ fields("rpc") ->
                 boolean(),
                 #{
                     default => true,
+                    importance => ?IMPORTANCE_NO_DOC,
                     desc => ?DESC(rpc_require_dist_connection)
                 }
             )},
