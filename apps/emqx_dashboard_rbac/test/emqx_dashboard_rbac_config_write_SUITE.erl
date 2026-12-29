@@ -313,6 +313,7 @@ collect_callers([MFA | Rest], Callers, Seen) ->
 add_callers(Beam, Acc0) ->
     {ok, {Module, [{abstract_code, {raw_abstract_v1, Forms}}]}} =
         beam_lib:chunks(Beam, [abstract_code]),
+    Scope = {Module, imports(Forms)},
     lists:foldl(
         fun({Callee, Caller}, Acc) ->
             maps:update_with(Callee, fun(L) -> [Caller | L] end, [Caller], Acc)
@@ -321,7 +322,7 @@ add_callers(Beam, Acc0) ->
         [
             {Callee, {Module, Name, Arity}}
          || {function, _, Name, Arity, Clauses} <- Forms,
-            Callee <- lists:usort(callees(Clauses, {Module, imports(Forms)}, []))
+            Callee <- lists:usort(callees(Clauses, Scope, []))
         ]
     ).
 
