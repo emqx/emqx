@@ -18,8 +18,6 @@ all() ->
     emqx_common_test_helpers:all(?MODULE).
 
 init_per_suite(Config) ->
-    %% The plugin starts with the default path.
-    true = os:putenv("EMQX_LOG_DIR", ?config(priv_dir, Config)),
     Conf = #{
         durable_sessions => #{enable => true},
         listeners => #{
@@ -33,10 +31,10 @@ init_per_suite(Config) ->
         [emqx_durable_timer, {emqx, #{config => Conf}}, emqx_ctl, emqx_rule_engine],
         #{work_dir => emqx_cth_suite:work_dir(Config)}
     ),
-    [{apps, Apps} | Config].
+    [{apps, Apps}, {old_log_dir, emqx_client_audit_SUITE:set_log_dir(Config)} | Config].
 
 end_per_suite(Config) ->
-    true = os:unsetenv("EMQX_LOG_DIR"),
+    ok = emqx_client_audit_SUITE:restore_log_dir(?config(old_log_dir, Config)),
     emqx_cth_suite:stop(?config(apps, Config)).
 
 init_per_testcase(Case, Config) ->

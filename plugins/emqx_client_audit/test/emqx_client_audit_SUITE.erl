@@ -20,8 +20,6 @@ all() ->
     emqx_common_test_helpers:all(?MODULE).
 
 init_per_suite(Config) ->
-    %% The plugin starts with the default path.
-    true = os:putenv("EMQX_LOG_DIR", ?config(priv_dir, Config)),
     Apps = emqx_cth_suite:start(
         [
             emqx_conf,
@@ -41,10 +39,10 @@ init_per_suite(Config) ->
         ],
         #{work_dir => emqx_cth_suite:work_dir(Config)}
     ),
-    [{apps, Apps} | Config].
+    [{apps, Apps}, {old_log_dir, set_log_dir(Config)} | Config].
 
 end_per_suite(Config) ->
-    true = os:unsetenv("EMQX_LOG_DIR"),
+    ok = restore_log_dir(?config(old_log_dir, Config)),
     emqx_cth_suite:stop(?config(apps, Config)).
 
 init_per_testcase(Case, Config) ->
@@ -797,10 +795,7 @@ t_default_path(Config) ->
         #{output := #{path := Path}} = emqx_client_audit_config:settings(),
         ?assertEqual(filename:join(Dir, "client_audit.log"), Path)
     after
-        case LogDir of
-            false -> os:unsetenv("EMQX_LOG_DIR");
-            _ -> os:putenv("EMQX_LOG_DIR", LogDir)
-        end
+        restore_log_dir(LogDir)
     end.
 
 -doc "The packaged config file is accepted by the plugin and by its Avro schema.".
@@ -983,6 +978,20 @@ t_cli_status(Config) ->
 
 on_exit(Fun) ->
     emqx_common_test_helpers:on_exit(Fun).
+
+%% The plugin starts with the default path. Keep that file in the CT directory. Return the
+%% old value for `restore_log_dir/1'.
+set_log_dir(Config) ->
+    Old = os:getenv("EMQX_LOG_DIR"),
+    true = os:putenv("EMQX_LOG_DIR", ?config(priv_dir, Config)),
+    Old.
+
+restore_log_dir(false) ->
+    true = os:unsetenv("EMQX_LOG_DIR"),
+    ok;
+restore_log_dir(Old) ->
+    true = os:putenv("EMQX_LOG_DIR", Old),
+    ok.
 
 configure(Overrides, Path) ->
     Conf = maps:merge(
