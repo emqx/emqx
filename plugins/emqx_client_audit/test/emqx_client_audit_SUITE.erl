@@ -195,6 +195,32 @@ t_topic_cap(Config) ->
     ?assertMatch(#{publishes_over_topic_cap := 3}, ?QUEUE:info()).
 
 -doc """
+When the `topic_cap_reached` line is dropped, the next publish over the cap logs it, and
+only once.
+""".
+t_topic_cap_line_dropped(Config) ->
+    Max = 2097152,
+    Overrides = #{<<"max_topics_per_connection">> => 2, <<"max_queue_bytes">> => Max},
+    ok = configure(Overrides, ?config(path, Config)),
+    C = connect(<<"capdrop">>),
+    Publish = fun(T) -> {ok, _} = emqtt:publish(C, T, <<"x">>, 1) end,
+    lists:foreach(Publish, [<<"1">>, <<"2">>]),
+    ?assertMatch(#{queued_bytes := 0}, idle_info()),
+    %% Fill the queue.
+    ok = sys:suspend(?WRITER),
+    ok = ?QUEUE:push(published, fun() -> binary:copy(<<"\n">>, Max - 52) end),
+    Publish(<<"3">>),
+    ?assertMatch(#{logged := 0, dropped := 1}, counters(topic_cap_reached)),
+    ok = sys:resume(?WRITER),
+    ?assertMatch(#{queued_bytes := 0}, idle_info()),
+    lists:foreach(Publish, [<<"4">>, <<"5">>]),
+    ok = emqtt:disconnect(C),
+    [Disconnected] = wait_events(Config, <<"disconnected">>, 1),
+    ?assertMatch(#{<<"publishes_over_topic_cap">> := 3}, Disconnected),
+    ?assertEqual([<<"4">>], topics(events(Config, <<"topic_cap_reached">>))),
+    ?assertMatch(#{logged := 1, dropped := 1}, counters(topic_cap_reached)).
+
+-doc """
 A client that keeps publishing to new topics gets a new topic set after the reset time.
 The count of publishes over the cap is for the whole connection.
 """.
