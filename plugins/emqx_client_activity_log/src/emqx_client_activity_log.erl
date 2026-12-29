@@ -25,13 +25,16 @@ dictionary holds the set of topics that the connection published to.
     {'message.publish', on_publish, ?HP_PUBLISH}
 ]).
 
+%% The client of the connection, in the process dictionary
+-define(PD_CLIENT, {?MODULE, client}).
+
 %% The topic set in the process dictionary
--define(PD_KEY, ?MODULE).
+-define(PD_TOPICS, ?MODULE).
 -record(topics, {
     %% The plugin start that created the set
     epoch :: non_neg_integer(),
-    clientid :: binary(),
-    seen = #{} :: #{non_neg_integer() => []},
+    %% Topic hashes. A binary with 4 bytes for each hash after the disconnect.
+    seen = #{} :: #{non_neg_integer() => []} | binary(),
     %% Number of publishes to topics that are not in the full set
     over_cap = 0 :: non_neg_integer()
 }).
@@ -61,6 +64,8 @@ unhook() ->
 %%--------------------------------------------------------------------
 
 on_connected(#{protocol := mqtt} = ClientInfo, ConnInfo) ->
+    %% For the will message. Needed also when `connected' events are off.
+    _ = put(?PD_CLIENT, maps:with([clientid, username, peerhost, peerport], ClientInfo)),
     log_client_event(connected, ClientInfo, fun() ->
         [
             {<<"listener">>, maps:get(listener, ClientInfo, undefined)},
@@ -72,7 +77,7 @@ on_connected(_ClientInfo, _ConnInfo) ->
     ok.
 
 on_disconnected(#{protocol := mqtt} = ClientInfo, Reason, _ConnInfo) ->
-    OverCap = take_over_cap(),
+    OverCap = pack_topics(),
     log_client_event(disconnected, ClientInfo, fun() ->
         [
             {<<"reason">>, reason(Reason)},
@@ -99,10 +104,15 @@ on_publish(#message{headers = #{protocol := mqtt, peername := Peer}} = Msg) ->
     on_client_publish(Msg, Peer);
 on_publish(#message{headers = #{protocol := _}}) ->
     ok;
-on_publish(#message{} = Msg) ->
-    case identify_will(Msg) of
-        {ok, ClientId, Peer} -> on_client_publish(Msg#message{from = ClientId}, Peer);
-        not_will -> ok
+%% A will message can trigger a rule, which publishes in the same process.
+on_publish(#message{headers = #{republish_by := _}}) ->
+    ok;
+on_publish(#message{headers = Headers} = Msg) ->
+    %% The connection process publishes the will message, except for a durable session.
+    case get('$initial_call') of
+        {emqx_durable_timer_worker, init, 1} -> on_durable_will(Msg);
+        _ when is_map_key(username, Headers) -> on_will(Msg);
+        _ -> ok
     end.
 
 on_client_publish(Msg, Peer) ->
@@ -111,25 +121,42 @@ on_client_publish(Msg, Peer) ->
         #{published := false} -> ok
     end.
 
-%% The connection process publishes the will message, except for a durable session.
-%% Then a durable timer worker publishes it, and the peer is not known there.
-identify_will(#message{from = From, headers = Headers}) ->
-    case get('$initial_call') of
-        {emqx_durable_timer_worker, init, 1} -> {ok, From, {undefined, undefined}};
-        _ when is_map_key(username, Headers) -> identify_connection(From);
-        _ -> not_will
+%% A durable timer worker publishes the will messages of many connections, so there is no
+%% topic set: log each will message. The peer is not known there, and the message has no
+%% `username' header when the client has no username.
+on_durable_will(Msg) ->
+    case emqx_client_activity_log_config:settings() of
+        #{published := true} ->
+            _ = log_publish(published, Msg, {undefined, undefined}, []),
+            ok;
+        #{published := false} ->
+            ok
     end.
 
-%% Each MQTT connection process puts its peer and client ID in the logger metadata, see
-%% `emqx_connection_util:label_process/2' and `emqx_channel:set_log_meta/2'. A gateway
-%% connection has no `listener' there. `emqx_cm' cannot give the peer: a takeover removes
-%% the channel before the will message.
-identify_connection(From) ->
+%% The will message has the client ID and the username of the CONNECT packet. The broker
+%% or the authentication can replace them, so use the values of the connection.
+on_will(#message{from = From, headers = Headers} = Msg) ->
+    case get(?PD_CLIENT) of
+        #{clientid := ClientId, username := Name, peerhost := Host, peerport := Port} ->
+            NMsg = Msg#message{from = ClientId, headers = Headers#{username := Name}},
+            on_client_publish(NMsg, {Host, Port});
+        _ ->
+            case client_from_metadata(From) of
+                {ok, ClientId, Peer} -> on_client_publish(Msg#message{from = ClientId}, Peer);
+                not_client -> ok
+            end
+    end.
+
+%% For a client that connected before the plugin started. Each MQTT connection process puts
+%% its peer and client ID in the logger metadata, see `emqx_connection_util:label_process/2'
+%% and `emqx_channel:set_log_meta/2'. A gateway connection has no `listener' there.
+%% `emqx_cm' cannot give the peer: a takeover removes the channel before the will message.
+client_from_metadata(From) ->
     case logger:get_process_metadata() of
         #{listener := _, peername := Peername, clientid := ClientId} ->
             {ok, will_clientid(From, ClientId), parse_peername(Peername)};
         _ ->
-            not_will
+            not_client
     end.
 
 %% `From' is the client ID in the CONNECT packet. It is empty when the broker assigned
@@ -158,9 +185,9 @@ parse_peername(Peername) ->
 %% First publish to each topic
 %%--------------------------------------------------------------------
 
-check_topic(#message{topic = Topic, from = ClientId} = Msg, Peer, Settings) ->
+check_topic(#message{topic = Topic} = Msg, Peer, Settings) ->
     #{epoch := Epoch, max_topics := Max} = Settings,
-    #topics{seen = Seen} = Topics = get_topics(Epoch, ClientId),
+    #topics{seen = Seen} = Topics = get_topics(Epoch),
     %% The random epoch is a salt: a client cannot select two topics with the same hash.
     Hash = erlang:phash2({Epoch, Topic}, ?HASH_RANGE),
     case Seen of
@@ -174,12 +201,14 @@ check_topic(#message{topic = Topic, from = ClientId} = Msg, Peer, Settings) ->
             end
     end.
 
-%% One process can publish for more than one client: `emqx_durable_timer' publishes
-%% the will messages of durable sessions. Start a new set for each client.
-get_topics(Epoch, ClientId) ->
-    case get(?PD_KEY) of
-        #topics{epoch = Epoch, clientid = ClientId} = Topics -> Topics;
-        _ -> #topics{epoch = Epoch, clientid = ClientId}
+get_topics(Epoch) ->
+    case get(?PD_TOPICS) of
+        #topics{epoch = Epoch, seen = Packed} = Topics when is_binary(Packed) ->
+            Topics#topics{seen = #{Hash => [] || <<Hash:32>> <= Packed}};
+        #topics{epoch = Epoch} = Topics ->
+            Topics;
+        _ ->
+            #topics{epoch = Epoch}
     end.
 
 %% `emqx_delayed' publishes a delayed message a second time, from an `emqx_pool' worker,
@@ -206,14 +235,27 @@ over_cap(Msg, Peer, Max, #topics{over_cap = Count} = Topics) ->
     put_topics(Topics#topics{over_cap = Count + 1}).
 
 put_topics(Topics) ->
-    _ = put(?PD_KEY, Topics),
+    _ =
+        case get(?PD_TOPICS) of
+            %% This is the delayed will message, the last publish of the connection.
+            #topics{seen = Packed} when is_binary(Packed) -> erase(?PD_TOPICS);
+            _ -> put(?PD_TOPICS, Topics)
+        end,
     ok.
 
-take_over_cap() ->
+%% After the disconnect, the process of a persistent session lives on, and can publish a
+%% delayed will message. Keep the topics for it, in less memory. Return the number of
+%% publishes over the cap.
+pack_topics() ->
     #{epoch := Epoch} = emqx_client_activity_log_config:settings(),
-    case erase(?PD_KEY) of
-        #topics{epoch = Epoch, over_cap = Count} -> Count;
-        _ -> 0
+    case get_topics(Epoch) of
+        #topics{seen = Seen} when map_size(Seen) =:= 0 ->
+            _ = erase(?PD_TOPICS),
+            0;
+        #topics{seen = Seen, over_cap = OverCap} = Topics ->
+            Packed = <<<<Hash:32>> || Hash := _ <- Seen>>,
+            _ = put(?PD_TOPICS, Topics#topics{seen = Packed}),
+            OverCap
     end.
 
 %%--------------------------------------------------------------------

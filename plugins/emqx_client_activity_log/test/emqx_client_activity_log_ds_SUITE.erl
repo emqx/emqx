@@ -28,7 +28,7 @@ init_per_suite(Config) ->
         }
     },
     Apps = emqx_cth_suite:start(
-        [emqx_durable_timer, {emqx, #{config => Conf}}, emqx_ctl],
+        [emqx_durable_timer, {emqx, #{config => Conf}}, emqx_ctl, emqx_rule_engine],
         #{work_dir => emqx_cth_suite:work_dir(Config)}
     ),
     [{apps, Apps} | Config].
@@ -36,43 +36,123 @@ init_per_suite(Config) ->
 end_per_suite(Config) ->
     emqx_cth_suite:stop(?config(apps, Config)).
 
+init_per_testcase(Case, Config) ->
+    {ok, _} = application:ensure_all_started(?APP),
+    Path = filename:join([?config(priv_dir, Config), Case, "activity.log"]),
+    ok = emqx_client_activity_log_app:on_config_changed(#{}, #{
+        <<"output">> => <<"file">>, <<"file">> => #{<<"path">> => list_to_binary(Path)}
+    }),
+    [{path, Path} | Config].
+
+end_per_testcase(_Case, _Config) ->
+    emqx_common_test_helpers:call_janitor(),
+    ok = application:stop(?APP).
+
 -doc """
 A durable timer worker publishes the will message of a durable session. The line
 has the client ID and the username, and a null peer.
 """.
 t_durable_will(Config) ->
-    {ok, _} = application:ensure_all_started(?APP),
-    Path = filename:join(?config(priv_dir, Config), "activity.log"),
-    ok = emqx_client_activity_log_app:on_config_changed(#{}, #{
-        <<"output">> => <<"file">>, <<"file">> => #{<<"path">> => list_to_binary(Path)}
+    ok = die(<<"dw">>, #{username => <<"u">>}),
+    ?assertMatch(
+        [
+            #{
+                <<"clientid">> := <<"dw">>,
+                <<"username">> := <<"u">>,
+                <<"peerhost">> := null,
+                <<"peerport">> := null,
+                <<"topic">> := <<"will/durable">>
+            }
+        ],
+        wait_published(Config, 1)
+    ).
+
+-doc "The will message of a durable session without a username is logged.".
+t_durable_will_no_username(Config) ->
+    ok = die(<<"nouser">>, #{}),
+    ?assertMatch(
+        [#{<<"clientid">> := <<"nouser">>, <<"username">> := null}],
+        wait_published(Config, 1)
+    ).
+
+-doc """
+One timer worker publishes the will messages of all connections with the same client ID.
+Each of them is logged.
+""".
+t_durable_will_each_connection(Config) ->
+    ok = die(<<"again">>, #{}),
+    _ = wait_published(Config, 1),
+    ok = die(<<"again">>, #{}),
+    ?assertMatch(
+        [#{<<"topic">> := <<"will/durable">>}, #{<<"topic">> := <<"will/durable">>}],
+        wait_published(Config, 2)
+    ).
+
+-doc "A message that a rule publishes for the will message of a durable session is not logged.".
+t_durable_will_republish(Config) ->
+    {ok, _} = emqx_rule_engine:create_rule(#{
+        id => <<"rule1">>,
+        namespace => global,
+        name => <<"rule1">>,
+        description => <<>>,
+        enable => true,
+        sql => <<"select * from \"will/durable\"">>,
+        actions => [
+            #{
+                function => republish,
+                args => #{
+                    topic => <<"out/t">>,
+                    qos => 1,
+                    payload => <<"x">>,
+                    retain => false,
+                    mqtt_properties => #{},
+                    user_properties => <<"${user_properties}">>,
+                    direct_dispatch => false
+                }
+            }
+        ]
     }),
-    {ok, C} = emqtt:start_link(#{
-        clientid => <<"dw">>,
-        username => <<"u">>,
-        port => ?TCP_PORT,
-        proto_ver => v5,
+    emqx_common_test_helpers:on_exit(fun() ->
+        emqx_rule_engine:delete_rule(global, <<"rule1">>)
+    end),
+    Sub = connect(<<"sub">>, #{}),
+    {ok, _, _} = emqtt:subscribe(Sub, <<"out/t">>, 1),
+    ok = die(<<"rule">>, #{}),
+    ?assertReceive({publish, #{topic := <<"out/t">>}}, 20_000),
+    ok = emqtt:disconnect(Sub),
+    _ = sys:get_state(emqx_client_activity_log_writer),
+    ?assertMatch([#{<<"topic">> := <<"will/durable">>}], published(Config)).
+
+%%--------------------------------------------------------------------
+%% Helpers
+%%--------------------------------------------------------------------
+
+connect(ClientId, Opts) ->
+    {ok, C} = emqtt:start_link(
+        maps:merge(#{clientid => ClientId, port => ?TCP_PORT, proto_ver => v5}, Opts)
+    ),
+    {ok, _} = emqtt:connect(C),
+    true = unlink(C),
+    C.
+
+%% Connect with a durable session, then disconnect so that the will message is published.
+die(ClientId, Opts) ->
+    C = connect(ClientId, Opts#{
         properties => #{'Session-Expiry-Interval' => 60},
         will_topic => <<"will/durable">>,
         will_payload => <<"x">>,
         will_props => #{'Will-Delay-Interval' => 1}
     }),
-    {ok, _} = emqtt:connect(C),
-    true = unlink(C),
-    ok = emqtt:disconnect(C, 4),
+    emqtt:disconnect(C, 4).
+
+wait_published(Config, N) ->
     ?retry(200, 100, begin
-        {ok, Content} = file:read_file(Path),
-        Lines = [json:decode(L) || L <- binary:split(Content, <<"\n">>, [global, trim_all])],
-        ?assertMatch(
-            [
-                #{
-                    <<"clientid">> := <<"dw">>,
-                    <<"username">> := <<"u">>,
-                    <<"peerhost">> := null,
-                    <<"peerport">> := null,
-                    <<"topic">> := <<"will/durable">>
-                }
-            ],
-            [L || #{<<"event">> := <<"published">>} = L <- Lines]
-        )
-    end),
-    ok = application:stop(?APP).
+        Lines = published(Config),
+        ?assertEqual(N, length(Lines), Lines),
+        Lines
+    end).
+
+published(Config) ->
+    {ok, Content} = file:read_file(?config(path, Config)),
+    Lines = [json:decode(L) || L <- binary:split(Content, <<"\n">>, [global, trim_all])],
+    [L || #{<<"event">> := <<"published">>} = L <- Lines].
