@@ -44,7 +44,8 @@ groups() ->
             t_no_conflicting_declarations,
             t_scope_map_keys_are_declared_paths,
             t_init_cache_no_missing_path_warnings,
-            t_public_handlers_are_unscoped
+            t_public_handlers_are_unscoped,
+            t_scopes_doc_lists_each_declared_scope
         ]},
         {integration_tests, [parallel], [
             t_authorize_with_scopes,
@@ -485,6 +486,82 @@ t_init_cache_no_missing_path_warnings(_Config) ->
             )
         )
     ).
+
+-doc """
+The generated scope reference must list each path under each scope that the
+path declares. A path that declares a list of scopes appears under each of them.
+The reference must also name the operations that a scope alone does not grant.
+""".
+t_scopes_doc_lists_each_declared_scope(Config) ->
+    Script = filename:join(
+        [emqx_common_test_helpers:proj_root(), "scripts", "gen-api-scopes-doc.escript"]
+    ),
+    LibDir = filename:dirname(code:lib_dir(emqx)),
+    Doc = filename:join(?config(priv_dir, Config), "api-scopes.md"),
+    Output = os:cmd(lists:flatten(lists:join(" ", ["escript", Script, LibDir, Doc]))),
+    ?assertMatch({ok, _}, file:read_file(Doc), Output),
+    {ok, Content} = file:read_file(Doc),
+    Rows = scopes_doc_rows(Content),
+    Expected = [
+        {Scope, iolist_to_binary(filename:join("/", Path)), atom_to_binary(Module)}
+     || Module <- emqx_mgmt_api_key_scopes:find_api_modules(),
+        Path <- safe_paths(Module),
+        Scope <- declared_scopes(Path, safe_scopes(Module))
+    ],
+    ?assert(length(Expected) > 100),
+    ?assertEqual([], Expected -- Rows),
+    %% The retainer settings can be read with either scope. The retained
+    %% messages need `connections'.
+    ?assertEqual(
+        [
+            {?SCOPE_CONNECTIONS, <<"/mqtt/retainer">>},
+            {?SCOPE_CONNECTIONS, <<"/mqtt/retainer/message/:topic">>},
+            {?SCOPE_CONNECTIONS, <<"/mqtt/retainer/messages">>},
+            {?SCOPE_SYSTEM, <<"/mqtt/retainer">>}
+        ],
+        lists:sort([{Scope, Path} || {Scope, Path, <<"emqx_retainer_api">>} <- Rows])
+    ),
+    %% Each handler of the list has at least one row. Two handlers of a module
+    %% can share a method, and one handler can serve several paths.
+    Handlers = emqx_dashboard_rbac:unrestricted_admin_handlers(),
+    Operations = [{Method, Path} || {unrestricted_admin, Method, Path, _Module} <- Rows],
+    ?assert(length(Operations) >= length(Handlers), Operations),
+    ?assertEqual(
+        lists:usort([
+            {string:uppercase(atom_to_binary(Method)), atom_to_binary(Module)}
+         || {Module, Method, _OperationId} <- Handlers
+        ]),
+        lists:usort([{Method, Module} || {unrestricted_admin, Method, _Path, Module} <- Rows])
+    ),
+    ?assert(lists:member({<<"PUT">>, <<"/mqtt/retainer">>}, Operations)),
+    ?assertNot(lists:member({<<"GET">>, <<"/mqtt/retainer">>}, Operations)).
+
+declared_scopes(Path, #{} = Scopes) -> declared_scopes(Path, maps:get(Path, Scopes, []));
+declared_scopes(_Path, Scope) when is_binary(Scope) -> [Scope];
+declared_scopes(_Path, Scopes) when is_list(Scopes) -> Scopes.
+
+%% `{Scope, Path, Module}' for a row of a scope section, and
+%% `{unrestricted_admin, Method, Path, Module}' for a row of the last section.
+scopes_doc_rows(Content) ->
+    {_Section, Rows} = lists:foldl(
+        fun(Line, {Section, Acc}) ->
+            case binary:split(Line, <<"`">>, [global]) of
+                [<<"## ">>, Scope | _] ->
+                    {Scope, Acc};
+                [<<"## ", _/binary>>] ->
+                    {unrestricted_admin, Acc};
+                [<<"| ">>, Method, _, Path, _, Module, _] when Section =:= unrestricted_admin ->
+                    {Section, [{unrestricted_admin, Method, Path, Module} | Acc]};
+                [<<"| ">>, Path, _, Module, _] when is_binary(Section) ->
+                    {Section, [{Section, Path, Module} | Acc]};
+                _ ->
+                    {Section, Acc}
+            end
+        end,
+        {undefined, []},
+        binary:split(Content, <<"\n">>, [global])
+    ),
+    Rows.
 
 safe_scopes(M) ->
     try
