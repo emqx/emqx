@@ -1,6 +1,6 @@
 {
   "type": "record",
-  "name": "ClientActivityLogConfig",
+  "name": "ClientAuditConfig",
   "fields": [
     {
       "name": "events",
@@ -86,7 +86,7 @@
           {
             "name": "path",
             "type": "string",
-            "default": "${EMQX_LOG_DIR}/client_activity.log",
+            "default": "${EMQX_LOG_DIR}/client_audit.log",
             "$ui": {
               "component": "input",
               "flex": 12,
@@ -122,7 +122,7 @@
         ]
       },
       "default": {
-        "path": "${EMQX_LOG_DIR}/client_activity.log",
+        "path": "${EMQX_LOG_DIR}/client_audit.log",
         "max_size_mb": 100,
         "max_files": 10
       }

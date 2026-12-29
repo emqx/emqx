@@ -6,7 +6,7 @@ events {
 }
 max_topics_per_connection = 1024
 file {
-  path = "${EMQX_LOG_DIR}/client_activity.log"
+  path = "${EMQX_LOG_DIR}/client_audit.log"
   max_size_mb = 100
   max_files = 10
 }

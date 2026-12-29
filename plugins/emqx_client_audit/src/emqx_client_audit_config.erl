@@ -1,6 +1,6 @@
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 
--module(emqx_client_activity_log_config).
+-module(emqx_client_audit_config).
 
 -moduledoc """
 Parse and check the plugin config, and keep the result in a persistent term.
@@ -26,15 +26,15 @@ Parse and check the plugin config, and keep the result in a persistent term.
 }.
 
 -define(PT_KEY, ?MODULE).
--define(DEFAULT_PATH, <<"${EMQX_LOG_DIR}/client_activity.log">>).
+-define(DEFAULT_PATH, <<"${EMQX_LOG_DIR}/client_audit.log">>).
 -define(MB, 1048576).
 -define(MAX_INT32, 16#7FFFFFFF).
 
 -doc "Read the config of the plugin at plugin start.".
 -spec load() -> ok | {error, term()}.
 load() ->
-    {ok, Vsn} = application:get_key(emqx_client_activity_log, vsn),
-    NameVsn = iolist_to_binary(["emqx_client_activity_log-", Vsn]),
+    {ok, Vsn} = application:get_key(emqx_client_audit, vsn),
+    NameVsn = iolist_to_binary(["emqx_client_audit-", Vsn]),
     apply_config(emqx_plugins:get_config(NameVsn, #{}), rand:uniform(1 bsl 27)).
 
 -doc "Check a new config and use it. A refused config changes nothing.".
@@ -51,7 +51,7 @@ apply_config(Raw, Epoch) ->
     try parse(Raw) of
         #{output := Output} = Settings ->
             maybe
-                ok ?= emqx_client_activity_log_writer:check_output(Output),
+                ok ?= emqx_client_audit_writer:check_output(Output),
                 persistent_term:put(?PT_KEY, Settings#{epoch => Epoch})
             end
     catch

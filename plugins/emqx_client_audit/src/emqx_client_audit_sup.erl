@@ -1,6 +1,6 @@
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 
--module(emqx_client_activity_log_sup).
+-module(emqx_client_audit_sup).
 
 -behaviour(supervisor).
 
@@ -12,8 +12,8 @@ start_link() ->
 
 init([]) ->
     Writer = #{
-        id => emqx_client_activity_log_writer,
-        start => {emqx_client_activity_log_writer, start_link, []},
+        id => emqx_client_audit_writer,
+        start => {emqx_client_audit_writer, start_link, []},
         restart => permanent,
         shutdown => 5_000,
         type => worker

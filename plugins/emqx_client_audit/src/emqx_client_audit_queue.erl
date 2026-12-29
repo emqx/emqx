@@ -1,6 +1,6 @@
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 
--module(emqx_client_activity_log_queue).
+-module(emqx_client_audit_queue).
 
 -moduledoc """
 The bounded queue between the client processes and the writer.
@@ -21,7 +21,7 @@ A caller never waits for the writer.
 -type type() :: connected | disconnected | subscribed | published | topic_cap_reached.
 
 -define(PT_KEY, ?MODULE).
--define(WRITER, emqx_client_activity_log_writer).
+-define(WRITER, emqx_client_audit_writer).
 -define(TYPES, [connected, disconnected, subscribed, published, topic_cap_reached]).
 
 %% Slots of the atomics array. Each per-type counter has its own block of slots.
@@ -59,7 +59,7 @@ is full. A crash of `Encode` is counted and does not reach the caller.
 -spec push(type(), fun(() -> iodata())) -> ok | dropped | failed.
 push(Type, Encode) ->
     Ref = ref(),
-    #{max_queue_bytes := Max} = emqx_client_activity_log_config:settings(),
+    #{max_queue_bytes := Max} = emqx_client_audit_config:settings(),
     case atomics:get(Ref, ?BYTES) > Max - ?MIN_FREE_BYTES of
         true -> drop(Ref, Type);
         false -> encode_and_send(Ref, Type, Encode, Max)
@@ -166,7 +166,7 @@ log_encode_error(Ref, Type, Class, Reason, Stacktrace) ->
     case Due andalso atomics:compare_exchange(Ref, ?LAST_ERROR, Last, Now) of
         ok ->
             ?SLOG(error, #{
-                msg => "client_activity_log_encode_failed",
+                msg => "client_audit_encode_failed",
                 event => Type,
                 exception => Class,
                 reason => Reason,

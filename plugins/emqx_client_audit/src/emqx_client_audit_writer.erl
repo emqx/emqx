@@ -1,6 +1,6 @@
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 
--module(emqx_client_activity_log_writer).
+-module(emqx_client_audit_writer).
 
 -moduledoc """
 Write the queued lines to a file, and rotate the file.
@@ -17,7 +17,7 @@ the client processes drop their lines.
 -export([start_link/0, reconfigure/0, check_output/1, active_output/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
--define(APP, emqx_client_activity_log).
+-define(APP, emqx_client_audit).
 
 %% Limits of one write call. The file size limit is never smaller than `BATCH_BYTES', so
 %% a batch always fits in an empty file.
@@ -35,7 +35,7 @@ the client processes drop their lines.
 
 start_link() ->
     %% Reset before the name is registered: from then on, clients can send lines.
-    ok = emqx_client_activity_log_queue:reset(),
+    ok = emqx_client_audit_queue:reset(),
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 -doc """
@@ -44,7 +44,7 @@ The caller can continue while the writer waits for a write to finish.
 """.
 -spec reconfigure() -> ok.
 reconfigure() ->
-    #{output := Output} = emqx_client_activity_log_config:settings(),
+    #{output := Output} = emqx_client_audit_config:settings(),
     case whereis(?MODULE) of
         undefined ->
             ok;
@@ -57,12 +57,12 @@ reconfigure() ->
 The output that the writer uses now. It differs from the configured output while the
 writer is blocked in a write, or still has lines for the old output.
 """.
--spec active_output() -> emqx_client_activity_log_config:output() | undefined.
+-spec active_output() -> emqx_client_audit_config:output() | undefined.
 active_output() ->
     application:get_env(?APP, active_output, undefined).
 
 -doc "Check that the output can be opened. This creates a missing file.".
--spec check_output(emqx_client_activity_log_config:output()) -> ok | {error, map()}.
+-spec check_output(emqx_client_audit_config:output()) -> ok | {error, map()}.
 check_output(#{path := Path}) ->
     maybe
         {ok, Fd} ?= open(Path),
@@ -80,7 +80,7 @@ init([]) ->
     process_flag(trap_exit, true),
     %% The mailbox is the queue. Off the heap, a garbage collection does not copy it.
     process_flag(message_queue_data, off_heap),
-    #{output := Output} = emqx_client_activity_log_config:settings(),
+    #{output := Output} = emqx_client_audit_config:settings(),
     {ok, new_state(Output)}.
 
 handle_call(_Request, _From, State) ->
@@ -144,11 +144,11 @@ write_batch(Type, Line, State0) ->
 write_lines(Types, Lines, Bytes, State0) ->
     case write(Lines, Bytes, State0) of
         {ok, State} ->
-            ok = emqx_client_activity_log_queue:done(logged, Types, Bytes),
+            ok = emqx_client_audit_queue:done(logged, Types, Bytes),
             State;
         {error, Reason, State} ->
-            ok = emqx_client_activity_log_queue:done(dropped, Types, Bytes),
-            log_error("client_activity_log_write_failed", Reason, State)
+            ok = emqx_client_audit_queue:done(dropped, Types, Bytes),
+            log_error("client_audit_write_failed", Reason, State)
     end.
 
 %% A batch ends at the next output change or at either batch limit.

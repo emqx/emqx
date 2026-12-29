@@ -1,6 +1,6 @@
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 
--module(emqx_client_activity_log_ds_SUITE).
+-module(emqx_client_audit_ds_SUITE).
 
 -moduledoc "Tests with durable sessions.".
 
@@ -11,7 +11,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("emqx/include/asserts.hrl").
 
--define(APP, emqx_client_activity_log).
+-define(APP, emqx_client_audit).
 -define(TCP_PORT, 18887).
 
 all() ->
@@ -42,7 +42,7 @@ end_per_suite(Config) ->
 init_per_testcase(Case, Config) ->
     {ok, _} = application:ensure_all_started(?APP),
     Path = filename:join([?config(priv_dir, Config), Case, "activity.log"]),
-    ok = emqx_client_activity_log_app:on_config_changed(#{}, #{
+    ok = emqx_client_audit_app:on_config_changed(#{}, #{
         <<"file">> => #{<<"path">> => list_to_binary(Path)}
     }),
     [{path, Path} | Config].
@@ -123,7 +123,7 @@ t_durable_will_republish(Config) ->
     ok = die(<<"rule">>, #{}),
     ?assertReceive({publish, #{topic := <<"out/t">>}}, 20_000),
     ok = emqtt:disconnect(Sub),
-    _ = sys:get_state(emqx_client_activity_log_writer),
+    _ = sys:get_state(emqx_client_audit_writer),
     ?assertMatch([#{<<"topic">> := <<"will/durable">>}], published(Config)).
 
 %%--------------------------------------------------------------------

@@ -1,10 +1,12 @@
-# Client activity log
+# Client audit
 
 Requires EMQX 6.3.4 or later.
 
 Record which source IP address and client used which topic. An operator of an open or
 multi-tenant broker can use the record to answer an abuse report or a lawful request.
 The plugin writes one JSON line for each event. It never writes a message payload.
+
+This is not the EMQX audit log (`log.audit`), which records the operations of administrators.
 
 The records are personal data: IP address, client ID, username and topic. Before you
 enable the plugin, set a retention period and decide who can read the records.
@@ -19,11 +21,11 @@ enable the plugin, set a retention period and decide who can read the records.
 | `published` | The first publish to each topic of a connection | `topic` |
 | `topic_cap_reached` | The first publish over the topic cap of a connection | `topic`, `max_topics` |
 
-Common fields: `log` (always `client_activity`), `event`, `time` (UTC), `node`, `clientid`,
+Common fields: `log` (always `client_audit`), `event`, `time` (UTC), `node`, `clientid`,
 `username`, `peerhost`, `peerport`.
 
 ```json
-{"log":"client_activity","event":"published","time":"2026-01-01T12:00:00.123Z","node":"emqx@127.0.0.1","clientid":"c1","username":null,"peerhost":"192.0.2.1","peerport":50000,"topic":"t/1"}
+{"log":"client_audit","event":"published","time":"2026-01-01T12:00:00.123Z","node":"emqx@127.0.0.1","clientid":"c1","username":null,"peerhost":"192.0.2.1","peerport":50000,"topic":"t/1"}
 ```
 
 - The lines are ASCII. Other characters are escaped as `\uXXXX`.
@@ -63,7 +65,7 @@ Common fields: `log` (always `client_activity`), `event`, `time` (UTC), `node`, 
 ```hocon
 events { connected = true, disconnected = true, subscribed = true, published = true }
 max_topics_per_connection = 1024
-file { path = "${EMQX_LOG_DIR}/client_activity.log", max_size_mb = 100, max_files = 10 }
+file { path = "${EMQX_LOG_DIR}/client_audit.log", max_size_mb = 100, max_files = 10 }
 max_queue_bytes = 16777216
 ```
 
@@ -78,9 +80,9 @@ and they do not appear in `emqx.log`.
 A config change applies at runtime. Lines queued before a path change go to the previous
 file. The plugin refuses a file that it cannot open.
 
-Build with `make plugin-emqx_client_activity_log`. To pin the plugin, extract the package into the
-plugin install directory, set `node.pinned_plugins = ["emqx_client_activity_log-1.0.0"]`, and
-override the defaults in `etc/plugins/emqx_client_activity_log.hocon`.
+Build with `make plugin-emqx_client_audit`. To pin the plugin, extract the package into the
+plugin install directory, set `node.pinned_plugins = ["emqx_client_audit-1.0.0"]`, and
+override the defaults in `etc/plugins/emqx_client_audit.hocon`.
 
 ## Overload
 
@@ -90,7 +92,7 @@ for a new topic is dropped, the next publish to that topic is logged instead. On
 subscribes at a high rate can fill the queue and cause drops for other clients.
 
 ```sh
-emqx ctl client_activity_log status
+emqx ctl client_audit status
 ```
 
 The command shows the counters of one node since plugin start. `active output` differs from

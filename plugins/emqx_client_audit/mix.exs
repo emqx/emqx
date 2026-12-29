@@ -1,9 +1,9 @@
-defmodule EMQXClientActivityLog.MixProject do
+defmodule EMQXClientAudit.MixProject do
   use Mix.Project
 
   def project do
     [
-      app: :emqx_client_activity_log,
+      app: :emqx_client_audit,
       version: version(),
       emqx_plugin: emqx_plugin(),
       build_path: "../../_build",
@@ -55,7 +55,7 @@ defmodule EMQXClientActivityLog.MixProject do
   def application do
     [
       extra_applications: [],
-      mod: {:emqx_client_activity_log_app, []}
+      mod: {:emqx_client_audit_app, []}
     ]
   end
 
@@ -89,7 +89,7 @@ defmodule EMQXClientActivityLog.MixProject do
           website: "https://www.emqx.com"
         ],
         repo: "https://github.com/emqx/emqx",
-        functionality: ["Client activity log"],
+        functionality: ["Client audit"],
         compatibility: [
           emqx: compatibility()
         ],

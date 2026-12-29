@@ -1,6 +1,6 @@
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 
--module(emqx_client_activity_log).
+-module(emqx_client_audit).
 
 -moduledoc """
 Hook callbacks that turn MQTT client activity into JSON lines.
@@ -116,7 +116,7 @@ on_publish(#message{headers = Headers} = Msg) ->
     end.
 
 on_client_publish(Msg, Peer) ->
-    case emqx_client_activity_log_config:settings() of
+    case emqx_client_audit_config:settings() of
         #{published := true} = Settings -> check_topic(Msg, Peer, Settings);
         #{published := false} -> ok
     end.
@@ -125,7 +125,7 @@ on_client_publish(Msg, Peer) ->
 %% topic set: log each will message. The peer is not known there, and the message has no
 %% `username' header when the client has no username.
 on_durable_will(Msg) ->
-    case emqx_client_activity_log_config:settings() of
+    case emqx_client_audit_config:settings() of
         #{published := true} ->
             _ = log_publish(published, Msg, {undefined, undefined}, []),
             ok;
@@ -231,7 +231,7 @@ over_cap(Msg, Peer, Max, #topics{over_cap = Count} = Topics) ->
     _ =
         Count =:= 0 andalso
             log_publish(topic_cap_reached, Msg, Peer, [{<<"max_topics">>, Max}]),
-    ok = emqx_client_activity_log_queue:count_over_cap(),
+    ok = emqx_client_audit_queue:count_over_cap(),
     put_topics(Topics#topics{over_cap = Count + 1}).
 
 put_topics(Topics) ->
@@ -247,7 +247,7 @@ put_topics(Topics) ->
 %% delayed will message. Keep the topics for it, in less memory. Return the number of
 %% publishes over the cap.
 pack_topics() ->
-    #{epoch := Epoch} = emqx_client_activity_log_config:settings(),
+    #{epoch := Epoch} = emqx_client_audit_config:settings(),
     case get_topics(Epoch) of
         #topics{seen = Seen} when map_size(Seen) =:= 0 ->
             _ = erase(?PD_TOPICS),
@@ -263,9 +263,9 @@ pack_topics() ->
 %%--------------------------------------------------------------------
 
 log_client_event(Event, ClientInfo, ExtraFields) ->
-    case emqx_client_activity_log_config:settings() of
+    case emqx_client_audit_config:settings() of
         #{Event := true} ->
-            _ = emqx_client_activity_log_queue:push(Event, fun() ->
+            _ = emqx_client_audit_queue:push(Event, fun() ->
                 #{clientid := ClientId, username := Username, peerhost := Host, peerport := Port} =
                     ClientInfo,
                 line(Event, ClientId, Username, {Host, Port}, ExtraFields())
@@ -277,14 +277,14 @@ log_client_event(Event, ClientInfo, ExtraFields) ->
 
 log_publish(Event, Msg, Peer, ExtraFields) ->
     #message{topic = Topic, from = ClientId, headers = Headers} = Msg,
-    emqx_client_activity_log_queue:push(Event, fun() ->
+    emqx_client_audit_queue:push(Event, fun() ->
         Username = maps:get(username, Headers, undefined),
         line(Event, ClientId, Username, Peer, [{<<"topic">>, Topic} | ExtraFields])
     end).
 
 line(Event, ClientId, Username, {Host, Port}, ExtraFields) ->
     Fields = [
-        {<<"log">>, client_activity},
+        {<<"log">>, client_audit},
         {<<"event">>, Event},
         {<<"time">>, timestamp()},
         {<<"node">>, node()},

@@ -1,6 +1,6 @@
 %% Copyright (c) 2026 EMQ Technologies Co., Ltd. All Rights Reserved.
 
--module(emqx_client_activity_log_SUITE).
+-module(emqx_client_audit_SUITE).
 
 -compile(export_all).
 -compile(nowarn_export_all).
@@ -10,9 +10,9 @@
 -include_lib("emqx/include/asserts.hrl").
 -include_lib("emqx/include/emqx.hrl").
 
--define(APP, emqx_client_activity_log).
--define(WRITER, emqx_client_activity_log_writer).
--define(QUEUE, emqx_client_activity_log_queue).
+-define(APP, emqx_client_audit).
+-define(WRITER, emqx_client_audit_writer).
+-define(QUEUE, emqx_client_audit_queue).
 -define(TCP_PORT, 18885).
 -define(WS_PORT, 18886).
 
@@ -70,7 +70,7 @@ t_connect_disconnect(Config) ->
     Node = atom_to_binary(node()),
     ?assertMatch(
         #{
-            <<"log">> := <<"client_activity">>,
+            <<"log">> := <<"client_audit">>,
             <<"event">> := <<"connected">>,
             <<"node">> := Node,
             <<"clientid">> := <<"c1">>,
@@ -724,7 +724,7 @@ t_change_blocked_output(Config) ->
     push_numbered(1, 1, 10),
     ok = configure(#{}, Path2),
     push_numbered(2, 2, 10),
-    ?assertMatch(#{output := #{path := Path2}}, emqx_client_activity_log_config:settings()),
+    ?assertMatch(#{output := #{path := Path2}}, emqx_client_audit_config:settings()),
     ?assertMatch(#{path := Path}, ?WRITER:active_output()),
     ok = sys:resume(?WRITER),
     ?assertMatch(#{queued_bytes := 0}, idle_info()),
@@ -734,8 +734,8 @@ t_change_blocked_output(Config) ->
 
 -doc "A config that is not valid is refused, and the settings do not change.".
 t_refuse_config(Config) ->
-    Before = emqx_client_activity_log_config:settings(),
-    Update = fun(Conf) -> emqx_client_activity_log_app:on_config_changed(#{}, Conf) end,
+    Before = emqx_client_audit_config:settings(),
+    Update = fun(Conf) -> emqx_client_audit_app:on_config_changed(#{}, Conf) end,
     NotADir = filename:join(?config(path, Config), "x.log"),
     push_numbered(1, 1, 10),
     _ = wait_lines(Config, 1),
@@ -749,7 +749,7 @@ t_refuse_config(Config) ->
             #{<<"file">> => #{<<"path">> => list_to_binary(NotADir)}}
         ]
     ),
-    ?assertEqual(Before, emqx_client_activity_log_config:settings()).
+    ?assertEqual(Before, emqx_client_audit_config:settings()).
 
 -doc "The default path is resolved to the EMQX log directory.".
 t_default_path(Config) ->
@@ -757,9 +757,9 @@ t_default_path(Config) ->
     Dir = filename:join(?config(priv_dir, Config), "default_log_dir"),
     true = os:putenv("EMQX_LOG_DIR", Dir),
     try
-        ok = emqx_client_activity_log_app:on_config_changed(#{}, #{}),
-        #{output := #{path := Path}} = emqx_client_activity_log_config:settings(),
-        ?assertEqual(filename:join(Dir, "client_activity.log"), Path)
+        ok = emqx_client_audit_app:on_config_changed(#{}, #{}),
+        #{output := #{path := Path}} = emqx_client_audit_config:settings(),
+        ?assertEqual(filename:join(Dir, "client_audit.log"), Path)
     after
         case LogDir of
             false -> os:unsetenv("EMQX_LOG_DIR");
@@ -772,13 +772,13 @@ t_packaged_config(_Config) ->
     Priv = filename:join([emqx_common_test_helpers:proj_root(), "plugins", ?APP, "priv"]),
     {ok, Conf} = hocon:load(filename:join(Priv, "config.hocon")),
     {ok, Avsc} = file:read_file(filename:join(Priv, "config_schema.avsc")),
-    NameVsn = <<"emqx_client_activity_log-1.0.0">>,
+    NameVsn = <<"emqx_client_audit-1.0.0">>,
     ?assertEqual(ok, emqx_plugins_serde:check_schema(NameVsn, Avsc)),
     ?assertMatch({ok, _}, emqx_plugins_serde:decode(NameVsn, Avsc, emqx_utils_json:encode(Conf))),
-    ?assertEqual(ok, emqx_client_activity_log_app:on_config_changed(#{}, Conf)),
+    ?assertEqual(ok, emqx_client_audit_app:on_config_changed(#{}, Conf)),
     ?assertMatch(
         #{output := #{max_files := 10}, max_topics := 1024, max_queue_bytes := 16777216},
-        emqx_client_activity_log_config:settings()
+        emqx_client_audit_config:settings()
     ).
 
 -doc """
@@ -882,11 +882,11 @@ t_writer_crash(Config) ->
 
 -doc "A line that is sent while no writer runs counts as dropped.".
 t_no_writer(_Config) ->
-    ok = supervisor:terminate_child(emqx_client_activity_log_sup, ?WRITER),
+    ok = supervisor:terminate_child(emqx_client_audit_sup, ?WRITER),
     push_numbered(1, 5, 10),
     ?assertMatch(#{dropped := 5}, counters(published)),
     ?assertMatch(#{queued_bytes := 0}, ?QUEUE:info()),
-    {ok, _} = supervisor:restart_child(emqx_client_activity_log_sup, ?WRITER).
+    {ok, _} = supervisor:restart_child(emqx_client_audit_sup, ?WRITER).
 
 %%--------------------------------------------------------------------
 %% Cost and CLI
@@ -894,7 +894,7 @@ t_no_writer(_Config) ->
 
 -doc "The topic set of a connection at the default cap stays small.".
 t_topic_set_memory(Config) ->
-    ok = emqx_client_activity_log_app:on_config_changed(#{}, #{
+    ok = emqx_client_audit_app:on_config_changed(#{}, #{
         <<"file">> => #{<<"path">> => list_to_binary(?config(path, Config))}
     }),
     [ok = ?APP:on_publish(message(<<"mem">>, topic(N))) || N <- lists:seq(1, 1024)],
@@ -929,7 +929,7 @@ t_cli_status(Config) ->
         Self ! {out, io_lib:format(Fmt, Args)},
         ok
     end),
-    ok = emqx_ctl:run_command(["client_activity_log", "status"]),
+    ok = emqx_ctl:run_command(["client_audit", "status"]),
     Out = iolist_to_binary(collect_out()),
     ct:pal("~ts", [Out]),
     ?assertMatch({match, _}, re:run(Out, "configured output: file .*activity.log")),
@@ -948,7 +948,7 @@ configure(Overrides, Path) ->
         #{<<"file">> => #{<<"path">> => iolist_to_binary(Path)}},
         Overrides
     ),
-    emqx_client_activity_log_app:on_config_changed(#{}, Conf).
+    emqx_client_audit_app:on_config_changed(#{}, Conf).
 
 file_config(Path, File) ->
     configure(#{<<"file">> => File#{<<"path">> => iolist_to_binary(Path)}}, Path).
