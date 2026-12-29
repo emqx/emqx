@@ -7,6 +7,7 @@
 
 -export([
     label_process/2,
+    frame_parse_error_meta/3,
     init_stats_timer/1,
     start_stats_timer/1,
     sock_error_shutdown/1,
@@ -50,6 +51,30 @@ label_process(
 -spec format_peername({inet:ip_address(), inet:port_number()}) -> binary().
 format_peername({Addr, Port}) ->
     iolist_to_binary([inet:ntoa(Addr), $:, integer_to_list(Port)]).
+
+-doc """
+Return the trace metadata for a packet that does not parse.
+
+The connection gets its client ID only after its CONNECT packet is parsed. When
+the CONNECT itself does not parse, and the client ID in it was read before the
+error, that client ID is added, so that a trace by client ID matches the event.
+
+A CONNECT sent on a connection that already has a client ID does not change the
+client ID of the event.
+""".
+-spec frame_parse_error_meta(_Reason :: term(), _AtState :: map(), emqx_channel:channel()) ->
+    map().
+frame_parse_error_meta(Reason, AtState, Channel) ->
+    Meta = #{reason => Reason, at_state => AtState},
+    case Reason of
+        #{clientid := ClientId} when ClientId =/= <<>> ->
+            case emqx_channel:info(conn_state, Channel) of
+                idle -> Meta#{clientid => ClientId};
+                _ -> Meta
+            end;
+        _ ->
+            Meta
+    end.
 
 -doc """
 Return the shutdown reason for a socket error, in a shape that the listener

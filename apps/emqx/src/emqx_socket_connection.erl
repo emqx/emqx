@@ -1093,10 +1093,9 @@ parse_incoming(Data, State = #state{parser = Parser, channel = Channel}) ->
                 "MQTT",
                 "frame_parse_error",
                 emqx_packet_data_logger:add_packet_data(
-                    #{
-                        reason => NReason,
-                        at_state => describe_parser_state(Parser)
-                    },
+                    emqx_connection_util:frame_parse_error_meta(
+                        NReason, describe_parser_state(Parser), Channel
+                    ),
                     input_bytes,
                     Data,
                     Channel,
