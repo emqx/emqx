@@ -38,7 +38,6 @@
 -ifdef(TEST).
 -export([
     aggregate_message_results/3,
-    coalesce_mixed_batch_results/1,
     normalize_insert_result/1
 ]).
 -endif.
@@ -75,8 +74,9 @@
 
 -type channel_config() :: #{
     parameters := #{
-        write_syntax := [map()],
-        precision := ns | us | ms | s,
+        write_syntax => [map()],
+        write => [map()],
+        precision => ns | us | ms | s,
         field_types => #{binary() | atom() => json2}
     }
 }.
@@ -153,10 +153,11 @@ on_get_channels(ConnResId) ->
     {ok, connector_state()}.
 on_add_channel(_ConnResId, ConnState0, ChanResId, ActionConfig) ->
     #{parameters := Parameters} = ActionConfig,
-    #{write_syntax := WriteSyntaxTemplate, precision := Precision} = Parameters,
+    %% Keep the default for channel state created before precision was mandatory.
+    Precision = maps:get(precision, Parameters, ms),
     ActionState = #{
-        ?write_syntax => emqx_bridge_greptimedb_utils:parse_write_syntax(
-            WriteSyntaxTemplate, Precision
+        ?write_syntax => emqx_bridge_greptimedb_utils:parse_action_parameters(
+            Parameters, Precision
         ),
         ?precision => Precision,
         ?field_types => maps:get(field_types, Parameters, #{})
@@ -254,7 +255,7 @@ on_query_async(_ConnResId, Query, _ReplyFnAndArgs, _ConnState) ->
     {error, {unrecoverable_error, {invalid_query, Query}}}.
 
 -spec on_batch_query(connector_resource_id(), [query()], connector_state()) ->
-    ok | {error, term()}.
+    batch_query_result().
 on_batch_query(
     ConnResId,
     [{ChanResId, _Data} | _] = Batch,
@@ -281,7 +282,7 @@ on_batch_query(_ConnResId, Queries, _ConnectorState) ->
     {ReplyFun :: function(), Args :: list()},
     connector_state()
 ) ->
-    ok | {error, term()}.
+    ok | {ok, pid()} | {error, term()}.
 on_batch_query_async(
     ConnResId,
     [{ChanResId, _Data} | _] = Batch,
@@ -346,33 +347,36 @@ bin(X) -> emqx_utils_conv:bin(X).
 action_field_types(ActionState) ->
     maps:get(?field_types, ActionState, #{}).
 
+%% A callback can still carry the context from before a hot upgrade.
 normalize_async_reply_context(#{batch_size := _, last_points_by_index := _} = Context) ->
     Context;
 normalize_async_reply_context(Context0) ->
-    #{
-        iter := Iter,
-        last_indices := LastIndices,
-        final_cont := FinalCont,
-        final_res := FinalResults,
-        client := Client
-    } = Context0,
-    #{
-        res_id => maps:get(res_id, Context0, undefined),
-        iter => Iter,
-        last_points_by_index => count_points_by_index([
-            {Index, undefined}
-         || Index <- LastIndices
-        ]),
-        final_cont => FinalCont,
-        result_acc => [{Index, 1, Result} || {Index, Result} <- FinalResults],
-        client => Client,
-        batch_size => legacy_batch_size(LastIndices, FinalResults, Iter)
+    Iter = maps:get(iter, Context0),
+    PointsByIndex = legacy_points_by_index(Context0),
+    FinalResults = [normalize_final_result(R) || R <- maps:get(final_res, Context0, [])],
+    Context0#{
+        last_points_by_index => PointsByIndex,
+        result_acc => FinalResults,
+        batch_size => legacy_batch_size(Context0, PointsByIndex, FinalResults, Iter)
     }.
 
-legacy_batch_size(LastIndices, FinalResults, Iter) ->
+legacy_points_by_index(#{last_indices := Indices}) ->
+    count_points_by_index([{Index, undefined} || Index <- Indices]).
+
+normalize_final_result({_, _, _} = Result) ->
+    Result;
+normalize_final_result({Index, Result}) ->
+    %% A legacy pair represents one point from an earlier table.
+    {Index, 1, Result}.
+
+legacy_batch_size(#{batch_size := Size}, _, _, _) when is_integer(Size), Size > 0 ->
+    Size;
+legacy_batch_size(#{is_batch := false}, _, _, _) ->
+    1;
+legacy_batch_size(_, PointsByIndex, FinalResults, Iter) ->
     Indices =
-        LastIndices ++
-            [Index || {Index, _Result} <- FinalResults] ++
+        [Index || {Index, _Count} <- PointsByIndex] ++
+            [Index || {Index, _Count, _Result} <- FinalResults] ++
             legacy_remaining_indices(Iter),
     lists:max([1 | Indices]).
 
@@ -416,24 +420,16 @@ index_points(ValidIndices, Points, WriteSyntax) ->
     lists:zip(Indices, Points).
 
 group_points_by_table(IndexedPoints) ->
-    TablesToPoints0 = maps:groups_from_list(
-        fun({_, {#{table := Table}, _}}) -> Table end,
-        fun({I, {_, Points}}) ->
-            lists:map(fun(P) -> {I, P} end, Points)
-        end,
+    maps:groups_from_list(
+        fun({_, {#{table := Table, timeunit := Unit}, _}}) -> {Table, Unit} end,
+        fun({I, {_, [Point]}}) -> {I, Point} end,
         IndexedPoints
-    ),
-    maps:map(
-        fun(_, Pss) -> lists:append(Pss) end,
-        TablesToPoints0
     ).
 
 do_insert_sync(TablesToPoints, ConnState, Failed, BatchSize) ->
     #{?client := Client} = ConnState,
     TableResults = insert_sync_tables(maps:iterator(TablesToPoints), Client, []),
-    Results = coalesce_mixed_batch_results(
-        aggregate_message_results(BatchSize, TableResults, Failed)
-    ),
+    Results = aggregate_message_results(BatchSize, TableResults, Failed),
     ?tp("greptime_rs_sync_batch_reply", #{results => Results}),
     Results.
 
@@ -441,10 +437,10 @@ insert_sync_tables(Iter0, Client, Acc) ->
     case maps:next(Iter0) of
         none ->
             Acc;
-        {Table, PointsWithIndices, Iter} ->
+        {{Table, Unit}, PointsWithIndices, Iter} ->
             PointsByIndex = count_points_by_index(PointsWithIndices),
             Points = [Point || {_, Point} <- PointsWithIndices],
-            Result = normalize_insert_result(greptimedb_rs:insert(Client, Table, Points)),
+            Result = insert_sync(Client, Table, Points, Unit),
             TableResults = table_results(PointsByIndex, Result),
             case should_stop_sync_batch(Result, Acc) of
                 true ->
@@ -452,6 +448,14 @@ insert_sync_tables(Iter0, Client, Acc) ->
                 false ->
                     insert_sync_tables(Iter, Client, TableResults ++ Acc)
             end
+    end.
+
+insert_sync(Client, Table, Points, Unit) ->
+    try greptimedb_rs:insert(Client, Table, Points, Unit) of
+        Result -> normalize_insert_result(Result)
+    catch
+        exit:{Reason, {gen_server, call, _}} ->
+            normalize_insert_result({error, {disconnected, Reason}})
     end.
 
 do_insert_async(
@@ -566,12 +570,11 @@ submit_async_insert(
     RemainingTables,
     ReplyFnAndArgs
 ) ->
-    %% greptimedb_rs 0.2.0 declares only `{ok, pid()}' here, but ecpool may
-    %% return transient submission errors before the callback is installed.
     AsyncResult =
-        try erlang:apply(greptimedb_rs, insert_async, [Client, Table, Points, ReplyFnAndArgs]) of
-            SubmitValue -> SubmitValue
+        try
+            insert_async(Client, Table, Points, ReplyFnAndArgs)
         catch
+            exit:{Reason, {gen_server, call, _}} -> {error, {disconnected, Reason}};
             Class:Reason -> {error, {async_submit_failed, Class, Reason}}
         end,
     case AsyncResult of
@@ -590,6 +593,12 @@ submit_async_insert(
             ok
     end.
 
+insert_async(Client, {Table, Unit}, Points, ReplyFnAndArgs) ->
+    greptimedb_rs:insert_async(Client, Table, Points, Unit, ReplyFnAndArgs);
+insert_async(Client, Table, Points, ReplyFnAndArgs) when is_binary(Table) ->
+    %% In-flight callbacks from older versions carry only a table name.
+    greptimedb_rs:insert_async(Client, Table, Points, ReplyFnAndArgs).
+
 unsubmitted_table_results(Iter, Result) ->
     unsubmitted_table_results(maps:next(Iter), Result, []).
 
@@ -599,15 +608,10 @@ unsubmitted_table_results({_Table, PointsWithIndices, Iter}, Result, Acc) ->
     Results = table_results(count_points_by_index(PointsWithIndices), Result),
     unsubmitted_table_results(maps:next(Iter), Result, Results ++ Acc).
 
-reply_async_result(ReplyFnAndArgs, BatchSize, Results0) ->
-    Results = coalesce_mixed_batch_results(Results0),
-    case BatchSize of
-        1 ->
-            [Result] = Results,
-            emqx_resource:apply_reply_fun(ReplyFnAndArgs, Result);
-        _ ->
-            emqx_resource:apply_reply_fun(ReplyFnAndArgs, Results)
-    end.
+reply_async_result(ReplyFnAndArgs, 1, [Result]) ->
+    emqx_resource:apply_reply_fun(ReplyFnAndArgs, Result);
+reply_async_result(ReplyFnAndArgs, _BatchSize, Results) ->
+    emqx_resource:apply_reply_fun(ReplyFnAndArgs, Results).
 
 normalize_insert_result({error, {greptimedb_error, Details}}) ->
     classify_native_error(Details);
@@ -647,12 +651,7 @@ is_recoverable_native_error(timeout, _Code, _Details) ->
 is_recoverable_native_error(cancelled, _Code, #{write_outcome := not_sent}) ->
     true;
 is_recoverable_native_error(server, Code, _Details) ->
-    lists:member(Code, [
-        deadline_exceeded,
-        resource_exhausted,
-        aborted,
-        unavailable
-    ]);
+    emqx_bridge_greptimedb_utils:is_recoverable_server_error(Code);
 is_recoverable_native_error(_Kind, _Code, _Details) ->
     false.
 
@@ -692,90 +691,20 @@ is_transient_error(not_connected) ->
     true;
 is_transient_error(timeout) ->
     true;
+is_transient_error(etimedout) ->
+    true;
+is_transient_error({timeout, _Reason}) ->
+    true;
+is_transient_error({shutdown, timeout}) ->
+    true;
+is_transient_error({shutdown, {timeout, _Reason}}) ->
+    true;
 is_transient_error(_Reason) ->
     false.
-
-coalesce_mixed_batch_results(Results) ->
-    HasRecoverable = lists:any(fun is_recoverable_result/1, Results),
-    HasUnrecoverable = lists:any(fun is_unrecoverable_result/1, Results),
-    HasSuccess = lists:any(fun is_successful_result/1, Results),
-    %% The resource buffer makes one retry decision for the whole batch. Retry
-    %% the whole batch when no write succeeded. Otherwise, promote only
-    %% recoverable outcomes because a retry could duplicate the successful write.
-    case {HasRecoverable, HasSuccess, HasUnrecoverable} of
-        {false, _, _} ->
-            Results;
-        {true, true, _} ->
-            make_recoverable_members_unrecoverable(partial_batch_write, Results);
-        {true, false, false} ->
-            Results;
-        {true, false, true} ->
-            make_batch_recoverable(Results)
-    end.
-
-make_batch_recoverable(BatchResults) ->
-    Result =
-        {error,
-            {recoverable_error, #{
-                reason => mixed_batch_failure,
-                batch_results => BatchResults
-            }}},
-    lists:duplicate(length(BatchResults), Result).
-
-make_recoverable_members_unrecoverable(Reason, Results) ->
-    BatchSummary = summarize_batch_results(Results),
-    [make_result_unrecoverable(Reason, BatchSummary, Result) || Result <- Results].
-
-make_result_unrecoverable(
-    Reason,
-    BatchSummary,
-    {error, {recoverable_error, _Error}} = Result
-) ->
-    {error,
-        {unrecoverable_error, #{
-            reason => Reason,
-            result => Result,
-            batch_summary => BatchSummary
-        }}};
-make_result_unrecoverable(_Reason, _BatchSummary, Result) ->
-    Result.
-
-summarize_batch_results(Results) ->
-    lists:foldl(
-        fun summarize_batch_result/2,
-        #{total => 0, successful => 0, recoverable => 0, unrecoverable => 0},
-        Results
-    ).
-
-summarize_batch_result(Result, Acc0) ->
-    Acc = Acc0#{total := maps:get(total, Acc0) + 1},
-    case Result of
-        {ok, _} ->
-            Acc#{successful := maps:get(successful, Acc) + 1};
-        {error, {recoverable_error, _}} ->
-            Acc#{recoverable := maps:get(recoverable, Acc) + 1};
-        {error,
-            {unrecoverable_error, #{
-                reason := multiline_partial_write,
-                successful_rows := Rows
-            }}} when
-            is_integer(Rows) andalso Rows > 0
-        ->
-            Acc#{successful := maps:get(successful, Acc) + 1};
-        {error, {unrecoverable_error, _}} ->
-            Acc#{unrecoverable := maps:get(unrecoverable, Acc) + 1};
-        _ ->
-            Acc
-    end.
 
 is_recoverable_result({error, {recoverable_error, _}}) ->
     true;
 is_recoverable_result(_) ->
-    false.
-
-is_unrecoverable_result({error, {unrecoverable_error, _}}) ->
-    true;
-is_unrecoverable_result(_) ->
     false.
 
 is_successful_result({ok, _}) ->

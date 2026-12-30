@@ -75,14 +75,19 @@ on_add_channel(
     ChannelId,
     #{parameters := Parameters} = ChannelConfig0
 ) ->
-    #{write_syntax := WriteSyntaxTmpl} = Parameters,
+    %% Keep the default for channel state created before precision was mandatory.
     Precision = maps:get(precision, Parameters, ms),
+    Syntax = emqx_bridge_greptimedb_utils:parse_action_parameters(Parameters, Precision),
+    WriteSyntax =
+        case OldState of
+            #{ts_column := Column} -> [Point#{ts_column => Column} || Point <- Syntax];
+            _ -> Syntax
+        end,
     ChannelConfig = maps:merge(
         Parameters,
         ChannelConfig0#{
             precision => Precision,
-            write_syntax =>
-                emqx_bridge_greptimedb_utils:parse_write_syntax(WriteSyntaxTmpl, Precision)
+            write_syntax => WriteSyntax
         }
     ),
     {ok, OldState#{
@@ -355,7 +360,7 @@ do_start_client(
         {ok, Client} ->
             case greptimedb:is_alive(Client, true) of
                 true ->
-                    State = #{
+                    State = (maps:with([ts_column], Config))#{
                         client => Client,
                         dbname => proplists:get_value(dbname, ClientConfig, ?DEFAULT_DB),
                         channels => #{}
@@ -490,27 +495,22 @@ do_query(InstId, Channel, Client, Points) ->
                 affected_rows => Rows
             }),
             {ok, {affected_rows, Rows}};
-        {error, {unauth, _, _}} ->
-            ?tp(greptimedb_connector_do_query_failure, #{error => <<"authorization failure">>}),
+        {error, {unauth, _, _}} = Error ->
             ?SLOG(error, #{
                 msg => "greptimedb_authorization_failed",
                 client => redact_auth(Client),
                 connector => InstId
             }),
-            {error, {unrecoverable_error, <<"authorization failure">>}};
-        {error, Reason} = Err ->
+            classify_query_error(Error);
+        Error ->
+            {error, {_Kind, Reason}} = Result = classify_query_error(Error),
             ?tp(greptimedb_connector_do_query_failure, #{error => Reason}),
             ?SLOG(error, #{
                 msg => "greptimedb_write_point_failed",
                 connector => InstId,
                 reason => Reason
             }),
-            case is_unrecoverable_error(Err) of
-                true ->
-                    {error, {unrecoverable_error, Reason}};
-                false ->
-                    {error, {recoverable_error, Reason}}
-            end
+            Result
     end.
 
 on_format_query_result({ok, {affected_rows, Rows}}) ->
@@ -519,16 +519,19 @@ on_format_query_result(Result) ->
     Result.
 
 do_async_query(Channel, Client, Points, ReplyFunAndArgs) ->
-    emqx_trace:rendered_action_template(Channel, #{points => Points}),
-    WrappedReplyFunAndArgs = {fun ?MODULE:reply_callback/2, [ReplyFunAndArgs]},
-    ok = greptimedb:async_write_batch(Client, Points, WrappedReplyFunAndArgs).
+    Reply = {fun ?MODULE:reply_callback/2, [ReplyFunAndArgs]},
+    submit_async_write(Channel, Client, Points, Reply).
 
 do_async_batch_query(Channel, Client, Points, BatchResults, ReplyFunAndArgs) ->
+    Reply = {fun ?MODULE:batch_reply_callback/3, [ReplyFunAndArgs, BatchResults]},
+    submit_async_write(Channel, Client, Points, Reply).
+
+submit_async_write(Channel, Client, Points, Reply) ->
     emqx_trace:rendered_action_template(Channel, #{points => Points}),
-    WrappedReplyFunAndArgs = {
-        fun ?MODULE:batch_reply_callback/3, [ReplyFunAndArgs, BatchResults]
-    },
-    ok = greptimedb:async_write_batch(Client, Points, WrappedReplyFunAndArgs).
+    case greptimedb:async_write_batch(Client, Points, Reply) of
+        ok -> ok;
+        {error, _} = Error -> emqx_resource:apply_reply_fun(Reply, Error)
+    end.
 
 reply_callback(ReplyFunAndArgs, Result0) ->
     Result = classify_query_result(Result0),
@@ -540,21 +543,39 @@ batch_reply_callback(ReplyFunAndArgs, BatchResults, Result0) ->
         ReplyFunAndArgs, merge_batch_result(Result, BatchResults)
     ).
 
-classify_query_result({error, {unauth, _, _}}) ->
+classify_query_result({ok, _} = Result) ->
+    Result;
+classify_query_result(ok) ->
+    ok;
+classify_query_result(Error) ->
+    classify_query_error(Error).
+
+%% Several requests can share the stream. Retry them separately so only
+%% the request that caused a permanent error gets that result.
+classify_query_error({error, {error, {Status, Message}, _Metadata}}) ->
+    {error, {recoverable_error, {grpc_error, Status, Message}}};
+classify_query_error({error, {Status, Message}, _Metadata}) ->
+    classify_query_error({error, {grpc_error, Status, Message}});
+classify_query_error({http_error, {Status, _}, _Metadata}) ->
+    classify_query_error({error, {http_error, Status}});
+classify_query_error({error, {unauth, _, _}}) ->
     ?tp(greptimedb_connector_do_query_failure, #{error => <<"authorization failure">>}),
     {error, {unrecoverable_error, <<"authorization failure">>}};
-classify_query_result({error, Reason} = Error) ->
+classify_query_error({error, {Kind, _}} = Result) when
+    Kind == recoverable_error; Kind == unrecoverable_error
+->
+    Result;
+classify_query_error({error, Reason} = Error) ->
     case is_unrecoverable_error(Error) of
-        true ->
-            {error, {unrecoverable_error, Reason}};
-        false ->
-            {error, {recoverable_error, Reason}}
+        true -> {error, {unrecoverable_error, Reason}};
+        false -> {error, {recoverable_error, Reason}}
     end;
-classify_query_result(Result) ->
-    Result.
+%% The async worker passes the exit reason directly to the callback.
+classify_query_error({Reason, {Mod, call, _}}) when Mod == gen_statem; Mod == gen_server ->
+    {error, {recoverable_error, {disconnected, Reason}}};
+classify_query_error(Reason) ->
+    {error, {recoverable_error, Reason}}.
 
-merge_batch_result({error, _} = Error, _BatchResults) ->
-    Error;
 merge_batch_result(Result, BatchResults) ->
     lists:map(
         fun
@@ -589,6 +610,10 @@ str(B) when is_binary(B) ->
 str(S) when is_list(S) ->
     S.
 
+is_unrecoverable_error({error, {grpc_error, Status, _}}) ->
+    not emqx_bridge_greptimedb_utils:is_recoverable_server_error(Status);
+is_unrecoverable_error({error, {http_error, <<"4", _, _>> = Status}}) ->
+    Status /= <<"408">> andalso Status /= <<"429">>;
 is_unrecoverable_error({error, {unrecoverable_error, _}}) ->
     true;
 is_unrecoverable_error(_) ->
@@ -610,6 +635,98 @@ is_auth_key_test_() ->
         ?_assertNot(is_auth_key(<<"Something">>)),
         ?_assertNot(is_auth_key(89))
     ].
+
+write_errors() ->
+    [
+        {{error, timeout}, {error, {recoverable_error, timeout}}},
+        {
+            {error, {<<"3">>, <<"invalid">>}, #{}},
+            {error, {unrecoverable_error, {grpc_error, <<"3">>, <<"invalid">>}}}
+        },
+        {
+            {error, {<<"7">>, <<"denied">>}, #{}},
+            {error, {unrecoverable_error, {grpc_error, <<"7">>, <<"denied">>}}}
+        },
+        {
+            {http_error, {<<"400">>, <<>>}, #{}},
+            {error, {unrecoverable_error, {http_error, <<"400">>}}}
+        },
+        {{error, {unauth, 401, []}}, {error, {unrecoverable_error, <<"authorization failure">>}}},
+        {
+            {error, {<<"14">>, <<"unavailable">>}, #{}},
+            {error, {recoverable_error, {grpc_error, <<"14">>, <<"unavailable">>}}}
+        },
+        {
+            {http_error, {<<"503">>, <<>>}, #{}},
+            {error, {recoverable_error, {http_error, <<"503">>}}}
+        }
+    ].
+
+sync_batch_write_error_test_() ->
+    [?_test(assert_sync_batch_error(Error, Expected)) || {Error, Expected} <- write_errors()].
+
+assert_sync_batch_error(Error, Expected) ->
+    Lines = emqx_bridge_influxdb:to_influx_lines(<<"mqtt value=${value}i">>),
+    State = #{
+        channels => #{
+            channel => #{write_syntax => emqx_bridge_greptimedb_utils:parse_write_syntax(Lines, ms)}
+        },
+        client => unused,
+        dbname => <<"public">>
+    },
+    Batch = [{channel, #{value => Value, timestamp => 1}} || Value <- [1, 1.5, 2]],
+    Invalid = {error, {unrecoverable_error, points_trans_failed}},
+    emqx_common_test_helpers:with_mock(
+        greptimedb,
+        write_batch,
+        fun(_Client, _Points) -> Error end,
+        fun() ->
+            ?assertEqual(
+                [Expected, Invalid, Expected],
+                on_batch_query(<<"connector:test">>, Batch, State)
+            )
+        end
+    ).
+
+async_submission_error_test() ->
+    emqx_common_test_helpers:with_mock(
+        greptimedb, async_write_batch, fun(_, _, _) -> {error, ecpool_empty} end, fun() ->
+            Result = callback_result(fun(Reply) -> do_async_query(channel, unused, [], Reply) end),
+            ?assertEqual({error, {recoverable_error, ecpool_empty}}, Result)
+        end
+    ).
+
+stream_write_error_callback_test() ->
+    Invalid = {error, {unrecoverable_error, points_trans_failed}},
+    Error = {error, {error, {<<"14">>, <<"unavailable">>}, #{trailers => #{}}}},
+    ?assertEqual(
+        [Invalid, {error, {recoverable_error, {grpc_error, <<"14">>, <<"unavailable">>}}}],
+        batch_callback_result([Invalid, valid], Error)
+    ).
+
+batch_write_error_callback_test_() ->
+    Invalid = {error, {unrecoverable_error, points_trans_failed}},
+    [
+        ?_assertEqual(
+            [Expected, Invalid, Expected],
+            batch_callback_result([valid, Invalid, valid], Error)
+        )
+     || {Error, Expected} <- write_errors()
+    ].
+
+batch_callback_result(BatchResults, Result) ->
+    callback_result(fun(Reply) -> batch_reply_callback(Reply, BatchResults, Result) end).
+
+callback_result(Submit) ->
+    Self = self(),
+    Ref = make_ref(),
+    Reply = {fun(Results) -> Self ! {Ref, Results} end, []},
+    ok = Submit(Reply),
+    receive
+        {Ref, Results} -> Results
+    after 1_000 ->
+        error(callback_timeout)
+    end.
 
 integer_point_validation_test() ->
     Lines = emqx_bridge_influxdb:to_influx_lines(
@@ -651,19 +768,14 @@ integer_point_validation_test() ->
         merge_batch_result({ok, written}, BatchResults)
     ),
     ?assertEqual(
-        {error, {recoverable_error, timeout}},
+        [{error, {recoverable_error, timeout}}, InvalidResult],
         merge_batch_result({error, {recoverable_error, timeout}}, BatchResults)
     ),
-    Self = self(),
-    Ref = make_ref(),
-    ReplyFunAndArgs = {fun(Result) -> Self ! {Ref, Result} end, []},
-    ok = batch_reply_callback(ReplyFunAndArgs, BatchResults, {ok, written}),
-    receive
-        {Ref, CallbackResult} ->
-            ?assertEqual([{ok, written}, InvalidResult], CallbackResult)
-    after 1_000 ->
-        error(callback_timeout)
-    end,
+    ?assertEqual(
+        [{ok, written}, InvalidResult],
+        batch_callback_result(BatchResults, {ok, written})
+    ),
+    ReplyFunAndArgs = {fun(_) -> error(unexpected_reply) end, []},
     AllInvalidBatch = [{channel, InvalidData}, {channel, InvalidData}],
     State = #{
         channels => #{channel => #{write_syntax => SyntaxLines}},
