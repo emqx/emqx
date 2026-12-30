@@ -26,4 +26,10 @@
 -define(backend, backend).
 -define(scopes, scopes).
 
+%% The reason returned when an operation is open only to a global
+%% administrator that has no scope list, or whose list has the `system` scope.
+-define(UNRESTRICTED_ADMIN_REQUIRED,
+    <<"This operation requires a global administrator with no scope list or with the 'system' scope">>
+).
+
 -endif.

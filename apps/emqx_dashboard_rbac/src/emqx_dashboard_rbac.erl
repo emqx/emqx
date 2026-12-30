@@ -64,10 +64,6 @@
 -define(PLUGINS_API(METHOD, FN), ?API(emqx_mgmt_api_plugins, METHOD, FN)).
 -define(CONFIGS_API(METHOD, FN), ?API(emqx_mgmt_api_configs, METHOD, FN)).
 
--define(UNRESTRICTED_ADMIN_REQUIRED,
-    <<"This operation requires a global administrator with no scope list or with the 'system' scope">>
-).
-
 %%=====================================================================
 %% API
 -spec check_rbac(emqx_dashboard:request(), emqx_dashboard:handler_info(), actor_context()) ->

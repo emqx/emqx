@@ -25,10 +25,6 @@
 -define(namespaced_superuser, namespaced_superuser).
 -define(namespaced_viewer, namespaced_viewer).
 
--define(UNRESTRICTED_ADMIN_REQUIRED,
-    <<"This operation requires a global administrator with no scope list or with the 'system' scope">>
-).
-
 all() ->
     emqx_common_test_helpers:all_with_matrix(?MODULE).
 
