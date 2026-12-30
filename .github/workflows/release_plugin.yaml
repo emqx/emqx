@@ -1,0 +1,196 @@
+name: Release one plugin
+
+# Build one monorepo plugin from a given commit, and upload it to the S3 directory of an EMQX
+# version that is already released. Use it when a plugin must not wait for the next EMQX release.
+#
+# Run it from the default branch. The commit selects the source code and the builder image, so
+# this one file serves every release line.
+
+run-name: "${{ inputs.publish && 'Release' || 'Test' }} ${{ inputs.plugin }} for EMQX ${{ inputs.release }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: Plugin name, for example emqx_client_audit
+        type: string
+        required: true
+      commit:
+        description: Full SHA of a merged commit to build from
+        type: string
+        required: true
+      release:
+        description: Released EMQX version to publish the plugin with, for example 6.3.4
+        type: string
+        required: true
+      publish:
+        description: Upload to S3. If not set, only build and test
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-plugin-${{ inputs.plugin }}-${{ inputs.release }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify-release-tag:
+    uses: ./.github/workflows/verify_release_tag.yaml
+    with:
+      ref: ${{ inputs.release }}
+      require_ga: true
+
+  # This job runs code from the selected commit, so it gets no secrets.
+  build:
+    needs: verify-release-tag
+    runs-on: ${{ github.repository_owner == 'emqx' && 'aws-ubuntu22.04-amd64' || 'ubuntu-22.04' }}
+    outputs:
+      package: ${{ steps.source.outputs.package }}
+    env:
+      PLUGIN: ${{ inputs.plugin }}
+      COMMIT: ${{ inputs.commit }}
+      RELEASE: ${{ inputs.release }}
+    steps:
+    - name: Check the inputs
+      run: |
+        set -euo pipefail
+        [[ "$PLUGIN" =~ ^emqx_[a-z0-9_]+$ ]] || { echo "::error::Invalid plugin name"; exit 1; }
+        [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::The commit must be a full SHA"; exit 1; }
+        [[ "$RELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The release must be MAJOR.MINOR.PATCH"; exit 1; }
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ inputs.commit }}
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Check the source commit
+      id: source
+      env:
+        RELEASE_COMMIT: ${{ needs.verify-release-tag.outputs.ref }}
+      run: |
+        set -euo pipefail
+        # GitHub also serves the commits of forks and open pull requests by SHA.
+        if [ -z "$(git branch -r --contains "$COMMIT" --list 'origin/dev-*' 'origin/release-*' origin/master)" ]; then
+          echo "::error::$COMMIT is not merged into a dev, release or master branch"
+          exit 1
+        fi
+        if ! git merge-base --is-ancestor "$RELEASE_COMMIT" "$COMMIT"; then
+          echo "::error::$COMMIT does not contain the release $RELEASE"
+          exit 1
+        fi
+        line=$(sed -nE 's/^-define\(EMQX_RELEASE_EE, "([0-9]+\.[0-9]+)\..*/\1/p' apps/emqx/include/emqx_release.hrl)
+        if [ "$line" != "${RELEASE%.*}" ]; then
+          echo "::error::$COMMIT is on the $line release line, not on ${RELEASE%.*}"
+          exit 1
+        fi
+        if [ ! -f "plugins/$PLUGIN/VERSION" ]; then
+          echo "::error::$PLUGIN is not a plugin with a VERSION file at $COMMIT"
+          exit 1
+        fi
+        package="$PLUGIN-$(tr -d '[:space:]' < "plugins/$PLUGIN/VERSION")"
+        [[ "$package" =~ ^[a-zA-Z0-9_.+-]+$ ]] || { echo "::error::Invalid plugin version"; exit 1; }
+        url="https://packages.emqx.io/emqx-plugins/$RELEASE/$package.tar.gz"
+        if curl -fsSIL -o /dev/null "$url" 2>/dev/null; then
+          echo "::error::$url already exists. Bump plugins/$PLUGIN/VERSION to release a change"
+          exit 1
+        fi
+        source ./env.sh
+        echo "package=$package" >> "$GITHUB_OUTPUT"
+        echo "builder=$EMQX_DOCKER_BUILD_FROM" >> "$GITHUB_OUTPUT"
+    - name: Build the plugin
+      env:
+        BUILDER: ${{ steps.source.outputs.builder }}
+        PACKAGE: ${{ steps.source.outputs.package }}
+      run: |
+        set -euo pipefail
+        docker run --rm -v "$PWD:/emqx" -w /emqx -e PLUGIN "$BUILDER" \
+          bash -lc 'git config --global --add safe.directory /emqx && make emqx-enterprise-compile && make "plugin-$PLUGIN"'
+        cd _build/plugins
+        echo "$(cat "$PACKAGE.sha256")  $PACKAGE.tar.gz" | sha256sum --check
+        test "$(tar -xzOf "$PACKAGE.tar.gz" "$PACKAGE/release.json" | jq -r .git_ref)" = "$COMMIT"
+        # EMQX does not check this when it installs a plugin.
+        requirement=$(tar -xzOf "$PACKAGE.tar.gz" "$PACKAGE/release.json" | jq -r .compatibility.emqx)
+        if ! docker run --rm "$BUILDER" elixir -e \
+          'if not apply(Version, :match?, System.argv()), do: System.halt(1)' "$RELEASE" "$requirement"; then
+          echo "::error::$PACKAGE requires EMQX $requirement, not $RELEASE"
+          exit 1
+        fi
+    # The plugin is compiled with code that is newer than the release.
+    - name: Start the plugin on the released EMQX
+      env:
+        PACKAGE: ${{ steps.source.outputs.package }}
+      run: |
+        set -euo pipefail
+        node="release-plugin-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        trap 'docker logs --tail 100 "$node"; docker rm -f "$node" > /dev/null' EXIT
+        docker run -d --name "$node" "emqx/emqx-enterprise:$RELEASE"
+        for _ in {1..60}; do
+          if docker exec "$node" emqx ctl status | grep 'is started'; then break; fi
+          sleep 1
+        done
+        docker cp "_build/plugins/$PACKAGE.tar.gz" "$node:/opt/emqx/plugins/"
+        for action in allow install enable start; do
+          docker exec "$node" emqx ctl plugins "$action" "$PACKAGE"
+        done
+        # The health can be "error" for a plugin that is not configured yet, so it is only printed.
+        docker exec "$node" emqx ctl plugins describe "$PACKAGE" |
+          jq -e '{name, rel_vsn, running_status, health_status} | ., .running_status == "running"'
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: plugin
+        path: |
+          _build/plugins/${{ steps.source.outputs.package }}.tar.gz
+          _build/plugins/${{ steps.source.outputs.package }}.sha256
+        if-no-files-found: error
+        retention-days: 7
+
+  publish:
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: plugin
+    - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_DEFAULT_REGION }}
+    - name: Upload to S3
+      env:
+        PACKAGE: ${{ needs.build.outputs.package }}
+        RELEASE: ${{ inputs.release }}
+        COMMIT: ${{ inputs.commit }}
+        AWS_S3_BUCKET: ${{ secrets.AWS_S3_BUCKET }}
+        AWS_CLOUDFRONT_ID: ${{ secrets.AWS_CLOUDFRONT_ID }}
+      run: |
+        set -euo pipefail
+        dir="emqx-plugins/$RELEASE"
+        # Never replace a released file. An identical file is accepted, so that a failed job can
+        # run again.
+        for file in "$PACKAGE.tar.gz" "$PACKAGE.sha256"; do
+          checksum=$(openssl dgst -sha256 -binary "$file" | base64 -w0)
+          if aws s3api put-object --bucket "$AWS_S3_BUCKET" --key "$dir/$file" --body "$file" \
+            --checksum-algorithm SHA256 --checksum-sha256 "$checksum" --if-none-match '*'; then
+            continue
+          fi
+          aws s3 cp "s3://$AWS_S3_BUCKET/$dir/$file" existing
+          if ! cmp --silent "$file" existing; then
+            echo "::error::A different $file is already released with $RELEASE; refusing to overwrite it"
+            exit 1
+          fi
+          echo "The identical $file is already uploaded"
+        done
+        aws cloudfront create-invalidation --distribution-id "$AWS_CLOUDFRONT_ID" --paths "/$dir/$PACKAGE*"
+        {
+          echo "Released \`$PACKAGE\` with EMQX $RELEASE, built from $COMMIT:"
+          echo
+          echo "- https://packages.emqx.io/$dir/$PACKAGE.tar.gz"
+          echo "- https://packages.emqx.io/$dir/$PACKAGE.sha256"
+        } >> "$GITHUB_STEP_SUMMARY"
