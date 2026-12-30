@@ -110,10 +110,8 @@ t_copy_new_data_dir(Config) ->
         Config
     ),
 
-    %% 1. Start all nodes
-    Nodes = start_cluster(Cluster),
-    [First | Rest] = sort_highest_uptime(Nodes),
     try
+        [First | Rest] = Nodes = start_copy_cluster(Cluster),
         NodeDataDir = erpc:call(First, emqx, data_dir, []),
         File = NodeDataDir ++ "/configs/cluster.hocon",
         assert_config_load_done(Nodes),
@@ -125,7 +123,7 @@ t_copy_new_data_dir(Config) ->
         {[ok, ok], []} = rpc:multicall(Rest, application, start, [emqx_conf]),
         ?retry(200, 10, ok = assert_data_copy_done(Nodes, File))
     after
-        stop_cluster(Nodes)
+        stop_cluster(Cluster)
     end.
 
 t_copy_deprecated_data_dir(Config) ->
@@ -136,10 +134,8 @@ t_copy_deprecated_data_dir(Config) ->
         Config
     ),
 
-    %% 1. Start all nodes
-    Nodes = start_cluster(Cluster),
-    [First | Rest] = sort_highest_uptime(Nodes),
     try
+        [First | Rest] = Nodes = start_copy_cluster(Cluster),
         NodeDataDir = erpc:call(First, emqx, data_dir, []),
         File = NodeDataDir ++ "/configs/cluster-override.conf",
         assert_config_load_done(Nodes),
@@ -155,7 +151,7 @@ t_copy_deprecated_data_dir(Config) ->
         ?retry(200, 10, ok = assert_data_copy_done(Nodes, File)),
         ct:pal("state ok", [])
     after
-        stop_cluster(Nodes)
+        stop_cluster(Cluster)
     end.
 
 t_no_copy_from_newer_version_node(Config) ->
@@ -563,14 +559,11 @@ cluster(TC, Specs, Config) ->
 cluster_spec(Num) ->
     list_to_atom(atom_to_list(?MODULE) ++ integer_to_list(Num)).
 
-sort_highest_uptime(Nodes) ->
-    Ranking = lists:sort([{-get_node_uptime(N), N} || N <- Nodes]),
-    ct:pal("nodes sorted by uptime: ~p", [Ranking]),
-    element(2, lists:unzip(Ranking)).
-
-get_node_uptime(Node) ->
-    {Milliseconds, _} = erpc:call(Node, erlang, statistics, [wall_clock]),
-    Milliseconds.
+%% With equal transaction IDs, peers prefer the node with the longest uptime.
+%% Give the node holding the test files a head start before booting the peers.
+start_copy_cluster([Source | Peers]) ->
+    [First] = start_cluster([Source]),
+    [First | start_cluster(Peers)].
 
 now_ms() ->
     erlang:system_time(millisecond).

@@ -131,7 +131,10 @@ init_per_testcase(TestCase, TCConfig0) ->
     ActionName = ConnectorName,
     ActionConfig = action_config(#{
         <<"connector">> => ConnectorName,
-        <<"resource_opts">> => #{<<"batch_size">> => get_config(batch_size, TCConfig, 1)}
+        <<"resource_opts">> => #{
+            <<"batch_size">> => get_config(batch_size, TCConfig, 1),
+            <<"query_mode">> => atom_to_binary(get_config(query_mode, TCConfig, ?sync))
+        }
     }),
     start_ehttpc_helper_pool(TCConfig),
     snabbkaffe:start_trace(),
@@ -338,6 +341,9 @@ authn_header_value(TCConfig) ->
     end.
 
 query_by_clientid(RuleTopic, ClientId, TCConfig) ->
+    query_in_bucket(<<"mqtt">>, RuleTopic, ClientId, TCConfig).
+
+query_in_bucket(Bucket, RuleTopic, ClientId, TCConfig) ->
     APIType = get_config(api_type, TCConfig, ?api_v2),
     RawBody0 =
         case APIType of
@@ -346,19 +352,20 @@ query_by_clientid(RuleTopic, ClientId, TCConfig) ->
                     c => ClientId,
                     t => RuleTopic
                 }),
-                Body = #{db => <<"mqtt">>, q => Query, format => <<"csv">>},
+                Body = #{db => Bucket, q => Query, format => <<"csv">>},
                 Path = <<"/api/v3/query_influxql">>,
                 Method = post,
                 Opts = #{method => Method, body => Body, path => Path},
                 query_v3(Opts, TCConfig);
             _ ->
-                Query = <<
-                    "from(bucket: \"mqtt\")\n"
-                    "  |> range(start: -12h)\n"
-                    "  |> filter(fn: (r) => r.clientid == \"",
-                    ClientId/binary,
-                    "\")"
-                >>,
+                Query = fmt(
+                    ~b"""
+                    from(bucket: "${bucket}")
+                      |> range(start: -12h)
+                      |> filter(fn: (r) => r.clientid == "${clientid}")
+                    """,
+                    #{bucket => Bucket, clientid => ClientId}
+                ),
                 query_legacy(Query, TCConfig)
         end,
     decode_singleton_csv_response(APIType, RawBody0).
@@ -514,6 +521,13 @@ pad_zero(BinTs) ->
     NewNano = lists:reverse(NanoNum) ++ Padding ++ "Z",
     iolist_to_binary(string:join(lists:reverse([NewNano | Rest]), ".")).
 
+%% the v3 query helper does not produce `_value_type`
+dynamic_bucket_expected(Value, TCConfig) ->
+    case get_config(api_type, TCConfig, ?api_v2) of
+        ?api_v3 -> Value;
+        _ -> {Value, <<"long">>}
+    end.
+
 assert_persisted_data(ClientId, Expected, PersistedData) ->
     ClientIdIntKey = <<ClientId/binary, "_int_value">>,
     maps:foreach(
@@ -560,6 +574,108 @@ clear_table(RuleTopic, TCConfig) ->
         query_v3(Opts, TCConfig)
     end.
 
+ensure_dynamic_database(TCConfig) ->
+    case get_config(api_type, TCConfig, ?api_v2) of
+        ?api_v3 -> ensure_v3_database(TCConfig);
+        _ -> ensure_v2_bucket(<<"mqtt2">>, TCConfig)
+    end.
+
+%% v2 buckets are created through the v2 API. v1 uses the same server and the
+%% same bucket through the v1 compatibility API, but its live test also needs a
+%% DBRP mapping and a v1 auth scoped to the new bucket. The v1 bucket override
+%% shares the `database` option handling with v3, which is covered below.
+ensure_v2_bucket(Name, TCConfig) ->
+    {Host, Port} = server_tuple(TCConfig),
+    BaseURI = iolist_to_binary([
+        "http://",
+        Host,
+        ":",
+        integer_to_binary(Port)
+    ]),
+    Headers = [{"Authorization", "Token abcdefg"}],
+    {ok, 200, _, OrgBody} =
+        ehttpc:request(
+            ?HELPER_POOL,
+            get,
+            {<<BaseURI/binary, "/api/v2/orgs">>, Headers},
+            10_000,
+            0
+        ),
+    #{<<"orgs">> := [#{<<"id">> := OrgId} | _]} = emqx_utils_json:decode(OrgBody),
+    %% the matrix runs this test case several times against the same influxdb
+    %% container, so the bucket may already exist; only create it once
+    {ok, 200, _, BucketsBody} =
+        ehttpc:request(
+            ?HELPER_POOL,
+            get,
+            {<<BaseURI/binary, "/api/v2/buckets?orgID=", OrgId/binary>>, Headers},
+            10_000,
+            0
+        ),
+    Buckets = maps:get(<<"buckets">>, emqx_utils_json:decode(BucketsBody)),
+    case lists:any(fun(Bucket) -> maps:get(<<"name">>, Bucket) =:= Name end, Buckets) of
+        true ->
+            ok;
+        false ->
+            Body = emqx_utils_json:encode(#{
+                <<"name">> => Name,
+                <<"orgID">> => OrgId,
+                <<"retentionRules">> => []
+            }),
+            {ok, 201, _, _} =
+                ehttpc:request(
+                    ?HELPER_POOL,
+                    post,
+                    {
+                        <<BaseURI/binary, "/api/v2/buckets">>,
+                        [
+                            {"Authorization", "Token abcdefg"},
+                            {"Content-Type", "application/json"}
+                        ],
+                        Body
+                    },
+                    10_000,
+                    0
+                ),
+            ok
+    end.
+
+ensure_v3_database(TCConfig) ->
+    {Host, Port} = server_tuple(TCConfig),
+    BaseURI = iolist_to_binary([
+        "http://",
+        Host,
+        ":",
+        integer_to_binary(Port)
+    ]),
+    Body = emqx_utils_json:encode(#{<<"db">> => <<"mqtt2">>}),
+    Headers = [
+        {"Authorization", authn_header_value(TCConfig)},
+        {"Content-Type", "application/json"}
+    ],
+    case
+        ehttpc:request(
+            ?HELPER_POOL,
+            post,
+            {<<BaseURI/binary, "/api/v3/configure/database">>, Headers, Body},
+            10_000,
+            0
+        )
+    of
+        {ok, 200, _} ->
+            ok;
+        {ok, 200, _, _} ->
+            ok;
+        {ok, 409, _} ->
+            %% already exists
+            ok;
+        {ok, 409, _, _} ->
+            %% already exists
+            ok;
+        Other ->
+            error({failed_to_create_v3_database, Other})
+    end.
+
 proxy_name(TCConfig) ->
     UseTLS = get_config(use_tls, TCConfig, false),
     proxy_name(UseTLS, TCConfig).
@@ -602,6 +718,19 @@ create_action_api(Config, Overrides) ->
     emqx_bridge_v2_testlib:simplify_result(
         emqx_bridge_v2_testlib:create_action_api(Config, Overrides)
     ).
+
+create_structured_action_api(TCConfig, Write) ->
+    Action = ?config(action_config, TCConfig),
+    Params = maps:remove(<<"write_syntax">>, maps:get(<<"parameters">>, Action)),
+    Config = lists:keystore(
+        action_config,
+        1,
+        TCConfig,
+        {
+            action_config, Action#{<<"parameters">> => Params}
+        }
+    ),
+    create_action_api(Config, #{<<"parameters">> => #{<<"write">> => Write}}).
 
 get_connector_api(Config) ->
     ConnectorType = ?config(connector_type, Config),
@@ -1243,6 +1372,375 @@ t_missing_field(TCConfig) when is_list(TCConfig) ->
             ok
         end
     ),
+    ok.
+
+-doc "A malformed point rejects its message while another message in the batch reaches InfluxDB.".
+t_batch_conversion_isolation() ->
+    [{matrix, true}].
+t_batch_conversion_isolation(matrix) ->
+    [[?api_v2, ?tcp, Mode, ?with_batch] || Mode <- [?sync, ?async]];
+t_batch_conversion_isolation(TCConfig) when is_list(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    Syntax = <<
+        "${topic},clientid=${clientid} foo=${payload.foo}i\n"
+        "${topic},clientid=${clientid} bar=${payload.bar}i"
+    >>,
+    {201, #{<<"status">> := <<"connected">>}} = create_action_api(TCConfig, #{
+        <<"parameters">> => #{<<"write_syntax">> => Syntax},
+        <<"resource_opts">> => #{
+            <<"worker_pool_size">> => 1,
+            <<"batch_size">> => 2,
+            <<"batch_time">> => <<"2s">>
+        }
+    }),
+    #{topic := Topic} = simple_create_rule_api(TCConfig),
+    BadId = emqx_guid:to_hexstr(emqx_guid:gen()),
+    GoodId = emqx_guid:to_hexstr(emqx_guid:gen()),
+    Bad = start_client(#{clientid => BadId}),
+    Good = start_client(#{clientid => GoodId}),
+    ct:timetrap({seconds, 30}),
+    ?check_trace(
+        emqx_bridge_v2_testlib:snk_timetrap(),
+        begin
+            emqtt:publish(Bad, Topic, emqx_utils_json:encode(#{foo => 1})),
+            emqtt:publish(Good, Topic, emqx_utils_json:encode(#{foo => 2, bar => 3})),
+            ?retry(200, 20, begin
+                Data = query_by_clientid(Topic, GoodId, TCConfig),
+                Expected = #{foo => {<<"2">>, <<"long">>}, bar => {<<"3">>, <<"long">>}},
+                assert_persisted_data(GoodId, Expected, Data)
+            end),
+            ?assertEqual(#{}, query_by_clientid(Topic, BadId, TCConfig))
+        end,
+        fun(Trace) ->
+            Calls = ?of_kind(call_batch_query, Trace) ++ ?of_kind(call_batch_query_async, Trace),
+            ?assertMatch([#{batch := [_, _]}], Calls),
+            ?assertMatch(
+                [#{error := points_trans_failed}],
+                ?of_kind(influxdb_connector_send_query_error, Trace)
+            )
+        end
+    ),
+    ok.
+
+-doc "A non-byte-aligned bucket from rule SQL fails only its own message.".
+t_unsupported_bucket_value(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    {201, #{<<"status">> := <<"connected">>}} = create_action_api(TCConfig, #{
+        <<"parameters">> => #{
+            <<"bucket">> => <<"${bucket}">>,
+            <<"write_syntax">> => <<"${topic},clientid=${clientid} foo=1i">>
+        },
+        <<"resource_opts">> => #{
+            <<"query_mode">> => <<"async">>,
+            <<"worker_pool_size">> => 1,
+            <<"batch_size">> => 3,
+            <<"batch_time">> => <<"2s">>
+        }
+    }),
+    SQL =
+        ~b"""
+        SELECT topic, clientid, timestamp, subbits(payload.s, 1, payload.n, 'bits') AS bucket
+        FROM "${t}"
+        """,
+    #{topic := Topic} = simple_create_rule_api(SQL, TCConfig),
+    [First, Bad, Last] = [emqx_guid:to_hexstr(emqx_guid:gen()) || _ <- lists:seq(1, 3)],
+    Clients = [
+        {start_client(#{clientid => Id}), Bits}
+     || {Id, Bits} <- [{First, 32}, {Bad, 4}, {Last, 32}]
+    ],
+    ?check_trace(
+        emqx_bridge_v2_testlib:snk_timetrap(),
+        begin
+            lists:foreach(
+                fun({C, Bits}) ->
+                    emqtt:publish(C, Topic, emqx_utils_json:encode(#{s => <<"mqtt">>, n => Bits}))
+                end,
+                Clients
+            ),
+            ?retry(200, 20, begin
+                Expected = #{foo => {<<"1">>, <<"long">>}},
+                assert_persisted_data(First, Expected, query_by_clientid(Topic, First, TCConfig)),
+                assert_persisted_data(Last, Expected, query_by_clientid(Topic, Last, TCConfig))
+            end),
+            ?assertEqual(#{}, query_by_clientid(Topic, Bad, TCConfig))
+        end,
+        fun(Trace) ->
+            ?assertMatch([#{batch := [_, _, _]}], ?of_kind(call_batch_query_async, Trace)),
+            ?assertMatch(
+                [#{error := points_trans_failed}],
+                ?of_kind(influxdb_connector_send_query_error, Trace)
+            )
+        end
+    ),
+    ok.
+
+-doc "Retry the timed-out and unsent buckets without repeating a successful write.".
+t_retry_unsent_buckets(TCConfig) ->
+    ensure_v2_bucket(<<"mqtt2">>, TCConfig),
+    ensure_v2_bucket(<<"mqtt3">>, TCConfig),
+    {201, _} = create_connector_api(TCConfig, #{}),
+    {201, #{<<"status">> := <<"connected">>}} = create_action_api(TCConfig, #{
+        <<"parameters">> => #{
+            <<"bucket">> => <<"${payload.bucket}">>,
+            <<"write_syntax">> => <<"${topic},clientid=${clientid} foo=1i">>
+        },
+        <<"resource_opts">> => #{
+            <<"query_mode">> => <<"sync">>,
+            <<"worker_pool_size">> => 1,
+            <<"batch_size">> => 3,
+            <<"batch_time">> => <<"2s">>,
+            <<"resume_interval">> => <<"200ms">>
+        }
+    }),
+    #{topic := Topic} = simple_create_rule_api(TCConfig),
+    Clients = [
+        begin
+            Id = emqx_guid:to_hexstr(emqx_guid:gen()),
+            {Bucket, Id, start_client(#{clientid => Id})}
+        end
+     || Bucket <- [<<"mqtt">>, <<"mqtt2">>, <<"mqtt3">>]
+    ],
+    %% Fail initial async submissions so the buffer retries the full batch synchronously.
+    WriteAsync = fun(_Client, _Body, _Callback) -> {error, timeout} end,
+    Calls = atomics:new(1, []),
+    Write = fun(Client, Body) ->
+        case atomics:add_get(Calls, 1, 1) of
+            2 -> {error, timeout};
+            _ -> meck:passthrough([Client, Body])
+        end
+    end,
+    Mocks = #{influxdb_http => #{write_async => WriteAsync, write => Write}},
+    ?check_trace(
+        emqx_bridge_v2_testlib:snk_timetrap(),
+        emqx_common_test_helpers:with_mocks(Mocks, fun() ->
+            publish_and_check_buckets(Clients, Topic, TCConfig)
+        end),
+        fun(Trace) ->
+            Async = ?of_kind(call_batch_query_async, Trace),
+            Sync = ?of_kind(call_batch_query, Trace),
+            ?assertEqual([3], [length(Batch) || #{batch := Batch} <- Async]),
+            ?assertEqual([3, 2], [length(Batch) || #{batch := Batch} <- Sync]),
+            Writes = ?of_kind(influxdb_connector_send_query, Trace),
+            SyncWrites = [Points || #{mode := sync, points := Points} <- Writes],
+            ?assertMatch([_, Failed, Failed, _], SyncWrites)
+        end
+    ),
+    ok.
+
+publish_and_check_buckets(Clients, Topic, TCConfig) ->
+    lists:foreach(
+        fun({Bucket, _, C}) ->
+            emqtt:publish(C, Topic, emqx_utils_json:encode(#{bucket => Bucket}))
+        end,
+        Clients
+    ),
+    lists:foreach(
+        fun({Bucket, Id, _}) ->
+            ?retry(200, 25, begin
+                Data = query_in_bucket(Bucket, Topic, Id, TCConfig),
+                assert_persisted_data(Id, #{foo => {<<"1">>, <<"long">>}}, Data)
+            end)
+        end,
+        Clients
+    ).
+
+-doc "Use the connector bucket when the rule returns JSON null for part of the bucket name.".
+t_null_bucket() ->
+    [{matrix, true}].
+t_null_bucket(matrix) ->
+    [[?api_v2, ?tcp, Mode, ?with_batch] || Mode <- [?sync, ?async]];
+t_null_bucket(TCConfig) when is_list(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    {201, #{<<"status">> := <<"connected">>, <<"resource_opts">> := Opts}} = create_action_api(
+        TCConfig, #{
+            <<"parameters">> => #{
+                <<"bucket">> => <<"tenant-${payload.tenant}">>,
+                <<"write_syntax">> => <<"${topic},clientid=${clientid} foo=${payload.foo}i">>
+            }
+        }
+    ),
+    ?assertEqual(
+        atom_to_binary(get_config(query_mode, TCConfig, ?sync)), maps:get(<<"query_mode">>, Opts)
+    ),
+    #{topic := Topic} = simple_create_rule_api(TCConfig),
+    ClientId = emqx_guid:to_hexstr(emqx_guid:gen()),
+    C = start_client(#{clientid => ClientId}),
+    Payload = emqx_utils_json:encode(#{foo => 123, tenant => null}),
+    emqtt:publish(C, Topic, Payload, [{qos, 1}]),
+    ?retry(200, 10, begin
+        Data = query_by_clientid(Topic, ClientId, TCConfig),
+        assert_persisted_data(ClientId, #{foo => {<<"123">>, <<"long">>}}, Data)
+    end),
+    ok.
+
+-doc "Route messages to dynamic buckets and fall back to the connector when the bucket is missing.".
+t_dynamic_bucket() ->
+    [{matrix, true}].
+t_dynamic_bucket(matrix) ->
+    [
+        [APIType, ?tcp, Sync, Batch]
+     || APIType <- [?api_v2, ?api_v3],
+        Sync <- [?sync, ?async],
+        Batch <- [?without_batch, ?with_batch]
+    ];
+t_dynamic_bucket(TCConfig) when is_list(TCConfig) ->
+    ensure_dynamic_database(TCConfig),
+    {201, _} = create_connector_api(TCConfig, #{}),
+    {201, #{<<"status">> := <<"connected">>}} = create_action_api(TCConfig, #{
+        <<"parameters">> => #{
+            <<"bucket">> => <<"${payload.bucket}">>,
+            <<"write_syntax">> => <<"${topic},clientid=${clientid} foo=${payload.foo}i">>
+        }
+    }),
+    #{topic := RuleTopic} = simple_create_rule_api(TCConfig),
+    ClientId0 = emqx_guid:to_hexstr(emqx_guid:gen()),
+    ClientId1 = emqx_guid:to_hexstr(emqx_guid:gen()),
+    C0 = start_client(#{clientid => ClientId0}),
+    C1 = start_client(#{clientid => ClientId1}),
+    ct:timetrap({seconds, 30}),
+    Payload0 = emqx_utils_json:encode(#{<<"foo">> => 123, <<"bucket">> => <<"mqtt2">>}),
+    %% payload without the bucket field, the connector bucket is used as fallback
+    Payload1 = emqx_utils_json:encode(#{<<"foo">> => 456}),
+    emqtt:publish(C0, RuleTopic, Payload0, [{qos, 1}]),
+    emqtt:publish(C1, RuleTopic, Payload1, [{qos, 1}]),
+    ?retry(200, 10, begin
+        PersistedData0 = query_in_bucket(<<"mqtt2">>, RuleTopic, ClientId0, TCConfig),
+        PersistedData1 = query_in_bucket(<<"mqtt">>, RuleTopic, ClientId1, TCConfig),
+        assert_persisted_data(
+            ClientId0, #{foo => dynamic_bucket_expected(<<"123">>, TCConfig)}, PersistedData0
+        ),
+        assert_persisted_data(
+            ClientId1, #{foo => dynamic_bucket_expected(<<"456">>, TCConfig)}, PersistedData1
+        ),
+        ok
+    end),
+    ok.
+
+-doc "Write the line protocol text produced by a rule without re-encoding it.".
+t_raw_line_write_syntax() ->
+    [{matrix, true}].
+t_raw_line_write_syntax(matrix) ->
+    [
+        [?api_v2, ?tcp, Sync, Batch]
+     || Sync <- [?sync, ?async], Batch <- [?without_batch, ?with_batch]
+    ];
+t_raw_line_write_syntax(TCConfig) when is_list(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    {201, #{<<"status">> := <<"connected">>}} = create_action_api(TCConfig, #{
+        <<"parameters">> => #{<<"write_syntax">> => <<"${line_protocol}">>}
+    }),
+    SQL =
+        ~b"""
+        select clientid, topic,
+               concat(concat(concat(concat('mqtt,clientid=', clientid), ' foo='), payload.foo), 'i')
+                   as line_protocol
+        from "${t}"
+        """,
+    #{topic := RuleTopic} = simple_create_rule_api(SQL, TCConfig),
+    ClientId = emqx_guid:to_hexstr(emqx_guid:gen()),
+    C = start_client(#{clientid => ClientId}),
+    ct:timetrap({seconds, 30}),
+    Payload = emqx_utils_json:encode(#{<<"foo">> => 123}),
+    emqtt:publish(C, RuleTopic, Payload, [{qos, 1}]),
+    ?retry(200, 10, begin
+        PersistedData = query_by_clientid(RuleTopic, ClientId, TCConfig),
+        Expected = #{foo => {<<"123">>, <<"long">>}},
+        assert_persisted_data(ClientId, Expected, PersistedData)
+    end),
+    ok.
+
+-doc "Read back LF and CRLF unchanged from a structured string field.".
+t_structured_string_line_breaks(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    Write = [
+        #{
+            <<"measurement">> => <<"multiline">>,
+            <<"tags">> => [#{<<"key">> => <<"clientid">>, <<"value">> => <<"${clientid}">>}],
+            <<"fields">> => [
+                #{
+                    <<"key">> => <<"text">>,
+                    <<"type">> => <<"string">>,
+                    <<"value">> => <<"${payload.text}">>
+                }
+            ]
+        }
+    ],
+    {201, #{<<"status">> := <<"connected">>}} = create_structured_action_api(TCConfig, Write),
+    #{topic := Topic} = simple_create_rule_api(TCConfig),
+    Id = emqx_guid:to_hexstr(emqx_guid:gen()),
+    C = start_client(#{clientid => Id}),
+    Text = <<"one", 10, "two", 13, 10, "three">>,
+    emqtt:publish(C, Topic, emqx_utils_json:encode(#{text => Text}), [{qos, 1}]),
+    %% Query JSON because the CSV decoder normalizes CRLF to LF.
+    Query = <<"SELECT text FROM multiline WHERE clientid = '", Id/binary, "'">>,
+    Params = uri_string:compose_query([{<<"db">>, <<"mqtt">>}, {<<"q">>, Query}]),
+    Headers = [{"Authorization", authn_header_value(TCConfig)}],
+    ?retry(200, 20, begin
+        {ok, 200, _, Body} = ehttpc:request(?HELPER_POOL, get, {
+            <<"/query?", Params/binary>>, Headers
+        }),
+        ?assertMatch(
+            #{<<"results">> := [#{<<"series">> := [#{<<"values">> := [[_, Text]]}]}]},
+            emqx_utils_json:decode(Body)
+        )
+    end),
+    ok.
+
+-doc "Write structured points through the action API.".
+t_structured_write() ->
+    [{matrix, true}].
+t_structured_write(matrix) ->
+    [
+        [?api_v2, ?tcp, Sync, Batch]
+     || Sync <- [?sync, ?async], Batch <- [?without_batch, ?with_batch]
+    ];
+t_structured_write(TCConfig) when is_list(TCConfig) ->
+    {201, _} = create_connector_api(TCConfig, #{}),
+    Write = [
+        #{
+            <<"measurement">> => <<"${topic}">>,
+            <<"tags">> => [
+                #{
+                    <<"key">> => <<"clientid">>,
+                    <<"value">> => <<"${clientid}">>
+                }
+            ],
+            <<"fields">> => [
+                #{
+                    <<"key">> => <<"temperature">>,
+                    <<"type">> => <<"float">>,
+                    <<"value">> => <<"${payload.temperature}">>
+                },
+                #{
+                    <<"key">> => <<"count">>,
+                    <<"type">> => <<"integer">>,
+                    <<"value">> => <<"${payload.count}">>
+                }
+            ],
+            <<"timestamp">> => #{
+                <<"value">> => <<"${timestamp}">>,
+                <<"source_precision">> => <<"ms">>
+            }
+        }
+    ],
+    {201, #{<<"status">> := <<"connected">>}} = create_structured_action_api(TCConfig, Write),
+    #{topic := RuleTopic} = simple_create_rule_api(TCConfig),
+    ClientId = emqx_guid:to_hexstr(emqx_guid:gen()),
+    C = start_client(#{clientid => ClientId}),
+    ct:timetrap({seconds, 30}),
+    Payload = emqx_utils_json:encode(#{
+        <<"temperature">> => 21.5,
+        <<"count">> => 7
+    }),
+    emqtt:publish(C, RuleTopic, Payload, [{qos, 1}]),
+    ?retry(200, 10, begin
+        PersistedData = query_by_clientid(RuleTopic, ClientId, TCConfig),
+        Expected = #{
+            temperature => {<<"21.5">>, <<"double">>},
+            count => {<<"7">>, <<"long">>}
+        },
+        assert_persisted_data(ClientId, Expected, PersistedData)
+    end),
     ok.
 
 t_authentication_error() ->

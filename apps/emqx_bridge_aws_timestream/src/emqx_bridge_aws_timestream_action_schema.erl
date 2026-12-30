@@ -60,6 +60,7 @@ fields(?ACTION_TYPE) ->
             ref(action_parameters),
             #{
                 required => true,
+                validator => fun emqx_bridge_influxdb:action_parameters_validator/1,
                 desc => ?DESC(action_parameters)
             }
         )
