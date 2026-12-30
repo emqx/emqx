@@ -12,7 +12,7 @@
 %% (per-device FIFO holds, window=1, no lock machinery).
 %%
 %% Storage layout (process heap, no ETS):
-%%   * queues    :: #{Key => queue:queue()}  per-device FIFO of Did
+%%   * queues    :: per-device FIFO of Did, optionally paused at a scan boundary
 %%   * entries   :: #{Key3 => {Ts, Attempts | {replay, Attempts}}}
 %%   * inflights :: #{Key => #{Key3 => {Ts, Tag}}}  claimed-not-acked
 %%   * counts    :: #{Key => N}              pending count per device
@@ -57,6 +57,7 @@
     remove_batch/1,
     claim/1,
     claim/2,
+    subscribed_before/3,
     ack_batch/1,
     ack_batch_for_pull/1,
     release_claim/3,
@@ -156,11 +157,6 @@
 %% Max index rows the orphan-repair scan inspects per cleanup tick.
 -define(ORPHAN_SCAN_BUDGET, 2000).
 
-%% Max expired deliveries the cleanup tick scans and removes. The
-%% dirty_select limit bounds both the scan (projection) and the deletion
-%% work per 60s tick, so a huge expiry backlog is drained across ticks
-%% instead of one cleanup run holding the tables for minutes.
--define(CLEANUP_BUDGET, 10000).
 %% Per-call bound for the management cascade delete: one message can be
 %% shared by an unbounded number of deliveries (content de-duplication), so
 %% the sweep is chunked and driven from the calling process.
@@ -293,13 +289,12 @@ init([Shard]) ->
     State = #{
         shard => Shard,
         active => false,
-        %% per-device FIFO: #{Key => queue:queue()} of Did
+        %% Per-device FIFO or an unfinished scan of an oversized backlog.
         queues => #{},
         %% existence + append timestamp + attempts: #{Key3 => {Ts, Attempts}}
         entries => #{},
         %% claimed-not-acked: #{Key => #{Key3 => {Ts, ClaimTag}}}
         inflights => #{},
-        reorder_on_release => #{},
         %% pending count per device: #{Key => N}
         counts => #{},
         device_limit => emqx_bcast_config:get(max_pending_deliveries_per_device),
@@ -489,7 +484,9 @@ inflight_count() ->
 append_batch(Entries) ->
     append_batch(Entries, false).
 
-append_batch(Entries, Retry) ->
+append_batch(Entries, Retry) when is_boolean(Retry) ->
+    append_batch(Entries, {Retry, infinity});
+append_batch(Entries, {Retry, End}) ->
     Dids = lists:uniq([Did || {_, _, Did} <- Entries]),
     Charges =
         #{
@@ -498,7 +495,7 @@ append_batch(Entries, Retry) ->
         },
     case map_size(Charges) of
         0 ->
-            append_groups(group_entries(Entries), new, #{}, Retry);
+            append_groups(group_entries(Entries), new, #{}, {Retry, End});
         Size ->
             Mode =
                 case Size =:= length(Dids) of
@@ -508,7 +505,7 @@ append_batch(Entries, Retry) ->
             {Groups, Partial} = charged_groups(Entries, Charges),
             IsRetry = Retry orelse Partial,
             Result = with_quota_change(fun() ->
-                Reply = append_groups(Groups, Mode, Charges, IsRetry),
+                Reply = append_groups(Groups, Mode, Charges, {IsRetry, End}),
                 ets:update_counter(?TAB_QUOTA_LOCAL, handoffs, 1, {handoffs, 0}),
                 Reply
             end),
@@ -531,7 +528,7 @@ charged_groups(Entries, Charges) ->
             {Groups, true}
     end.
 
-append_groups(Groups, Mode, Charges, IsRetry) ->
+append_groups(Groups, Mode, Charges, {IsRetry, End}) ->
     AppendMode =
         case IsRetry of
             true -> {retry, Mode};
@@ -539,7 +536,7 @@ append_groups(Groups, Mode, Charges, IsRetry) ->
         end,
     Results = parallel_map(
         fun({Shard, Sub}) ->
-            route(Shard, {append_batch, Sub, AppendMode}, ?SYNC_TIMEOUT_MS)
+            route(Shard, {append_batch, Sub, AppendMode, End}, ?SYNC_TIMEOUT_MS)
         end,
         Groups
     ),
@@ -711,12 +708,11 @@ parallel_map(Fun, List) ->
     ].
 
 release_claim(PK, DN, Did) ->
-    safe_route(shard_of({PK, DN}), {release_claim, PK, DN, Did}),
+    safe_route(shard_of({PK, DN}), {release_claim, PK, DN, {node(), Did}}),
     ok.
 
 release_client_claims(PK, DN, Tag) ->
-    safe_route(shard_of({PK, DN}), {release_client_claims, PK, DN, Tag}),
-    ok.
+    release_client_claims_sync([{PK, DN, Tag}]).
 
 %% Single-shard sync release with the worker-protection semantics of
 %% release_client_claims_sync/1.
@@ -917,7 +913,9 @@ delete_message(ApiId) ->
                 ok ->
                     case delete_delivery_chunks(Deliveries) of
                         ok ->
-                            case route(0, {delete_message_meta_rows, ApiId}, ?SYNC_TIMEOUT_MS) of
+                            case
+                                route(0, {delete_message_meta_rows, ApiId, MsgId}, ?SYNC_TIMEOUT_MS)
+                            of
                                 ok ->
                                     delete_message_stragglers(MsgId);
                                 {error, _} = Error ->
@@ -931,19 +929,12 @@ delete_message(ApiId) ->
             end
     end.
 
-%% Bump this content hash's delete epoch on every core BEFORE any row is
-%% removed, so every entry admitted earlier is dropped at promotion and the
-%% delete cannot be undone. An unreachable core aborts the delete (an entry
-%% parked there could otherwise re-create the message after the delete
-%% returned success); see emqx_bcast:bump_msg_epoch_everywhere/1 for the
-%% accepted trade-off when the fan-out succeeds but a later step fails. A
-%% message row that is already gone - a previous attempt got past the row
-%% deletes - has nothing left to resurrect, so the bump is skipped and the
-%% sweep resumes.
+%% Bump the epoch on every core before removal to invalidate queued
+%% deliveries. A retry can resume the sweep after the payload is gone.
 bump_delete_epoch(MsgId) ->
     case mnesia:dirty_read(?TAB_MSG, MsgId) of
         [#bcast_message{content_hash = Hash}] ->
-            case emqx_bcast:bump_msg_epoch_everywhere(Hash) of
+            case emqx_bcast:bump_msg_epoch_everywhere({Hash, MsgId}) of
                 ok ->
                     ok;
                 {error, Reason} = Error ->
@@ -1070,10 +1061,8 @@ delete_message_stragglers(MsgId) ->
 %% claim/ack/append for the whole scan + per-delivery transactions).
 cleanup_expired() ->
     Now = emqx_bcast_utils:now_sec(),
-    %% Projection-only scan: match spec returns just the keys we need
-    %% (delivery_id, msg_id, product_key, device_names) instead of the full
-    %% ~47KB bcast_msg row per expired delivery.
-    Expired = scan_expired_deliveries(Now),
+    Cutoff = ?BCAST_EXPIRY_CUTOFF(Now),
+    Expired = scan_expired_deliveries(Cutoff),
     case length(Expired) of
         0 ->
             ok;
@@ -1086,18 +1075,15 @@ cleanup_expired() ->
             })
     end,
     %% Messages have no shard state: delete directly in the caller.
-    cleanup_expired_messages_local(Now),
-    %% Index removal routes per shard in parallel (remove_batch/1).
-    dispatch_expired_index(Expired),
-    %% Batched mnesia deletes: one transaction per chunk instead of one
-    %% per expired delivery.
-    delete_expired_deliveries_batched(Expired),
+    cleanup_expired_messages_local(Now, Cutoff),
+    %% Bound the number of device names retained during index removal.
+    Failed = delete_expired_deliveries_batched(Expired),
     %% Fallback: reclaim counter rows that reached zero but linger because
     %% the ack path deletes them dirty (node-local). Runs on every core.
     cleanup_completed_deliveries_everywhere(),
-    lists:foreach(
+    _ = parallel_map(
         fun(Shard) -> route(Shard, {cleanup_local}, ?SYNC_TIMEOUT_MS) end,
-        lists:seq(0, ?SHARD_COUNT - 1)
+        lists:seq(0, ?SHARD_COUNT - 1) -- maps:keys(Failed)
     ),
     ok.
 
@@ -1286,6 +1272,13 @@ handle_call(charged_ids, _From, State) ->
 handle_call({recovered_charges, Charges}, _From, State) ->
     lists:foreach(fun({Did, Counts}) -> emqx_bcast_intake:retain_charge(Did, Counts) end, Charges),
     {reply, ok, State};
+%% A queued append can outlive the grace period. Retry the shard so the
+%% promoter handles expired targets before handing over the remaining ones.
+handle_call({append_batch, Entries, Mode, End}, From, State = #{active := true}) ->
+    case ?BCAST_PAST_GRACE(End, emqx_bcast_utils:now_sec()) of
+        true -> {reply, {error, expired}, State};
+        false -> handle_call({append_batch, Entries, Mode}, From, State)
+    end;
 handle_call({append_batch, Entries}, From, State) ->
     handle_call({append_batch, Entries, new}, From, State);
 handle_call({append_batch, Entries, Mode}, _From, State = #{active := true}) ->
@@ -1303,6 +1296,23 @@ handle_call({append_batch, Entries, Mode}, _From, State = #{active := true}) ->
                 stacktrace => Stacktrace
             }),
             {reply, {error, append_failed}, State}
+    end;
+handle_call({expire_batch, Entries, Batches}, From, State = #{active := true, entries := Index}) ->
+    %% A pre-send release restores the previous attempt count.
+    Unclaimed = [
+        {Did, DN}
+     || Key = {_, DN, Did} <- Entries,
+        {_, Attempts} <- [maps:get(Key, Index, undefined)],
+        attempt_count(Attempts) =:= 0
+    ],
+    case handle_call({remove_batch, Entries}, From, State) of
+        {reply, {ok, Count}, Next} ->
+            %% Count on removal even if the caller has already timed out.
+            maybe_count_ttl_expired(Count),
+            check_expired_pulls(Unclaimed, Batches),
+            {reply, ok, Next};
+        Error ->
+            Error
     end;
 handle_call({remove_batch, Entries}, _From, State = #{active := true}) ->
     try
@@ -1371,15 +1381,15 @@ handle_call({ack_index, Acks}, _From, State = #{active := true}) ->
             {reply, {error, {Error, Reason}}, State}
     end;
 handle_call({release_claim, PK, DN, Did}, _From, State = #{active := true}) ->
-    {reply, ok, release_claim_local(PK, DN, Did, State)};
+    {reply, ok, release_claim_local(PK, DN, Did, unsent, State)};
 handle_call({release_client_claims, PK, DN, Tag}, _From, State = #{active := true}) ->
-    {reply, ok, release_client_claims_local(PK, DN, Tag, State)};
+    {reply, ok, release_claim_local(PK, DN, Tag, tag, State)};
 handle_call({release_client_claims_batch, Entries}, _From, State = #{active := true}) ->
     %% Batched tag release with a synchronous reply: used by release-then-
     %% restage recovery paths that must not race a new claim round against
     %% a still-inflight release cast.
     State2 = lists:foldl(
-        fun({PK, DN, Tag}, St) -> release_client_claims_local(PK, DN, Tag, St) end,
+        fun({PK, DN, Tag}, St) -> release_claim_local(PK, DN, Tag, tag, St) end,
         State,
         Entries
     ),
@@ -1399,8 +1409,8 @@ handle_call({delete_delivery_rows, Did, MsgId}, _From, State = #{active := true}
     {reply, safe(fun() -> delete_delivery_rows_local(Did, MsgId) end), State};
 handle_call({delete_delivery_rows, DeliveryIds}, _From, State = #{active := true}) ->
     {reply, safe(fun() -> delete_delivery_rows_local(DeliveryIds) end), State};
-handle_call({delete_message_meta_rows, ApiId}, _From, State = #{active := true}) ->
-    {reply, safe(fun() -> delete_message_meta_rows_local(ApiId) end), State};
+handle_call({delete_message_meta_rows, ApiId, MsgId}, _From, State = #{active := true}) ->
+    {reply, safe(fun() -> delete_message_meta_rows_local(ApiId, MsgId) end), State};
 handle_call({cleanup_local}, _From, State = #{active := true}) ->
     State1 = flush_full_devices(reclaim_down_holders(cleanup_orphan_index_local(State))),
     Progress = maps:filter(
@@ -1522,9 +1532,9 @@ handle_cast({release_batch, Releases}, State = #{active := true}) ->
         fun(Entry, St) ->
             case normalize_release(Entry) of
                 {claim, PK, DN, Did} ->
-                    release_claim_local(PK, DN, Did, St);
+                    release_claim_local(PK, DN, Did, sent, St);
                 {tag, PK, DN, Tag} ->
-                    release_client_claims_local(PK, DN, Tag, St);
+                    release_claim_local(PK, DN, Tag, tag, St);
                 Other ->
                     ?SLOG(warning, #{
                         msg => "bcast_release_batch_unknown_entry", entry => Other
@@ -2810,7 +2820,6 @@ empty_partition(State) ->
         queues => #{},
         entries => #{},
         inflights => #{},
-        reorder_on_release => #{},
         counts => #{},
         holders => #{},
         peak => 0,
@@ -2965,8 +2974,8 @@ restore_device(State, Key = {PK, DN}, Dids) ->
             {Prefix, Tail} = restored_prefix(Key, State),
             Added = lists:sort([restore_sort_key(Did) || {Did, _} <- New]),
             Merged = lists:merge(Added, [restore_sort_key(Did) || Did <- Prefix]),
-            Order = [Did || {_, _, Did} <- Merged] ++ Tail,
-            State1 = save_queue(State, Key, queue:from_list(Order)),
+            Restored = [Did || {_, _, Did} <- Merged],
+            State1 = save_queue(State, Key, restored_queue(State, Key, Restored, Tail)),
             State2 = lists:foldl(
                 fun({Did, Attempts}, St) ->
                     Entry = {Ts, {replay, attempt_count(Attempts)}},
@@ -2975,20 +2984,39 @@ restore_device(State, Key = {PK, DN}, Dids) ->
                 State1,
                 New
             ),
-            case maps:get(Key, maps:get(inflights, State), #{}) of
-                Infl when map_size(Infl) > 0 ->
-                    {put_in(reorder_on_release, Key, true, State2), length(New)};
-                _ ->
-                    {State2, length(New)}
-            end
+            {State2, length(New)}
+    end.
+
+%% An in-flight delivery follows the restored prefix and any earlier
+%% skipped entries. Invalidate the scan so the next claim sees the prefix.
+restored_queue(#{inflights := Inflights, queues := Queues}, Key, Restored, Tail) ->
+    case maps:get(Key, Inflights, #{}) of
+        Infl when map_size(Infl) > 0 ->
+            Skipped =
+                case maps:get(Key, Queues, undefined) of
+                    {scan, _, Dids, _, _} -> maps:from_keys(Dids, true);
+                    _ -> #{}
+                end,
+            {Before, After} = lists:splitwith(fun(Did) -> is_map_key(Did, Skipped) end, Tail),
+            scan_queue(
+                lists:reverse(Before, lists:reverse(Restored)),
+                queue:from_list(After),
+                undefined,
+                false
+            );
+        _ ->
+            queue:from_list(Restored ++ Tail)
     end.
 
 %% Only the restored prefix uses publication order. Concurrent promoters can
 %% append the rest of the FIFO in a different order.
-restored_prefix(Key = {PK, DN}, #{
-    pending_delivery_acks := Pending, entries := Entries, queues := Queues
-}) ->
-    Q = maps:get(Key, Queues, queue:new()),
+restored_prefix(
+    Key = {PK, DN},
+    #{
+        pending_delivery_acks := Pending, entries := Entries
+    } = State
+) ->
+    Q = device_queue(Key, State),
     Live = [Did || Did <- queue:to_list(Q), maps:is_key({PK, DN, Did}, Entries)],
     Restored = fun(Did) ->
         case maps:get(Did, Pending, undefined) of
@@ -3016,7 +3044,7 @@ append_entry(State, Key = {PK, DN}, Did) ->
         false ->
             Ts = erlang:system_time(millisecond),
             Q = maps:get(Key, maps:get(queues, State), queue:new()),
-            State1 = put_in(queues, Key, queue:in(Did, Q), State),
+            State1 = put_in(queues, Key, append_queue(Did, Q), State),
             Attempts = initial_attempts(Did, State),
             State2 = put_in(entries, Key3, {Ts, Attempts}, State1),
             {change_count(Key, 1, State2), 1}
@@ -3142,16 +3170,29 @@ unmark_inflight(State, Key, Key3) ->
             State;
         true ->
             Infl2 = maps:remove(Key3, Infl),
-            clear_inflight(State, Key, Infl2)
+            put_in(inflights, Key, Infl2, State)
     end.
 
-clear_inflight(State, Key, Infl) ->
-    State1 = put_in(inflights, Key, Infl, State),
-    Reorder = maps:get(reorder_on_release, State, #{}),
-    case maps:is_key(Key, Reorder) andalso map_size(Infl) =:= 0 of
-        true -> State1#{reorder_on_release => maps:remove(Key, Reorder)};
-        false -> State1
-    end.
+%% A scan cursor skips a known prefix only while the filters stay unchanged.
+%% A replication miss must be checked again on the next claim.
+scan_queue([], Q, _, _) -> Q;
+scan_queue(Skipped, Q, Topics, Retry) -> {scan, Topics, Skipped, Retry, Q}.
+
+device_queue(Key, #{queues := Queues}) ->
+    full_queue(maps:get(Key, Queues, queue:new())).
+
+full_queue({scan, _Topics, Skipped, _Retry, Q}) ->
+    restore_skipped(Skipped, Q);
+full_queue(Q) ->
+    Q.
+
+append_queue(Did, {scan, Topics, Skipped, Retry, Q}) ->
+    {scan, Topics, Skipped, Retry, queue:in(Did, Q)};
+append_queue(Did, Q) ->
+    queue:in(Did, Q).
+
+restore_skipped([], Q) -> Q;
+restore_skipped(Skipped, Q) -> lists:foldl(fun queue:in_r/2, Q, Skipped).
 
 save_queue(State, Key, Q) ->
     maps:put(queues, maps:put(Key, Q, maps:get(queues, State)), State).
@@ -3211,15 +3252,8 @@ clamp_negative_quota() ->
 %% Claim up to the per-device window of entries for a client. Returns
 %% {Result, NewState} where Result is {ok, [ClaimMap]} |
 %% {no_more, Residual} | {no_more, Residual, restage_acked}.
-%% Residual is how many live entries the device still holds in this shard,
-%% so the pull side can tell "drained" (0) from "entries are there but not
-%% claimable right now" (subscription cache not visible to the core yet,
-%% replication lag, blocked head cycling). The FIFO head is popped;
-%% claimable entries are moved to inflights (out of the queue);
-%% unclaimable ones (topic mismatch, replication-lag, lazily deleted) are
-%% either skipped back to the tail or dropped. The scan is budget-bounded
-%% so one device with a long blocked head cannot hold the shard (see
-%% claim_scan).
+%% A positive residual asks the pull shard to retry an incomplete scan
+%% or a transient miss. Expired entries alone wait for cleanup.
 claim_one(#{clientid := DN, product_key := PK} = E, State) ->
     RestageAck = maps:get(restage_ack, E, false),
     try do_claim_one(E, PK, DN, State) of
@@ -3248,27 +3282,23 @@ do_claim_one(E, PK, DN, State) ->
     State0 = maybe_restage_device(Key, maps:get(restage, E, false), State),
     %% Expired in-flight claims become claimable again (at-least-once).
     State1 = release_expired_inflights(Key, State0),
-    InflightCount = maps:size(maps:get(Key, maps:get(inflights, State1), #{})),
-    Capacity = window_size() - InflightCount,
-    case Capacity =< 0 of
-        true ->
-            %% The window already holds a delivery: nothing to hand out and
-            %% nothing to re-arm, so the residual is reported as 0.
-            {no_more, 0, State1};
-        false ->
-            Q = maps:get(Key, maps:get(queues, State1), queue:new()),
-            case claim_scan(State1, Key, Q, Topics, PK, DN, Tag, Capacity, 0, undefined, []) of
-                {ok, Maps, St} ->
-                    {ok, lists:reverse(Maps), St};
-                {no_more, Residual, St} ->
-                    {no_more, Residual, St}
+    %% A pull with a free local window can race a delayed or lost release.
+    %% Keep it on the bounded retry sweep until the claim clears or expires.
+    case maps:get(Key, maps:get(inflights, State1), #{}) of
+        Inflight when map_size(Inflight) > 0 ->
+            {no_more, map_size(Inflight), State1};
+        _ ->
+            case maps:get(Key, maps:get(queues, State1), queue:new()) of
+                {scan, Topics, Skipped, Retry, Q} ->
+                    claim_scan(State1, Key, Q, Topics, Tag, 0, Skipped, Retry);
+                Queue ->
+                    claim_scan(State1, Key, full_queue(Queue), Topics, Tag, 0, [], false)
             end
     end.
 
 %% A client's first claim after a reconnect/takeover can arrive while the old
 %% generation still owns the sole in-flight slot. Retire that claim before
-%% claiming the FIFO head; otherwise the core reports no_more with residual 0
-%% and the one-shot trigger has nothing left to wake.
+%% claiming the FIFO head so the new session need not wait for the lease.
 maybe_restage_device(_Key, false, State) ->
     State;
 maybe_restage_device(Key, true, State) ->
@@ -3279,184 +3309,112 @@ maybe_restage_device(Key, true, State) ->
             clear_holder(requeue_inflight(State, Key, maps:to_list(Inflights)), Key)
     end.
 
-%% Per-device in-flight window is FIXED at 1 (one outstanding delivery
-%% per device at a time, preserving per-device FIFO). The claim capacity
-%% and the pull-side stage gate both derive from this constant.
-window_size() ->
-    1.
-
-%% How many queue pops one claim scan may spend at most. A blocked head
-%% (topic mismatch, replication lag, stale rows) is cycled once per pass;
-%% the budget guarantees a single device cannot hold its shard for an
-%% unbounded scan even with a long queue of unclaimable entries.
--define(CLAIM_SCAN_BUDGET, 512).
-
-%% Scan the per-device FIFO and claim up to Capacity entries. Claimable
-%% heads are popped into inflight; unclaimable entries cycle to the tail
-%% (at most one full pass, tracked by CycleAnchor). Terminates when the
-%% queue empties, the budget is spent, Capacity claims are made, or a full
-%% pass found nothing more.
-claim_scan(State, Key, Q, _Topics, _PK, _DN, _Tag, Capacity, Budget, _CycleAnchor, Acc) when
-    Capacity =< 0; Budget > ?CLAIM_SCAN_BUDGET
-->
-    finish_claim_scan(State, Key, Q, Acc);
-claim_scan(State, Key, Q, Topics, PK, DN, Tag, Capacity, Budget, CycleAnchor, Acc) ->
+%% Drop lazy residuals, but keep temporarily ineligible deliveries at
+%% their original positions. Only a successful claim leaves the FIFO.
+claim_scan(State, Key, Q, Topics, _Tag, ?CLAIM_SCAN_BUDGET, Skipped, Retry) ->
+    case queue:is_empty(Q) of
+        true ->
+            finish_scan(State, Key, restore_skipped(Skipped, Q), Retry);
+        false ->
+            finish_scan(State, Key, scan_queue(Skipped, Q, Topics, Retry), true)
+    end;
+claim_scan(State, Key, Q, Topics, Tag, N, Skipped, Retry) ->
     case queue:out(Q) of
         {empty, _} ->
-            finish_claim_scan(State, Key, Q, Acc);
-        {{value, Did}, Q2} ->
-            case Did =:= CycleAnchor of
-                true ->
-                    %% One full pass done: nothing new became claimable.
-                    %% Put the anchor back and stop.
-                    finish_claim_scan(State, Key, queue:in(Did, Q2), Acc);
-                false ->
-                    claim_scan_step(
-                        State,
-                        Key,
-                        Q2,
-                        Topics,
-                        PK,
-                        DN,
-                        Tag,
-                        Capacity,
-                        Budget + 1,
-                        CycleAnchor,
-                        Acc,
-                        Did
-                    )
-            end
-    end.
-
-claim_scan_step(State, Key, Q, Topics, PK, DN, Tag, Capacity, Budget, CycleAnchor, Acc, Did) ->
-    Key3 = {PK, DN, Did},
-    case maps:is_key(Key3, maps:get(entries, State)) of
-        false ->
-            %% Lazy residual (acked/removed): drop and continue.
-            claim_scan(State, Key, Q, Topics, PK, DN, Tag, Capacity, Budget, CycleAnchor, Acc);
-        true ->
-            Now = erlang:system_time(millisecond),
-            {Ts, _} = maps:get(Key3, maps:get(entries, State)),
-            case claim_check(State, Key, Did, Key3, Ts, Now, Topics, PK, DN, Tag) of
-                {claim, Map, State2} ->
-                    claim_scan(
-                        State2,
-                        Key,
-                        Q,
-                        Topics,
-                        PK,
-                        DN,
-                        Tag,
-                        Capacity - 1,
-                        Budget,
-                        CycleAnchor,
-                        [Map | Acc]
-                    );
-                {retry, State2} ->
-                    %% Fresh-but-missing or topic mismatch: cycle to the
-                    %% tail. Arm the cycle anchor on the first requeued
-                    %% entry so a full pass terminates the scan.
-                    Anchor =
-                        case CycleAnchor of
-                            undefined -> Did;
-                            _ -> CycleAnchor
-                        end,
-                    claim_scan(
-                        State2,
-                        Key,
-                        queue:in(Did, Q),
-                        Topics,
-                        PK,
-                        DN,
-                        Tag,
-                        Capacity,
-                        Budget,
-                        Anchor,
-                        Acc
-                    );
-                {drop, State2} ->
-                    %% Stale entry dropped: the entries entry was removed by
-                    %% maybe_drop_stale; quota_update is a local ETS
-                    %% update, so account immediately (the owner RPC that
-                    %% once made batching necessary is gone).
+            finish_scan(State, Key, restore_skipped(Skipped, Q), Retry);
+        {{value, Did}, Tail} ->
+            case claim_check(State, Key, Did, Topics, Tag) of
+                {claim, Map, State1} ->
+                    Queue = scan_queue(Skipped, Tail, Topics, Retry),
+                    {ok, [Map], save_queue(State1, Key, Queue)};
+                removed ->
+                    claim_scan(State, Key, Tail, Topics, Tag, N + 1, Skipped, Retry);
+                {drop, State1} ->
                     quota_update(-1),
-                    claim_scan(
-                        State2, Key, Q, Topics, PK, DN, Tag, Capacity, Budget, CycleAnchor, Acc
-                    )
+                    claim_scan(State1, Key, Tail, Topics, Tag, N + 1, Skipped, Retry);
+                lag ->
+                    %% A missing row may match. Retry it before looking at the tail.
+                    finish_scan(State, Key, restore_skipped(Skipped, Q), true);
+                Action when Action =:= retry; Action =:= expired ->
+                    Next = Retry orelse Action =:= retry,
+                    claim_scan(State, Key, Tail, Topics, Tag, N + 1, [Did | Skipped], Next)
             end
     end.
 
-finish_claim_scan(State, Key, _Q, []) ->
-    %% Nothing was claimable in this pass. The device may still hold live
-    %% entries - the subscription was not visible to the core yet, the
-    %% delivery is still replicating, or a blocked head has to cycle - so
-    %% report the residual instead of a bare no_more: the pull side re-arms
-    %% the client through the deferred-claim mark when it is non-zero, and
-    %% treats 0 as the normal drained state.
-    {no_more, maps:get(Key, maps:get(counts, State), 0), State};
-finish_claim_scan(State, Key, Q, Acc) ->
-    {ok, Acc, save_queue(State, Key, Q)}.
+finish_scan(State, Key, Q, Retry) ->
+    case maps:get(Key, maps:get(counts, State), 0) of
+        0 -> {no_more, 0, State};
+        Count when Retry -> {no_more, Count, save_queue(State, Key, Q)};
+        _ -> {no_more, 0, save_queue(State, Key, Q)}
+    end.
 
-%% Returns {claim, Result, State'} (State' has the inflight mark) |
-%% {retry, State} | {drop, State}.
+claim_check(State, Key = {PK, DN}, Did, Topics, Tag) ->
+    Key3 = {PK, DN, Did},
+    case maps:find(Key3, maps:get(entries, State)) of
+        error ->
+            removed;
+        {ok, {Ts, Attempts}} ->
+            Now = erlang:system_time(millisecond),
+            claim_live(State, Key, Key3, Ts, Attempts, Now, Topics, Tag)
+    end.
+
 %% The reply carries no payload: the claim only validates that the
 %% delivery row and its message exist (and are subscribed) on the core;
 %% the payload itself is read by the delivering node from its own local
 %% mria copy, so the cross-node claim reply stays small.
-claim_check(State, Key, Did, Key3, Ts, Now, Topics, PK, DN, Tag) ->
+claim_live(State, Key, Key3 = {PK, DN, Did}, Ts, Attempts, Now, Topics, Tag) ->
     Projection = [
         {
             #bcast_msg{
                 delivery_id = Did,
                 msg_id = '$1',
                 topic_template = '$2',
+                expires_at = '$3',
                 _ = '_'
             },
             [],
-            [['$1', '$2']]
+            [['$1', '$2', '$3']]
         }
     ],
-    case ets:select(?TAB_MSG_REC, Projection) of
-        [[MsgId, Tpl]] ->
-            Topic = emqx_bcast_utils:expand_topic(Tpl, PK, DN),
-            case topics_match(Topic, Topics) of
-                false ->
-                    {retry, State};
-                {ok, SubQos} ->
-                    case ets:member(?TAB_MSG, MsgId) of
-                        true ->
-                            %% Attempt counter: one per claim of this logical
-                            %% delivery, surviving release and lease-expiry
-                            %% re-queues, so a redelivery (attempt >= 2) is
-                            %% distinguishable from a first attempt. A claim
-                            %% that never results in a send (session died in
-                            %% the claim->send window) also consumes an
-                            %% attempt; redelivered therefore counts sends
-                            %% whose claim number was >= 2. The counter lives in
-                            %% shard state only: an index rebuild restarts
-                            %% every entry at attempt 1, so a redelivery of a
-                            %% rebuilt entry counts as a first attempt
-                            %% (metric-only skew, delivery is unaffected).
-                            {_Ts, Attempts0} = maps:get(Key3, maps:get(entries, State)),
-                            Attempts = next_attempt(Attempts0),
-                            State1 = put_in(entries, Key3, {Ts, Attempts}, State),
-                            {claim,
-                                #{
-                                    delivery_id => Did,
-                                    msg_id => MsgId,
-                                    product_key => PK,
-                                    topic_template => Tpl,
-                                    claim_tag => Tag,
-                                    sub_qos => SubQos,
-                                    attempt => attempt_count(Attempts)
-                                },
-                                mark_inflight(State1, Key, Key3, Now, Tag)};
-                        false ->
-                            maybe_drop_stale(State, Key, Did, Key3, Ts, Now)
-                    end
-            end;
-        [] ->
-            maybe_drop_stale(State, Key, Did, Key3, Ts, Now)
+    maybe
+        [[MsgId, Tpl, ExpiresAt]] ?= ets:select(?TAB_MSG_REC, Projection),
+        Topic = emqx_bcast_utils:expand_topic(Tpl, PK, DN),
+        {ok, SubQos, SubId} ?= claim_subscription(Topic, Topics, ExpiresAt, Now div 1000, Key3),
+        true ?= ets:member(?TAB_MSG, MsgId),
+        %% Lease expiry counts as a possible send. An explicit pre-send release rolls back.
+        Next = next_attempt(Attempts),
+        State1 = put_in(entries, Key3, {Ts, Next}, State),
+        Map = #{
+            delivery_id => Did,
+            msg_id => MsgId,
+            product_key => PK,
+            topic_template => Tpl,
+            expires_at => ExpiresAt,
+            claim_tag => Tag,
+            sub_qos => SubQos,
+            attempt => attempt_count(Next)
+        },
+        Result =
+            case SubId of
+                undefined -> Map;
+                _ -> Map#{sub_id => SubId}
+            end,
+        {claim, Result, mark_inflight(State1, Key, Key3, Now, Tag)}
+    else
+        Skip when Skip =:= expired; Skip =:= retry -> Skip;
+        _ -> maybe_drop_stale(State, Key, Did, Key3, Ts, Now)
+    end.
+
+claim_subscription(Topic, Topics, End, Now, {PK, DN, Did}) ->
+    case matching_filter(Topic, Topics, End, Now) of
+        false when Now >= End -> expired;
+        false ->
+            retry;
+        {ok, _, _} when ?BCAST_PAST_GRACE(End, Now) ->
+            emqx_bcast_log_throttle:pull_timeout(PK, DN, Did, End),
+            expired;
+        Match ->
+            Match
     end.
 
 mark_inflight(State, Key, Key3, Ts, Tag) ->
@@ -3471,9 +3429,9 @@ mark_inflight(State, Key, Key3, Ts, Tag) ->
 %% An entry older than the replication window with a missing row is
 %% genuinely stale (crash-window orphan, management delete) and is dropped
 %% so it cannot block the device queue head.
-maybe_drop_stale(State, _Key, _Did, _Key3, Ts, Now) when Now - Ts < ?REPLICATION_LAG_MS ->
-    {retry, State};
-%% Quota accounting is applied by the drop branch of claim_scan_step.
+maybe_drop_stale(_State, _Key, _Did, _Key3, Ts, Now) when Now - Ts < ?REPLICATION_LAG_MS ->
+    lag;
+%% The scan accounts for the quota when it drops this entry.
 maybe_drop_stale(State, Key, _Did, Key3, _Ts, _Now) ->
     {drop, remove_did(State, Key, Key3)}.
 
@@ -3512,16 +3470,18 @@ release_expired_inflights(Key, State) ->
 requeue_inflight(State, Key, Entries) ->
     Released = [Key3 || {Key3, _} <- Entries],
     Infl = maps:get(Key, maps:get(inflights, State), #{}),
-    State1 = clear_inflight(State, Key, maps:without(Released, Infl)),
+    State1 = put_in(inflights, Key, maps:without(Released, Infl), State),
     Dids = [Did || {{_, _, Did}, _} <- lists:keysort(2, Entries)],
-    case maps:is_key(Key, maps:get(reorder_on_release, State, #{})) of
-        true ->
-            {Prefix, Tail} = restored_prefix(Key, State),
-            save_queue(State1, Key, queue:from_list(Prefix ++ Dids ++ Tail));
-        false ->
-            Queue = maps:get(Key, maps:get(queues, State), queue:new()),
-            save_queue(State1, Key, lists:foldr(fun queue:in_r/2, Queue, Dids))
-    end.
+    %% The cursor still points at the tail that followed the claim.
+    Q = maps:get(Key, maps:get(queues, State), queue:new()),
+    Next =
+        case Q of
+            {scan, _, Skipped, _, Tail} ->
+                restore_skipped(Skipped, lists:foldr(fun queue:in_r/2, Tail, Dids));
+            _ ->
+                lists:foldr(fun queue:in_r/2, Q, Dids)
+        end,
+    save_queue(State1, Key, Next).
 
 %% True when the recorded claim holder node is no longer a running member.
 holder_node_down(Key, State) ->
@@ -3569,21 +3529,34 @@ reclaim_down_holders(State) ->
         Infls
     ).
 
-%% Return the highest matching subscription QoS (not just a boolean)
-%% so the claim result can carry it back to prepare_delivery, which no
-%% longer needs its own emqx_broker:subscriptions read (3 -> 2 per message).
-topics_match(_Topic, []) ->
+%% Keep QoS and the MQTT 5 identifier from the same confirmed subscription.
+matching_filter(_Topic, [], _End, _Now) ->
     false;
-topics_match(Topic, [{Filter, Qos} | Rest]) ->
-    case emqx_topic:match(Topic, Filter) of
-        true ->
-            case topics_match(Topic, Rest) of
-                {ok, Q2} -> {ok, max(Qos, Q2)};
-                false -> {ok, Qos}
-            end;
+matching_filter(Topic, [{Filter, Qos} | Rest], End, Now) ->
+    matching_filter(Topic, [{Filter, Qos, Now} | Rest], End, Now);
+matching_filter(Topic, [Sub | Rest], End, Now) when element(3, Sub) >= End ->
+    matching_filter(Topic, Rest, End, Now);
+matching_filter(Topic, [Sub | Rest], End, Now) ->
+    Qos = element(2, Sub),
+    case emqx_topic:match(Topic, element(1, Sub)) of
         false ->
-            topics_match(Topic, Rest)
+            matching_filter(Topic, Rest, End, Now);
+        true when Rest =:= []; Qos =:= 2 ->
+            matched_subscription(Sub);
+        true ->
+            case matching_filter(Topic, Rest, End, Now) of
+                {ok, Higher, _} = Match when Higher > Qos -> Match;
+                _ -> matched_subscription(Sub)
+            end
     end.
+
+matched_subscription({_, Qos, _, Id}) -> {ok, Qos, Id};
+matched_subscription({_, Qos, _}) -> {ok, Qos, undefined}.
+
+%% Untimestamped legacy filters cannot establish eligibility after expiry.
+subscribed_before(Topic, Topics, End) ->
+    matching_filter(Topic, Topics, End, End) =/= false.
+
 %%--------------------------------------------------------------------
 %% Acks: device-shard removal, delivery-owner aggregation
 %%--------------------------------------------------------------------
@@ -4397,7 +4370,26 @@ queued_remaining(State, Key) ->
 %% Releases
 %%--------------------------------------------------------------------
 
-release_claim_local(PK, DN, Did, State) ->
+%% Both a tag and an ACK timeout for the same delivery can arrive from
+%% the previous node after the client has moved to a new holder.
+release_claim_local(PK, DN, {Origin, Id}, Kind, State) ->
+    case maps:get({PK, DN}, maps:get(holders, State), undefined) of
+        Origin -> release_claim_local(PK, DN, Id, Kind, State);
+        _ -> State
+    end;
+release_claim_local(PK, DN, Tag, tag, State) ->
+    Infl = maps:get({PK, DN}, maps:get(inflights, State), #{}),
+    maps:fold(
+        fun
+            ({_, _, Did}, {_, EntryTag}, St) when EntryTag =:= Tag ->
+                release_claim_local(PK, DN, Did, unsent, St);
+            (_, _, St) ->
+                St
+        end,
+        State,
+        Infl
+    );
+release_claim_local(PK, DN, Did, Status, State) ->
     Key = {PK, DN},
     Key3 = {PK, DN, Did},
     Infl = maps:get(Key, maps:get(inflights, State), #{}),
@@ -4405,26 +4397,21 @@ release_claim_local(PK, DN, Did, State) ->
         error ->
             State;
         {Entry, Infl2} ->
-            case maps:is_key(Key3, maps:get(entries, State)) of
-                true ->
-                    requeue_inflight(State, Key, [{Key3, Entry}]);
-                false ->
-                    clear_inflight(State, Key, Infl2)
+            case maps:find(Key3, maps:get(entries, State)) of
+                error ->
+                    put_in(inflights, Key, Infl2, State);
+                {ok, Value} ->
+                    Next = release_attempt(Status, Key3, Value, State),
+                    requeue_inflight(Next, Key, [{Key3, Entry}])
             end
     end.
 
-release_client_claims_local(PK, DN, Tag, State) ->
-    Key = {PK, DN},
-    Infl = maps:get(Key, maps:get(inflights, State), #{}),
-    Released = [
-        {Key3, Entry}
-     || {Key3, Entry = {_Ts, EntryTag}} <- maps:to_list(Infl),
-        EntryTag =:= Tag
-    ],
-    case Released of
-        [] -> State;
-        _ -> requeue_inflight(State, Key, Released)
-    end.
+release_attempt(sent, _, _, State) ->
+    State;
+release_attempt(unsent, Key, {Ts, {replay, N}}, State) ->
+    put_in(entries, Key, {Ts, {replay, max(0, N - 1)}}, State);
+release_attempt(unsent, Key, {Ts, N}, State) ->
+    put_in(entries, Key, {Ts, max(0, N - 1)}, State).
 
 %%--------------------------------------------------------------------
 %% Batched release entry points (pull side)
@@ -4436,50 +4423,43 @@ release_client_claims_local(PK, DN, Tag, State) ->
 %% is the backstop for a lost cast. Releases grouped this way cost one
 %% cast per shard per flush, not one spawn per release.
 release_claims_async(Claims) ->
-    lists:foreach(
-        fun({Shard, Sub}) ->
-            cast_shard(Shard, {release_batch, [{claim, PK, DN, Did} || {PK, DN, Did} <- Sub]})
-        end,
-        group_entries([{PK, DN, Did} || {PK, DN, Did} <- Claims])
-    ),
-    ok.
+    cast_releases(claim, Claims).
 
 release_client_claims_async(Tags) ->
-    lists:foreach(
-        fun({Shard, Sub}) ->
-            cast_shard(Shard, {release_batch, [{tag, PK, DN, Tag} || {PK, DN, Tag} <- Sub]})
-        end,
-        group_entries([{PK, DN, Tag} || {PK, DN, Tag} <- Tags])
-    ),
+    cast_releases(tag, Tags).
+
+group_releases(Entries) ->
+    group_entries([{PK, DN, {node(), Id}} || {PK, DN, Id} <- Entries]).
+
+cast_releases(Kind, Entries) ->
+    lists:foreach(fun(Group) -> cast_release(Kind, Group) end, group_releases(Entries)).
+
+cast_release(Kind, {Shard, Sub}) ->
+    Batch = [{Kind, PK, DN, Id} || {PK, DN, Id} <- Sub],
+    %% A route failure must leave the worker free to rearm the client.
+    _ = catch cast_shard(Shard, {release_batch, Batch}),
     ok.
 
-%% Synchronous release of client claims by tag (used when the caller needs
-%% the release applied before the next claim round - e.g. release-then-
-%% restage recovery paths). Routes per shard in parallel with a bounded
-%% timeout; a failed leg is left to the claim lease.
+%% A failed synchronous leg gets one idempotent cast. If both are lost,
+%% the pull sweep revisits the device after cleanup or lease expiry.
 release_client_claims_sync(Tags) ->
     lists:foreach(
-        fun({Shard, Sub}) ->
-            %% The release runs in a pull worker; a route exit (timeout /
-            %% shard restarting) must not kill the worker, or the caller's
-            %% re-stage signaling is lost. The claim lease is the backstop
-            %% for a release that never lands.
-            try route(Shard, {release_client_claims_batch, Sub}, ?SYNC_TIMEOUT_MS) of
-                _ -> ok
-            catch
-                Error:Reason ->
+        fun({Shard, Sub} = Group) ->
+            case catch route(Shard, {release_client_claims_batch, Sub}, ?SYNC_TIMEOUT_MS) of
+                ok ->
+                    ok;
+                Failure ->
                     ?SLOG(warning, #{
                         msg => "bcast_release_sync_leg_failed",
                         shard => Shard,
-                        exception => Error,
-                        reason => Reason,
+                        reason => Failure,
                         entries => length(Sub)
-                    })
+                    }),
+                    cast_release(tag, Group)
             end
         end,
-        group_entries([{PK, DN, Tag} || {PK, DN, Tag} <- Tags])
-    ),
-    ok.
+        group_releases(Tags)
+    ).
 
 %% Runs on the shard-owner node: cast straight into the local shard
 %% gen_server (exported for emqx_rpc:cast).
@@ -4509,7 +4489,7 @@ device_delivery_entries_local(Key, State) ->
 %% FIFO entries (queue order) then in-flight entries. Queue residuals
 %% whose entries entry is gone are filtered out.
 device_entries(Key = {PK, DN}, State) ->
-    Q = maps:get(Key, maps:get(queues, State), queue:new()),
+    Q = device_queue(Key, State),
     Entries = maps:get(entries, State),
     Stored = [
         {Did, stored}
@@ -4631,11 +4611,9 @@ forget_delivery_acks_async(DeliveryIds) ->
         Groups
     ).
 
-%% The message rows, deleted last and in one short transaction: until this
-%% commits the message is still readable, so in-flight deliveries keep their
-%% payload, and afterwards the promotion-time reuse check refuses to
-%% re-create it.
-delete_message_meta_rows_local(ApiId) ->
+%% Cleanup can remove the original while the cascade is still running.
+%% A new copy may share the API ID but has a different internal ID.
+delete_message_meta_rows_local(ApiId, MsgId) ->
     case
         mnesia:transaction(
             fun() ->
@@ -4643,16 +4621,11 @@ delete_message_meta_rows_local(ApiId) ->
                     [#bcast_message_api_id{msg_id = MsgId}] ->
                         case mnesia:read(?TAB_MSG, MsgId, write) of
                             [#bcast_message{content_hash = Hash, created_at = CreatedAt}] ->
-                                mnesia:delete({?TAB_MSG, MsgId}),
-                                mnesia:delete({?TAB_MSG_HASH, Hash}),
-                                mnesia:delete({?TAB_MSG_API_ID, ApiId}),
-                                mnesia:delete({?TAB_MSG_REG, MsgId}),
-                                mnesia:delete({?TAB_MSG_ORDER, {CreatedAt, MsgId}}),
-                                ok;
+                                delete_message_rows_tx(MsgId, Hash, ApiId, CreatedAt);
                             [] ->
                                 ok
                         end;
-                    [] ->
+                    _ ->
                         ok
                 end
             end,
@@ -4662,18 +4635,16 @@ delete_message_meta_rows_local(ApiId) ->
         {atomic, _} -> ok;
         {aborted, Reason} -> {error, Reason}
     end.
-%% Projection-only scan of expired deliveries. Returns tuples
-%% {DeliveryId, MsgId, ProductKey, DeviceNames} instead of full records so
-%% the caller heap never materializes the ~47KB payload rows. The scan is
+%% Project only fields needed for removal and subscription checks. The scan is
 %% bounded by Budget via ets:select/3's limit (mnesia:dirty_select on this
 %% OTP has no limit option): a large expiry backlog is drained over
 %% several cleanup ticks instead of one unbounded pass. bcast_msg is a
 %% ram_copies mria table, so its backing ETS table is readable directly
 %% (the same trick index_entry_valid/1 uses).
-scan_expired_deliveries(Now) ->
-    scan_expired_deliveries(Now, ?CLEANUP_BUDGET).
+scan_expired_deliveries(Cutoff) ->
+    scan_expired_deliveries(Cutoff, ?CLEANUP_BUDGET).
 
-scan_expired_deliveries(Now, Budget) ->
+scan_expired_deliveries(Cutoff, Budget) ->
     %% ets:select/3 returns '$end_of_table' when the table is empty (not
     %% a {Matches, Cont} tuple).
     case
@@ -4683,14 +4654,14 @@ scan_expired_deliveries(Now, Budget) ->
                 {
                     #bcast_msg{
                         delivery_id = '$1',
-                        msg_id = '$2',
+                        topic_template = '$2',
                         product_key = '$3',
                         device_names = '$4',
                         expires_at = '$5',
                         _ = '_'
                     },
-                    [{'<', '$5', Now}],
-                    [{{'$1', '$2', '$3', '$4'}}]
+                    [{'<', '$5', Cutoff}],
+                    [{{'$1', {{'$2', '$5'}}, '$3', '$4'}}]
                 }
             ],
             Budget
@@ -4700,51 +4671,75 @@ scan_expired_deliveries(Now, Budget) ->
         {Rows, _Continuation} -> Rows
     end.
 
-%% Index removal for expired deliveries routes per shard in parallel
-%% (remove_batch/1 groups by device shard internally).
-dispatch_expired_index(Expired) ->
-    %% Each removed per-device index entry is a logical delivery whose TTL
-    %% expired before confirmation; acked devices were already removed at
-    %% ack time, so the removed count equals the remaining unacked count.
-    Removed = remove_batch([
-        {ProductKey, DN, DeliveryId}
-     || {DeliveryId, _MsgId, ProductKey, DeviceNames} <- Expired,
-        DN <- DeviceNames
-    ]),
-    maybe_count_ttl_expired(Removed).
-
-%% Batched mnesia deletes. One transaction per chunk (100 deliveries)
-%% instead of one transaction per expired delivery.
+%% A failed shard is skipped for the rest of the sweep. Retain affected
+%% delivery rows so the next tick can finish removing their device indexes.
 delete_expired_deliveries_batched(Expired) ->
-    lists:foreach(
-        fun(Chunk) ->
-            case
-                mnesia:transaction(
-                    fun() ->
-                        lists:foreach(fun delete_one_expired_delivery_tx/1, Chunk)
-                    end,
-                    20
-                )
-            of
-                {atomic, _} ->
-                    forget_delivery_acks_async([DeliveryId || {DeliveryId, _, _, _} <- Chunk]),
-                    ok;
-                {aborted, Reason} ->
-                    %% Log the abort (previously swallowed silently);
-                    %% the next cleanup tick re-scans the expired rows.
-                    ?SLOG(warning, #{
-                        msg => "bcast_expired_delete_tx_aborted",
-                        reason => Reason,
-                        chunk_size => length(Chunk)
-                    })
-            end
+    lists:foldl(fun expire_chunk/2, #{}, chunks(Expired, 100)).
+
+expire_chunk(Chunk, Failed) ->
+    Groups = group_entries([{PK, DN, Did} || {Did, _, PK, Names} <- Chunk, DN <- Names]),
+    Batches = maps:from_list([
+        {Did, #{delivery_id => Did, product_key => PK, topic_template => Tpl, expires_at => End}}
+     || {Did, {Tpl, End}, PK, _} <- Chunk
+    ]),
+    Results = parallel_map(
+        fun({Shard, Sub}) ->
+            Meta = maps:with([Did || {_, _, Did} <- Sub], Batches),
+            ok = route(Shard, {expire_batch, Sub, Meta}, ?SYNC_TIMEOUT_MS),
+            Shard
         end,
-        chunks(Expired, 100)
-    ).
+        [Group || {Shard, _} = Group <- Groups, not is_map_key(Shard, Failed)]
+    ),
+    Errors = [Shard || {Shard, _} <- Groups, not lists:member(Shard, Results)],
+    Blocked = maps:merge(Failed, maps:from_keys(Errors, true)),
+    Deferred = maps:from_keys(
+        [Did || {Shard, Sub} <- Groups, is_map_key(Shard, Blocked), {_, _, Did} <- Sub],
+        true
+    ),
+    delete_expired_chunk([Row || {Did, _, _, _} = Row <- Chunk, not is_map_key(Did, Deferred)]),
+    Blocked.
+
+%% Dispatch from the owner even if cleanup timed out waiting for removal.
+%% Keep channel lookups and cross-node fanout off the index shard.
+check_expired_pulls([], _) ->
+    ok;
+check_expired_pulls(Unclaimed, Batches) ->
+    Task = fun() ->
+        Pending = maps:groups_from_list(
+            fun({Did, _}) -> Did end, fun({_, DN}) -> DN end, Unclaimed
+        ),
+        maps:foreach(
+            fun(Did, Names) ->
+                emqx_bcast_pull_server_pool:check_expired(maps:get(Did, Batches), Names)
+            end,
+            Pending
+        )
+    end,
+    %% Diagnostics are best effort if the pool is restarting.
+    try
+        emqx_pool:async_submit(Task)
+    catch
+        _:_ -> ok
+    end.
+
+delete_expired_chunk([]) ->
+    ok;
+delete_expired_chunk(Chunk) ->
+    Delete = fun() -> lists:foreach(fun delete_one_expired_delivery_tx/1, Chunk) end,
+    case mnesia:transaction(Delete, 20) of
+        {atomic, _} ->
+            forget_delivery_acks_async([Did || {Did, _, _, _} <- Chunk]);
+        {aborted, Reason} ->
+            ?SLOG(warning, #{
+                msg => "bcast_expired_delete_tx_aborted",
+                reason => Reason,
+                chunk_size => length(Chunk)
+            })
+    end.
 
 %% Legacy meta rows go first and the canonical delivery row last, so an
 %% aborted transaction leaves the delivery discoverable for the next tick.
-delete_one_expired_delivery_tx({DeliveryId, _MsgId, _ProductKey, _DeviceNames}) ->
+delete_one_expired_delivery_tx({DeliveryId, _Expiry, _ProductKey, _DeviceNames}) ->
     _ = delete_delivery_rows_tx(DeliveryId),
     ok.
 
@@ -4877,7 +4872,7 @@ cleanup_legacy_delivery_tx(Did, Markers, Accounts) ->
 %% Expired-message cleanup is also bounded by ?CLEANUP_BUDGET
 %% (previously an unbounded full scan + per-row dirty_delete on every
 %% cleanup tick). Remaining rows are picked up by the next tick.
-cleanup_expired_messages_local(Now) ->
+cleanup_expired_messages_local(Now, Cutoff) ->
     Expired =
         case
             ets:select(
@@ -4892,7 +4887,7 @@ cleanup_expired_messages_local(Now) ->
                             created_at = '$5',
                             _ = '_'
                         },
-                        [{'<', '$4', Now}],
+                        [{'<', '$4', Cutoff}],
                         [{{'$1', '$2', '$3', '$4', '$5'}}]
                     }
                 ],
@@ -4905,7 +4900,7 @@ cleanup_expired_messages_local(Now) ->
     %% Log the TTL sweep explicitly, with the expiry it acted on: without
     %% this a payload row disappearing because it expired looks identical to
     %% a row disappearing for any other reason.
-    {Deleted, Refreshed} = delete_expired_messages(Expired, Now),
+    {Deleted, Refreshed} = delete_expired_messages(Expired, Cutoff),
     lists:foreach(
         fun({MsgId, _ContentHash, ApiMsgId, ExpiresAt, _CreatedAt}) ->
             ?SLOG(debug, #{
@@ -4935,101 +4930,48 @@ cleanup_expired_messages_local(Now) ->
             })
     end.
 
-%% Delete the rows a scan collected, but only while each one is still the same
-%% expired row. The scan is only a snapshot: a concurrent create or re-send of
-%% the same content refreshes the row in place (RegisterMessage, a BatchPub
-%% that resolves to the same hash), and deleting a refreshed payload together
-%% with its hash and API-id rows would leave the delivery behind that refresh
-%% without a message body.
-%%
-%% The deletes stay lock-free on purpose. This runs on the cleanup tick of the
-%% leader core, and a transaction here would take write locks on the message
-%% and hash rows that promotion needs first, then hold them while its commit
-%% queues behind whatever mnesia_tm is already carrying - the same
-%% lock-then-wait shape that collapsed broadcast throughput before (see
-%% docs/2026-09-11-perf-rootcause-ack-flush.md). Instead every delete is an
-%% equality delete of a record read a moment earlier: a row that changed in
-%% between simply does not match and stays, and the derived rows carry this
-%% message's own ids, so a refresh that wrote new ones cannot be hit either.
-%% Returns the deleted rows, so the caller can log them, and the number left
-%% to the refresh.
+%% The scan is a snapshot. Serialize each bounded chunk with message
+%% creation and refresh so a successful publish keeps its lookup indexes.
 -spec delete_expired_messages(
     [{binary(), binary(), binary(), integer(), integer()}], integer()
 ) -> {[{binary(), binary(), binary(), integer(), integer()}], non_neg_integer()}.
 delete_expired_messages(Expired, Now) ->
-    {DeletedRev, Refreshed} = lists:foldl(
-        fun(Row, {Deleted, Left}) ->
-            case delete_expired_message(Row, Now) of
-                true -> {[Row | Deleted], Left};
-                false -> {Deleted, Left + 1}
+    Delete = fun(Row) -> delete_expired_message_tx(Row, Now) end,
+    {Batches, Refreshed} = lists:foldl(
+        fun(Chunk, {Acc, Count}) ->
+            case mnesia:transaction(fun() -> lists:filter(Delete, Chunk) end, 20) of
+                {atomic, Deleted} ->
+                    {[Deleted | Acc], Count + length(Chunk) - length(Deleted)};
+                {aborted, Reason} ->
+                    ?SLOG(warning, #{
+                        msg => "bcast_expired_messages_delete_failed",
+                        reason => Reason,
+                        chunk_size => length(Chunk)
+                    }),
+                    {Acc, Count}
             end
         end,
         {[], 0},
-        Expired
+        chunks(Expired, 100)
     ),
-    {lists:reverse(DeletedRev), Refreshed}.
+    {lists:append(lists:reverse(Batches)), Refreshed}.
 
-delete_expired_message({MsgId, Hash, ApiMsgId, ExpiresAt, CreatedAt}, Now) ->
-    %% The exact expiry the scan saw: a refresh that extended the row in the
-    %% meantime changed it, and the equality delete below then matches nothing.
-    case mnesia:dirty_read(?TAB_MSG, MsgId) of
-        [#bcast_message{expires_at = ExpiresAt} = Row] when ExpiresAt =< Now ->
-            %% Derived rows first, each identified by this message's own keys,
-            %% then the message row last - the order the management cascade
-            %% delete uses, so a rebuild never sees an order or hash row whose
-            %% message is already gone.
-            delete_message_rows(MsgId, Hash, ApiMsgId, CreatedAt, Row),
-            %% Those deletes are value-matching and lock-free, so a refresh can
-            %% commit in between: it keeps this MessageId and relies on the
-            %% index rows, which by then are the rows we just removed (a
-            %% refresh that lands after this read but before the deletes had
-            %% its own rewrite overtaken). Put them back rather than leave a
-            %% live message whose content index is gone - the next
-            %% registration of the same content would then hand out a
-            %% different MessageId for identical content.
-            case mnesia:dirty_read(?TAB_MSG, MsgId) of
-                [] ->
-                    true;
-                [#bcast_message{} = Live] ->
-                    _ = restore_message_rows(Live),
-                    false
-            end;
+delete_expired_message_tx({MsgId, Hash, ApiId, ExpiresAt, CreatedAt}, Now) ->
+    case mnesia:wread({?TAB_MSG, MsgId}) of
+        [#bcast_message{expires_at = ExpiresAt}] when ExpiresAt =< Now ->
+            delete_message_rows_tx(MsgId, Hash, ApiId, CreatedAt),
+            true;
         _ ->
             false
     end.
 
-%% Key-based deletes for the derived rows, like the management cascade does.
-%% `dirty_delete_object/1` matches the WHOLE record, so a record built without
-%% every field matches nothing and the row leaks quietly: the registration row
-%% carries the timestamp its writer stored, and the order row has a
-%% `placeholder` field no writer currently sets - one writer away from the
-%% same silent no-op. Only the message row keeps the value-matching delete,
-%% which is what protects a refresh that landed in between.
-delete_message_rows(MsgId, Hash, ApiMsgId, CreatedAt, Row) ->
-    _ = mnesia:dirty_delete({?TAB_MSG_HASH, Hash}),
-    _ = mnesia:dirty_delete({?TAB_MSG_API_ID, ApiMsgId}),
-    _ = mnesia:dirty_delete({?TAB_MSG_REG, MsgId}),
-    _ = mnesia:dirty_delete({?TAB_MSG_ORDER, {CreatedAt, MsgId}}),
-    _ = mnesia:dirty_delete_object(Row),
-    ok.
-
-%% Rewrite the rows that make a live message findable, after a reap removed
-%% them under a refresh. Idempotent: the keys are the message's own ids, which a
-%% TTL refresh does not change (it only bumps expires_at).
-restore_message_rows(#bcast_message{
-    msg_id = MsgId,
-    api_msg_id = ApiMsgId,
-    content_hash = Hash,
-    created_at = CreatedAt
-}) ->
-    _ = mnesia:dirty_write(#bcast_message_hash{hash = Hash, msg_id = MsgId}),
-    _ = mnesia:dirty_write(#bcast_message_api_id{api_msg_id = ApiMsgId, msg_id = MsgId}),
-    _ = mnesia:dirty_write(#bcast_message_order{key = {CreatedAt, MsgId}}),
-    _ = mnesia:dirty_write(#bcast_message_reg{
-        msg_id = MsgId,
-        registered_at = erlang:system_time(second)
-    }),
-    ok.
+delete_message_rows_tx(MsgId, Hash, ApiId, CreatedAt) ->
+    %% The same content can have a new internal id under the same API id.
+    mnesia:delete_object(#bcast_message_hash{hash = Hash, msg_id = MsgId}),
+    mnesia:delete_object(#bcast_message_api_id{api_msg_id = ApiId, msg_id = MsgId}),
+    mnesia:delete({?TAB_MSG_REG, MsgId}),
+    mnesia:delete({?TAB_MSG_ORDER, {CreatedAt, MsgId}}),
+    mnesia:delete({?TAB_MSG, MsgId}).
 
 %% Last-resort repair for index entries whose delivery (or message)
 %% record disappeared through a crash window or management delete. States
@@ -5072,32 +5014,26 @@ cleanup_orphan_index_local(State) ->
 %% because dropping a committed delivery here takes the message out of the
 %% index for good - the device then hears nothing about it until the message
 %% TTL expires, and nothing logs the loss.
-cleanup_orphan_head(Key = {PK, DN}, Now, State) ->
-    Entries = maps:get(entries, State),
-    Q = maps:get(Key, maps:get(queues, State), queue:new()),
-    case queue:out(Q) of
-        {empty, _} ->
-            State;
-        {{value, Did}, Q2} ->
-            Key3 = {PK, DN, Did},
-            case maps:find(Key3, Entries) of
-                error ->
-                    %% Lazy residual: drop.
-                    save_queue(State, Key, Q2);
-                {ok, {Ts, _Attempts}} ->
-                    case index_entry_valid(Did) of
-                        true ->
-                            save_queue(State, Key, queue:in_r(Did, Q2));
-                        false when Now - Ts < ?REPLICATION_LAG_MS ->
-                            %% Fresh entry, invisible row: keep it at the head
-                            %% and let a later pass re-check it.
-                            save_queue(State, Key, queue:in_r(Did, Q2));
-                        false ->
-                            State1 = remove_did(State, Key, Key3),
-                            quota_update(-1),
-                            save_queue(State1, Key, Q2)
-                    end
-            end
+cleanup_orphan_head(Key, Now, State) ->
+    %% Keep the scan cursor until a pending claim is confirmed or released.
+    maybe
+        0 ?= map_size(maps:get(Key, maps:get(inflights, State), #{})),
+        {{value, Did}, Tail} ?= queue:out(device_queue(Key, State)),
+        cleanup_orphan_entry(Key, Did, Tail, Now, State)
+    else
+        _ -> State
+    end.
+
+cleanup_orphan_entry(Key = {PK, DN}, Did, Tail, Now, State) ->
+    Key3 = {PK, DN, Did},
+    maybe
+        {ok, {Ts, _}} ?= maps:find(Key3, maps:get(entries, State)),
+        true ?= Now - Ts >= ?REPLICATION_LAG_MS andalso not index_entry_valid(Did),
+        quota_update(-1),
+        remove_did(save_queue(State, Key, Tail), Key, Key3)
+    else
+        error -> save_queue(State, Key, Tail);
+        false -> State
     end.
 
 %% Direct ETS reads on the owner's local ram_copies replica: this runs
@@ -5108,8 +5044,16 @@ cleanup_orphan_head(Key = {PK, DN}, Now, State) ->
 index_entry_valid(Did) ->
     try
         case ets:lookup_element(?TAB_MSG_REC, Did, #bcast_msg.msg_id, undefined) of
-            undefined -> false;
-            MsgId -> ets:member(?TAB_MSG, MsgId)
+            undefined ->
+                false;
+            MsgId ->
+                %% The payload sweep can run ahead of the bounded delivery sweep.
+                %% Leave expired targets to expiry accounting on the next tick.
+                ets:member(?TAB_MSG, MsgId) orelse
+                    ?BCAST_PAST_GRACE(
+                        ets:lookup_element(?TAB_MSG_REC, Did, #bcast_msg.expires_at),
+                        emqx_bcast_utils:now_sec()
+                    )
         end
     catch
         error:badarg ->

@@ -17,31 +17,39 @@ handle(Body, RequestId) ->
     TopicShortName = maps:get(<<"TopicShortName">>, Body, undefined),
     TopicTemplateName = maps:get(<<"TopicTemplateName">>, Body, undefined),
 
-    case
-        validate_input(
-            ProductKey,
-            DeviceNames,
-            MessageContent,
-            MessageId,
-            Qos,
-            TopicShortName,
-            TopicTemplateName
-        )
-    of
+    maybe
+        ok ?=
+            validate_input(
+                ProductKey,
+                DeviceNames,
+                MessageContent,
+                MessageId,
+                Qos,
+                TopicShortName,
+                TopicTemplateName
+            ),
+        TTL = emqx_bcast_utils:ttl(),
+        Interval = maps:get(<<"MessageExpiryInterval">>, Body, TTL),
+        true ?= is_integer(Interval) andalso Interval >= 1 andalso Interval =< TTL,
+        {ok, Content} ?= prepare_content(Qos, MessageContent, MessageId),
+        TopicTemplate = resolve_topic(TopicTemplateName, TopicShortName, ProductKey),
+        case Qos of
+            0 ->
+                do_qos0(Content, DeviceNames, ProductKey, TopicTemplate, RequestId);
+            1 ->
+                Expiry = {Interval, is_map_key(<<"MessageExpiryInterval">>, Body)},
+                enqueue_request(Content, DeviceNames, ProductKey, TopicTemplate, RequestId, Expiry)
+        end
+    else
         {error, Code, Msg} ->
             {ok, 400, #{}, emqx_bcast_api:error_response(RequestId, Code, Msg)};
-        ok ->
-            TopicTemplate = resolve_topic(TopicTemplateName, TopicShortName, ProductKey),
-            case Qos of
-                0 ->
-                    do_qos0(
-                        DeviceNames, ProductKey, TopicTemplate, MessageContent, MessageId, RequestId
-                    );
-                1 ->
-                    do_qos1(
-                        DeviceNames, ProductKey, TopicTemplate, MessageContent, MessageId, RequestId
-                    )
-            end
+        false ->
+            {ok, 400, #{},
+                emqx_bcast_api:error_response(
+                    RequestId,
+                    <<"InvalidMessageExpiryInterval">>,
+                    <<"MessageExpiryInterval must be an integer from 1 to msg_ttl in seconds">>
+                )}
     end.
 
 %%--------------------------------------------------------------------
@@ -50,161 +58,125 @@ handle(Body, RequestId) ->
 %% checks online + subscription and drops otherwise.
 %%--------------------------------------------------------------------
 
-do_qos0(DeviceNames, ProductKey, TopicTemplate, MessageContent, MessageId, RequestId) ->
-    case resolve_qos0_payload(MessageContent, MessageId) of
-        {ok, Payload, ApiMsgId} ->
-            emqx_bcast_metrics:qos0_in(),
-            emqx_bcast_metrics:qos0_targeted(length(DeviceNames)),
-            ok = emqx_bcast_pull_server_pool:qos0_broadcast(
-                ProductKey, DeviceNames, TopicTemplate, Payload
-            ),
-            {ok, 200, #{}, emqx_bcast_api:success_response(RequestId, ApiMsgId)};
-        {error, Code, Msg} ->
-            {ok, 400, #{}, emqx_bcast_api:error_response(RequestId, Code, Msg)}
-    end.
+do_qos0(#{payload := Payload, api_msg_id := Id}, DeviceNames, ProductKey, TopicTemplate, RequestId) ->
+    emqx_bcast_metrics:qos0_in(),
+    emqx_bcast_metrics:qos0_targeted(length(DeviceNames)),
+    ok = emqx_bcast_pull_server_pool:qos0_broadcast(
+        ProductKey, DeviceNames, TopicTemplate, Payload
+    ),
+    {ok, 200, #{}, emqx_bcast_api:success_response(RequestId, Id)}.
 
-resolve_qos0_payload(MessageContent, _MessageId) when MessageContent =/= undefined ->
-    case emqx_bcast_utils:decode_base64(MessageContent) of
-        {ok, Payload} ->
-            MaxSize = get_max_message_size_batch(),
-            case byte_size(Payload) =< MaxSize of
-                true -> {ok, Payload, emqx_bcast_utils:gen_api_uuid()};
-                false -> {error, <<"MessageTooLarge">>, <<"Message too large">>}
-            end;
-        {error, _} ->
-            {error, <<"InvalidBase64">>, <<"Invalid Base64 encoding">>}
+prepare_content(Qos, MessageContent, _MessageId) when MessageContent =/= undefined ->
+    maybe
+        {ok, Payload} ?= emqx_bcast_utils:decode_base64(MessageContent),
+        true ?= byte_size(Payload) =< get_max_message_size_batch(),
+        {ok, inline_content(Qos, Payload)}
+    else
+        false -> {error, <<"MessageTooLarge">>, <<"Message too large">>};
+        {error, _} -> {error, <<"InvalidBase64">>, <<"Invalid Base64 encoding">>}
     end;
-resolve_qos0_payload(undefined, MessageId) ->
-    case emqx_bcast_id:resolve_message_id(MessageId) of
-        {ok, MsgGuid} ->
-            case emqx_bcast_storage:lookup_message(MsgGuid) of
-                {ok, Msg} ->
-                    %% Echo the stored canonical id, not the caller's string:
-                    %% the caller is supposed to get back an id it can use in a
-                    %% later request, and only this one is the message's.
-                    {ok, Msg#bcast_message.payload, Msg#bcast_message.api_msg_id};
-                {error, not_found} ->
-                    {error, <<"MessageNotFound">>, <<"MessageId not found">>}
-            end;
+prepare_content(Qos, undefined, MessageId) ->
+    maybe
+        {ok, MsgGuid} ?= emqx_bcast_id:resolve_message_id(MessageId),
+        {ok, Msg} ?= emqx_bcast_storage:lookup_message(MsgGuid),
+        case Qos of
+            0 ->
+                {ok, #{
+                    payload => Msg#bcast_message.payload, api_msg_id => Msg#bcast_message.api_msg_id
+                }};
+            1 ->
+                {ok, #{hash => Msg#bcast_message.content_hash, msg_id => MsgGuid}}
+        end
+    else
         {error, not_found} ->
             {error, <<"MessageNotFound">>, <<"MessageId not found">>}
     end.
 
-%%--------------------------------------------------------------------
-%% QoS1: authoritative storage on core, then broadcast a pure trigger
-%% (no payload). Pull pools turn it into want_next batches.
-%%--------------------------------------------------------------------
+inline_content(0, Payload) ->
+    #{payload => Payload, api_msg_id => emqx_bcast_utils:gen_api_uuid()};
+inline_content(1, Payload) ->
+    #{payload => Payload, hash => emqx_bcast_utils:sha256(Payload)}.
 
-do_qos1(DeviceNames, ProductKey, TopicTemplate, MessageContent, MessageId, RequestId) ->
-    case prepare_qos1_content(MessageContent, MessageId) of
-        {error, Code, Msg} ->
-            {ok, 400, #{}, emqx_bcast_api:error_response(RequestId, Code, Msg)};
-        {ok, Content} ->
-            do_qos1_intake(Content, DeviceNames, ProductKey, TopicTemplate, RequestId)
-    end.
-
-%% Async acceptance: the request is enqueued into the node-local intake
-%% queue and the HTTP 200 is returned immediately (SLO: in-memory
-%% acceptance; the subscriber's PUBACK is the final confirmation). The
-%% promoter then commits it to mria (delivery + message rows, the
-%% durability point) and appends the per-device index on the owner core.
-%% Entries still queued when a node dies may be lost (by contract);
-%% everything committed to mria survives single-node crashes.
-do_qos1_intake({content, Payload, Hash}, DeviceNames, ProductKey, TopicTemplate, RequestId) ->
-    {ApiMsgId, MsgGuid} = resolve_content_ids(Hash),
-    enqueue_request(
-        Payload, Hash, ApiMsgId, MsgGuid, true, DeviceNames, ProductKey, TopicTemplate, RequestId
-    );
-do_qos1_intake({reuse, ApiMsgId, MsgGuid}, DeviceNames, ProductKey, TopicTemplate, RequestId) ->
-    case emqx_bcast_storage:lookup_message(MsgGuid) of
-        {ok, #bcast_message{payload = Payload, content_hash = Hash}} ->
-            enqueue_request(
-                Payload,
-                Hash,
-                ApiMsgId,
-                MsgGuid,
-                false,
-                DeviceNames,
-                ProductKey,
-                TopicTemplate,
-                RequestId
-            );
-        {error, not_found} ->
-            {ok, 400, #{},
-                emqx_bcast_api:error_response(
-                    RequestId, <<"MessageNotFound">>, <<"MessageId not found">>
-                )}
-    end.
-
-resolve_content_ids(Hash) ->
-    case emqx_bcast_storage:lookup_message_by_hash(Hash) of
-        {ok, #bcast_message{api_msg_id = ExistingApiMsgId, msg_id = ExistingMsgId}} ->
-            {ExistingApiMsgId, ExistingMsgId};
-        {error, not_found} ->
-            emqx_bcast_id:generate_message_id_from_hash(Hash)
-    end.
-
-%% Every entry carries the content hash's delete epoch as observed at
-%% admission; promotion drops entries whose epoch is older than the current
-%% one, which is how a Delete Message that already returned success
-%% linearizes against requests admitted before it - regardless of how those
-%% entries are grouped or ordered at promotion time.
-%%
-%% `CanCreate` says whether the entry may create the message when its row is
-%% gone: inline content may (it is a new publish), an explicit MessageId may
-%% not (it references a message that then no longer exists).
+%% The message is reusable as soon as the API returns. Delivery is still
+%% asynchronous and can be lost if this node dies before promotion.
 enqueue_request(
-    Payload, Hash, ApiMsgId, MsgGuid, CanCreate, DeviceNames, ProductKey, TopicTemplate, RequestId
+    #{hash := Hash} = Content,
+    DeviceNames,
+    ProductKey,
+    TopicTemplate,
+    RequestId,
+    {Interval, Explicit}
 ) ->
     emqx_bcast_metrics:qos1_in(),
-    Now = emqx_bcast_utils:now_sec(),
-    TTL = emqx_bcast_utils:ttl(),
-    Entry = #{
-        payload => Payload,
-        hash => Hash,
-        api_msg_id => ApiMsgId,
-        msg_id => MsgGuid,
-        epoch => emqx_bcast:msg_epoch(Hash),
-        can_create => CanCreate,
-        delivery_id => emqx_bcast_utils:gen_guid(),
-        product_key => ProductKey,
-        topic_template => TopicTemplate,
-        devices => DeviceNames,
-        created_at => Now,
-        expires_at => Now + TTL
-    },
-    MaxDepth = emqx_bcast_intake:queue_limit(),
-    case emqx_bcast_intake:admission_depth() >= MaxDepth of
+    Did = emqx_bcast_utils:gen_guid(),
+    Epoch = emqx_bcast:msg_epoch(Hash),
+    maybe
+        false ?= emqx_bcast_intake:admission_depth() >= emqx_bcast_intake:queue_limit(),
+        Source = admission_content(Content, Epoch),
+        ok ?= quota_admit(ProductKey, DeviceNames, Did),
+        Now = emqx_bcast_utils:now_sec(),
+        ExpiresAt = Now + Interval,
+        {_Status, ApiMsgId, MsgId} ?=
+            emqx_bcast_storage:ensure_batch_message(Source, Now, ExpiresAt),
+        Entry = #{
+            hash => Hash,
+            msg_id => MsgId,
+            epoch => Epoch,
+            delivery_id => Did,
+            product_key => ProductKey,
+            topic_template => TopicTemplate,
+            devices => DeviceNames,
+            created_at => Now,
+            expires_at => ExpiresAt
+        },
+        {ok, _Seq} ?= emqx_bcast_intake:enqueue(Entry),
+        %% The promoter counts wanted deliveries at commit time.
+        Response = emqx_bcast_api:success_response(RequestId, ApiMsgId),
+        {ok, 200, #{}, with_expiry(Response, Explicit, Interval, ExpiresAt)}
+    else
         true ->
             emqx_bcast_metrics:intake_rejected(),
-            log_intake_busy(RequestId, ProductKey, DeviceNames),
-            {ok, 429, #{},
-                emqx_bcast_api:error_response(
-                    RequestId, <<"Busy">>, <<"Intake queue full, retry later">>, #{}
-                )};
-        false ->
-            Did = maps:get(delivery_id, Entry),
-            case quota_admit(ProductKey, DeviceNames, Did) of
-                ok ->
-                    case emqx_bcast_intake:enqueue(Entry) of
-                        {ok, _Seq} ->
-                            %% wanted is counted at the mria commit point
-                            %% (promoter), not here: acceptance is
-                            %% non-durable and the delivery ledger anchors
-                            %% on committed logical deliveries.
-                            {ok, 200, #{}, emqx_bcast_api:success_response(RequestId, ApiMsgId)};
-                        full ->
-                            _ = emqx_bcast_index_owner:release_admit(ProductKey, DeviceNames, Did),
-                            log_intake_busy(RequestId, ProductKey, DeviceNames),
-                            {ok, 429, #{},
-                                emqx_bcast_api:error_response(
-                                    RequestId, <<"Busy">>, <<"Intake queue full, retry later">>, #{}
-                                )}
-                    end;
-                {error, {quota_exceeded, OverLimit}} ->
-                    quota_exceeded_response(RequestId, ProductKey, DeviceNames, OverLimit)
-            end
+            intake_busy(RequestId, ProductKey, DeviceNames);
+        full ->
+            _ = emqx_bcast_index_owner:release_admit(ProductKey, DeviceNames, Did),
+            intake_busy(RequestId, ProductKey, DeviceNames);
+        {error, {quota_exceeded, OverLimit}} ->
+            quota_exceeded_response(RequestId, ProductKey, DeviceNames, OverLimit);
+        {error, Reason} ->
+            _ = emqx_bcast_index_owner:release_admit(ProductKey, DeviceNames, Did),
+            message_error(RequestId, Reason)
     end.
+
+%% A delete advances the epoch before it removes the message. If admission
+%% sees both the new epoch and the old row, pin that row through the write.
+admission_content(#{payload := _, hash := Hash} = Content, Epoch) when Epoch > 0 ->
+    DeletedId = emqx_bcast:deleting_msg_id(Hash),
+    case emqx_bcast_storage:lookup_message_id_by_hash(Hash) of
+        {ok, DeletedId} -> #{msg_id => DeletedId};
+        _ -> Content#{epoch => Epoch}
+    end;
+admission_content(Content, Epoch) ->
+    Content#{epoch => Epoch}.
+
+message_error(RequestId, not_found) ->
+    {ok, 400, #{},
+        emqx_bcast_api:error_response(RequestId, <<"MessageNotFound">>, <<"MessageId not found">>)};
+message_error(RequestId, Reason) ->
+    ?SLOG(error, #{msg => "bcast_store_message_failed", request_id => RequestId, reason => Reason}),
+    {ok, 500, #{},
+        emqx_bcast_api:error_response(RequestId, <<"InternalError">>, <<"Storage error">>)}.
+
+intake_busy(RequestId, ProductKey, DeviceNames) ->
+    log_intake_busy(RequestId, ProductKey, DeviceNames),
+    {ok, 429, #{},
+        emqx_bcast_api:error_response(
+            RequestId, <<"Busy">>, <<"Intake queue full, retry later">>, #{}
+        )}.
+
+with_expiry(Response, false, _, _) ->
+    Response;
+with_expiry(Response, true, Interval, ExpiresAt) ->
+    Response#{<<"MessageExpiryInterval">> => Interval, <<"ExpiresAt">> => ExpiresAt}.
 
 quota_admit(ProductKey, DeviceNames, Did) ->
     try emqx_bcast_index_owner:admit(ProductKey, DeviceNames, Did) of
@@ -299,28 +271,6 @@ maybe_log_rate_limit(Msg, FieldsFun) ->
             end;
         false ->
             ok
-    end.
-
-prepare_qos1_content(MessageContent, _MessageId) when MessageContent =/= undefined ->
-    case emqx_bcast_utils:decode_base64(MessageContent) of
-        {ok, Payload} ->
-            MaxSize = get_max_message_size_batch(),
-            case byte_size(Payload) =< MaxSize of
-                true ->
-                    Hash = emqx_bcast_utils:sha256(Payload),
-                    {ok, {content, Payload, Hash}};
-                false ->
-                    {error, <<"MessageTooLarge">>, <<"Message too large">>}
-            end;
-        {error, _} ->
-            {error, <<"InvalidBase64">>, <<"Invalid Base64 encoding">>}
-    end;
-prepare_qos1_content(undefined, MessageId) ->
-    case emqx_bcast_id:resolve_message_id(MessageId) of
-        {ok, MsgGuid} ->
-            {ok, {reuse, MessageId, MsgGuid}};
-        {error, not_found} ->
-            {error, <<"MessageNotFound">>, <<"MessageId not found">>}
     end.
 
 %%--------------------------------------------------------------------

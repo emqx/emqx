@@ -5,13 +5,14 @@ an HTTP API accepts a message and a target set of devices, and the plugin
 delivers it directly to the connected client processes via internal
 channels, bypassing ACL checks. Delivery is gated by the device's MQTT
 subscription: only devices subscribed to the delivery topic receive the
-message. Each client's subscription filters are cached in its per-client
-pull-state row (maintained from the session subscribe/unsubscribe hooks,
-re-read from EMQX's own subscription tables `emqx_broker:subscriptions/1`
-on session resume, and used as a fallback when the cache is empty); the
-plugin keeps no global subscription mirror. Devices are addressed by
-`ProductKey` + `DeviceName`, derived from the MQTT username
-(`ProductKey-DeviceName`) via EMQX namespace attributes.
+message. For QoS 1, the plugin caches confirmed subscriptions per client.
+Subscription and unsubscription hooks update the cache. A resumed session
+supplies its subscription snapshot. For clients already online at plugin
+startup, the plugin reads the current subscriptions on first observation.
+An empty cache means the client has no confirmed filters.
+
+Devices are addressed by `ProductKey` + `DeviceName`, derived from the
+MQTT username (`ProductKey-DeviceName`) via EMQX namespace attributes.
 
 Listener mountpoints and `namespace_as_mountpoint` are not supported:
 with either configured, the topic filters in EMQX's subscription tables
@@ -33,16 +34,13 @@ unmounted delivery topics.
 - Delivers one message to an explicit device list (up to `max_device_count`,
   default 10,000 per call).
 - Payload can be inline (`MessageContent`, Base64) or referenced by a
-  pre-registered `MessageId` to avoid re-uploading large payloads.
-- Delivery is asynchronous: all API writes are funnelled to a core node.
-  QoS=1 is accepted into a bounded node-local intake queue, so a `200`
-  means in-memory acceptance, not durability; the promoter then commits
-  the message and delivery rows to mria, appends the per-device index and
-  broadcasts a per-node trigger, and the node serving each device claims
-  and delivers the entry through its pull shards. QoS=0 BatchPub data is
-  sent only to the nodes hosting the target devices; PubBroadcast (no
-  device list) is broadcast in full to every node's pull shards. Online
-  delivery completes asynchronously.
+  `MessageId` from RegisterMessage or an earlier QoS 1 BatchPub.
+- Set `MessageExpiryInterval` in seconds to shorten a QoS 1 batch's lifetime.
+  Each batch has its own deadline, even when batches share a `MessageId`.
+- On QoS 1 success, the message is stored and its `MessageId` is immediately
+  reusable. The core accepts the delivery into a bounded local queue.
+  Delivery to devices proceeds asynchronously.
+- QoS 0 sends the payload only to nodes hosting the target devices.
 
 ### RegisterMessage
 
@@ -57,18 +55,19 @@ unmounted delivery topics.
 | QoS | Online devices | Offline devices |
 |-----|----------------|-----------------|
 | 0 | Delivered asynchronously | Skipped, nothing stored |
-| 1 | Delivered asynchronously, PUBACK tracked | Stored with TTL, replayed automatically on reconnect |
+| 1 | Delivered asynchronously, PUBACK tracked | Stored through the grace period for eligible subscriptions |
 
 - QoS=1 stores one shared message record plus one delivery record per
-  call. The delivery is deleted once all target devices acknowledge, or
-  when it expires.
+  call. Devices must subscribe before the batch expires. The plugin allows
+  60 more seconds for eligible pulls and removes the delivery after all
+  targets acknowledge it or when cleanup runs after that grace period.
 - Delivery QoS follows the device subscription: the effective QoS is
   `min(publish, subscription)`. Devices subscribed at QoS=0 receive the
   message at QoS=0 and the delivery is considered complete when it is
   handed to the channel process; this path is at-most-once with respect
   to the client actually observing the publish. Devices subscribed at
-  QoS=1 receive it at QoS=1 and the delivery is removed once the PUBACK
-  arrives.
+  QoS=1 or QoS=2 receive a QoS=1 batch at QoS=1. The plugin tracks
+  each target until it receives the PUBACK or reclaims the batch.
 - BatchPub QoS=1 is at-least-once: a lost ack or a reconnect/takeover race
   can redeliver a message, so clients must tolerate duplicates. QoS=0 can
   also duplicate during the session-takeover window, although delivery is
@@ -80,7 +79,8 @@ unmounted delivery topics.
   pending index is a derived cache in the core index shards, rebuilt from
   Mnesia on restart. Replicant nodes keep no delivery storage; a device
   reconnecting to any node pulls its pending messages from a core node
-  after subscribing.
+  after subscribing. For a persistent or resumed session, the plugin waits
+  for the first PINGREQ. See the [session requirements](USAGE.md#session-requirements).
 - Core nodes keep the authoritative Mnesia copies, so records survive
   the loss of the node that received the API call.
 
@@ -92,11 +92,10 @@ unmounted delivery topics.
    nodes hosting the BatchPub device list; every node for PubBroadcast)
    and sends the full delivery data to those nodes only; each node's pull
    shards check online + subscription and deliver directly.
-4. QoS=1: the request is accepted into the bounded node-local intake
-   queue; the promoter drains it, commits the message and delivery rows in
-   a single mria transaction (the durability point), appends the
-   per-device index to the owning index shard, then broadcasts a pure
-   trigger per (product, template). Each node's pull shards claim their
+4. For QoS 1, the core stores or reuses the message, queues the delivery
+   and returns the stored ID. The promoter commits delivery rows in
+   batches, updates the per-device index and broadcasts a trigger per
+   (product, template). Each node's pull shards claim their
    devices' queue entries, deliver to the local channel and track pending
    acks.
 
@@ -114,7 +113,7 @@ pending-delivery quotas (429 `QuotaExceeded`).
 |-----------|---------|-------------|
 | `broadcast_topic` | `/sys/broadcast/${productKey}` | PubBroadcast topic template |
 | `batch_topic` | `/${productKey}/${deviceName}/user/get` | BatchPub topic template |
-| `msg_ttl` | `15d` | Message and delivery record TTL |
+| `msg_ttl` | `15d` | Default message lifetime and maximum BatchPub `MessageExpiryInterval` |
 | `cleanup_interval` | `60s` | Expiry scan interval |
 | `max_device_count` | `10000` | Max devices per BatchPub call |
 | `max_message_size_broadcast` | `65536` | Max PubBroadcast payload bytes |

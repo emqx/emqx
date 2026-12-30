@@ -8,7 +8,9 @@
 %% keeps bounded logging on older EMQX versions. At most one log per message
 %% type is emitted in each configured log-throttling window.
 
--export([init/0, allow/1]).
+-include_lib("emqx/include/logger.hrl").
+
+-export([init/0, allow/1, pull_timeout/4]).
 
 -define(KEY(Msg), {?MODULE, Msg}).
 -define(LAST_LOG, 1).
@@ -26,7 +28,8 @@ init() ->
         [
             bcast_batch_pub_device_quota_exceeded,
             bcast_batch_pub_global_quota_exceeded,
-            bcast_batch_pub_intake_busy
+            bcast_batch_pub_intake_busy,
+            bcast_expired_pull_timeout
         ]
     ),
     persistent_term:put({?MODULE, window_ms}, WindowMs),
@@ -35,6 +38,21 @@ init() ->
         erlang:monotonic_time(millisecond)
     ),
     ok.
+
+pull_timeout(PK, DN, Did, ExpiresAt) ->
+    case allow(bcast_expired_pull_timeout) of
+        {true, Suppressed} ->
+            ?SLOG(error, #{
+                msg => "bcast_expired_pull_timeout",
+                product_key => PK,
+                clientid => DN,
+                delivery_id => Did,
+                expires_at => ExpiresAt,
+                suppressed => Suppressed
+            });
+        false ->
+            ok
+    end.
 
 %% @doc Return `{true, SuppressedSinceLastLog}' for the first message in a
 %% window, otherwise `false'. The caller must check `logger:allow/2' first so

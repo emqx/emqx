@@ -22,6 +22,7 @@
     lookup_devices_by_product/1,
     on_client_connected/2,
     on_client_disconnected/3,
+    on_client_subscribe/3,
     on_session_subscribed/3,
     on_session_unsubscribed/3,
     on_session_resumed/2,
@@ -29,6 +30,7 @@
     on_message_acked/2,
     get_product_key/1,
     msg_epoch/1,
+    deleting_msg_id/1,
     ready_cores/0,
     unready_core_nodes/0,
     is_ready_core/1,
@@ -307,6 +309,7 @@ rpc_core_cast(Mod, Fun, Args) ->
 hook() ->
     ok = emqx_hooks:put('client.connected', {?MODULE, on_client_connected, []}, ?HP_HIGHEST),
     ok = emqx_hooks:put('client.disconnected', {?MODULE, on_client_disconnected, []}, ?HP_HIGHEST),
+    ok = emqx_hooks:put('client.subscribe', {?MODULE, on_client_subscribe, []}, ?HP_HIGHEST),
     ok = emqx_hooks:put('session.subscribed', {?MODULE, on_session_subscribed, []}, ?HP_HIGHEST),
     ok = emqx_hooks:put(
         'session.unsubscribed', {?MODULE, on_session_unsubscribed, []}, ?HP_HIGHEST
@@ -319,6 +322,7 @@ hook() ->
 unhook() ->
     ok = emqx_hooks:del('client.connected', {?MODULE, on_client_connected}),
     ok = emqx_hooks:del('client.disconnected', {?MODULE, on_client_disconnected}),
+    ok = emqx_hooks:del('client.subscribe', {?MODULE, on_client_subscribe}),
     ok = emqx_hooks:del('session.subscribed', {?MODULE, on_session_subscribed}),
     ok = emqx_hooks:del('session.unsubscribed', {?MODULE, on_session_unsubscribed}),
     ok = emqx_hooks:del('session.resumed', {?MODULE, on_session_resumed}),
@@ -581,12 +585,8 @@ create_ets_tables() ->
     emqx_bcast_utils:ensure_ets(?TAB_MSG_EPOCH, ?BCAST_MSG_EPOCH_OPTS),
     ok.
 
-%% Node-local delete epoch of one content hash. Admission stamps the epoch
-%% it observed on the intake entry; promotion drops an entry whose stamped
-%% epoch is older than the current one. That is what makes Delete Message
-%% linearize against entries that were already sitting in an intake queue,
-%% including a hash group that mixes entries admitted before and after the
-%% delete (the decision is per entry, not per group).
+%% Each pending delivery carries its content hash's local delete epoch.
+%% Check each entry separately when a batch spans a delete and a new publish.
 -spec msg_epoch(binary()) -> non_neg_integer().
 msg_epoch(Hash) ->
     try ets:lookup_element(?TAB_MSG_EPOCH, Hash, 2) of
@@ -595,9 +595,19 @@ msg_epoch(Hash) ->
         _:_ -> 0
     end.
 
--spec bump_msg_epoch(binary()) -> non_neg_integer().
-bump_msg_epoch(Hash) ->
-    ets:update_counter(?TAB_MSG_EPOCH, Hash, {2, 1}, {Hash, 0}).
+-spec deleting_msg_id(binary()) -> binary() | undefined.
+deleting_msg_id(Hash) ->
+    ets:lookup_element(?TAB_MSG_EPOCH, Hash, 3, undefined).
+
+-type delete_target() :: binary() | {binary(), binary()}.
+
+-spec bump_msg_epoch(delete_target()) -> non_neg_integer().
+bump_msg_epoch(Hash) when is_binary(Hash) ->
+    ets:update_counter(?TAB_MSG_EPOCH, Hash, {2, 1}, {Hash, 0, undefined});
+bump_msg_epoch({Hash, MsgId}) ->
+    %% Publish the target before admitting requests under the new epoch.
+    ets:update_element(?TAB_MSG_EPOCH, Hash, {3, MsgId}, {Hash, 0, undefined}),
+    bump_msg_epoch(Hash).
 
 %% Bump the epoch on every running core before a message's rows are removed.
 %% An unreachable core could still promote an entry admitted before the
@@ -611,14 +621,10 @@ bump_msg_epoch(Hash) ->
 %% they only reconcile residual index and storage rows. The exposure is
 %% bounded by the delete's own duration and only affects requests that were
 %% in flight against that content at that moment.
--spec bump_msg_epoch_everywhere(binary()) -> ok | {error, term()}.
-bump_msg_epoch_everywhere(Hash) ->
-    %% Every *running* core, not only the ready ones: the epoch is what stops
-    %% an in-flight intake entry from re-creating the content we are deleting.
-    %% A core whose plugin is not ready cannot be told about it, and skipping
-    %% it would let a stale plugin recreate the message behind a "successful"
-    %% delete - so it must make the delete fail loudly (the documented 500)
-    %% instead of being silently left out.
+-spec bump_msg_epoch_everywhere(delete_target()) -> ok | {error, term()}.
+bump_msg_epoch_everywhere(Target) ->
+    %% Include every running core, even if its plugin is still starting.
+    %% Each core must invalidate queued deliveries before deletion proceeds.
     Nodes = lists:usort([node() | mria_core_nodes()]),
     %% Every leg runs concurrently and each one is bounded by the request
     %% budget (emqx_bcast_utils:api_rpc_timeout_ms/0), not by the generic 15s
@@ -627,18 +633,18 @@ bump_msg_epoch_everywhere(Hash) ->
     %% budget expires - so a sequential fan-out with a 15s leg would let the
     %% framework, not the plugin, decide the outcome, after some cores had
     %% already advanced their epoch for this hash.
-    Results = parallel_legs(fun(Node) -> bump_msg_epoch_on(Node, Hash) end, Nodes),
+    Results = parallel_legs(fun(Node) -> bump_msg_epoch_on(Node, Target) end, Nodes),
     case [N || {N, Result} <- Results, Result =/= true] of
         [] -> ok;
         Failed -> {error, {epoch_bump_failed, Failed}}
     end.
 
-bump_msg_epoch_on(Node, Hash) when Node =:= node() ->
-    _ = bump_msg_epoch(Hash),
+bump_msg_epoch_on(Node, Target) when Node =:= node() ->
+    _ = bump_msg_epoch(Target),
     true;
-bump_msg_epoch_on(Node, Hash) ->
+bump_msg_epoch_on(Node, Target) ->
     Timeout = epoch_bump_timeout_ms(),
-    try emqx_rpc:call(?MODULE, Node, ?MODULE, bump_msg_epoch, [Hash], Timeout) of
+    try emqx_rpc:call(?MODULE, Node, ?MODULE, bump_msg_epoch, [Target], Timeout) of
         {badrpc, _} -> false;
         _ -> true
     catch
@@ -834,14 +840,22 @@ lookup_devices_by_product(ProductKey) ->
 %%--------------------------------------------------------------------
 
 -spec on_client_connected(map(), term()) -> {ok, map()}.
-on_client_connected(ClientInfo, _ConnInfo) ->
+on_client_connected(ClientInfo, ConnInfo) ->
     safe_hook(fun() ->
         #{clientid := ClientId} = ClientInfo,
         Pid = self(),
         ProductKey = get_product_key(ClientInfo),
-        emqx_bcast_pull_shard:cast_client(
-            ProductKey, ClientId, {client_connected, ClientId, Pid, ProductKey}
-        )
+        Persistent = maps:get(expiry_interval, ConnInfo, 0) > 0,
+        Event =
+            case erase({?MODULE, resume}) of
+                {ClientId, ProductKey, At, Subs} ->
+                    {client_connected, ClientId, Pid, ProductKey, At, Subs};
+                _ when Persistent ->
+                    {client_connected, ClientId, Pid, ProductKey, emqx_bcast_utils:now_sec(), #{}};
+                _ ->
+                    {client_connected, ClientId, Pid, ProductKey}
+            end,
+        emqx_bcast_pull_shard:cast_client(ProductKey, ClientId, Event)
     end),
     {ok, ClientInfo}.
 
@@ -857,6 +871,15 @@ on_client_disconnected(ClientInfo, _Reason, _ConnInfo) ->
         emqx_bcast_ack_shard:client_down(ProductKey, ClientId)
     end),
     ok.
+
+-spec on_client_subscribe(map(), term(), list()) -> {ok, list()}.
+on_client_subscribe(ClientInfo, _Props, Filters) ->
+    safe_hook(fun() ->
+        emqx_bcast_pull_shard:before_subscribe(
+            get_product_key(ClientInfo), maps:get(clientid, ClientInfo)
+        )
+    end),
+    {ok, Filters}.
 
 -spec on_session_subscribed(map(), emqx_types:topic() | emqx_types:share(), map()) -> ok.
 on_session_subscribed(ClientInfo, TopicFilter, SubOpts) ->
@@ -874,7 +897,8 @@ on_session_subscribed(ClientInfo, TopicFilter, SubOpts) ->
                 emqx_bcast_pull_shard:cast_client(
                     ProductKey,
                     ClientId,
-                    {topic_added, ClientId, Pid, ProductKey, TopicFilter, Qos}
+                    {topic_added, ClientId, Pid, ProductKey, TopicFilter, Qos,
+                        emqx_bcast_utils:now_sec(), maps:get(sub_props, SubOpts, #{})}
                 );
             unknown ->
                 ?SLOG(warning, #{
@@ -904,20 +928,15 @@ on_session_unsubscribed(ClientInfo, TopicFilter, _SubOpts) ->
     ok.
 
 -spec on_session_resumed(map(), term()) -> ok.
-on_session_resumed(ClientInfo, _SessionInfo) ->
+on_session_resumed(ClientInfo, SessionInfo) ->
     safe_hook(fun() ->
         #{clientid := ClientId} = ClientInfo,
-        Pid = self(),
         ProductKey = get_product_key(ClientInfo),
-        %% Completeness: the pools are sharded by clientid; casting to
-        %% the old single registered name would hit a non-existent process
-        %% and silently drop the resume signal (session resume would never
-        %% re-arm a want_next). Resume restores the session's
-        %% subscriptions without re-firing session.subscribed, so the pull
-        %% shard re-syncs its cached filters here.
-        emqx_bcast_pull_shard:cast_client(
-            ProductKey, ClientId, {resume, ClientId, Pid, ProductKey}
-        )
+        At = emqx_bcast_utils:now_sec(),
+        %% The channel registers after session.resumed. Preserve the time and
+        %% filters until client.connected registers this channel.
+        Subs = maps:get(subscriptions, SessionInfo, undefined),
+        put({?MODULE, resume}, {ClientId, ProductKey, At, Subs})
     end),
     ok.
 

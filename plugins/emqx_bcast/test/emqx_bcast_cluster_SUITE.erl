@@ -96,7 +96,8 @@ wait_until(Fun, Attempts) when Attempts > 0 ->
         true ->
             true;
         _ ->
-            ct:sleep(100),
+            %% Peer nodes run without a Common Test controller.
+            timer:sleep(100),
             wait_until(Fun, Attempts - 1)
     end;
 wait_until(_Fun, 0) ->
@@ -151,6 +152,27 @@ settle_cluster(Nodes) ->
     emqx_bcast_test_cluster:wait_ready(Nodes, Nodes).
 
 %% tests
+
+-doc "A second core can reuse an inline MessageId while the first core has promotion paused.".
+t_immediate_reuse_on_another_core(Config) ->
+    [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([N1, N2]),
+    Args = [emqx_bcast_sup, emqx_bcast_promoter],
+    ok = erpc:call(N1, supervisor, terminate_child, Args),
+    try
+        {ok, 200, _, #{<<"MessageId">> := Id}} = api_call(N1, #{
+            <<"Action">> => <<"BatchPub">>,
+            <<"ProductKey">> => <<"default">>,
+            <<"DeviceName">> => [<<"first">>],
+            <<"Qos">> => 1,
+            <<"MessageExpiryInterval">> => 120,
+            <<"MessageContent">> => base64:encode(?PAYLOAD)
+        }),
+        ok = publish_message(N2, <<"default">>, [<<"second">>], Id, 1),
+        ?assertEqual(1, erpc:call(N1, emqx_bcast_intake, depth, []))
+    after
+        {ok, _} = erpc:call(N1, supervisor, restart_child, Args)
+    end.
 
 -doc "A remote intake batch moving to a local shard during recount is charged once.".
 t_quota_remote_handoff(Config) ->
@@ -1219,127 +1241,56 @@ t_plugin_roll_restart_under_qos1_load(Config) ->
     ?assertEqual(Count, node_metric(N1, <<"batch_pub_qos1_acked">>) - A0),
     emqtt:stop(C2).
 
--doc "High-concurrency reuse of one MessageId across multiple cores must not\n"
-"exhaust distributed Mnesia transaction retries. Every request has a unique\n"
-"delivery and device set, leaving the message/hash rows as the only shared\n"
-"promotion state.".
+-doc "Concurrent BatchPub requests on both cores retain the longest deadline for one message.".
 t_concurrent_same_message_reuse_across_cores(Config) ->
-    [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
-    settle_cluster([N1, N2]),
-    Payload = <<"cluster-reuse-hot-message">>,
-    Hash = crypto:hash(sha256, Payload),
-    ApiMsgId = emqx_bcast_utils:gen_api_uuid(),
-    MsgId = emqx_bcast_utils:gen_guid(),
-    ok = erpc:call(N1, emqx_bcast_storage, create_message, [
-        ApiMsgId, MsgId, Hash, Payload
-    ]),
-    ?assert(
-        wait_until(
-            fun() ->
-                erpc:call(
-                    N2,
-                    mnesia,
-                    dirty_read,
-                    [bcast_message, MsgId]
-                ) =/= []
+    [N1, N2] = Nodes = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster(Nodes),
+    Base = #{
+        <<"Action">> => <<"BatchPub">>,
+        <<"ProductKey">> => <<"PREUSECLUSTER">>,
+        <<"Qos">> => 1
+    },
+    {ok, 200, _, #{<<"MessageId">> := Id}} = api_call(N1, Base#{
+        <<"DeviceName">> => [<<"first">>],
+        <<"MessageContent">> => base64:encode(<<"cluster-reuse-hot-message">>),
+        <<"MessageExpiryInterval">> => 1
+    }),
+    Publish = fun(I) ->
+        Node =
+            case I rem 2 of
+                0 -> N1;
+                1 -> N2
             end,
-            100
-        )
-    ),
-    Workers = 32,
-    DevicesPerRequest = 241,
-    Indexed = lists:zip(lists:seq(1, Workers), [
-        reuse_cluster_promotion_entry(
-            ApiMsgId,
-            MsgId,
-            Hash,
-            Payload,
-            I,
-            DevicesPerRequest
-        )
-     || I <- lists:seq(1, Workers)
-    ]),
-    Specs = [
-        {Index,
-            case Index rem 2 of
-                0 -> N2;
-                1 -> N1
-            end,
-            Entry}
-     || {Index, Entry} <- Indexed
-    ],
-    Results = run_cluster_promotions(Specs),
-    ct:pal("cross-core same-MessageId promotion results: ~p", [Results]),
-    ?assertEqual(
-        [],
-        [Result || Result <- Results, Result =/= {ok, [ok]}]
-    ).
-
-reuse_cluster_promotion_entry(ApiMsgId, MsgId, Hash, Payload, Worker, DeviceCount) ->
-    Now = emqx_bcast_utils:now_sec(),
-    #{
-        payload => Payload,
-        hash => Hash,
-        api_msg_id => ApiMsgId,
-        msg_id => MsgId,
-        delivery_id => emqx_bcast_utils:gen_guid(),
-        product_key => <<"PREUSECLUSTER">>,
-        topic_template => <<"reuse/${productKey}/${deviceName}">>,
-        devices => [
-            iolist_to_binary(io_lib:format("CL-REUSE-~B-~B", [Worker, I]))
-         || I <- lists:seq(1, DeviceCount)
+        Devices = [
+            iolist_to_binary(io_lib:format("CL-REUSE-~B-~B", [I, J]))
+         || J <- lists:seq(1, 241)
         ],
-        created_at => Now,
-        expires_at => Now + 3600,
-        epoch => 0,
-        can_create => false
-    }.
-
-run_cluster_promotions(Specs) ->
-    Parent = self(),
-    Workers = [
-        begin
-            Pid = spawn(fun() ->
-                Parent ! {promotion_ready, Index, self()},
-                receive
-                    go ->
-                        Result =
-                            try erpc:call(Node, emqx_bcast_storage, promote_batch, [[Entry]]) of
-                                Promoted -> Promoted
-                            catch
-                                Class:Reason -> {error, {Class, Reason}}
-                            end,
-                        Parent ! {promotion_result, Index, Result}
-                end
-            end),
-            {Index, Pid}
-        end
-     || {Index, Node, Entry} <- Specs
-    ],
-    wait_cluster_promotions_ready(length(Workers)),
-    lists:foreach(fun({_Index, Pid}) -> Pid ! go end, Workers),
-    Results = collect_cluster_promotion_results(length(Workers), #{}),
-    [maps:get(Index, Results) || {Index, _Node, _Entry} <- Specs].
-
-wait_cluster_promotions_ready(0) ->
-    ok;
-wait_cluster_promotions_ready(N) ->
-    receive
-        {promotion_ready, _Index, _Pid} ->
-            wait_cluster_promotions_ready(N - 1)
-    after 10000 ->
-        ct:fail(promotion_worker_ready_timeout)
-    end.
-
-collect_cluster_promotion_results(0, Acc) ->
-    Acc;
-collect_cluster_promotion_results(N, Acc) ->
-    receive
-        {promotion_result, Index, Result} ->
-            collect_cluster_promotion_results(N - 1, maps:put(Index, Result, Acc))
-    after 60000 ->
-        ct:fail({promotion_result_timeout, maps:size(Acc)})
-    end.
+        Interval = I + 60,
+        Before = erlang:system_time(second),
+        {ok, 200, _, #{
+            <<"MessageId">> := Id,
+            <<"ExpiresAt">> := End,
+            <<"MessageExpiryInterval">> := Interval
+        }} = api_call(Node, Base#{
+            <<"DeviceName">> => Devices,
+            <<"MessageId">> => Id,
+            <<"MessageExpiryInterval">> => Interval
+        }),
+        ?assert(End >= Before + Interval),
+        ?assert(End =< erlang:system_time(second) + Interval),
+        End
+    end,
+    Latest = lists:max(emqx_utils:pmap(Publish, lists:seq(1, 32), 60000)),
+    lists:foreach(
+        fun(Node) ->
+            {ok, Guid} = erpc:call(Node, emqx_bcast_id, resolve_message_id, [Id]),
+            ?assertMatch(
+                {ok, #bcast_message{api_msg_id = Id, expires_at = Latest}},
+                erpc:call(Node, emqx_bcast_storage, lookup_message, [Guid])
+            )
+        end,
+        Nodes
+    ).
 
 publish_message(Node, PK, Devices, MessageId, Qos) ->
     Body =
@@ -1363,3 +1314,241 @@ publish_message(Node, PK, Devices, MessageId, Qos) ->
         end,
     {ok, 200, _, _} = api_call(Node, Body),
     ok.
+
+-doc "Expiry on the first core reaches the device pull shard on the second core.".
+t_expired_remote_pull_after_timeout(Config) ->
+    [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([N1, N2]),
+    PK = <<"default">>,
+    DN = device_on_node(N1, N1, PK, 0),
+    Key = {PK, DN},
+    C = connect(N2, DN),
+    ?assert(
+        wait_until(
+            fun() ->
+                erpc:call(N1, emqx_cm, lookup_channels, [DN]) =/= [] andalso
+                    erpc:call(N2, emqx_bcast, lookup_device, [Key]) =/= {error, not_found}
+            end,
+            100
+        )
+    ),
+    {ok, 200, _, #{<<"ExpiresAt">> := End}} = api_call(N1, #{
+        <<"Action">> => <<"BatchPub">>,
+        <<"ProductKey">> => PK,
+        <<"DeviceName">> => [DN],
+        <<"MessageContent">> => base64:encode(?PAYLOAD),
+        <<"MessageExpiryInterval">> => 30,
+        <<"Qos">> => 1
+    }),
+    ?assert(
+        wait_until(
+            fun() -> erpc:call(N1, emqx_bcast_index_owner, pending_count_for, [Key]) =:= 1 end, 100
+        )
+    ),
+    Shard = erpc:call(N2, emqx_bcast_pull_shard, shard_of, [PK, DN]),
+    Name = erpc:call(N2, emqx_bcast_pull_shard, shard_name, [Shard]),
+    Index = erpc:call(N1, emqx_bcast_index_owner, shard_of, [Key]),
+    Owner = list_to_atom("emqx_bcast_index_owner_" ++ integer_to_list(Index)),
+    ok = erpc:call(N2, emqx_bcast_log_throttle, init, []),
+    ok = erpc:call(N2, sys, suspend, [Name]),
+    try
+        {ok, _, _} = sub(C, topic(DN)),
+        ?assert(erpc:call(N2, emqx_bcast_utils, now_sec, []) < End),
+        ok = erpc:call(N1, ?MODULE, cleanup_with_suspended_owner, [Owner, End])
+    after
+        ok = erpc:call(N2, sys, resume, [Name])
+    end,
+    ?assert(
+        wait_until(
+            fun() ->
+                erpc:call(N2, fun() ->
+                    Ref = persistent_term:get(
+                        {emqx_bcast_log_throttle, bcast_expired_pull_timeout}
+                    ),
+                    atomics:get(Ref, 1) > 0
+                end)
+            end,
+            50
+        )
+    ),
+    ?assertEqual([], recv(1, 500)),
+    emqtt:stop(C).
+
+cleanup_with_suspended_owner(Owner, End) ->
+    ok = meck:new(emqx_bcast_utils, [passthrough, no_link]),
+    try
+        meck:expect(emqx_bcast_utils, now_sec, fun() -> End + 61 end),
+        cleanup_while_suspended(Owner),
+        _ = sys:get_state(Owner),
+        ok = emqx_bcast_storage:cleanup_expired(),
+        ?assertEqual(0, mnesia:table_info(bcast_msg, size))
+    after
+        meck:unload(emqx_bcast_utils)
+    end.
+
+cleanup_while_suspended(Owner) ->
+    ok = sys:suspend(Owner),
+    try
+        ok = emqx_bcast_storage:cleanup_expired(),
+        ?assertEqual(1, mnesia:table_info(bcast_msg, size))
+    after
+        ok = sys:resume(Owner)
+    end.
+
+-doc "A delayed release from the previous node cannot cancel a reused local claim tag.".
+t_claim_tag_after_node_change(Config) ->
+    check_delayed_release(Config, tag).
+
+-doc "An old node timing out an ACK must not release the new node's pending delivery.".
+t_claim_release_after_node_change(Config) ->
+    check_delayed_release(Config, delivery).
+
+check_delayed_release(Config, Kind) ->
+    [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([N1, N2]),
+    PK = <<"default">>,
+    DN = device_on_node(N1, N1, PK, 0),
+    Key = {PK, DN},
+    Owner = emqx_bcast_index_owner,
+    ok = publish_message(N1, PK, [DN], undefined, 1),
+    ?assert(wait_until(fun() -> erpc:call(N1, Owner, pending_count_for, [Key]) =:= 1 end, 100)),
+    Tag = 41,
+    Claim = #{product_key => PK, clientid => DN, topics => [{topic(DN), 1}], claim_tag => Tag},
+    Take = fun(Node) ->
+        [{DN, {ok, [#{delivery_id := Id}]}}] =
+            erpc:call(Node, emqx_bcast_storage, claim_want_next_batch, [[Claim#{restage => true}]]),
+        Id
+    end,
+    Did = Take(N1),
+    Did = Take(N2),
+    ok = erpc:call(N1, fun() ->
+        case Kind of
+            tag ->
+                Entries = [{PK, DN, Tag}],
+                ok = Owner:release_client_claims_async(Entries),
+                ok = Owner:release_client_claims_sync(Entries),
+                Owner:release_client_claims(PK, DN, Tag);
+            delivery ->
+                ok = Owner:release_claims_async([{PK, DN, Did}]),
+                ?assertMatch(
+                    {ok, [{Did, {pending, _, Tag}}]}, Owner:device_delivery_entries(Key)
+                ),
+                Owner:release_claim(PK, DN, Did)
+        end
+    end),
+    ?assertMatch(
+        {ok, [{Did, {pending, _, Tag}}]}, erpc:call(N1, Owner, device_delivery_entries, [Key])
+    ),
+    ok = erpc:call(N2, Owner, release_client_claims_sync, [[{PK, DN, Tag}]]),
+    ?assertEqual({ok, [{Did, stored}]}, erpc:call(N1, Owner, device_delivery_entries, [Key])).
+
+-doc "An RPC timeout before the release reaches the owner falls back to a tagged cast.".
+t_remote_release_timeout(Config) ->
+    check_release_timeout(Config, false).
+
+-doc "Losing both remote release attempts does not prevent the pull worker from rearming.".
+t_remote_release_fallback_failure(Config) ->
+    check_release_timeout(Config, true).
+
+check_release_timeout(Config, LoseCast) ->
+    [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([N1, N2]),
+    PK = <<"default">>,
+    DN = device_on_node(N1, N1, PK, 0),
+    Key = {PK, DN},
+    Owner = emqx_bcast_index_owner,
+    ok = publish_message(N1, PK, [DN], undefined, 1),
+    ?assert(wait_until(fun() -> erpc:call(N1, Owner, pending_count_for, [Key]) =:= 1 end, 100)),
+    Claim = #{product_key => PK, clientid => DN, topics => [{topic(DN), 1}], claim_tag => 41},
+    [{DN, {ok, [#{delivery_id := Did}]}}] =
+        erpc:call(N2, emqx_bcast_storage, claim_want_next_batch, [[Claim]]),
+    ok = erpc:call(N2, fun() ->
+        Caller = self(),
+        ok = meck:new(emqx_rpc, [passthrough, no_link]),
+        try
+            ok = meck:expect(emqx_rpc, call, fun
+                (
+                    _,
+                    Node,
+                    emqx_bcast_index_owner,
+                    local_handle,
+                    [_, {release_client_claims_batch, _}, _],
+                    _
+                ) when
+                    Node =:= N1
+                ->
+                    Caller ! timeout_injected,
+                    {badrpc, timeout};
+                (M, Node, Mod, F, Args, Timeout) ->
+                    meck:passthrough([M, Node, Mod, F, Args, Timeout])
+            end),
+            case LoseCast of
+                false ->
+                    ok = Owner:release_client_claims_sync([{PK, DN, 41}]);
+                true ->
+                    ok = meck:expect(emqx_rpc, cast, fun
+                        (Node, emqx_bcast_index_owner, local_cast, [_, {release_batch, _}]) when
+                            Node =:= N1
+                        ->
+                            Caller ! cast_failed,
+                            meck:exception(error, injected_cast_failure);
+                        (Node, M, F, Args) ->
+                            meck:passthrough([Node, M, F, Args])
+                    end),
+                    check_release_rearm(PK, DN),
+                    receive
+                        cast_failed -> ok
+                    after 0 -> error(no_fallback_cast)
+                    end
+            end,
+            receive
+                timeout_injected -> ok
+            after 0 -> error(no_release_rpc)
+            end
+        after
+            meck:unload(emqx_rpc)
+        end
+    end),
+    case LoseCast of
+        true ->
+            ?assertMatch(
+                {ok, [{Did, {pending, _, 41}}]},
+                erpc:call(N1, Owner, device_delivery_entries, [Key])
+            );
+        false ->
+            ?assert(
+                wait_until(
+                    fun() ->
+                        erpc:call(N1, Owner, device_delivery_entries, [Key]) =:=
+                            {ok, [{Did, stored}]}
+                    end,
+                    40
+                )
+            )
+    end.
+
+check_release_rearm(PK, DN) ->
+    Shard = emqx_bcast_pull_shard:shard_of(PK, DN),
+    Tab = emqx_bcast_pull_shard:tab(Shard, bcast_client_state),
+    Key = {PK, DN},
+    _ = emqx_bcast:register_device(PK, DN, self()),
+    try
+        true = ets:insert(Tab, #bcast_client_state{
+            key = Key, clientid = DN, product_key = PK, pid = self(), topics = [{topic(DN), 1}]
+        }),
+        ok = emqx_bcast_pull_shard:do_release_tags_confirm(Shard, [{DN, 41, PK}]),
+        ?assert(
+            wait_until(
+                fun() ->
+                    case ets:lookup(Tab, Key) of
+                        [#bcast_client_state{rearm_at = {_, residual}}] -> true;
+                        _ -> false
+                    end
+                end,
+                40
+            )
+        )
+    after
+        emqx_bcast:unregister_device(PK, DN, self()),
+        ets:delete(Tab, Key)
+    end.

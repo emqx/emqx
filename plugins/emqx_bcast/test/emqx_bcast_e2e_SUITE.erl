@@ -14,18 +14,30 @@
 
 -define(PAYLOAD, <<"e2e_test_payload">>).
 
-all() -> emqx_common_test_helpers:all(?MODULE).
+all() -> [{group, regular}, {group, durable_sessions}].
+
+groups() ->
+    Durable = [t_batch_pub_durable_subscription],
+    [
+        {regular, [], emqx_common_test_helpers:all(?MODULE) -- Durable},
+        {durable_sessions, [], Durable}
+    ].
 
 -define(EMQX_CONF, #{
     <<"listeners">> => #{<<"tcp">> => #{<<"default">> => #{<<"acceptors">> => 4}}},
     <<"authorization">> => #{<<"no_match">> => <<"allow">>}
 }).
 
-init_per_suite(Config) ->
-    Apps = emqx_cth_suite:start(
-        [{emqx, ?EMQX_CONF}, mria],
-        #{work_dir => emqx_cth_suite:work_dir(Config)}
-    ),
+init_per_group(Group, Config) ->
+    start_apps(Group, emqx_cth_suite:work_dir(Config), Config).
+
+start_apps(Group, WorkDir, Config) ->
+    Specs =
+        case Group of
+            regular -> [{emqx, ?EMQX_CONF}, mria];
+            durable_sessions -> [emqx_durable_storage, {emqx, "durable_sessions.enable = true"}]
+        end,
+    Apps = emqx_cth_suite:start(Specs, #{work_dir => WorkDir}),
     %% Start the plugin application so it owns the ETS/Mnesia tables, hooks and
     %% metrics registry. This exercises the normal startup path instead of the
     %% suite wiring each resource by hand.
@@ -34,7 +46,10 @@ init_per_suite(Config) ->
     init_test_config(),
     [{apps, Apps} | Config].
 
-end_per_suite(Config) ->
+end_per_group(_Group, Config) ->
+    stop_apps(Config).
+
+stop_apps(Config) ->
     ok = application:stop(emqx_bcast),
     ok = application:stop(prometheus),
     emqx_cth_suite:stop(?config(apps, Config)).
@@ -54,7 +69,17 @@ init_test_config() ->
         delivery_pool_size => 2
     }).
 
-init_per_testcase(_Case, Config) ->
+init_per_testcase(Case, Config0) ->
+    %% CT can select a case directly without running its group callbacks.
+    Config =
+        case ?config(apps, Config0) of
+            undefined ->
+                [Group] = [G || {G, _, Cases} <- groups(), lists:member(Case, Cases)],
+                WorkDir = emqx_cth_suite:work_dir(Case, Config0),
+                start_apps(Group, WorkDir, [{standalone, true} | Config0]);
+            _ ->
+                Config0
+        end,
     %% Start each test case from a clean storage state: async deliveries
     %% from the previous case (unacked QoS1 records, pending index entries,
     %% registered messages) must not leak into the assertions of this one.
@@ -78,7 +103,12 @@ init_per_testcase(_Case, Config) ->
     ],
     emqx_bcast_metrics:init(),
     Config.
-end_per_testcase(_Case, _Config) -> ok.
+
+end_per_testcase(_Case, Config) ->
+    case ?config(standalone, Config) of
+        true -> stop_apps(Config);
+        _ -> ok
+    end.
 
 %% helpers
 
@@ -304,6 +334,691 @@ t_batch_pub_qos1_e2e(_Config) ->
     disconnect(C1),
     disconnect(C2).
 
+-doc "BatchPub returns the expiry in its API response and omits it from MQTT 5 PUBLISH properties.".
+t_batch_pub_expiry_e2e(_Config) ->
+    DN = <<"e2e_expiry">>,
+    C = connect(DN, [{proto_ver, v5}]),
+    try
+        sub_default(C, DN),
+        wait_subscribed(DN, topic(DN)),
+        {ok, 200, _, Resp} = api_call(#{
+            <<"Action">> => <<"BatchPub">>,
+            <<"ProductKey">> => <<"default">>,
+            <<"DeviceName">> => [DN, <<"e2e_expiry_offline">>],
+            <<"MessageContent">> => b64(?PAYLOAD),
+            <<"MessageExpiryInterval">> => 60,
+            <<"Qos">> => 1
+        }),
+        [#{payload := ?PAYLOAD, properties := Props}] = recv(1),
+        ?assertNot(is_map_key('Message-Expiry-Interval', Props)),
+        ?assertMatch(#{<<"MessageExpiryInterval">> := 60, <<"ExpiresAt">> := _}, Resp)
+    after
+        disconnect(C)
+    end.
+
+-doc "A No Local subscription receives a server publication before automatic acknowledgement.".
+t_batch_pub_no_local_qos0(_Config) ->
+    check_delivery_options(<<"nl_auto">>, 1, 0, true, false).
+
+-doc "A No Local subscription receives server publications and can acknowledge both.".
+t_batch_pub_no_local_qos1(_Config) ->
+    check_delivery_options(<<"nl_ack">>, 1, 1, true, false).
+
+-doc "A No Local subscription receives direct QoS 0 publications.".
+t_batch_pub_no_local_direct(_Config) ->
+    check_delivery_options(<<"nl_direct">>, 0, 0, true, false).
+
+-doc "A QoS 2 wildcard subscription cannot upgrade a QoS 1 batch.".
+t_batch_pub_cap_qos1(_Config) ->
+    check_delivery_options(<<"cap_ack">>, 1, 2, false, true).
+
+-doc "A QoS 1 subscription cannot upgrade a QoS 0 batch.".
+t_batch_pub_cap_qos0(_Config) ->
+    check_delivery_options(<<"cap_direct">>, 0, 1, false, true).
+
+check_delivery_options(DN, Pub, Sub, NoLocal, Upgrade) ->
+    Old = emqx_config:get_zone_conf(default, [mqtt, upgrade_qos]),
+    emqx_config:put_zone_conf(default, [mqtt, upgrade_qos], Upgrade),
+    C = connect(DN, [{proto_ver, v5}]),
+    try
+        Filter =
+            case Pub of
+                0 -> topic(DN);
+                1 -> <<"/default/+/user/get">>
+            end,
+        Props = #{'Subscription-Identifier' => 7},
+        {ok, _, [Sub]} = emqtt:subscribe(C, Props, [{Filter, [{nl, NoLocal}, {qos, Sub}]}]),
+        lists:foreach(
+            fun(Payload) ->
+                {ok, 200, _, _} = api_call(#{
+                    <<"Action">> => <<"BatchPub">>,
+                    <<"ProductKey">> => <<"default">>,
+                    <<"DeviceName">> => [DN],
+                    <<"MessageContent">> => b64(Payload),
+                    <<"Qos">> => Pub
+                }),
+                Expected = min(Pub, Sub),
+                ?assertMatch(
+                    [
+                        #{
+                            payload := Payload,
+                            qos := Expected,
+                            properties := #{'Subscription-Identifier' := 7}
+                        }
+                    ],
+                    recv(1)
+                ),
+                wait_pending(DN, 0)
+            end,
+            [<<"first">>, <<"next">>]
+        )
+    after
+        emqx_config:put_zone_conf(default, [mqtt, upgrade_qos], Old),
+        disconnect(C)
+    end.
+
+-doc "A subscription confirmed before expiry remains eligible while the pull shard is busy.".
+t_batch_pub_subscribe_before_expiry(_Config) ->
+    DN = <<"expiry_subscribe">>,
+    C = connect(DN),
+    try
+        {ok, 200, _, _} = api_call(#{
+            <<"Action">> => <<"BatchPub">>,
+            <<"ProductKey">> => <<"default">>,
+            <<"DeviceName">> => [DN],
+            <<"MessageContent">> => b64(?PAYLOAD),
+            <<"Qos">> => 1
+        }),
+        Did = pending_delivery(DN),
+        with_suspended(pull_shard(DN), fun() ->
+            {ok, _, [1]} = sub_default(C, DN),
+            expire_during_grace(Did)
+        end),
+        ?assertMatch([#{payload := ?PAYLOAD, qos := 1}], recv(1))
+    after
+        disconnect(C)
+    end.
+
+expire_during_grace(Did) ->
+    [#bcast_msg{msg_id = MsgId} = D] = mnesia:dirty_read(bcast_msg, Did),
+    [M] = mnesia:dirty_read(bcast_message, MsgId),
+    End = emqx_bcast_utils:now_sec() + 1,
+    ok = mnesia:dirty_write(D#bcast_msg{expires_at = End}),
+    ok = mnesia:dirty_write(M#bcast_message{expires_at = End}),
+    ?assert(wait_until(fun() -> emqx_bcast_utils:now_sec() > End end, 100)),
+    ok = emqx_bcast_storage:cleanup_expired().
+
+-doc "A session that resumes at or after expiry cannot receive the offline batch.".
+t_batch_pub_offline_session(_Config) ->
+    DN = <<"offline_session">>,
+    offline_subscriber(DN),
+    End = publish_expiring(DN, 2),
+    wait_expiry(End),
+    C = connect_persistent(DN),
+    try
+        assert_resumed(C),
+        pong = emqtt:ping(C),
+        ?assertEqual([], recv(1))
+    after
+        disconnect_persistent(C)
+    end.
+
+-doc "A resumed session drains its backlog even when channel registration is delayed.".
+t_batch_pub_resume_before_registration(_Config) ->
+    DN = <<"slow_registration">>,
+    offline_subscriber(DN),
+    _ = publish_expiring(DN, 90),
+    wait_pending(DN, 1),
+    C = emqx_common_test_helpers:with_mock(
+        emqx_cm_registry,
+        register_channel,
+        fun wait_before_live/1,
+        fun() -> connect_persistent(DN) end
+    ),
+    try
+        assert_resumed(C),
+        wait_registered(DN),
+        _ = publish_expiring(DN, 90, <<"next">>),
+        wait_pending(DN, 2),
+        assert_before_ping(),
+        pong = emqtt:ping(C),
+        ?assertMatch([#{payload := ?PAYLOAD, qos := 1}], recv(1)),
+        ?assertMatch([#{payload := <<"next">>, qos := 1}], recv(1)),
+        wait_pending(DN, 0)
+    after
+        disconnect_persistent(C)
+    end.
+
+assert_before_ping() ->
+    receive
+        {publish, Msg} -> ct:fail({delivered_before_ping, Msg})
+    after 300 -> ok
+    end.
+
+%% Let the shard process the resume event and finish any early claim
+%% before the connection manager marks the channel as connected.
+wait_before_live({DN, Pid} = Channel) ->
+    ok = meck:passthrough([Channel]),
+    ?assertNot(emqx_cm:is_channel_connected(Pid)),
+    _ = sys:get_state(pull_shard(DN)),
+    ?assert(wait_until(fun() -> pull_idle(DN) end, 30)),
+    ok.
+
+pull_idle(DN) ->
+    case client_state(DN) of
+        [] -> true;
+        [#bcast_client_state{claim = undefined, inflight = []}] -> true;
+        _ -> false
+    end.
+
+-doc "One SUBSCRIBE with two filters delivers the queued batch once without counting a redelivery.".
+t_batch_pub_multiple_filters(_Config) ->
+    DN = <<"multi_sub">>,
+    _ = publish_expiring(DN, 90),
+    wait_pending(DN, 1),
+    C = connect(DN),
+    try
+        wait_registered(DN),
+        Delivered = metric(<<"batch_pub_qos1_delivered">>),
+        Redelivered = metric(<<"batch_pub_qos1_redelivered">>),
+        with_suspended(pull_shard(DN), fun() ->
+            Filters = [{topic(DN), qos1}, {<<"another/topic">>, qos1}],
+            {ok, _, [1, 1]} = emqtt:subscribe(C, Filters)
+        end),
+        ?assertMatch([#{payload := ?PAYLOAD, qos := 1}], recv(1)),
+        wait_pending(DN, 0),
+        ?assertEqual(Delivered + 1, metric(<<"batch_pub_qos1_delivered">>)),
+        ?assertEqual(Redelivered, metric(<<"batch_pub_qos1_redelivered">>))
+    after
+        disconnect(C)
+    end.
+
+-doc "An exact subscription changed after claim commit cannot change the required ACK.".
+t_batch_pub_change_exact_qos(_Config) ->
+    check_qos_change(<<"change_exact">>, topic(<<"change_exact">>)).
+
+-doc "A wildcard subscription changed after claim commit cannot change the required ACK.".
+t_batch_pub_change_wildcard_qos(_Config) ->
+    check_qos_change(<<"change_wildcard">>, <<"/default/+/user/get">>).
+
+check_qos_change(DN, Filter) ->
+    C = connect(DN, [{proto_ver, v5}, {auto_ack, false}]),
+    Parent = self(),
+    Gate = atomics:new(1, []),
+    Pause = fun(Id) ->
+        case Id =:= DN andalso client_state(DN) of
+            [#bcast_client_state{inflight = [{_, false}]}] ->
+                case atomics:add_get(Gate, 1, 1) of
+                    1 ->
+                        Parent ! {before_send, self()},
+                        receive
+                            proceed -> ok
+                        after 6000 -> error(send_timeout)
+                        end;
+                    _ ->
+                        ok
+                end;
+            _ ->
+                ok
+        end,
+        meck:passthrough([Id])
+    end,
+    try
+        wait_registered(DN),
+        Props = #{'Subscription-Identifier' => 7},
+        {ok, _, [1]} = emqtt:subscribe(C, Props, Filter, qos1),
+        emqx_common_test_helpers:with_mock(emqx_cm, lookup_channels, Pause, fun() ->
+            _ = publish_expiring(DN, 60, <<"one">>),
+            receive
+                {before_send, Worker} ->
+                    try
+                        {ok, _, [0]} = emqtt:subscribe(
+                            C, #{'Subscription-Identifier' => 8}, Filter, qos0
+                        )
+                    after
+                        Worker ! proceed
+                    end
+            after 4000 -> ct:fail(no_send)
+            end,
+            [#{qos := 1, payload := <<"one">>, properties := Props, packet_id := Id}] = recv(1),
+            _ = publish_expiring(DN, 60, <<"two">>),
+            wait_pending(DN, 2),
+            receive
+                {publish, Msg} -> ct:fail({delivered_before_puback, Msg})
+            after 100 -> ok
+            end,
+            ok = emqtt:puback(C, Id),
+            ?assertMatch(
+                [
+                    #{
+                        payload := <<"two">>,
+                        qos := 0,
+                        properties := #{'Subscription-Identifier' := 8}
+                    }
+                ],
+                recv(1)
+            ),
+            wait_pending(DN, 0)
+        end)
+    after
+        disconnect(C)
+    end.
+
+-doc "A late exact QoS 0 filter cannot downgrade a timely wildcard QoS 1 delivery or block the next batch.".
+t_batch_pub_overlapping_subscriptions(_Config) ->
+    DN = <<"late_exact">>,
+    Topic = topic(DN),
+    C = connect(DN, [{proto_ver, v5}]),
+    try
+        wait_registered(DN),
+        with_suspended(pull_shard(DN), fun() ->
+            Props = #{'Subscription-Identifier' => 1},
+            {ok, _, [1]} = emqtt:subscribe(C, Props, <<"/default/+/user/get">>, qos1),
+            End = publish_expiring(DN, 1),
+            wait_pending(DN, 1),
+            wait_expiry(End),
+            {ok, _, [0]} = sub_qos(C, Topic, 0)
+        end),
+        ?assertMatch(
+            [
+                #{
+                    topic := Topic,
+                    payload := ?PAYLOAD,
+                    qos := 1,
+                    properties := #{'Subscription-Identifier' := 1}
+                }
+            ],
+            recv(1)
+        ),
+        _ = publish_expiring(DN, 30, <<"next">>),
+        ?assertMatch([#{topic := Topic, payload := <<"next">>, qos := 1}], recv(1)),
+        wait_pending(DN, 0)
+    after
+        disconnect(C)
+    end.
+
+-doc "The first SUBSCRIBE after plugin startup counts only after broker confirmation.".
+t_batch_pub_cold_subscribe(_Config) ->
+    DN = <<"cold_subscribe">>,
+    C = with_plugin_stopped(fun() -> connect(DN) end),
+    Broker = gproc_pool:pick_worker(broker_pool, {topic(DN), 0}),
+    try
+        with_suspended(Broker, fun() ->
+            subscribe_while_broker_suspended(C, DN)
+        end),
+        receive
+            {sub_done, {ok, _, [1]}} -> ok
+        after 3000 -> ct:fail(no_suback)
+        end,
+        ?assertEqual([], recv(1))
+    after
+        disconnect(C)
+    end.
+
+subscribe_while_broker_suspended(C, DN) ->
+    Parent = self(),
+    spawn(fun() -> Parent ! {sub_done, sub_default(C, DN)} end),
+    wait_subscribed(DN, topic(DN)),
+    wait_expiry(publish_expiring(DN, 2)).
+
+-doc "The plugin finds an existing durable QoS 1 subscription when it starts.".
+t_batch_pub_durable_subscription(_Config) ->
+    ok = emqx_persistent_message:wait_readiness(15_000),
+    DN = <<"ds_early">>,
+    C = with_plugin_stopped(fun() ->
+        Client = connect_persistent(DN),
+        {ok, _, [1]} = sub_default(Client, DN),
+        Client
+    end),
+    try
+        [Pid] = emqx_cm:lookup_channels(local, DN),
+        Topic = topic(DN),
+        ?assert(wait_until(fun() -> durable_subscription(DN, Pid, Topic) end, 50)),
+        _ = publish_expiring(DN, 30),
+        wait_pending(DN, 1),
+        assert_before_ping(),
+        pong = emqtt:ping(C),
+        wait_registered(DN),
+        ?assertMatch([#{topic := Topic, payload := ?PAYLOAD, qos := 1}], recv(1))
+    after
+        disconnect_persistent(C)
+    end.
+
+durable_subscription(DN, Pid, Topic) ->
+    case emqx_cm:get_chan_info(DN, Pid) of
+        #{
+            session := #{
+                impl := emqx_persistent_session_ds,
+                subscriptions := #{Topic := #{mode := durable, subopts := #{qos := 1}}}
+            }
+        } ->
+            true;
+        _ ->
+            false
+    end.
+
+-doc "A timely subscriber gets a timeout diagnostic if cleanup passes a stalled promoter.".
+t_batch_pub_cleanup_before_promotion(_Config) ->
+    check_stalled_promotion(<<"cleanup_before_promotion">>, queued).
+
+-doc "Cleanup reports a missed pull if the promoter has committed but cannot append the index.".
+t_batch_pub_cleanup_before_append(_Config) ->
+    check_stalled_promotion(<<"cleanup_before_append">>, committed).
+
+-doc "Cleanup between a promotion retry and the index append reports the missed pull.".
+t_batch_pub_cleanup_during_append_retry(_Config) ->
+    check_stalled_promotion(<<"cleanup_during_retry">>, retry).
+
+-doc "An append between index expiry and row deletion still reports the missed pull.".
+t_batch_pub_append_during_cleanup(_Config) ->
+    check_stalled_promotion(<<"append_during_cleanup">>, during_cleanup).
+
+check_stalled_promotion(DN, Stage) ->
+    C = connect(DN),
+    try
+        wait_registered(DN),
+        {ok, _, [1]} = sub_default(C, DN),
+        wait_subscribed(DN, topic(DN)),
+        %% Let activation finish before committing a delivery outside the promoter.
+        Shard = emqx_bcast_index_owner:shard_of({<<"default">>, DN}),
+        Owner = list_to_atom("emqx_bcast_index_owner_" ++ integer_to_list(Shard)),
+        ?assert(wait_until(fun() -> maps:get(active, sys:get_state(Owner)) end, 50)),
+        ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
+        End = publish_expiring(DN, 30),
+        [Did] = emqx_bcast_intake:charged_ids(),
+        stall_promotion(Stage, Did),
+        Logs = capture_pull_timeouts(DN, fun() -> resume_promotion(Stage, DN, End) end),
+        ?assertMatch([{error, #{delivery_id := Did, expires_at := End}}], Logs),
+        ?assert(wait_until(fun() -> emqx_bcast_index_owner:pending_count() =:= 0 end, 50)),
+        ?assertEqual([], recv(1))
+    after
+        _ = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter),
+        disconnect(C)
+    end.
+
+stall_promotion(queued, _Did) ->
+    ?assertEqual(0, mnesia:table_info(bcast_msg, size));
+stall_promotion(_, Did) ->
+    [{_, Entry = #{delivery_id := Did}}] = emqx_bcast_intake:take_batch(1, 1),
+    {ok, [ok]} = emqx_bcast_storage:promote_batch([Entry]),
+    {ok, _} = emqx_bcast_intake:enqueue(emqx_bcast_intake:mark_promoted(Entry)).
+
+resume_promotion(during_cleanup, DN, End) ->
+    with_suspended(pull_shard(DN), fun() -> resume_promotion(during_cleanup, End) end);
+resume_promotion(Stage, _DN, End) ->
+    resume_promotion(Stage, End).
+
+resume_promotion(Stage, End) ->
+    with_suspended(emqx_bcast_cleanup, fun() ->
+        emqx_common_test_helpers:with_mock(
+            emqx_bcast_utils, now_sec, fun() -> End + 61 end, fun() -> cleanup_at(Stage) end
+        )
+    end).
+
+cleanup_at(during_cleanup) ->
+    Transaction = fun(Fun, Retries) ->
+        {name, Name} = erlang:fun_info(Fun, name),
+        case lists:prefix("-delete_expired_chunk/", atom_to_list(Name)) of
+            true ->
+                ?assertEqual(1, mnesia:table_info(bcast_msg, size)),
+                restart_promoter();
+            false ->
+                ok
+        end,
+        meck:passthrough([Fun, Retries])
+    end,
+    ok = emqx_common_test_helpers:with_mock(
+        mnesia, transaction, Transaction, fun emqx_bcast_storage:cleanup_expired/0
+    ),
+    ?assertEqual([], emqx_bcast_intake:charged_ids()),
+    ?assertEqual(0, mnesia:table_info(bcast_msg, size));
+cleanup_at(retry) ->
+    Parent = self(),
+    Promote = fun(Entries) ->
+        case meck:passthrough([Entries]) of
+            {ok, [already_promoted]} = Result ->
+                ok = emqx_bcast_storage:cleanup_expired(),
+                Parent ! {cleaned, mnesia:table_info(bcast_msg, size)},
+                Result;
+            Result ->
+                Result
+        end
+    end,
+    emqx_common_test_helpers:with_mock(
+        emqx_bcast_storage, promote_batch, Promote, fun restart_promoter/0
+    ),
+    receive
+        {cleaned, Size} -> ?assertEqual(0, Size)
+    after 1000 -> ct:fail(missed_cleanup)
+    end;
+cleanup_at(_) ->
+    ok = emqx_bcast_storage:cleanup_expired(),
+    ?assertEqual(0, mnesia:table_info(bcast_message, size)),
+    ?assertEqual(0, mnesia:table_info(bcast_msg, size)),
+    restart_promoter().
+
+restart_promoter() ->
+    {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter),
+    ?assert(wait_until(fun() -> emqx_bcast_intake:charged_ids() =:= [] end, 50)).
+
+-doc "Cleanup logs a timeout when an eligible pull is still queued after the grace period.".
+t_batch_pub_cleanup_before_pull(_Config) ->
+    check_delayed_pull(<<"cleanup_before_pull">>, queued).
+
+-doc "Cleanup logs a timeout when the first claim was released before sending.".
+t_batch_pub_cleanup_released_pull(_Config) ->
+    check_delayed_pull(<<"retry_cleanup">>, released).
+
+-doc "A late index removal still logs a missed pull after the cleanup caller times out.".
+t_batch_pub_cleanup_timeout_log(_Config) ->
+    check_delayed_pull(<<"late_cleanup">>, timeout).
+
+check_delayed_pull(DN, State) ->
+    C = connect(DN),
+    try
+        wait_registered(DN),
+        End = publish_expiring(DN, 30),
+        Did = pending_delivery(DN),
+        Cleanup = fun() ->
+            {ok, _, [1]} = sub_default(C, DN),
+            At = emqx_bcast_utils:now_sec(),
+            ?assert(At < End),
+            prepare_pull(State, DN, Did, At),
+            cleanup_after_grace(Did, End),
+            %% Wait for the pool to dispatch the check before resuming the shard.
+            ?assert(
+                wait_until(
+                    fun() ->
+                        {messages, Messages} = process_info(whereis(pull_shard(DN)), messages),
+                        lists:any(
+                            fun
+                                ({'$gen_cast', {check_expired, #{delivery_id := Id}, _}}) ->
+                                    Id =:= Did;
+                                (_) ->
+                                    false
+                            end,
+                            Messages
+                        )
+                    end,
+                    30
+                )
+            )
+        end,
+        Logs = capture_pull_timeouts(DN, fun() -> with_suspended(pull_shard(DN), Cleanup) end),
+        ?assertMatch([{error, #{delivery_id := Did, expires_at := End}}], Logs),
+        ?assertEqual([], recv(1))
+    after
+        disconnect(C)
+    end.
+
+prepare_pull(timeout, DN, Did, _At) ->
+    Shard = emqx_bcast_index_owner:shard_of({<<"default">>, DN}),
+    Owner = whereis(list_to_existing_atom("emqx_bcast_index_owner_" ++ integer_to_list(Shard))),
+    [#bcast_msg{expires_at = End}] = mnesia:dirty_read(bcast_msg, Did),
+    with_suspended(Owner, fun() ->
+        emqx_common_test_helpers:with_mock(
+            emqx_bcast_utils, now_sec, fun() -> End + 61 end, fun() ->
+                ok = emqx_bcast_storage:cleanup_expired(),
+                ?assertMatch([_], mnesia:dirty_read(bcast_msg, Did))
+            end
+        )
+    end),
+    _ = sys:get_state(Owner),
+    ok;
+prepare_pull(queued, _DN, _Did, _At) ->
+    ok;
+prepare_pull(released, DN, Did, At) ->
+    PK = <<"default">>,
+    Claim = #{product_key => PK, clientid => DN, topics => [{topic(DN), 1, At}], residual => true},
+    [{DN, {ok, [#{delivery_id := Did}]}}] = emqx_bcast_storage:claim_want_next_batch([Claim]),
+    ok = emqx_bcast_index_owner:release_claim(PK, DN, Did),
+    ?assertEqual({ok, [{Did, stored}]}, emqx_bcast_index_owner:device_delivery_entries({PK, DN})).
+
+-doc "An ACK retained across disconnect does not cause a timeout for a later offline batch.".
+t_batch_pub_cleanup_offline_session(_Config) ->
+    DN = <<"offline_log">>,
+    AckShard = emqx_bcast_ack_shard:shard_of(<<"default">>, DN),
+    Acked = metric(<<"batch_pub_qos1_acked">>),
+    with_suspended(emqx_bcast_ack_shard:shard_name(AckShard), fun() ->
+        disconnect_during_ack(DN)
+    end),
+    ?assert(wait_until(fun() -> metric(<<"batch_pub_qos1_acked">>) > Acked end, 50)),
+    wait_pending(DN, 0),
+    ?assert(offline_session(DN)),
+    End = publish_expiring(DN, 30),
+    Did = pending_delivery(DN),
+    Logs = capture_pull_timeouts(DN, fun() -> cleanup_after_grace(Did, End) end),
+    ?assertEqual([], Logs).
+
+disconnect_during_ack(DN) ->
+    C = connect_persistent(DN),
+    try
+        {ok, _, [1]} = sub_default(C, DN),
+        _ = publish_expiring(DN, 30),
+        wait_pending(DN, 1),
+        assert_before_ping(),
+        pong = emqtt:ping(C),
+        ?assertMatch([#{payload := ?PAYLOAD, qos := 1}], recv(1)),
+        ?assert(wait_until(fun() -> ack_in_flight(DN) end, 50))
+    after
+        disconnect_persistent(C)
+    end,
+    wait_offline(DN).
+
+ack_in_flight(DN) ->
+    case client_state(DN) of
+        [#bcast_client_state{inflight = [{_, {_, _}}]}] -> true;
+        _ -> false
+    end.
+
+capture_pull_timeouts(DN, Cleanup) ->
+    ok = emqx_bcast_log_throttle:init(),
+    Events = emqx_cth_log_capture:capture_events(warning, fun() ->
+        Cleanup(),
+        _ = sys:get_state(pull_shard(DN))
+    end),
+    [
+        {Level, Report}
+     || #{level := Level, msg := {report, #{clientid := Id, msg := Msg} = Report}} <- Events,
+        Id =:= DN,
+        Msg =:= "bcast_expired_pull_timeout"
+    ].
+
+cleanup_after_grace(Did, End) ->
+    emqx_common_test_helpers:with_mock(
+        emqx_bcast_utils,
+        now_sec,
+        fun() -> End + 61 end,
+        fun() ->
+            ok = emqx_bcast_storage:cleanup_expired(),
+            ?assertEqual([], mnesia:dirty_read(bcast_msg, Did))
+        end
+    ).
+
+with_suspended(Name, Fun) ->
+    ok = sys:suspend(Name),
+    try
+        Fun()
+    after
+        ok = sys:resume(Name)
+    end.
+
+with_plugin_stopped(Fun) ->
+    ok = application:stop(emqx_bcast),
+    try
+        Fun()
+    after
+        {ok, _} = application:ensure_all_started(emqx_bcast),
+        init_test_config()
+    end.
+
+connect_persistent(DN) ->
+    connect(DN, [{proto_ver, v4}, {clean_start, false}]).
+
+disconnect_persistent(C) ->
+    ok = emqtt:disconnect(C),
+    {ok, _} = take_clients(C),
+    ok.
+
+offline_subscriber(DN) ->
+    C = connect_persistent(DN),
+    try
+        wait_registered(DN),
+        {ok, _, [1]} = sub_default(C, DN),
+        wait_subscribed(DN, topic(DN))
+    after
+        disconnect_persistent(C)
+    end,
+    wait_offline(DN).
+
+wait_offline(DN) ->
+    ?assert(wait_until(fun() -> offline_session(DN) end, 60)).
+
+offline_session(DN) ->
+    case emqx_cm:lookup_channels(local, DN) of
+        [Pid] ->
+            not emqx_cm:is_channel_connected(Pid) andalso
+                emqx_bcast:lookup_device({<<"default">>, DN}) =:= {error, not_found};
+        _ ->
+            false
+    end.
+
+assert_resumed(C) ->
+    ?assert(lists:member(proplists:get_value(session_present, emqtt:info(C)), [true, 1])).
+
+pull_shard(DN) ->
+    emqx_bcast_pull_shard:shard_name(emqx_bcast_pull_shard:shard_of(<<"default">>, DN)).
+
+client_state(DN) ->
+    Shard = emqx_bcast_pull_shard:shard_of(<<"default">>, DN),
+    ets:lookup(emqx_bcast_pull_shard:tab(Shard, bcast_client_state), {<<"default">>, DN}).
+
+wait_expiry(End) ->
+    ?assert(wait_until(fun() -> emqx_bcast_utils:now_sec() >= End end, 80)).
+
+wait_pending(DN, Count) ->
+    Key = {<<"default">>, DN},
+    ?assert(wait_until(fun() -> emqx_bcast_index_owner:pending_count_for(Key) =:= Count end, 50)).
+
+pending_delivery(DN) ->
+    wait_pending(DN, 1),
+    {ok, [Did]} = emqx_bcast_index_owner:device_deliveries({<<"default">>, DN}),
+    Did.
+
+publish_expiring(DN, TTL) ->
+    publish_expiring(DN, TTL, ?PAYLOAD).
+
+publish_expiring(DN, TTL, Payload) ->
+    {ok, 200, _, #{<<"ExpiresAt">> := End}} = api_call(#{
+        <<"Action">> => <<"BatchPub">>,
+        <<"ProductKey">> => <<"default">>,
+        <<"DeviceName">> => [DN],
+        <<"MessageContent">> => b64(Payload),
+        <<"MessageExpiryInterval">> => TTL,
+        <<"Qos">> => 1
+    }),
+    End.
+
 -doc "BatchPub by MessageId reuses a pre-registered message payload.".
 t_batch_pub_messageid_reuse_e2e(_Config) ->
     B64 = b64(<<"reuse_payload">>),
@@ -497,9 +1212,7 @@ t_replay_on_subscribe_after_reconnect(_Config) ->
     ?assertEqual(1, length(Msgs3)),
     disconnect(C2).
 
--doc "An unacknowledged QoS1 delivery is retried after the same client returns\n"
-"with a clean session. The old connection's delayed cleanup must not leave an\n"
-"unacknowledged window entry that permanently blocks the new session.".
+-doc "The plugin retries an unacknowledged QoS 1 delivery when the client starts a clean session.".
 t_unacked_delivery_retries_after_clean_session_reconnect(_Config) ->
     DN = <<"e2e_retry_clean">>,
     Redelivered0 = metric(<<"batch_pub_qos1_redelivered">>),
@@ -800,12 +1513,7 @@ t_qos0_subscriber_delivery_removed(_Config) ->
 %% Ledger combo scenarios
 %%--------------------------------------------------------------------
 
--doc "Combined ledger scenario A: one QoS1 acked delivery, one QoS0\n"
-"auto-acked delivery and one offline device that expires at TTL. After\n"
-"the async accounting settles the delivery ledger closes\n"
-"(wanted = acked + auto_acked + ttl_expired + canceled, live backlog 0)\n"
-"and delivered counts the real sends (redelivered stays 0 without any\n"
-"forced re-attempt).".
+-doc "The delivery counters balance after one PUBACK, one automatic confirmation and one TTL expiry.".
 t_metrics_ledger_combo_a_e2e(_Config) ->
     PK = <<"default">>,
     A1 = <<"e2e_ca_a1">>,
@@ -958,9 +1666,7 @@ t_batch_pub_concurrent_qos1_e2e(_Config) ->
     ?assertEqual(N, length(Msgs)),
     disconnect(C1).
 
--doc "max_device_count controls the BatchPub device-list validation: with\n"
-"the limit set to 1 a two-device publish is rejected with 400, and after\n"
-"restoring the default the same publish is accepted.".
+-doc "BatchPub enforces max_device_count and accepts the batch after the limit is restored.".
 t_config_max_device_count_e2e(_Config) ->
     try
         ok = emqx_bcast_config:update(#{<<"max_device_count">> => 1}),
@@ -983,9 +1689,7 @@ t_config_max_device_count_e2e(_Config) ->
     }),
     ?assert(maps:get(<<"Success">>, Resp)).
 
--doc "max_message_size_batch controls the BatchPub payload size validation:\n"
-"with the limit below the payload size the publish is rejected with\n"
-"MessageTooLarge, and after restoring the default it is accepted.".
+-doc "BatchPub enforces max_message_size_batch and accepts the payload after the limit is restored.".
 t_config_max_message_size_batch_e2e(_Config) ->
     Payload = crypto:strong_rand_bytes(16),
     try
@@ -1010,9 +1714,7 @@ t_config_max_message_size_batch_e2e(_Config) ->
     }),
     ?assert(maps:get(<<"Success">>, Resp)).
 
--doc "max_message_size_broadcast controls the PubBroadcast payload size\n"
-"validation: with the limit below the payload size the publish is rejected\n"
-"with MessageTooLarge, and after restoring the default it is accepted.".
+-doc "PubBroadcast enforces max_message_size_broadcast and accepts the payload after the limit is restored.".
 t_config_max_message_size_broadcast_e2e(_Config) ->
     Payload = crypto:strong_rand_bytes(16),
     try
@@ -1033,9 +1735,7 @@ t_config_max_message_size_broadcast_e2e(_Config) ->
     }),
     ?assert(maps:get(<<"Success">>, Resp)).
 
--doc "max_pending_deliveries controls the global pending-delivery quota:\n"
-"with the limit set to 0 a QoS=1 publish is rejected with 429, and after\n"
-"restoring the default the same publish is accepted.".
+-doc "BatchPub rejects QoS 1 requests at the global pending limit and accepts them after it is restored.".
 t_config_max_pending_deliveries_e2e(_Config) ->
     try
         ok = emqx_bcast_config:update(#{<<"max_pending_deliveries">> => 0}),
@@ -1093,10 +1793,7 @@ t_config_max_pending_deliveries_per_device_e2e(_Config) ->
         init_test_config()
     end.
 
--doc "batch_topic supplies the default BatchPub topic template: with a\n"
-"custom template configured, a publish without TopicTemplateName is\n"
-"delivered to the custom topic, and after restoring the default it is\n"
-"delivered to the default topic again.".
+-doc "BatchPub uses the configured batch_topic when the request omits TopicTemplateName.".
 t_config_batch_topic_e2e(_Config) ->
     DN = <<"e2e_cfg_bt_1">>,
     C = connect(DN),
@@ -1133,9 +1830,7 @@ t_config_batch_topic_e2e(_Config) ->
     ?assertEqual([], recv(1)),
     disconnect(C).
 
--doc "broadcast_topic supplies the default PubBroadcast topic template:\n"
-"with a custom template configured, a publish without TopicTemplateName\n"
-"reaches devices subscribed to the custom broadcast topic.".
+-doc "PubBroadcast uses the configured broadcast_topic when the request omits TopicFullName.".
 t_config_broadcast_topic_e2e(_Config) ->
     DN = <<"e2e_cfg_bct_1">>,
     C = connect(DN),
@@ -1159,10 +1854,7 @@ t_config_broadcast_topic_e2e(_Config) ->
     end,
     disconnect(C).
 
--doc "msg_ttl and cleanup_interval control the pending-delivery lifetime:\n"
-"with a 1s TTL and a 1s cleanup sweep, a QoS=1 delivery to an offline\n"
-"device expires and is counted in the ttl_expired metric. The cleanup\n"
-"reschedule happens on config update without a node restart.".
+-doc "A live cleanup_interval change reclaims deliveries past their TTL and grace period.".
 t_config_msg_ttl_cleanup_e2e(_Config) ->
     T0 = metric(<<"batch_pub_qos1_ttl_expired">>),
     try
@@ -1178,6 +1870,13 @@ t_config_msg_ttl_cleanup_e2e(_Config) ->
             <<"Qos">> => 1
         }),
         ?assert(maps:get(<<"Success">>, Resp)),
+        Key = {<<"default">>, <<"e2e_cfg_ttl_1">>},
+        ?assert(wait_until(fun() -> emqx_bcast_index_owner:pending_count_for(Key) =:= 1 end, 100)),
+        {ok, [Did]} = emqx_bcast_index_owner:device_deliveries(Key),
+        [D] = mnesia:dirty_read(bcast_msg, Did),
+        ?assertEqual(D#bcast_msg.created_at + 1, D#bcast_msg.expires_at),
+        %% Age the batch past the grace period without delaying the suite by a minute.
+        ok = mnesia:dirty_write(D#bcast_msg{expires_at = emqx_bcast_utils:now_sec() - 61}),
         ?assert(
             wait_until(
                 fun() -> metric(<<"batch_pub_qos1_ttl_expired">>) >= T0 + 1 end,
@@ -1188,10 +1887,7 @@ t_config_msg_ttl_cleanup_e2e(_Config) ->
         init_test_config()
     end.
 
--doc "delivery_pool_size controls the delivery pool worker count via the\n"
-"plugin on_config_changed callback: changing the value restarts the pull\n"
-"pools with the new size, and changing it back restores the original\n"
-"size.".
+-doc "Changing delivery_pool_size resizes both worker pools.".
 t_config_delivery_pool_size_e2e(_Config) ->
     Baseline = pool_worker_count(bcast_pull_worker_pool_sup),
     Target = Baseline + 1,
