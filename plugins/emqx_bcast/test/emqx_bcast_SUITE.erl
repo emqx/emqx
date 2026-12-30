@@ -3902,11 +3902,27 @@ t_batch_pub_immediate_reuse(_Config) ->
 
 -doc "Deleting an inline message during admission fences the pending write and releases quota.".
 t_batch_pub_delete_during_admission(_Config) ->
+    check_inline_delete(before_delete).
+
+-doc "An inline publish admitted during a delete cannot recreate the removed message.".
+t_batch_pub_admission_during_delete(_Config) ->
+    %% Start the delete before admission. Finish removing the rows during admission.
+    check_inline_delete(during_delete).
+
+check_inline_delete(Order) ->
     {ok, 200, _, #{<<"MessageId">> := Id}} = expiry_pub(1, <<"initial">>, #{}),
     _ = expiry_delivery(<<"initial">>),
+    Delete =
+        case Order of
+            during_delete ->
+                ok = emqx_bcast:bump_msg_epoch_everywhere(crypto:hash(sha256, <<"hello">>)),
+                fun finish_delete/1;
+            before_delete ->
+                fun emqx_bcast_storage:delete_message/1
+        end,
     Admit = fun(PK, DNs, Did) ->
         ok = meck:passthrough([PK, DNs, Did]),
-        ok = emqx_bcast_storage:delete_message(Id)
+        Delete(Id)
     end,
     Result = emqx_common_test_helpers:with_mock(
         emqx_bcast_index_owner, admit, Admit, fun() -> expiry_pub(1, <<"stale">>, #{}) end
@@ -3920,6 +3936,14 @@ t_batch_pub_delete_during_admission(_Config) ->
     {ok, 200, _, _} = expiry_pub(1, <<"fresh">>, #{}),
     _ = expiry_delivery(<<"fresh">>),
     ?assertEqual([], indexed_deliveries(<<"P1">>, <<"stale">>)).
+
+finish_delete(Id) ->
+    emqx_common_test_helpers:with_mock(
+        emqx_bcast,
+        bump_msg_epoch_everywhere,
+        fun(_) -> ok end,
+        fun() -> emqx_bcast_storage:delete_message(Id) end
+    ).
 
 -doc "A full queue after storage retains the message and releases the rejected batch's quota.".
 t_batch_pub_full_after_store(_Config) ->

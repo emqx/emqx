@@ -112,11 +112,12 @@ enqueue_request(
     Epoch = emqx_bcast:msg_epoch(Hash),
     maybe
         false ?= emqx_bcast_intake:admission_depth() >= emqx_bcast_intake:queue_limit(),
+        Source = admission_content(Content, Epoch),
         ok ?= quota_admit(ProductKey, DeviceNames, Did),
         Now = emqx_bcast_utils:now_sec(),
         ExpiresAt = Now + Interval,
         {_Status, ApiMsgId, MsgId} ?=
-            emqx_bcast_storage:ensure_batch_message(Content#{epoch => Epoch}, Now, ExpiresAt),
+            emqx_bcast_storage:ensure_batch_message(Source, Now, ExpiresAt),
         Entry = #{
             hash => Hash,
             msg_id => MsgId,
@@ -145,6 +146,16 @@ enqueue_request(
             _ = emqx_bcast_index_owner:release_admit(ProductKey, DeviceNames, Did),
             message_error(RequestId, Reason)
     end.
+
+%% A delete advances the epoch before it removes the message. If admission
+%% sees both the new epoch and the old row, pin that row through the write.
+admission_content(#{payload := _, hash := Hash} = Content, Epoch) when Epoch > 0 ->
+    case emqx_bcast_storage:lookup_message_id_by_hash(Hash) of
+        {ok, MsgId} -> #{msg_id => MsgId};
+        {error, not_found} -> Content#{epoch => Epoch}
+    end;
+admission_content(Content, Epoch) ->
+    Content#{epoch => Epoch}.
 
 message_error(RequestId, not_found) ->
     {ok, 400, #{},

@@ -699,24 +699,41 @@ durable_subscription(DN, Pid, Topic) ->
 
 -doc "A timely subscriber gets a timeout diagnostic if cleanup passes a stalled promoter.".
 t_batch_pub_cleanup_before_promotion(_Config) ->
-    DN = <<"cleanup_before_promotion">>,
+    check_stalled_promotion(<<"cleanup_before_promotion">>, queued).
+
+-doc "Cleanup reports a missed pull if the promoter has committed but cannot append the index.".
+t_batch_pub_cleanup_before_append(_Config) ->
+    check_stalled_promotion(<<"cleanup_before_append">>, committed).
+
+check_stalled_promotion(DN, Stage) ->
     C = connect(DN),
     try
         wait_registered(DN),
         {ok, _, [1]} = sub_default(C, DN),
         wait_subscribed(DN, topic(DN)),
+        %% Let activation finish before committing a delivery outside the promoter.
+        Shard = emqx_bcast_index_owner:shard_of({<<"default">>, DN}),
+        Owner = list_to_atom("emqx_bcast_index_owner_" ++ integer_to_list(Shard)),
+        ?assert(wait_until(fun() -> maps:get(active, sys:get_state(Owner)) end, 50)),
         ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
         End = publish_expiring(DN, 30),
         [Did] = emqx_bcast_intake:charged_ids(),
-        ?assertEqual(0, mnesia:table_info(bcast_msg, size)),
+        stall_promotion(Stage, Did),
         Logs = capture_pull_timeouts(DN, fun() -> resume_after_cleanup(End) end),
         ?assertMatch([{error, #{delivery_id := Did, expires_at := End}}], Logs),
-        ?assertEqual(0, emqx_bcast_index_owner:pending_count()),
+        ?assert(wait_until(fun() -> emqx_bcast_index_owner:pending_count() =:= 0 end, 50)),
         ?assertEqual([], recv(1))
     after
         _ = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter),
         disconnect(C)
     end.
+
+stall_promotion(queued, _Did) ->
+    ?assertEqual(0, mnesia:table_info(bcast_msg, size));
+stall_promotion(committed, Did) ->
+    [{_, Entry = #{delivery_id := Did}}] = emqx_bcast_intake:take_batch(1, 1),
+    {ok, [ok]} = emqx_bcast_storage:promote_batch([Entry]),
+    {ok, _} = emqx_bcast_intake:enqueue(emqx_bcast_intake:mark_promoted(Entry)).
 
 resume_after_cleanup(End) ->
     emqx_common_test_helpers:with_mock(
@@ -726,6 +743,7 @@ resume_after_cleanup(End) ->
         fun() ->
             ok = emqx_bcast_storage:cleanup_expired(),
             ?assertEqual(0, mnesia:table_info(bcast_message, size)),
+            ?assertEqual(0, mnesia:table_info(bcast_msg, size)),
             {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter),
             ?assert(wait_until(fun() -> emqx_bcast_intake:charged_ids() =:= [] end, 50))
         end

@@ -7,6 +7,7 @@
 -export([
     create_message/4,
     lookup_message_by_hash/1,
+    lookup_message_id_by_hash/1,
     lookup_message/1,
     refresh_message_ttl/1,
     lookup_or_create_message/4,
@@ -149,11 +150,16 @@ create_message(ApiMsgId, MsgId, Hash, Payload) ->
 
 -spec lookup_message_by_hash(binary()) -> {ok, #bcast_message{}} | {error, not_found}.
 lookup_message_by_hash(Hash) ->
+    maybe
+        {ok, MsgId} ?= lookup_message_id_by_hash(Hash),
+        lookup_message(MsgId)
+    end.
+
+-spec lookup_message_id_by_hash(binary()) -> {ok, msg_id()} | {error, not_found}.
+lookup_message_id_by_hash(Hash) ->
     case mnesia:dirty_read(?TAB_MSG_HASH, Hash) of
-        [#bcast_message_hash{msg_id = MsgId}] ->
-            lookup_message(MsgId);
-        [] ->
-            {error, not_found}
+        [#bcast_message_hash{msg_id = MsgId}] -> {ok, MsgId};
+        [] -> {error, not_found}
     end.
 
 -spec lookup_message(msg_id()) -> {ok, #bcast_message{}} | {error, not_found}.

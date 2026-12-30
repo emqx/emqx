@@ -190,28 +190,36 @@ release_deleted_admits(Entries) ->
     }),
     lists:foreach(
         fun
-            (#{promoted := true, delivery_id := Did}) ->
+            (#{promoted := true, delivery_id := Did} = Entry) ->
+                check_expired_before_append(Entry, emqx_bcast_intake:charge_scope(Did)),
                 emqx_bcast_index_owner:forget_committed_admit(Did);
             (#{product_key := PK, devices := DNs, delivery_id := Did} = Entry) ->
-                check_expired_before_promotion(Entry, DNs),
+                check_expired_before_append(Entry, all),
                 emqx_bcast_index_owner:release_admit(PK, DNs, Did)
         end,
         Entries
     ).
 
-%% Cleanup can reap the payload before there is a delivery index to scan.
-%% A management delete advances the epoch and cancels the queued work.
-check_expired_before_promotion(#{hash := Hash, expires_at := End} = Entry, DNs) ->
+%% Cleanup checks devices already handed to index shards. The intake
+%% charge identifies the remaining shards if only part of an append failed.
+check_expired_before_append(_, undefined) ->
+    ok;
+check_expired_before_append(#{hash := Hash, expires_at := End} = Entry, Scope) ->
     case
         ?BCAST_PAST_GRACE(End, emqx_bcast_utils:now_sec()) andalso
             maps:get(epoch, Entry, 0) =:= emqx_bcast:msg_epoch(Hash)
     of
         true ->
             Batch = maps:with([product_key, topic_template, delivery_id, expires_at], Entry),
-            emqx_bcast_pull_server_pool:check_expired(Batch, DNs);
+            emqx_bcast_pull_server_pool:check_expired(Batch, unindexed_devices(Entry, Scope));
         false ->
             ok
     end.
+
+unindexed_devices(#{devices := DNs}, all) ->
+    DNs;
+unindexed_devices(#{product_key := PK, devices := DNs}, Shards) ->
+    [DN || DN <- DNs, is_map_key(emqx_bcast_index_owner:shard_of({PK, DN}), Shards)].
 
 process_batch(Batch, Failures) ->
     Entries = [Entry || {_Seq, Entry} <- Batch],

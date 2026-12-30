@@ -1265,11 +1265,19 @@ t_concurrent_same_message_reuse_across_cores(Config) ->
             iolist_to_binary(io_lib:format("CL-REUSE-~B-~B", [I, J]))
          || J <- lists:seq(1, 241)
         ],
-        {ok, 200, _, #{<<"MessageId">> := Id, <<"ExpiresAt">> := End}} = api_call(Node, Base#{
+        Interval = I + 60,
+        Before = erlang:system_time(second),
+        {ok, 200, _, #{
+            <<"MessageId">> := Id,
+            <<"ExpiresAt">> := End,
+            <<"MessageExpiryInterval">> := Interval
+        }} = api_call(Node, Base#{
             <<"DeviceName">> => Devices,
             <<"MessageId">> => Id,
-            <<"MessageExpiryInterval">> => I + 60
+            <<"MessageExpiryInterval">> => Interval
         }),
+        ?assert(End >= Before + Interval),
+        ?assert(End =< erlang:system_time(second) + Interval),
         End
     end,
     Latest = lists:max(emqx_utils:pmap(Publish, lists:seq(1, 32), 60000)),
