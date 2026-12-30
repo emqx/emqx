@@ -81,13 +81,15 @@ t_check_schema(_Config) ->
         )
     end),
     emqx_common_test_helpers:with_security_profile("hardened", fun() ->
+        _ = Check(ConfigBcrypt),
+        %% An unknown name is not reported as rejected by the security profile.
         ?assertThrow(
             #{
-                path := "authentication.1.password_hash_algorithm",
-                reason := unknown_fields,
-                unknown := "salt_rounds"
+                path := "authentication.1.password_hash_algorithm.name",
+                matched_type := "authn:builtin_db_manual/authn_hash:hardened_builtin_simple",
+                reason := unable_to_convert_to_enum_symbol
             },
-            Check(ConfigBcrypt)
+            Check(ConfigNotOk)
         ),
         _ = Check(ConfigBcrypt#{
             <<"password_hash_algorithm">> => #{
