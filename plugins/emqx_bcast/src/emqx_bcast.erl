@@ -584,12 +584,8 @@ create_ets_tables() ->
     emqx_bcast_utils:ensure_ets(?TAB_MSG_EPOCH, ?BCAST_MSG_EPOCH_OPTS),
     ok.
 
-%% Node-local delete epoch of one content hash. Admission stamps the epoch
-%% it observed on the intake entry; promotion drops an entry whose stamped
-%% epoch is older than the current one. That is what makes Delete Message
-%% linearize against entries that were already sitting in an intake queue,
-%% including a hash group that mixes entries admitted before and after the
-%% delete (the decision is per entry, not per group).
+%% Each pending delivery carries its content hash's local delete epoch.
+%% Check each entry separately when a batch spans a delete and a new publish.
 -spec msg_epoch(binary()) -> non_neg_integer().
 msg_epoch(Hash) ->
     try ets:lookup_element(?TAB_MSG_EPOCH, Hash, 2) of
@@ -616,12 +612,8 @@ bump_msg_epoch(Hash) ->
 %% in flight against that content at that moment.
 -spec bump_msg_epoch_everywhere(binary()) -> ok | {error, term()}.
 bump_msg_epoch_everywhere(Hash) ->
-    %% Every *running* core, not only the ready ones: the epoch is what stops
-    %% an in-flight intake entry from re-creating the content we are deleting.
-    %% A core whose plugin is not ready cannot be told about it, and skipping
-    %% it would let a stale plugin recreate the message behind a "successful"
-    %% delete - so it must make the delete fail loudly (the documented 500)
-    %% instead of being silently left out.
+    %% Include every running core, even if its plugin is still starting.
+    %% Each core must invalidate queued deliveries before deletion proceeds.
     Nodes = lists:usort([node() | mria_core_nodes()]),
     %% Every leg runs concurrently and each one is bounded by the request
     %% budget (emqx_bcast_utils:api_rpc_timeout_ms/0), not by the generic 15s

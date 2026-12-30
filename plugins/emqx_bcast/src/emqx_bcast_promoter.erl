@@ -4,7 +4,7 @@
 -module(emqx_bcast_promoter).
 
 %% L2 promoter: drains the node-local intake queue in order, promotes each
-%% batch into mria with one transaction (delivery + message rows only; the
+%% batch into mria with one transaction (delivery rows only; the
 %% per-device index is appended afterwards by the ETS index owner), deletes
 %% the queue entries only after the commit and the append succeeded
 %% (commit-then-dequeue), then emits one coalesced trigger broadcast per
@@ -341,8 +341,7 @@ mark_committed(Batch) ->
 %% retry, and free the worker. Used for three faults that share the same
 %% requirement - the accepted request must not be dropped:
 %%   - the index append keeps failing (the batch IS committed in mria),
-%%   - promotion keeps aborting (nothing durable yet, but the request was
-%%     already acknowledged to the caller),
+%%   - promotion keeps aborting before the delivery commits,
 %%   - batch processing keeps crashing (it may have committed before crashing).
 %% The admission reservation stays held throughout: the request is still in
 %% flight, so the quota it consumes is too.

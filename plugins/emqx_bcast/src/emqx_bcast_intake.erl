@@ -42,10 +42,8 @@
 -include_lib("emqx/include/logger.hrl").
 
 %% One fully-resolved QoS=1 request:
-%%   payload        :: binary()          -- full message payload (refc binary,
-%%                                          shared by reference, no copy)
 %%   hash           :: binary()          -- sha256(payload)
-%%   api_msg_id     :: binary()          -- API-facing MessageId (UUID string)
+%%   epoch          :: non_neg_integer() -- delete epoch at admission
 %%   msg_id         :: binary()          -- internal message id
 %%   delivery_id    :: binary()          -- unique per request
 %%   product_key    :: binary()
@@ -61,9 +59,8 @@
 %%                                          the same entry must not write them
 %%                                          again (see mark_promoted/1)
 -type entry() :: #{
-    payload := binary(),
     hash := binary(),
-    api_msg_id := binary(),
+    epoch := non_neg_integer(),
     msg_id := binary(),
     delivery_id := binary(),
     product_key := binary(),
@@ -218,7 +215,7 @@ enqueue(Entry) ->
 %% deferred table after a worker took it out of the ready queue, so without
 %% them in the total an unavailable index shard would keep the ready queue
 %% shallow - acceptance would keep answering 200 for work that can never be
-%% indexed, and the deferred table (payload included) would grow without limit
+%% indexed, and the deferred table would grow without limit
 %% instead of the overload turning into 429 backpressure.
 -spec admission_depth() -> non_neg_integer().
 admission_depth() ->

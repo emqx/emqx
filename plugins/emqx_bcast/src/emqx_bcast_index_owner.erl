@@ -925,15 +925,8 @@ delete_message(ApiId) ->
             end
     end.
 
-%% Bump this content hash's delete epoch on every core BEFORE any row is
-%% removed, so every entry admitted earlier is dropped at promotion and the
-%% delete cannot be undone. An unreachable core aborts the delete (an entry
-%% parked there could otherwise re-create the message after the delete
-%% returned success); see emqx_bcast:bump_msg_epoch_everywhere/1 for the
-%% accepted trade-off when the fan-out succeeds but a later step fails. A
-%% message row that is already gone - a previous attempt got past the row
-%% deletes - has nothing left to resurrect, so the bump is skipped and the
-%% sweep resumes.
+%% Bump the epoch on every core before removal to invalidate queued
+%% deliveries. A retry can resume the sweep after the payload is gone.
 bump_delete_epoch(MsgId) ->
     case mnesia:dirty_read(?TAB_MSG, MsgId) of
         [#bcast_message{content_hash = Hash}] ->
@@ -4619,12 +4612,7 @@ delete_message_meta_rows_local(ApiId) ->
                     [#bcast_message_api_id{msg_id = MsgId}] ->
                         case mnesia:read(?TAB_MSG, MsgId, write) of
                             [#bcast_message{content_hash = Hash, created_at = CreatedAt}] ->
-                                mnesia:delete({?TAB_MSG, MsgId}),
-                                mnesia:delete({?TAB_MSG_HASH, Hash}),
-                                mnesia:delete({?TAB_MSG_API_ID, ApiId}),
-                                mnesia:delete({?TAB_MSG_REG, MsgId}),
-                                mnesia:delete({?TAB_MSG_ORDER, {CreatedAt, MsgId}}),
-                                ok;
+                                delete_message_rows_tx(MsgId, Hash, ApiId, CreatedAt);
                             [] ->
                                 ok
                         end;
@@ -4933,101 +4921,48 @@ cleanup_expired_messages_local(Now, Cutoff) ->
             })
     end.
 
-%% Delete the rows a scan collected, but only while each one is still the same
-%% expired row. The scan is only a snapshot: a concurrent create or re-send of
-%% the same content refreshes the row in place (RegisterMessage, a BatchPub
-%% that resolves to the same hash), and deleting a refreshed payload together
-%% with its hash and API-id rows would leave the delivery behind that refresh
-%% without a message body.
-%%
-%% The deletes stay lock-free on purpose. This runs on the cleanup tick of the
-%% leader core, and a transaction here would take write locks on the message
-%% and hash rows that promotion needs first, then hold them while its commit
-%% queues behind whatever mnesia_tm is already carrying - the same
-%% lock-then-wait shape that collapsed broadcast throughput before (see
-%% docs/2026-09-11-perf-rootcause-ack-flush.md). Instead every delete is an
-%% equality delete of a record read a moment earlier: a row that changed in
-%% between simply does not match and stays, and the derived rows carry this
-%% message's own ids, so a refresh that wrote new ones cannot be hit either.
-%% Returns the deleted rows, so the caller can log them, and the number left
-%% to the refresh.
+%% The scan is a snapshot. Serialize each bounded chunk with message
+%% creation and refresh so a successful publish keeps its lookup indexes.
 -spec delete_expired_messages(
     [{binary(), binary(), binary(), integer(), integer()}], integer()
 ) -> {[{binary(), binary(), binary(), integer(), integer()}], non_neg_integer()}.
 delete_expired_messages(Expired, Now) ->
-    {DeletedRev, Refreshed} = lists:foldl(
-        fun(Row, {Deleted, Left}) ->
-            case delete_expired_message(Row, Now) of
-                true -> {[Row | Deleted], Left};
-                false -> {Deleted, Left + 1}
+    Delete = fun(Row) -> delete_expired_message_tx(Row, Now) end,
+    {Batches, Refreshed} = lists:foldl(
+        fun(Chunk, {Acc, Count}) ->
+            case mnesia:transaction(fun() -> lists:filter(Delete, Chunk) end, 20) of
+                {atomic, Deleted} ->
+                    {[Deleted | Acc], Count + length(Chunk) - length(Deleted)};
+                {aborted, Reason} ->
+                    ?SLOG(warning, #{
+                        msg => "bcast_expired_messages_delete_failed",
+                        reason => Reason,
+                        chunk_size => length(Chunk)
+                    }),
+                    {Acc, Count}
             end
         end,
         {[], 0},
-        Expired
+        chunks(Expired, 100)
     ),
-    {lists:reverse(DeletedRev), Refreshed}.
+    {lists:append(lists:reverse(Batches)), Refreshed}.
 
-delete_expired_message({MsgId, Hash, ApiMsgId, ExpiresAt, CreatedAt}, Now) ->
-    %% The exact expiry the scan saw: a refresh that extended the row in the
-    %% meantime changed it, and the equality delete below then matches nothing.
-    case mnesia:dirty_read(?TAB_MSG, MsgId) of
-        [#bcast_message{expires_at = ExpiresAt} = Row] when ExpiresAt =< Now ->
-            %% Derived rows first, each identified by this message's own keys,
-            %% then the message row last - the order the management cascade
-            %% delete uses, so a rebuild never sees an order or hash row whose
-            %% message is already gone.
-            delete_message_rows(MsgId, Hash, ApiMsgId, CreatedAt, Row),
-            %% Those deletes are value-matching and lock-free, so a refresh can
-            %% commit in between: it keeps this MessageId and relies on the
-            %% index rows, which by then are the rows we just removed (a
-            %% refresh that lands after this read but before the deletes had
-            %% its own rewrite overtaken). Put them back rather than leave a
-            %% live message whose content index is gone - the next
-            %% registration of the same content would then hand out a
-            %% different MessageId for identical content.
-            case mnesia:dirty_read(?TAB_MSG, MsgId) of
-                [] ->
-                    true;
-                [#bcast_message{} = Live] ->
-                    _ = restore_message_rows(Live),
-                    false
-            end;
+delete_expired_message_tx({MsgId, Hash, ApiId, ExpiresAt, CreatedAt}, Now) ->
+    case mnesia:wread({?TAB_MSG, MsgId}) of
+        [#bcast_message{expires_at = ExpiresAt}] when ExpiresAt =< Now ->
+            delete_message_rows_tx(MsgId, Hash, ApiId, CreatedAt),
+            true;
         _ ->
             false
     end.
 
-%% Key-based deletes for the derived rows, like the management cascade does.
-%% `dirty_delete_object/1` matches the WHOLE record, so a record built without
-%% every field matches nothing and the row leaks quietly: the registration row
-%% carries the timestamp its writer stored, and the order row has a
-%% `placeholder` field no writer currently sets - one writer away from the
-%% same silent no-op. Only the message row keeps the value-matching delete,
-%% which is what protects a refresh that landed in between.
-delete_message_rows(MsgId, Hash, ApiMsgId, CreatedAt, Row) ->
-    _ = mnesia:dirty_delete({?TAB_MSG_HASH, Hash}),
-    _ = mnesia:dirty_delete({?TAB_MSG_API_ID, ApiMsgId}),
-    _ = mnesia:dirty_delete({?TAB_MSG_REG, MsgId}),
-    _ = mnesia:dirty_delete({?TAB_MSG_ORDER, {CreatedAt, MsgId}}),
-    _ = mnesia:dirty_delete_object(Row),
-    ok.
-
-%% Rewrite the rows that make a live message findable, after a reap removed
-%% them under a refresh. Idempotent: the keys are the message's own ids, which a
-%% TTL refresh does not change (it only bumps expires_at).
-restore_message_rows(#bcast_message{
-    msg_id = MsgId,
-    api_msg_id = ApiMsgId,
-    content_hash = Hash,
-    created_at = CreatedAt
-}) ->
-    _ = mnesia:dirty_write(#bcast_message_hash{hash = Hash, msg_id = MsgId}),
-    _ = mnesia:dirty_write(#bcast_message_api_id{api_msg_id = ApiMsgId, msg_id = MsgId}),
-    _ = mnesia:dirty_write(#bcast_message_order{key = {CreatedAt, MsgId}}),
-    _ = mnesia:dirty_write(#bcast_message_reg{
-        msg_id = MsgId,
-        registered_at = erlang:system_time(second)
-    }),
-    ok.
+delete_message_rows_tx(MsgId, Hash, ApiId, CreatedAt) ->
+    %% The same content can have a new internal id under the same API id.
+    mnesia:delete_object(#bcast_message_hash{hash = Hash, msg_id = MsgId}),
+    mnesia:delete_object(#bcast_message_api_id{api_msg_id = ApiId, msg_id = MsgId}),
+    mnesia:delete({?TAB_MSG_REG, MsgId}),
+    mnesia:delete({?TAB_MSG_ORDER, {CreatedAt, MsgId}}),
+    mnesia:delete({?TAB_MSG, MsgId}).
 
 %% Last-resort repair for index entries whose delivery (or message)
 %% record disappeared through a crash window or management delete. States

@@ -153,6 +153,27 @@ settle_cluster(Nodes) ->
 
 %% tests
 
+-doc "A second core can reuse an inline MessageId while the first core has promotion paused.".
+t_immediate_reuse_on_another_core(Config) ->
+    [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([N1, N2]),
+    Args = [emqx_bcast_sup, emqx_bcast_promoter],
+    ok = erpc:call(N1, supervisor, terminate_child, Args),
+    try
+        {ok, 200, _, #{<<"MessageId">> := Id}} = api_call(N1, #{
+            <<"Action">> => <<"BatchPub">>,
+            <<"ProductKey">> => <<"default">>,
+            <<"DeviceName">> => [<<"first">>],
+            <<"Qos">> => 1,
+            <<"MessageExpiryInterval">> => 120,
+            <<"MessageContent">> => base64:encode(?PAYLOAD)
+        }),
+        ok = publish_message(N2, <<"default">>, [<<"second">>], Id, 1),
+        ?assertEqual(1, erpc:call(N1, emqx_bcast_intake, depth, []))
+    after
+        {ok, _} = erpc:call(N1, supervisor, restart_child, Args)
+    end.
+
 -doc "A remote intake batch moving to a local shard during recount is charged once.".
 t_quota_remote_handoff(Config) ->
     {Leader, Peer, PK, DN, Did} = remote_admission(Config),
@@ -1292,8 +1313,7 @@ reuse_cluster_promotion_entry(ApiMsgId, MsgId, Hash, Payload, Worker, DeviceCoun
         ],
         created_at => Now,
         expires_at => Now + 3600,
-        epoch => 0,
-        can_create => false
+        epoch => 0
     }.
 
 run_cluster_promotions(Specs) ->

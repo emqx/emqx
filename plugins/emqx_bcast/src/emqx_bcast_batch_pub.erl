@@ -79,18 +79,14 @@ prepare_content(Qos, undefined, MessageId) ->
     maybe
         {ok, MsgGuid} ?= emqx_bcast_id:resolve_message_id(MessageId),
         {ok, Msg} ?= emqx_bcast_storage:lookup_message(MsgGuid),
-        ApiMsgId =
-            case Qos of
-                0 -> Msg#bcast_message.api_msg_id;
-                1 -> MessageId
-            end,
-        {ok, #{
-            payload => Msg#bcast_message.payload,
-            hash => Msg#bcast_message.content_hash,
-            api_msg_id => ApiMsgId,
-            msg_id => MsgGuid,
-            can_create => false
-        }}
+        case Qos of
+            0 ->
+                {ok, #{
+                    payload => Msg#bcast_message.payload, api_msg_id => Msg#bcast_message.api_msg_id
+                }};
+            1 ->
+                {ok, #{hash => Msg#bcast_message.content_hash, msg_id => MsgGuid}}
+        end
     else
         {error, not_found} ->
             {error, <<"MessageNotFound">>, <<"MessageId not found">>}
@@ -99,41 +95,12 @@ prepare_content(Qos, undefined, MessageId) ->
 inline_content(0, Payload) ->
     #{payload => Payload, api_msg_id => emqx_bcast_utils:gen_api_uuid()};
 inline_content(1, Payload) ->
-    Hash = emqx_bcast_utils:sha256(Payload),
-    {ApiMsgId, MsgGuid} = resolve_content_ids(Hash),
-    #{
-        payload => Payload,
-        hash => Hash,
-        api_msg_id => ApiMsgId,
-        msg_id => MsgGuid,
-        can_create => true
-    }.
+    #{payload => Payload, hash => emqx_bcast_utils:sha256(Payload)}.
 
-resolve_content_ids(Hash) ->
-    case emqx_bcast_storage:lookup_message_by_hash(Hash) of
-        {ok, #bcast_message{api_msg_id = ExistingApiMsgId, msg_id = ExistingMsgId}} ->
-            {ExistingApiMsgId, ExistingMsgId};
-        {error, not_found} ->
-            emqx_bcast_id:generate_message_id_from_hash(Hash)
-    end.
-
-%% Async acceptance: the request is enqueued into the node-local intake
-%% queue and the HTTP 200 is returned immediately (SLO: in-memory
-%% acceptance; the subscriber's PUBACK is the final confirmation). The
-%% promoter then commits it to mria (delivery + message rows, the
-%% durability point) and appends the per-device index on the owner core.
-%% Entries still queued when a node dies may be lost (by contract);
-%% everything committed to mria survives single-node crashes.
-%%
-%% Every entry carries the content hash's delete epoch as observed at
-%% admission; promotion drops entries whose epoch is older than the current
-%% one, which is how a Delete Message that already returned success
-%% linearizes against requests admitted before it - regardless of how those
-%% entries are grouped or ordered at promotion time.
-%%
-%% Only inline content can recreate a message that disappears before promotion.
+%% The message is reusable as soon as the API returns. Delivery is still
+%% asynchronous and can be lost if this node dies before promotion.
 enqueue_request(
-    #{api_msg_id := ApiMsgId, hash := Hash} = Content,
+    #{hash := Hash} = Content,
     DeviceNames,
     ProductKey,
     TopicTemplate,
@@ -142,14 +109,17 @@ enqueue_request(
 ) ->
     emqx_bcast_metrics:qos1_in(),
     Did = emqx_bcast_utils:gen_guid(),
-    Epoch = emqx_bcast:msg_epoch(Hash),
     maybe
         false ?= emqx_bcast_intake:admission_depth() >= emqx_bcast_intake:queue_limit(),
         ok ?= quota_admit(ProductKey, DeviceNames, Did),
         Now = emqx_bcast_utils:now_sec(),
         ExpiresAt = Now + Interval,
-        Entry = Content#{
-            epoch => Epoch,
+        {_Status, ApiMsgId, MsgId} ?=
+            emqx_bcast_storage:ensure_batch_message(Content, Now, ExpiresAt),
+        Entry = #{
+            hash => Hash,
+            msg_id => MsgId,
+            epoch => emqx_bcast:msg_epoch(Hash),
             delivery_id => Did,
             product_key => ProductKey,
             topic_template => TopicTemplate,
@@ -169,8 +139,19 @@ enqueue_request(
             _ = emqx_bcast_index_owner:release_admit(ProductKey, DeviceNames, Did),
             intake_busy(RequestId, ProductKey, DeviceNames);
         {error, {quota_exceeded, OverLimit}} ->
-            quota_exceeded_response(RequestId, ProductKey, DeviceNames, OverLimit)
+            quota_exceeded_response(RequestId, ProductKey, DeviceNames, OverLimit);
+        {error, Reason} ->
+            _ = emqx_bcast_index_owner:release_admit(ProductKey, DeviceNames, Did),
+            message_error(RequestId, Reason)
     end.
+
+message_error(RequestId, not_found) ->
+    {ok, 400, #{},
+        emqx_bcast_api:error_response(RequestId, <<"MessageNotFound">>, <<"MessageId not found">>)};
+message_error(RequestId, Reason) ->
+    ?SLOG(error, #{msg => "bcast_store_message_failed", request_id => RequestId, reason => Reason}),
+    {ok, 500, #{},
+        emqx_bcast_api:error_response(RequestId, <<"InternalError">>, <<"Storage error">>)}.
 
 intake_busy(RequestId, ProductKey, DeviceNames) ->
     log_intake_busy(RequestId, ProductKey, DeviceNames),

@@ -3138,21 +3138,7 @@ t_promoter_retries_after_internal_crash(_Config) ->
     MRef = monitor(process, Promoter),
     PK = <<"PPCRASH">>,
     DN = <<"DPCRASH">>,
-    Now = emqx_bcast_utils:now_sec(),
-    Payload = <<"crash-guard payload">>,
-    {_ApiMsgId, MsgGuid} = emqx_bcast_id:generate_message_id(),
-    Entry = #{
-        payload => Payload,
-        hash => crypto:hash(sha256, Payload),
-        api_msg_id => <<"crash-api">>,
-        msg_id => MsgGuid,
-        delivery_id => emqx_bcast_utils:gen_guid(),
-        product_key => PK,
-        topic_template => <<"tpl/crash">>,
-        devices => [DN],
-        created_at => Now,
-        expires_at => Now + 3600
-    },
+    Entry = retry_entry(PK, DN),
     meck:new(emqx_bcast_index_owner, [passthrough, no_link]),
     %% Crash the first few appends (below the consecutive-failure budget),
     %% then let the real append through.
@@ -3197,11 +3183,13 @@ t_promoter_retries_after_internal_crash(_Config) ->
 retry_entry(PK, DN) ->
     Now = emqx_bcast_utils:now_sec(),
     Payload = <<"promoter-retry payload">>,
+    Hash = crypto:hash(sha256, Payload),
+    {Id, Guid} = emqx_bcast_id:generate_message_id_from_hash(Hash),
+    {_, _, MsgId} = emqx_bcast_storage:lookup_or_create_message(Payload, Hash, Id, Guid),
     #{
-        payload => Payload,
-        hash => crypto:hash(sha256, Payload),
-        api_msg_id => emqx_bcast_utils:gen_guid(),
-        msg_id => emqx_bcast_utils:gen_guid(),
+        hash => Hash,
+        epoch => emqx_bcast:msg_epoch(Hash),
+        msg_id => MsgId,
         delivery_id => emqx_bcast_utils:gen_guid(),
         product_key => PK,
         topic_template => <<"tpl/retry">>,
@@ -3226,8 +3214,7 @@ reuse_promotion_entry(ApiMsgId, MsgId, Hash, Payload, PK, Worker, DeviceCount) -
         ],
         created_at => Now,
         expires_at => Now + 3600,
-        epoch => emqx_bcast:msg_epoch(Hash),
-        can_create => false
+        epoch => emqx_bcast:msg_epoch(Hash)
     }.
 
 run_concurrent_promotions(Entries) ->
@@ -3889,6 +3876,52 @@ t_batch_pub_expiry_default(_Config) ->
         init_test_config()
     end.
 
+-doc "QoS 1 returns a reusable MessageId before either delivery is promoted.".
+t_batch_pub_immediate_reuse(_Config) ->
+    ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
+    Guid =
+        try
+            {ok, 200, _, #{<<"MessageId">> := Id}} = expiry_pub(1, <<"first">>, #{}),
+            ?assertMatch(
+                {ok, 200, _, #{<<"MessageId">> := Id}},
+                expiry_pub(1, <<"second">>, #{<<"MessageId">> => Id})
+            ),
+            {ok, Stored} = emqx_bcast_id:resolve_message_id(Id),
+            ?assertMatch(
+                {ok, #bcast_message{api_msg_id = Id, payload = <<"hello">>}},
+                emqx_bcast_storage:lookup_message(Stored)
+            ),
+            ?assertEqual(2, emqx_bcast_intake:depth()),
+            ?assertEqual(0, mnesia:table_info(bcast_msg, size)),
+            Stored
+        after
+            {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter)
+        end,
+    ?assertEqual(Guid, (expiry_delivery(<<"first">>))#bcast_msg.msg_id),
+    ?assertEqual(Guid, (expiry_delivery(<<"second">>))#bcast_msg.msg_id).
+
+-doc "A failed synchronous message write leaves no queued delivery or pending quota.".
+t_batch_pub_message_write_failure(_Config) ->
+    Caller = self(),
+    emqx_common_test_helpers:with_mock(
+        mnesia,
+        sync_transaction,
+        fun
+            (_, _) when self() =:= Caller -> {aborted, injected_failure};
+            (Fun, Retries) -> meck:passthrough([Fun, Retries])
+        end,
+        fun() ->
+            ?assertMatch(
+                {ok, 500, _, #{<<"Code">> := <<"InternalError">>}},
+                expiry_pub(1, <<"write_failure">>, #{})
+            ),
+            ?assertEqual([], emqx_bcast_intake:charged_ids()),
+            ?assertEqual(0, emqx_bcast_index_owner:pending_count()),
+            ?assertEqual(0, emqx_bcast_intake:depth()),
+            ?assertEqual(0, mnesia:table_info(bcast_message, size))
+        end
+    ).
+
 -doc "Reusing a MessageId gives each batch its own deadline and retains the shared payload.".
 t_batch_pub_expiry_reuse(_Config) ->
     {ok, 200, _, Resp} = expiry_pub(1, <<"first">>, #{<<"MessageExpiryInterval">> => 120}),
@@ -4334,8 +4367,6 @@ t_inline_batch_pub_id_is_the_id_of_the_stored_message(_Config) ->
     }),
     Id = maps:get(<<"MessageId">>, Published),
     ?assertEqual(ExpectedId, Id),
-    %% The id the caller holds addresses the stored message, so GET and reuse
-    %% both work after promotion commits.
     ?assertMatch({ok, _}, emqx_bcast_id:resolve_message_id(Id)).
 
 -doc "BatchPub with an unknown MessageId returns 400 MessageNotFound.".
@@ -6603,7 +6634,6 @@ t_committed_gone_entry_counts_wanted(_Config) ->
         api_msg_id => ApiMsgId,
         msg_id => MsgGuid,
         epoch => emqx_bcast:msg_epoch(Hash),
-        can_create => true,
         delivery_id => emqx_bcast_utils:gen_guid(),
         product_key => <<"P_COMMITTED_GONE">>,
         topic_template => <<"tpl">>,
@@ -9250,162 +9280,46 @@ t_nomore_promotion_backlog_returns_busy_429(_Config) ->
         catch supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter)
     end.
 
--doc "A reuse request can be accepted while an already-expired message row is\n"
-"still waiting for cleanup. The admission lookup does not refresh TTL. If\n"
-"cleanup removes the row before promotion, promotion reports deleted and the\n"
-"request is dropped; it does not enter a Mnesia retry loop or return nomore.".
-t_reuse_accepted_at_ttl_edge_is_dropped_not_nomore(_Config) ->
-    Cfg = persistent_term:get({?APP, config}),
-    PK = <<"PTTLEDGE">>,
-    {ApiMsgId, MsgId} = create_test_msg(<<"ttl edge reuse">>),
-    ExpiredAt = emqx_bcast_utils:now_sec() - 1,
-    {atomic, ok} = mnesia:transaction(fun() ->
-        [#bcast_message{} = Msg] = mnesia:wread({bcast_message, MsgId}),
-        mnesia:write(Msg#bcast_message{expires_at = ExpiredAt})
-    end),
-    DevicesPerRequest = 200,
+-doc "An accepted reference extends the payload lifetime before the next cleanup tick.".
+t_reuse_refreshes_message_before_promotion(_Config) ->
+    {Id, Guid} = create_test_msg(<<"ttl edge reuse">>),
+    [Msg] = mnesia:dirty_read(bcast_message, Guid),
+    ok = mnesia:dirty_write(Msg#bcast_message{expires_at = emqx_bcast_utils:now_sec() - 61}),
     ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
     try
-        {ok, 200, _, _} = reuse_batch_pub_api(
-            ApiMsgId,
-            PK,
-            reuse_device_names(1, DevicesPerRequest)
-        ),
-        ?assertEqual(1, emqx_bcast_intake:depth()),
+        {ok, 200, _, #{<<"ExpiresAt">> := End}} = expiry_pub(1, <<"edge">>, #{
+            <<"MessageId">> => Id, <<"MessageExpiryInterval">> => 120
+        }),
+        ok = emqx_bcast_storage:cleanup_expired(),
         ?assertMatch(
-            {ok, #bcast_message{expires_at = ExpiredAt}},
-            emqx_bcast_storage:lookup_message(MsgId)
+            {ok, #bcast_message{expires_at = End}}, emqx_bcast_storage:lookup_message(Guid)
         ),
-        Reports = emqx_cth_log_capture:capture(debug, fun() ->
-            [Row] = mnesia:dirty_read(bcast_message, MsgId),
-            ok = mnesia:dirty_write(Row#bcast_message{expires_at = ExpiredAt - 60}),
-            ok = emqx_bcast_storage:cleanup_expired(),
-            ?assertEqual(
-                {error, not_found},
-                emqx_bcast_storage:lookup_message(MsgId)
-            ),
-            {ok, _} = supervisor:restart_child(
-                emqx_bcast_sup, emqx_bcast_promoter
-            ),
-            ?assert(
-                wait_until(
-                    fun() ->
-                        emqx_bcast_intake:depth() =:= 0 andalso
-                            emqx_bcast_intake:deferred_depth() =:= 0
-                    end,
-                    200
-                )
-            )
-        end),
-        ?assertEqual([], nomore_promotion_reports(Reports)),
-        ?assert(
-            lists:any(
-                fun(R) ->
-                    maps:get(msg, R, undefined) =:=
-                        "bcast_promoter_dropped_deleted_message"
-                end,
-                Reports
-            )
-        ),
-        ?assertEqual(0, mnesia:table_info(bcast_msg, size)),
-        ?assertEqual(0, emqx_bcast_storage:pending_delivery_count())
+        ?assertEqual({ok, Guid}, emqx_bcast_id:resolve_message_id(Id))
     after
-        persistent_term:put({?APP, config}, Cfg),
-        catch supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
-        catch emqx_bcast_intake:reset(),
-        catch supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter)
+        {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter)
+    end,
+    ?assertEqual(Guid, (expiry_delivery(<<"edge">>))#bcast_msg.msg_id).
+
+-doc "Repeated inline content keeps the latest expiry and the stored API id.".
+t_inline_ttl_refresh_is_monotonic(_Config) ->
+    {Id, Guid} = create_test_msg(<<"hello">>),
+    [Msg] = mnesia:dirty_read(bcast_message, Guid),
+    ok = mnesia:dirty_write(Msg#bcast_message{expires_at = 0}),
+    ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
+    try
+        {ok, 200, _, #{<<"MessageId">> := Id, <<"ExpiresAt">> := End}} =
+            expiry_pub(1, <<"long">>, #{<<"MessageExpiryInterval">> => 3600}),
+        {ok, 200, _, #{<<"MessageId">> := Id}} =
+            expiry_pub(1, <<"short">>, #{<<"MessageExpiryInterval">> => 60}),
+        ?assertMatch(
+            {ok, #bcast_message{expires_at = End}}, emqx_bcast_storage:lookup_message(Guid)
+        ),
+        ?assertEqual(1, mnesia:table_info(bcast_message, size))
+    after
+        {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter)
     end.
 
--doc "Reuse refreshes TTL from the request's admission timestamp, not from\n"
-"promotion completion. If concurrent promotions commit out of admission\n"
-"order, an older request must not shorten an expiry already extended by a\n"
-"newer one.".
-t_reuse_ttl_refresh_is_monotonic(_Config) ->
-    Payload = <<"monotonic reuse ttl">>,
-    Hash = crypto:hash(sha256, Payload),
-    {ApiMsgId, MsgId} = create_test_msg(Payload),
-    PK = <<"PTTLMONOTONIC">>,
-    Now = emqx_bcast_utils:now_sec(),
-    TTL = 3600,
-    {atomic, ok} = mnesia:transaction(fun() ->
-        [Msg] = mnesia:wread({bcast_message, MsgId}),
-        mnesia:write(Msg#bcast_message{expires_at = Now - 100})
-    end),
-    Newer = #{
-        created_at => Now + 10,
-        expires_at => Now + 10 + TTL
-    },
-    Older = #{
-        created_at => Now,
-        expires_at => Now + TTL
-    },
-    NewerEntry = maps:merge(
-        reuse_promotion_entry(ApiMsgId, MsgId, Hash, Payload, PK, 1, 1),
-        Newer
-    ),
-    OlderEntry = maps:merge(
-        reuse_promotion_entry(ApiMsgId, MsgId, Hash, Payload, PK, 2, 1),
-        Older
-    ),
-    ?assertEqual({ok, [ok]}, emqx_bcast_storage:promote_batch([NewerEntry])),
-    {ok, AfterNewer} = emqx_bcast_storage:lookup_message(MsgId),
-    ?assertEqual(Now + 10 + TTL, AfterNewer#bcast_message.expires_at),
-    ?assertEqual({ok, [ok]}, emqx_bcast_storage:promote_batch([OlderEntry])),
-    {ok, AfterOlder} = emqx_bcast_storage:lookup_message(MsgId),
-    ?assertEqual(Now + 10 + TTL, AfterOlder#bcast_message.expires_at).
-
--doc "A same-hash promotion batch uses the maximum expiry across every entry.\n"
-"A deferred older request can be grouped with a newer request, and whichever\n"
-"entry represents the group must not shorten the shared payload.".
-t_reuse_ttl_refresh_uses_latest_expiry_in_same_batch(_Config) ->
-    Now = emqx_bcast_utils:now_sec(),
-    TTL = 3600,
-    %% Existing message refresh path.
-    Payload = <<"same-batch refresh ttl">>,
-    Hash = crypto:hash(sha256, Payload),
-    {ApiMsgId, MsgId} = create_test_msg(Payload),
-    PK = <<"PTTLBATCHREFRESH">>,
-    {atomic, ok} = mnesia:transaction(fun() ->
-        [Msg] = mnesia:wread({bcast_message, MsgId}),
-        mnesia:write(Msg#bcast_message{expires_at = Now - 100})
-    end),
-    Newer = maps:merge(
-        reuse_promotion_entry(ApiMsgId, MsgId, Hash, Payload, PK, 1, 1),
-        #{created_at => Now + 10, expires_at => Now + 10 + TTL}
-    ),
-    Older = maps:merge(
-        reuse_promotion_entry(ApiMsgId, MsgId, Hash, Payload, PK, 2, 1),
-        #{created_at => Now, expires_at => Now + TTL}
-    ),
-    %% Grouping reverses this list, making the older entry the representative.
-    ?assertEqual({ok, [ok, ok]}, emqx_bcast_storage:promote_batch([Newer, Older])),
-    {ok, Refreshed} = emqx_bcast_storage:lookup_message(MsgId),
-    ?assertEqual(Now + 10 + TTL, Refreshed#bcast_message.expires_at),
-    %% First-create path for the same grouping.
-    NewPayload = <<"same-batch create ttl">>,
-    NewHash = crypto:hash(sha256, NewPayload),
-    NewEntry = fun(Worker, CreatedAt) ->
-        maps:merge(
-            reuse_promotion_entry(
-                emqx_bcast_utils:gen_api_uuid(),
-                emqx_bcast_utils:gen_guid(),
-                NewHash,
-                NewPayload,
-                <<"PTTLBATCHCREATE">>,
-                Worker,
-                1
-            ),
-            #{created_at => CreatedAt, expires_at => CreatedAt + TTL, can_create => true}
-        )
-    end,
-    NewNewer = NewEntry(3, Now + 10),
-    NewOlder = NewEntry(4, Now),
-    ?assertEqual({ok, [ok, ok]}, emqx_bcast_storage:promote_batch([NewNewer, NewOlder])),
-    {ok, Created} = emqx_bcast_storage:lookup_message_by_hash(NewHash),
-    ?assertEqual(Now + 10 + TTL, Created#bcast_message.expires_at).
-
--doc "The synchronous legacy promotion path applies the same monotonic TTL\n"
-"refresh as the async promoter.".
+-doc "Synchronous legacy delivery creation also preserves a longer message lifetime.".
 t_legacy_reuse_ttl_refresh_is_monotonic(_Config) ->
     Payload = <<"monotonic legacy reuse ttl">>,
     Hash = crypto:hash(sha256, Payload),
@@ -9547,62 +9461,22 @@ wait_for_deferred_depth(Depth, Attempts) ->
             wait_for_deferred_depth(Depth, Attempts - 1)
     end.
 
--doc "The TTL reap must not strip a message whose expiry a concurrent refresh\n"
-"extended. The reap reads the expired row, removes the hash / API-id / order /\n"
-"reg rows, then deletes the body with the record it read - so a refresh landing\n"
-"in between keeps the body (its delete no longer matches) while reusing the very\n"
-"same MessageId, and removing the index rows makes the next registration of the\n"
-"same content hand out a DIFFERENT MessageId.".
-t_expiry_reap_keeps_index_of_refreshed_message(_Config) ->
-    Payload = <<"refresh during reap">>,
+-doc "Reaping an old message cannot remove the indexes of a newer copy of the same content.".
+t_expiry_reap_keeps_new_message_indexes(_Config) ->
+    Payload = <<"same content">>,
     Hash = crypto:hash(sha256, Payload),
-    ApiMsgId = emqx_bcast_utils:gen_api_uuid(),
-    MsgId = emqx_bcast_utils:gen_guid(),
-    ok = emqx_bcast_storage:create_message(ApiMsgId, MsgId, Hash, Payload),
-    Now = emqx_bcast_utils:now_sec(),
-    {atomic, ok} = mnesia:transaction(fun() ->
-        [M] = mnesia:wread({bcast_message, MsgId}),
-        mnesia:write(M#bcast_message{expires_at = Now - 100})
-    end),
-    meck:new(mnesia, [passthrough, no_link]),
-    try
-        meck:expect(mnesia, dirty_delete, fun
-            ({bcast_message_hash, H}) when H =:= Hash ->
-                %% A RegisterMessage commits right here: it extends this very
-                %% row in place (same MessageId, same hash and API-id rows) and
-                %% rewrites the index rows, which the reap then overtakes.
-                [Msg] = mnesia:dirty_read(bcast_message, MsgId),
-                ok = mnesia:dirty_write(Msg#bcast_message{expires_at = Now + 3600}),
-                meck:passthrough([{bcast_message_hash, H}]);
-            (Key) ->
-                meck:passthrough([Key])
-        end),
-        emqx_bcast_storage:cleanup_expired()
-    after
-        meck:unload(mnesia)
-    end,
-    %% The body survived the reap (that part already worked) ...
-    {ok, #bcast_message{msg_id = MsgId, api_msg_id = ApiMsgId} = Live} =
-        emqx_bcast_storage:lookup_message(MsgId),
-    %% ... and so must everything that makes it findable.
+    {Id, Old} = emqx_bcast_id:generate_message_id_from_hash(Hash),
+    ok = emqx_bcast_storage:create_message(Id, Old, Hash, Payload),
+    [Msg] = mnesia:dirty_read(bcast_message, Old),
+    ok = mnesia:dirty_write(Msg#bcast_message{expires_at = 0}),
+    New = emqx_bcast_utils:gen_guid(),
+    ok = emqx_bcast_storage:create_message(Id, New, Hash, Payload),
+    ok = emqx_bcast_storage:cleanup_expired(),
+    ?assertEqual({error, not_found}, emqx_bcast_storage:lookup_message(Old)),
+    ?assertEqual({ok, New}, emqx_bcast_id:resolve_message_id(Id)),
     ?assertMatch(
-        [#bcast_message_hash{msg_id = MsgId}], mnesia:dirty_read(bcast_message_hash, Hash)
-    ),
-    ?assertMatch(
-        [#bcast_message_api_id{msg_id = MsgId}], mnesia:dirty_read(bcast_message_api_id, ApiMsgId)
-    ),
-    ?assertMatch(
-        [#bcast_message_order{}],
-        mnesia:dirty_read(bcast_message_order, {Live#bcast_message.created_at, MsgId})
-    ),
-    ?assertMatch([#bcast_message_reg{msg_id = MsgId}], mnesia:dirty_read(bcast_message_reg, MsgId)),
-    %% Which is what keeps the de-duplication promise: the same content resolves
-    %% to the same MessageId.
-    {existing, ReusedApiMsgId, ReusedMsgId} = emqx_bcast_storage:lookup_or_create_message(
-        Payload, Hash, emqx_bcast_utils:gen_api_uuid(), emqx_bcast_utils:gen_guid()
-    ),
-    ?assertEqual(ApiMsgId, ReusedApiMsgId),
-    ?assertEqual(MsgId, ReusedMsgId).
+        {ok, #bcast_message{msg_id = New}}, emqx_bcast_storage:lookup_message_by_hash(Hash)
+    ).
 
 -doc "Two devices that ACK on one device shard must both reach the delivery\n"
 "owner's aggregate set. Removing the last index entry must not drop either\n"
@@ -10815,21 +10689,14 @@ t_promote_rejects_entry_from_before_delete(_Config) ->
     ?assertEqual([], mnesia:dirty_read(bcast_msg, DeliveryId)),
     ?assertEqual({ok, []}, emqx_bcast_storage:get_device_deliveries({PK, DN})).
 
--doc "A promoter retry must not resurrect a delivery whose rows the TTL reaper\n"
-"already reclaimed. `promote_entry_delivery_tx/3` reads a missing meta row as\n"
-"'never promoted', but every path that reclaims a delivery removes that row\n"
-"too, so a batch that committed once and is then retried (or handed back to the\n"
-"intake queue and re-taken after a defer) re-creates the delivery - and the\n"
-"message becomes deliverable again after it already expired. Only the\n"
-"management delete bumps the content hash's delete epoch, so the epoch guard\n"
-"does not cover the reaper.".
+-doc "A promoter retry must not resurrect a delivery already reclaimed by the TTL sweep.".
 t_promoter_retry_does_not_resurrect_reaped_delivery(_Config) ->
     PK = <<"PRETRYREAP">>,
     [DN] = same_shard_dns(PK, 7, 1),
     Now = emqx_bcast_utils:now_sec(),
     Payload = <<"promoted once, then reaped">>,
     Hash = crypto:hash(sha256, Payload),
-    {ApiMsgId, MsgGuid} = emqx_bcast_id:generate_message_id(),
+    {ApiMsgId, MsgGuid} = create_test_msg(Payload),
     DeliveryId = emqx_bcast_utils:gen_guid(),
     Entry = #{
         payload => Payload,
@@ -10892,9 +10759,7 @@ t_promoter_retry_does_not_resurrect_reaped_delivery(_Config) ->
     end,
     ok.
 
--doc "A hash group that mixes an entry admitted before a Delete Message with a\n"
-"legitimate new request for the same content must decide per entry: drop the\n"
-"stale one and promote the new one, in either grouping order.".
+-doc "Only the request admitted after a delete can create a delivery, in either batch order.".
 t_promote_mixed_group_decides_per_entry(_Config) ->
     PK = <<"PMIXED">>,
     [DN] = same_shard_dns(PK, 7, 1),
@@ -10924,6 +10789,7 @@ t_promote_mixed_group_decides_per_entry(_Config) ->
         ok = emqx_bcast_storage:delete_message(ApiMsgId),
         ?assertEqual([], mnesia:dirty_read(bcast_message, MsgGuid)),
         %% ... and a legitimate new request for the same content after it.
+        ok = emqx_bcast_storage:create_message(ApiMsgId, MsgGuid, Hash, Payload),
         Fresh = MakeEntry(),
         StaleId = maps:get(delivery_id, Stale),
         FreshId = maps:get(delivery_id, Fresh),
@@ -10938,8 +10804,7 @@ t_promote_mixed_group_decides_per_entry(_Config) ->
         ),
         ?assertEqual(deleted, maps:get(StaleId, ByDid)),
         ?assertEqual(ok, maps:get(FreshId, ByDid)),
-        %% The new request created the message and its delivery row; the stale
-        %% entry did neither, so the delete was not undone.
+        %% Only the new request created a delivery.
         ?assertNotEqual([], mnesia:dirty_read(bcast_message, MsgGuid)),
         ?assertEqual([], mnesia:dirty_read(bcast_msg, StaleId)),
         ?assertNotEqual([], mnesia:dirty_read(bcast_msg, FreshId))
@@ -10947,52 +10812,22 @@ t_promote_mixed_group_decides_per_entry(_Config) ->
     Promote(1, false),
     Promote(2, true).
 
--doc "When the message row is gone but no delete epoch was bumped (a TTL\n"
-"reclaim), only an entry that may create the message is promoted: an\n"
-"explicit MessageId entry is dropped even though a sibling inline entry\n"
-"re-creates the message in the same group.".
-t_promote_missing_message_only_creates_for_inline(_Config) ->
-    PK = <<"PCANCREATE">>,
-    [DN] = same_shard_dns(PK, 7, 1),
-    Payload = <<"can create">>,
-    Hash = crypto:hash(sha256, Payload),
-    {ApiMsgId, MsgGuid} = emqx_bcast_id:generate_message_id(),
-    ok = emqx_bcast_storage:create_message(ApiMsgId, MsgGuid, Hash, Payload),
-    Now = emqx_bcast_utils:now_sec(),
-    MakeEntry = fun(CanCreate) ->
-        #{
-            payload => Payload,
-            hash => Hash,
-            api_msg_id => ApiMsgId,
-            msg_id => MsgGuid,
-            epoch => emqx_bcast:msg_epoch(Hash),
-            can_create => CanCreate,
-            delivery_id => emqx_bcast_utils:gen_guid(),
-            product_key => PK,
-            topic_template => <<"tpl">>,
-            devices => [DN],
-            created_at => Now,
-            expires_at => Now + 3600
-        }
-    end,
-    Inline = MakeEntry(true),
-    Reuse = MakeEntry(false),
-    InlineId = maps:get(delivery_id, Inline),
-    ReuseId = maps:get(delivery_id, Reuse),
-    %% Simulate a TTL reclaim: the message rows are gone and no delete epoch
-    %% was bumped, so both entries still carry the current epoch.
-    ok = mnesia:dirty_delete({bcast_message, MsgGuid}),
-    ok = mnesia:dirty_delete({bcast_message_hash, Hash}),
-    ok = mnesia:dirty_delete({bcast_message_api_id, ApiMsgId}),
-    {ok, Results} = emqx_bcast_storage:promote_batch([Reuse, Inline]),
-    ByDid = maps:from_list(lists:zip([ReuseId, InlineId], Results)),
-    ?assertEqual(deleted, maps:get(ReuseId, ByDid)),
-    ?assertEqual(ok, maps:get(InlineId, ByDid)),
-    %% The inline entry re-created the message; the explicit MessageId entry
-    %% was not written back alongside it.
-    ?assertNotEqual([], mnesia:dirty_read(bcast_message, MsgGuid)),
-    ?assertEqual([], mnesia:dirty_read(bcast_msg, ReuseId)),
-    ?assertNotEqual([], mnesia:dirty_read(bcast_msg, InlineId)).
+-doc "An intake entry cannot attach to a new message after cleanup reclaims the original.".
+t_promote_drops_replaced_message(_Config) ->
+    Entry = retry_entry(<<"POLD">>, <<"DOLD">>),
+    #{msg_id := Old, hash := Hash, delivery_id := Did} = Entry,
+    [Msg] = mnesia:dirty_read(bcast_message, Old),
+    %% Include the fields carried by a pre-0.5.0 intake entry.
+    Original = Entry#{
+        payload => Msg#bcast_message.payload, api_msg_id => Msg#bcast_message.api_msg_id
+    },
+    ok = mnesia:dirty_write(Msg#bcast_message{expires_at = 0}),
+    ok = emqx_bcast_storage:cleanup_expired(),
+    _ = retry_entry(<<"PNEW">>, <<"DNEW">>),
+    {ok, #bcast_message{msg_id = New}} = emqx_bcast_storage:lookup_message_by_hash(Hash),
+    ?assertNotEqual(Old, New),
+    ?assertEqual({ok, [deleted]}, emqx_bcast_storage:promote_batch([Original])),
+    ?assertEqual([], mnesia:dirty_read(bcast_msg, Did)).
 
 -doc "A reset that fails on a node during the reset phase is reported as a\n"
 "partial reset, not as a success: the nodes reset before it are already\n"

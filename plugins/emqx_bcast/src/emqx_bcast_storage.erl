@@ -10,6 +10,7 @@
     lookup_message/1,
     refresh_message_ttl/1,
     lookup_or_create_message/4,
+    ensure_batch_message/3,
     mark_message_registered/1
 ]).
 
@@ -91,16 +92,26 @@
     {created | existing, api_msg_id(), msg_id()} | {error, term()}.
 lookup_or_create_message(Payload, Hash, ApiMsgId, MsgId) ->
     Now = emqx_bcast_utils:now_sec(),
-    TTL = emqx_bcast_utils:ttl(),
-    case
-        transaction(fun() ->
-            {Status, ResolvedApiMsgId, ResolvedMsgId, NewMsg} = resolve_message_tx(
-                Hash, ApiMsgId, MsgId, Now, TTL
-            ),
-            write_message_tx(NewMsg, Payload, Hash, ResolvedApiMsgId, ResolvedMsgId, Now, TTL),
-            {Status, ResolvedApiMsgId, ResolvedMsgId}
-        end)
-    of
+    End = Now + emqx_bcast_utils:ttl(),
+    sync_message(fun() -> store_message_tx(Payload, Hash, {ApiMsgId, MsgId}, Now, End) end).
+
+%% An inline publish may create a message. An explicit reference can only
+%% extend the lifetime of the exact message resolved by the API.
+-spec ensure_batch_message(map(), integer(), integer()) ->
+    {created | existing, api_msg_id(), msg_id()} | {error, term()}.
+ensure_batch_message(#{payload := Payload, hash := Hash}, Now, End) ->
+    sync_message(fun() -> store_message_tx(Payload, Hash, new, Now, End) end);
+ensure_batch_message(#{msg_id := MsgId}, _Now, End) ->
+    sync_message(fun() ->
+        case mnesia:read(?TAB_MSG, MsgId) of
+            [Msg] -> retain_message_tx(Msg, End);
+            [] -> {error, not_found}
+        end
+    end).
+
+%% The next request may run on another core and read its local API-id index.
+sync_message(Fun) ->
+    case mnesia:sync_transaction(Fun, 20) of
         {atomic, Result} -> Result;
         {aborted, Reason} -> {error, Reason}
     end.
@@ -175,145 +186,36 @@ refresh_message_ttl(MsgId) ->
 %% Promotion primitives (async intake path)
 %%--------------------------------------------------------------------
 
-%% Promote one batch of intake entries with a single mnesia transaction:
-%% per entry one hash resolve + message create/refresh and one canonical
-%% delivery row write. The number of mnesia rows per entry is independent
-%% of the batch size (the per-device index is appended to ETS by the index
-%% owner after the commit), which is what keeps promotion capacity above
-%% the 1600 req/s target at any batch size.
-%%
-%% Idempotent: an entry whose delivery row already exists (crash between
-%% commit and queue dequeue) resolves to `already_promoted` and is safe to
-%% re-append to the ETS index (dedup by delivery id).
+%% Commit only the deliveries. The message and its indexes are already
+%% visible to callers, even if this batch has been deferred.
 -spec promote_batch([map()]) ->
     {ok, [ok | already_promoted | committed_gone | deleted | {error, term()}]}
     | {error, term()}.
 promote_batch(Entries) ->
-    case transaction(fun() -> promote_batch_tx(Entries) end) of
+    case transaction(fun() -> [promote_delivery_tx(E) || E <- Entries] end) of
         {atomic, Results} -> {ok, Results};
         {aborted, Reason} -> {error, Reason}
     end.
 
-promote_batch_tx(Entries) ->
-    %% Group entries by content hash: identical payloads (the loadtest
-    %% sends the same 256B body for every request) share one message row,
-    %% so the TTL refresh happens once per group instead of once per
-    %% entry. With one hash for the whole run this turns N read-modify-
-    %% write pairs on the same mnesia row into a single write, removing
-    %% the cross-worker lock contention that capped promotion at ~520
-    %% req/s. Delivery rows stay per entry (idempotent:
-    %% already-committed entries resolve to already_promoted).
-    %% O(n) map grouping (lists:keyfind/keyreplace per entry was
-    %% O(n x distinct-hash) inside the mnesia transaction, extending lock
-    %% hold time).
-    Groups = maps:to_list(
-        lists:foldl(
-            fun(Entry, Acc) ->
-                Hash = maps:get(hash, Entry),
-                maps:update_with(Hash, fun(List) -> [Entry | List] end, [Entry], Acc)
-            end,
-            #{},
-            Entries
-        )
-    ),
-    ByDid = maps:from_list(lists:append([promote_group_tx(Group) || {_Hash, Group} <- Groups])),
-    %% Re-emit the results in the caller's entry order: hash grouping reorders
-    %% entries while the promoter zips the results against its own list, so a
-    %% misaligned `deleted` result would drop an entry whose message still
-    %% exists and keep one whose message was deleted.
-    [promoted_result(Entry, ByDid) || Entry <- Entries].
-
-promoted_result(Entry, ByDid) ->
-    Did = maps:get(delivery_id, Entry),
-    case maps:find(Did, ByDid) of
-        {ok, Result} ->
-            Result;
-        error ->
-            ?SLOG(error, #{msg => "bcast_promote_result_missing", delivery_id => Did}),
-            {error, missing_promote_result}
-    end.
-
-%% Promote one hash-group: drop the entries that a Delete Message already
-%% superseded, then one message create/refresh for the survivors and one
-%% canonical delivery row per survivor. Runs inside the promote_batch
-%% transaction.
-%%
-%% Order matters: the hash row's write lock is taken FIRST and the delete
-%% epoch is only read afterwards. A Delete removes the message/hash rows in a
-%% transaction that needs this same lock and bumps the epoch before it, so
-%% reading the epoch under the lock means a promotion can no longer slip
-%% between "epoch read" and "hash row looked up" and re-create a message the
-%% delete just removed.
-%%
-%% The decisions are per ENTRY, never per group:
-%%   - an entry admitted before a delete carries an older epoch than the
-%%     current one and is dropped, while an entry admitted after it (a
-%%     legitimate new publish of the same content) is promoted;
-%%   - when the message row is gone, only entries that may CREATE a message
-%%     (inline content) are promoted. An explicit MessageId entry is a
-%%     reference to an existing message, so it is dropped rather than written
-%%     back just because a sibling inline entry re-created the message.
-%%
-%% Returns {DeliveryId, Result} pairs so the caller can re-align them with
-%% its own entry list (the grouping reorders entries).
-promote_group_tx(Entries) ->
-    case Entries of
-        [] ->
-            [];
-        [First | _] ->
-            Hash = maps:get(hash, First),
-            HashRow = mnesia:wread({?TAB_MSG_HASH, Hash}),
-            Current = emqx_bcast:msg_epoch(Hash),
-            {Live, Stale} = lists:partition(
-                fun(Entry) -> maps:get(epoch, Entry, 0) >= Current end,
-                Entries
-            ),
-            Dropped = [{delivery_id(Entry), deleted} || Entry <- Stale],
-            %% An entry whose rows were already committed is never written
-            %% again, whatever removed them since. Every purge path (the TTL
-            %% reaper, a completed delivery, a management delete) deletes the
-            %% canonical delivery row, so a retried batch that trusted "no
-            %% delivery row = never promoted" would re-create the delivery and
-            %% deliver a message that already expired, was already delivered,
-            %% or was deleted.
-            {Committed, Fresh} = lists:partition(
-                fun(Entry) -> maps:get(promoted, Entry, false) end,
-                Live
-            ),
-            CommittedResults = committed_results(Committed),
-            case Fresh of
+%% Each entry references one specific message. Hold its read lock through
+%% the delivery write so a management delete can sweep any concurrent append.
+promote_delivery_tx(#{delivery_id := Did, msg_id := MsgId, hash := Hash} = Entry) ->
+    Message = mnesia:read(?TAB_MSG, MsgId),
+    Promoted = maps:get(promoted, Entry, false),
+    case maps:get(epoch, Entry, 0) < emqx_bcast:msg_epoch(Hash) of
+        true ->
+            deleted;
+        false ->
+            case mnesia:wread({?TAB_MSG_REC, Did}) of
+                [_] ->
+                    already_promoted;
+                [] when Promoted -> committed_gone;
+                [] when Message =:= [] -> deleted;
                 [] ->
-                    Dropped ++ CommittedResults;
-                _ ->
-                    {Creators, Reusers} = lists:partition(
-                        fun(Entry) -> maps:get(can_create, Entry, true) end,
-                        Fresh
-                    ),
-                    case {message_row_exists(HashRow), Creators} of
-                        {true, _} ->
-                            Dropped ++ CommittedResults ++ promote_entries(Fresh);
-                        {false, []} ->
-                            Dropped ++ CommittedResults ++ dropped_results(Fresh);
-                        {false, _} ->
-                            Dropped ++ CommittedResults ++ dropped_results(Reusers) ++
-                                promote_entries(Creators)
-                    end
+                    write_delivery_tx(Entry, MsgId),
+                    ok
             end
     end.
-
-%% An entry that already wrote its rows: report what is still durable, so the
-%% promoter keeps appending and triggering a delivery that survived. A missing
-%% row means the delivery committed and then completed or was purged. Report it
-%% separately from a never-committed deletion so the promoter counts its
-%% logical devices in wanted without re-creating or re-indexing the delivery.
-committed_results(Entries) ->
-    [
-        case mnesia:wread({?TAB_MSG_REC, delivery_id(Entry)}) of
-            [_] -> {delivery_id(Entry), already_promoted};
-            [] -> {delivery_id(Entry), committed_gone}
-        end
-     || Entry <- Entries
-    ].
 
 %% Which of these entries already have their delivery rows committed. The
 %% promoter uses it on the crash path, where the per-entry results are lost and
@@ -322,7 +224,7 @@ committed_results(Entries) ->
 committed_delivery_ids(Entries) ->
     lists:filtermap(
         fun(Entry) ->
-            DeliveryId = delivery_id(Entry),
+            DeliveryId = maps:get(delivery_id, Entry),
             case mnesia:dirty_read(?TAB_MSG_REC, DeliveryId) of
                 [_] -> {true, DeliveryId};
                 [] -> false
@@ -331,105 +233,7 @@ committed_delivery_ids(Entries) ->
         Entries
     ).
 
-dropped_results(Entries) ->
-    [{delivery_id(Entry), deleted} || Entry <- Entries].
-
-%% One message create/refresh for the group, then one canonical delivery row
-%% per entry. The message rows are keyed by the content hash, so a single
-%% create/refresh covers the whole group.
-promote_entries([First | _] = Entries) ->
-    %% A deferred entry can rejoin the ready queue behind a newer request for
-    %% the same content. The shared payload must therefore live until the last
-    %% delivery in this batch, not just until the entry chosen as the group
-    %% representative expires.
-    ExpiresAt = lists:max([maps:get(expires_at, Entry) || Entry <- Entries]),
-    {_Status, ResolvedApiMsgId, ResolvedMsgId} =
-        write_message_group_tx(First, ExpiresAt),
-    [
-        {delivery_id(Entry), promote_entry_delivery_tx(Entry, ResolvedApiMsgId, ResolvedMsgId)}
-     || Entry <- Entries
-    ].
-
-%% Does the message row the hash points at still exist? Runs inside the
-%% promote_batch transaction, after the hash row's write lock is held.
-message_row_exists([#bcast_message_hash{msg_id = ExistingMsgId}]) ->
-    mnesia:wread({?TAB_MSG, ExistingMsgId}) =/= [];
-message_row_exists([]) ->
-    false.
-
-delivery_id(Entry) ->
-    maps:get(delivery_id, Entry).
-
-%% Hash resolve + one message create/refresh for the whole group; the
-%% message row carries the payload and the TTL refresh, while delivery rows
-%% stay per entry. delivery_count is no longer maintained (TTL-only GC).
-%%
-%% Only entries allowed to create reach this with a missing row, so creating
-%% it here is the intended new publish, not a resurrection.
-write_message_group_tx(Entry, ExpiresAt) ->
-    Payload = maps:get(payload, Entry),
-    Hash = maps:get(hash, Entry),
-    ApiMsgId = maps:get(api_msg_id, Entry),
-    MsgId = maps:get(msg_id, Entry),
-    Now = maps:get(created_at, Entry),
-    case mnesia:wread({?TAB_MSG_HASH, Hash}) of
-        [] ->
-            write_new_message_group_tx(MsgId, ApiMsgId, Hash, Payload, Now, ExpiresAt),
-            {created, ApiMsgId, MsgId};
-        [#bcast_message_hash{msg_id = ExistingMsgId}] ->
-            case mnesia:wread({?TAB_MSG, ExistingMsgId}) of
-                [#bcast_message{} = Existing] ->
-                    %% Refresh: bump the expiry AND rewrite the index rows (see
-                    %% write_message_tx/7) so a TTL reap that already removed
-                    %% them cannot leave the live message unfindable.
-                    mnesia:write(Existing#bcast_message{
-                        expires_at = max(Existing#bcast_message.expires_at, ExpiresAt)
-                    }),
-                    write_message_index_rows(Existing),
-                    {existing, Existing#bcast_message.api_msg_id, ExistingMsgId};
-                [] ->
-                    write_new_message_group_tx(MsgId, ApiMsgId, Hash, Payload, Now, ExpiresAt),
-                    {created, ApiMsgId, MsgId}
-            end
-    end.
-
-write_new_message_group_tx(MsgId, ApiMsgId, Hash, Payload, Now, ExpiresAt) ->
-    write_message_rows_tx(#bcast_message{
-        msg_id = MsgId,
-        api_msg_id = ApiMsgId,
-        content_hash = Hash,
-        payload = Payload,
-        created_at = Now,
-        expires_at = ExpiresAt
-    }).
-
-%% Canonical delivery row for one entry, using the group-resolved message.
-promote_entry_delivery_tx(Entry, _ResolvedApiMsgId, ResolvedMsgId) ->
-    DeliveryId = maps:get(delivery_id, Entry),
-    case mnesia:wread({?TAB_MSG_REC, DeliveryId}) of
-        [_] ->
-            already_promoted;
-        [] ->
-            Delivery = #bcast_msg{
-                delivery_id = DeliveryId,
-                msg_id = ResolvedMsgId,
-                product_key = maps:get(product_key, Entry),
-                topic_template = maps:get(topic_template, Entry),
-                target_ack_count = length(maps:get(devices, Entry)),
-                counter = 0,
-                device_names = maps:get(devices, Entry),
-                created_at = maps:get(created_at, Entry),
-                expires_at = maps:get(expires_at, Entry)
-            },
-            mnesia:write(Delivery),
-            ok
-    end.
-
-%% Entry shape matches emqx_bcast_intake:entry(). Runs inside a mnesia
-%% transaction (promoter batch or owner create_sync).
-%% Idempotent: an already-committed delivery returns {error, already_exists}
-%% instead of re-writing the rows (a create_sync retry after an
-%% index-append failure used to double-count; test/legacy path).
+%% The synchronous create path also creates or refreshes the message.
 -spec promote_entry_tx(map()) -> {ok, api_msg_id(), #bcast_msg{}} | {error, term()}.
 promote_entry_tx(Entry) ->
     DeliveryId = maps:get(delivery_id, Entry),
@@ -437,38 +241,36 @@ promote_entry_tx(Entry) ->
         [_] ->
             {error, already_exists};
         [] ->
-            promote_entry_tx_new(Entry, DeliveryId)
+            promote_entry_tx_new(Entry)
     end.
 
-promote_entry_tx_new(Entry, DeliveryId) ->
+promote_entry_tx_new(Entry) ->
     Payload = maps:get(payload, Entry),
     Hash = maps:get(hash, Entry),
     ApiMsgId = maps:get(api_msg_id, Entry),
     MsgId = maps:get(msg_id, Entry),
-    ProductKey = maps:get(product_key, Entry),
-    TopicTemplate = maps:get(topic_template, Entry),
-    Devices = maps:get(devices, Entry),
     CreatedAt = maps:get(created_at, Entry),
     ExpiresAt = maps:get(expires_at, Entry),
-    %% Hash resolve and message create/refresh are one step; dedup
-    %% resolves to an existing message whose TTL is refreshed in the same
-    %% write.
-    {_Status, ResolvedApiMsgId, ResolvedMsgId} = write_message_inc_tx(
-        Payload, Hash, ApiMsgId, MsgId, CreatedAt, ExpiresAt - CreatedAt
+    {_Status, ResolvedApiMsgId, ResolvedMsgId} = store_message_tx(
+        Payload, Hash, {ApiMsgId, MsgId}, CreatedAt, ExpiresAt
     ),
+    {ok, ResolvedApiMsgId, write_delivery_tx(Entry, ResolvedMsgId)}.
+
+write_delivery_tx(Entry, MsgId) ->
+    Devices = maps:get(devices, Entry),
     Delivery = #bcast_msg{
-        delivery_id = DeliveryId,
-        msg_id = ResolvedMsgId,
-        product_key = ProductKey,
-        topic_template = TopicTemplate,
+        delivery_id = maps:get(delivery_id, Entry),
+        msg_id = MsgId,
+        product_key = maps:get(product_key, Entry),
+        topic_template = maps:get(topic_template, Entry),
         target_ack_count = length(Devices),
         counter = 0,
         device_names = Devices,
-        created_at = CreatedAt,
-        expires_at = ExpiresAt
+        created_at = maps:get(created_at, Entry),
+        expires_at = maps:get(expires_at, Entry)
     },
     mnesia:write(Delivery),
-    {ok, ResolvedApiMsgId, Delivery}.
+    Delivery.
 
 %%--------------------------------------------------------------------
 %% Delivery / index facade (routes to the ETS index owner)
@@ -1202,52 +1004,39 @@ delete_orphan_part_accounting(Dids) ->
 %% Message tx internals
 %%--------------------------------------------------------------------
 
-%% Hash lookup only; decides whether the message record must be created
-%% (NewMsg = true) or refreshed (false).
-resolve_message_tx(Hash, ApiMsgId, MsgId, _Now, _TTL) ->
-    case mnesia:wread({?TAB_MSG_HASH, Hash}) of
+%% A read-only hit lets callers sharing a payload proceed concurrently.
+%% Only a new or extended lifetime needs a write on the cores.
+store_message_tx(Payload, Hash, Ids, Now, End) ->
+    maybe
+        [#bcast_message_hash{msg_id = ExistingId}] ?= mnesia:read(?TAB_MSG_HASH, Hash),
+        [Existing] ?= mnesia:read(?TAB_MSG, ExistingId),
+        retain_message_tx(Existing, End)
+    else
         [] ->
-            {created, ApiMsgId, MsgId, true};
-        [#bcast_message_hash{msg_id = ExistingMsgId}] ->
-            case mnesia:wread({?TAB_MSG, ExistingMsgId}) of
-                [#bcast_message{} = Existing] ->
-                    {existing, Existing#bcast_message.api_msg_id, ExistingMsgId, false};
-                [] ->
-                    {created, ApiMsgId, MsgId, true}
-            end
+            {ApiId, Guid} =
+                case Ids of
+                    new -> emqx_bcast_id:generate_message_id_from_hash(Hash);
+                    _ -> Ids
+                end,
+            write_message_rows_tx(#bcast_message{
+                msg_id = Guid,
+                api_msg_id = ApiId,
+                content_hash = Hash,
+                payload = Payload,
+                created_at = Now,
+                expires_at = End
+            }),
+            {created, ApiId, Guid}
     end.
 
-%% Hash resolve + message create/refresh in one step. Callers must
-%% finish every delivery write before calling this.
-write_message_inc_tx(Payload, Hash, ApiMsgId, MsgId, Now, TTL) ->
-    case mnesia:wread({?TAB_MSG_HASH, Hash}) of
-        [] ->
-            write_new_message_inc_tx(MsgId, ApiMsgId, Hash, Payload, Now, TTL),
-            {created, ApiMsgId, MsgId};
-        [#bcast_message_hash{msg_id = ExistingMsgId}] ->
-            case mnesia:wread({?TAB_MSG, ExistingMsgId}) of
-                [#bcast_message{} = Existing] ->
-                    mnesia:write(Existing#bcast_message{
-                        expires_at = max(Existing#bcast_message.expires_at, Now + TTL)
-                    }),
-                    {existing, Existing#bcast_message.api_msg_id, ExistingMsgId};
-                [] ->
-                    %% The hash points at a message record that is already
-                    %% gone; create a fresh one under the new id.
-                    write_new_message_inc_tx(MsgId, ApiMsgId, Hash, Payload, Now, TTL),
-                    {created, ApiMsgId, MsgId}
-            end
-    end.
-
-write_new_message_inc_tx(MsgId, ApiMsgId, Hash, Payload, Now, TTL) ->
-    write_message_rows_tx(#bcast_message{
-        msg_id = MsgId,
-        api_msg_id = ApiMsgId,
-        content_hash = Hash,
-        payload = Payload,
-        created_at = Now,
-        expires_at = Now + TTL
-    }).
+retain_message_tx(
+    #bcast_message{api_msg_id = ApiId, msg_id = MsgId, expires_at = Until} = Msg, End
+) ->
+    case Until < End of
+        true -> write_message_rows_tx(Msg#bcast_message{expires_at = End});
+        false -> ok
+    end,
+    {existing, ApiId, MsgId}.
 
 %% One place that writes a message's rows: the record, both of its lookups and
 %% the management order index. The order row goes in the same transaction, so a
@@ -1272,36 +1061,6 @@ write_message_index_rows(#bcast_message{
     mnesia:write(#bcast_message_api_id{api_msg_id = ApiMsgId, msg_id = MsgId}),
     mnesia:write(#bcast_message_order{key = {CreatedAt, MsgId}}),
     ok.
-
-write_message_tx(true, Payload, Hash, ApiMsgId, MsgId, Now, TTL) ->
-    Record = #bcast_message{
-        msg_id = MsgId,
-        api_msg_id = ApiMsgId,
-        content_hash = Hash,
-        payload = Payload,
-        created_at = Now,
-        expires_at = Now + TTL
-    },
-    mnesia:write(Record),
-    mnesia:write(#bcast_message_hash{hash = Hash, msg_id = MsgId}),
-    mnesia:write(#bcast_message_api_id{api_msg_id = ApiMsgId, msg_id = MsgId}),
-    mnesia:write(#bcast_message_order{key = {Now, MsgId}});
-write_message_tx(false, _Payload, _Hash, _ApiMsgId, MsgId, Now, TTL) ->
-    case mnesia:wread({?TAB_MSG, MsgId}) of
-        [#bcast_message{} = Existing] ->
-            %% A refresh re-establishes the whole row set, not just the expiry.
-            %% The TTL reaper removes a message's hash / API-id / order rows
-            %% before the body, and a refresh that lands in that window keeps
-            %% the body: a refresh that wrote the body alone would leave a live
-            %% message with no content index, and the next registration of the
-            %% same content would resolve to a different MessageId.
-            mnesia:write(Existing#bcast_message{
-                expires_at = max(Existing#bcast_message.expires_at, Now + TTL)
-            }),
-            write_message_index_rows(Existing);
-        [] ->
-            ok
-    end.
 
 %%--------------------------------------------------------------------
 %% Internal

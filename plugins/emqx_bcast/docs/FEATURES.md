@@ -34,18 +34,13 @@ unmounted delivery topics.
 - Delivers one message to an explicit device list (up to `max_device_count`,
   default 10,000 per call).
 - Payload can be inline (`MessageContent`, Base64) or referenced by a
-  pre-registered `MessageId` to avoid re-uploading large payloads.
+  `MessageId` from RegisterMessage or an earlier QoS 1 BatchPub.
 - Set `MessageExpiryInterval` in seconds to shorten a QoS 1 batch's lifetime.
   Each batch has its own deadline, even when batches share a `MessageId`.
-- Delivery is asynchronous: all API writes are funnelled to a core node.
-  QoS=1 is accepted into a bounded node-local intake queue, so a `200`
-  means in-memory acceptance, not durability; the promoter then commits
-  the message and delivery rows to mria, appends the per-device index and
-  broadcasts a per-node trigger, and the node serving each device claims
-  and delivers the entry through its pull shards. QoS=0 BatchPub data is
-  sent only to the nodes hosting the target devices; PubBroadcast (no
-  device list) is broadcast in full to every node's pull shards. Online
-  delivery completes asynchronously.
+- On QoS 1 success, the message is stored and its `MessageId` is immediately
+  reusable. The core accepts the delivery into a bounded local queue.
+  Delivery to devices proceeds asynchronously.
+- QoS 0 sends the payload only to nodes hosting the target devices.
 
 ### RegisterMessage
 
@@ -97,11 +92,10 @@ unmounted delivery topics.
    nodes hosting the BatchPub device list; every node for PubBroadcast)
    and sends the full delivery data to those nodes only; each node's pull
    shards check online + subscription and deliver directly.
-4. QoS=1: the request is accepted into the bounded node-local intake
-   queue; the promoter drains it, commits the message and delivery rows in
-   a single mria transaction (the durability point), appends the
-   per-device index to the owning index shard, then broadcasts a pure
-   trigger per (product, template). Each node's pull shards claim their
+4. For QoS 1, the core stores or reuses the message, queues the delivery
+   and returns the stored ID. The promoter commits delivery rows in
+   batches, updates the per-device index and broadcasts a trigger per
+   (product, template). Each node's pull shards claim their
    devices' queue entries, deliver to the local channel and track pending
    acks.
 

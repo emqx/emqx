@@ -15,6 +15,9 @@ All notable changes to the emqx_bcast plugin since version `0.1.0` are documente
 
 ### Changed
 
+- QoS 1 BatchPub stores the message before returning success. The next
+  batch can reuse the returned `MessageId` immediately, including on
+  another core. The plugin still commits deliveries asynchronously.
 - A device qualifies for a QoS 1 batch if a matching subscription became
   active before the batch deadline. Eligible devices have up to 60 extra
   seconds to finish pulling. Cleanup retains expired batches during this

@@ -32,7 +32,7 @@ HTTP POST /pub
         └── emqx_bcast_register_message.erl -- RegisterMessage create/refresh
 
 emqx_bcast_intake.erl     -- bounded node-local ETS acceptance queue (the 200 path)
-emqx_bcast_promoter.erl   -- drains intake, commits to mria, appends index, broadcasts trigger
+emqx_bcast_promoter.erl   -- commits queued deliveries, appends index, broadcasts trigger
 emqx_bcast_storage.erl    -- mria message/delivery tables, durable ACK rows,
                              legacy recovery, promotion tx, management queries, cleanup
 emqx_bcast_id.erl         -- emqx_guid <-> API UUID mapping, content-hash derived message ids
@@ -67,9 +67,11 @@ emqx_bcast_mgmt_api.erl   -- messages/deliveries management endpoints
 
 Key contracts:
 
-- **Acceptance is in-memory.** A QoS=1 `200` only means the request was
-  enqueued in the node-local intake queue; the promoter's mria commit is
-  the durability point. Entries queued at a node crash may be lost.
+- **QoS 1 stores the message before returning its ID.** BatchPub and
+  RegisterMessage share a synchronous transaction for message creation
+  and TTL extension. A `200` from BatchPub also confirms that the core
+  queued the delivery locally. If that core crashes before the promoter
+  commits the delivery, the queued work can be lost.
 - **Storage is `ram_copies`.** Every core keeps a copy so transactions run
   locally, but a full cluster restart drops pending deliveries.
 - **The per-device index is derived state.** `emqx_bcast_index_owner`

@@ -59,16 +59,19 @@ curl -u "<api_key>:<api_secret>" \
 
 Publishes messages to a specified list of devices, up to 10,000 per call (configurable). Supports `MessageContent` or `MessageId` (mutually exclusive) for specifying the message body.
 
-> Batch size vs API latency (measured 2026-09-03, plugin 0.4.0, 5-node
-> cluster): acceptance is asynchronous, so a 10,000-device request no
-> longer stalls the API (sequential ~27 ms, 4 concurrent ~36 ms at 64 B
-> payload, zero rejects); promotion/drain cost still scales with the
-> device count, so use <= 1,000 devices per request for sustained
-> throughput and reserve 10,000-device calls for low-rate bulk loads.
+For sustained throughput, use up to 1,000 devices per request. Larger
+batches take more time to index and deliver.
 
 > Messages are delivered directly to the target client processes via internal channels, bypassing ACL checks. Delivery is gated by the device's MQTT subscription: a device that is not subscribed to the delivery topic does not receive the message.
 
-> Delivery is asynchronous. A `200` response confirms acceptance. Core nodes store QoS 1 messages for offline devices that reconnect and subscribe before the batch deadline.
+**QoS 1** stores the message before returning `200`. You can immediately
+use the returned `MessageId` in another BatchPub request, including one
+handled by a different core. You can also look up the message with
+`GET /messages/:messageId`. The plugin queues the delivery locally and
+commits it asynchronously, so `DeliveryCount` can still be zero.
+
+**QoS 0** sends inline content without storing it. The ID returned for
+that content cannot be used to retrieve the payload.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
@@ -77,7 +80,7 @@ Publishes messages to a specified list of devices, up to 10,000 per call (config
 | `DeviceName` | [String] | Yes | Target device list, max 10,000 (configurable), must not contain duplicates |
 | `MessageContent` | String | Conditional | Base64-encoded, max 10 KiB binary (API input limit: 13,656 characters). Mutually exclusive with `MessageId` |
 | `MessageId` | String | Conditional | UUID string: hash-derived for newly registered messages and QoS=1 inline content; existing messages retain their stored IDs. Mutually exclusive with `MessageContent` |
-| `Qos` | Integer | No | 0 (default, online only) or 1 (online + offline storage). QoS 1 state in `ram_copies` survives a single core failure but is lost on a full cluster restart. |
+| `Qos` | Integer | No | 0 (default, online only) or 1 (online + offline storage). Committed QoS 1 records in `ram_copies` survive a single core failure in a multi-core cluster. A full cluster restart clears them. |
 | `MessageExpiryInterval` | Integer | No | Lifetime of this batch in seconds, from 1 through the configured `msg_ttl` (default 1,296,000 seconds). Defaults to `msg_ttl`. QoS 0 validates the value and ignores it. |
 | `TopicShortName` | String | No | Custom topic suffix |
 | `TopicTemplateName` | String | No | Custom topic template. Higher priority than `TopicShortName` |
@@ -91,7 +94,7 @@ Publishes messages to a specified list of devices, up to 10,000 per call (config
 
 When a QoS 1 request includes `MessageExpiryInterval`, the response echoes it
 and returns `ExpiresAt` in Unix seconds. All targets share the same deadline,
-calculated after quota admission, just before the plugin queues the batch.
+calculated after quota admission, before the message transaction.
 Omitting the field or using QoS 0 keeps the standard three-field response.
 
 A matching subscription must be active strictly before the batch deadline.
@@ -126,21 +129,32 @@ not set the MQTT 5 Message Expiry Interval property.
   "MessageContent": "SGVsbG8=", "Qos": 1
 }
 
+// Response to the first request
+{
+  "Success": true, "RequestId": "22b1e7e3-ff66-4e52-9ed2-6e828f5e04ca",
+  "MessageId": "185f8db3-2271-fe25-f561-a6fc938b2e26"
+}
+
 // Request (MessageId reuse with a one-minute lifetime)
 {
   "Action": "BatchPub", "ProductKey": "P1",
   "DeviceName": ["D4", "D5", "D6"],
-  "MessageId": "550e8400-e29b-41d4-a716-446655440000", "Qos": 1,
+  "MessageId": "185f8db3-2271-fe25-f561-a6fc938b2e26", "Qos": 1,
   "MessageExpiryInterval": 60
 }
 
 // Response to the second request
 {
   "Success": true, "RequestId": "da6897e1-d025-414c-8db5-a2f3a96ce4a0",
-  "MessageId": "550e8400-e29b-41d4-a716-446655440000",
+  "MessageId": "185f8db3-2271-fe25-f561-a6fc938b2e26",
   "MessageExpiryInterval": 60, "ExpiresAt": 1797086460
 }
 ```
+
+If the message transaction fails, the API returns `500 InternalError`
+and queues no delivery. If the queue fills while that transaction runs,
+the API returns `429 Busy`. The message remains available until cleanup
+or explicit deletion, and the batch has no delivery.
 
 QoS=1 BatchPub checks the global pending count before charging the batch.
 If the count is below `max_pending_deliveries`, one batch can cross the limit.

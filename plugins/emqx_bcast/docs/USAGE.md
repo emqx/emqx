@@ -97,7 +97,7 @@ cluster to come back with its backlog. Changing `msg_ttl` only affects messages
 stored after the change; it is not applied retroactively to rows already in the
 tables.
 
-Set `MessageExpiryInterval` to the number of seconds after acceptance that
+Set `MessageExpiryInterval` to the number of seconds after quota admission that
 devices have to subscribe. The plugin replays eligible batches in FIFO order.
 For example, if a batch expires at 12:05:00, a device that subscribed at
 12:04:59 can still pull it through 12:06:00. A device that first subscribes
@@ -129,7 +129,15 @@ curl -su "$API_KEY" \
 - `online_device` -- the core broadcasts a trigger, the node serving the device pulls the delivery and waits for PUBACK
 - `offline_device` can receive this batch if it reconnects and subscribes before the 60 seconds expire.
 
-The delivery record is automatically deleted once all devices have acknowledged. A `200` response means the request was accepted into the node-local intake queue; the promoter commits the QoS=1 message and delivery rows to mria asynchronously (that mria commit is the durability point, and a QoS=1 request queued but not yet committed can be lost if its node crashes), and actual delivery completes after that. BatchPub QoS=1 is at-least-once, so clients should tolerate duplicate delivery around reconnect/takeover windows.
+After a QoS 1 `200` response, you can immediately send another BatchPub
+with the returned `MessageId` in place of `MessageContent`. You can skip
+RegisterMessage when the first batch supplies the payload.
+
+The delivery is queued locally. A crash of that core before the promoter
+commits the delivery can lose the batch even though the message is stored.
+Clients should tolerate duplicate delivery during reconnection or session
+takeover. Once all devices acknowledge, the plugin deletes the delivery
+record and keeps the shared message until expiry cleanup or explicit deletion.
 
 #### Session requirements
 
