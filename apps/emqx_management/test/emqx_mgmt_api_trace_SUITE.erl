@@ -175,6 +175,63 @@ t_http_test(_Config) ->
     {ok, Clear} = request_api(delete, api_path("trace")),
     ?assertEqual(<<>>, Clear).
 
+-doc "The selected trace type requires its corresponding filter field.".
+t_missing_trace_filter(_Config) ->
+    Path = api_path("trace"),
+    Cases = [
+        {<<"clientid">>, <<"test-client">>},
+        {<<"topic">>, <<"test/topic">>},
+        {<<"ip_address">>, <<"127.0.0.1">>},
+        {<<"ruleid">>, <<"test-rule">>}
+    ],
+    lists:foreach(
+        fun({Type, Filter}) ->
+            Name = <<"missing-filter-", Type/binary>>,
+            Trace = #{<<"name">> => Name, <<"type">> => Type},
+            {ok, Before} = request_api(get, Path),
+            {error, {{"HTTP/1.1", 400, "Bad Request"}, _, Body}} =
+                request_api(post, Path, Trace, true),
+            ?assertEqual(
+                #{
+                    <<"code">> => <<"INVALID_PARAMS">>,
+                    <<"message">> => <<"required ", Type/binary, " field">>
+                },
+                json(Body)
+            ),
+            {ok, After} = request_api(get, Path),
+            ?assertEqual(
+                lists:sort([N || #{<<"name">> := N} <- json(Before)]),
+                lists:sort([N || #{<<"name">> := N} <- json(After)])
+            ),
+            {ok, Created} = request_api(post, Path, Trace#{Type => Filter}),
+            ?assertMatch(
+                #{<<"name">> := Name, <<"type">> := Type, Type := Filter},
+                json(Created)
+            )
+        end,
+        Cases
+    ),
+    %% Another filter field cannot substitute for the selected one.
+    WrongFilter = #{
+        <<"name">> => <<"wrong-filter">>,
+        <<"type">> => <<"clientid">>,
+        <<"topic">> => <<"another/topic">>
+    },
+    {error, {{"HTTP/1.1", 400, "Bad Request"}, _, WrongFilterBody}} =
+        request_api(post, Path, WrongFilter, true),
+    ?assertEqual(
+        #{
+            <<"code">> => <<"INVALID_PARAMS">>,
+            <<"message">> => <<"required clientid field">>
+        },
+        json(WrongFilterBody)
+    ),
+    {ok, Traces} = request_api(get, Path),
+    ?assertEqual(
+        lists:sort([<<"missing-filter-", Type/binary>> || {Type, _} <- Cases]),
+        lists:sort([N || #{<<"name">> := N} <- json(Traces)])
+    ).
+
 t_http_test_rule_trace(_Config) ->
     %% create
     Name = atom_to_binary(?FUNCTION_NAME),

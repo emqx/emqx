@@ -471,9 +471,11 @@ trace(get, Req) ->
     end;
 trace(post, #{body := Params} = Req) ->
     Namespace = emqx_dashboard:get_namespace(Req),
-    case emqx_trace:create(mk_trace(Params, Namespace)) of
-        {ok, Created} ->
-            {200, format_trace(Created)};
+    maybe
+        {ok, Trace} ?= mk_trace(Params, Namespace),
+        {ok, Created} ?= emqx_trace:create(Trace),
+        {200, format_trace(Created)}
+    else
         {error, {already_existed, Name}} ->
             {409, #{
                 code => 'ALREADY_EXISTS',
@@ -555,11 +557,16 @@ trace_namespace(Trace) ->
 
 mk_trace(Params, Namespace) ->
     Trace0 = #{type := Type} = emqx_utils_maps:safe_atom_key_map(Params),
-    Trace1 = maps:without([type, Type], Trace0),
-    Trace1#{
-        filter => {Type, maps:get(Type, Trace0)},
-        namespace => Namespace
-    }.
+    case Trace0 of
+        #{Type := Filter} ->
+            Trace1 = maps:without([type, Type], Trace0),
+            {ok, Trace1#{
+                filter => {Type, Filter},
+                namespace => Namespace
+            }};
+        #{} ->
+            {error, <<"required ", (atom_to_binary(Type))/binary, " field">>}
+    end.
 
 format_trace(Trace) ->
     format_trace(Trace, emqx_trace:now_second(), emqx:running_nodes()).
