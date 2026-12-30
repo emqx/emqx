@@ -126,15 +126,17 @@ wait_channel_gone(Node, ClientId) ->
         100
     ).
 
-reporter_delivery_on(OwnerNode, ReporterNode) ->
-    reporter_delivery_on(OwnerNode, ReporterNode, 0).
+delivery_owned_by(OwnerNode, TargetNode) ->
+    delivery_owned_by(OwnerNode, TargetNode, 0).
 
-reporter_delivery_on(OwnerNode, ReporterNode, Attempts) when Attempts < 1000 ->
+delivery_owned_by(OwnerNode, TargetNode, Attempts) when Attempts < 1000 ->
     DeliveryId = erpc:call(OwnerNode, emqx_bcast_utils, gen_guid, []),
-    ReporterShard = erlang:phash2(DeliveryId, emqx_bcast_part_reporter:shard_count()),
-    case erpc:call(OwnerNode, emqx_bcast_index_owner, shard_owner, [ReporterShard]) of
-        ReporterNode -> DeliveryId;
-        _ -> reporter_delivery_on(OwnerNode, ReporterNode, Attempts + 1)
+    DeliveryShard = erpc:call(
+        OwnerNode, emqx_bcast_index_owner, shard_of_delivery, [DeliveryId]
+    ),
+    case erpc:call(OwnerNode, emqx_bcast_index_owner, shard_owner, [DeliveryShard]) of
+        TargetNode -> DeliveryId;
+        _ -> delivery_owned_by(OwnerNode, TargetNode, Attempts + 1)
     end.
 
 device_on_node(OwnerNode, TargetNode, PK, I) ->
@@ -149,6 +151,137 @@ settle_cluster(Nodes) ->
     emqx_bcast_test_cluster:wait_ready(Nodes, Nodes).
 
 %% tests
+
+-doc "A remote intake batch moving to a local shard during recount is charged once.".
+t_quota_remote_handoff(Config) ->
+    {Leader, Peer, PK, DN, Did} = remote_admission(Config),
+    Owner = emqx_bcast_index_owner,
+    ok = erpc:call(Leader, fun() ->
+        ok = meck:new(emqx_rpc, [passthrough, no_link]),
+        ok = Owner:quota_update_local(100),
+        Once = atomics:new(1, []),
+        meck:expect(emqx_rpc, call, fun(Key, Node, Module, Function, Args, Timeout) ->
+            Reply = meck:passthrough([Key, Node, Module, Function, Args, Timeout]),
+            case Args of
+                [0, {quota_sync_state, _, _}, _] ->
+                    atomics:add_get(Once, 1, 1) =:= 1 andalso
+                        erpc:call(Peer, Owner, append_batch, [[{PK, DN, Did}]]),
+                    Local = emqx_bcast_utils:gen_guid(),
+                    ok = Owner:admit(PK, [DN], Local),
+                    ok = Owner:release_admit(PK, [DN], Local);
+                _ ->
+                    ok
+            end,
+            Reply
+        end)
+    end),
+    Name = {emqx_bcast_index_owner_0, Leader},
+    Name ! quota_recount,
+    ?assert(wait_until(fun() -> not maps:get(quota_recount_running, sys:get_state(Name)) end, 100)),
+    ?assertEqual(1, erpc:call(Leader, Owner, pending_count_for, [{PK, DN}])),
+    ?assertEqual(1, erpc:call(Leader, Owner, pending_count_local, [])).
+
+remote_admission(Config) ->
+    [Leader, Peer] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([Leader, Peer]),
+    PK = <<"default">>,
+    DN = device_on_node(Leader, Leader, PK, 1),
+    Did = emqx_bcast_utils:gen_guid(),
+    Owner = emqx_bcast_index_owner,
+    ok = erpc:call(Peer, fun() ->
+        ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
+        ok = Owner:admit(PK, [DN], Did),
+        {ok, _} = emqx_bcast_intake:enqueue(#{delivery_id => Did, devices => [DN]}),
+        ok
+    end),
+    {Leader, Peer, PK, DN, Did}.
+
+-doc "Rebuild retries a failed read of remote intake charges before recounting.".
+t_quota_recovery_retries_read(Config) ->
+    check_quota_recovery(Config, read).
+
+-doc "Rebuild retries a failed handoff to the remote intake before recounting.".
+t_quota_recovery_retries_write(Config) ->
+    check_quota_recovery(Config, write).
+
+check_quota_recovery(Config, Fault) ->
+    {Leader, Peer, PK, DN, Did} = remote_admission(Config),
+    Owner = emqx_bcast_index_owner,
+    ok = erpc:call(Peer, emqx_bcast_SUITE, commit_admitted, [PK, [DN], Did]),
+    ?assert(wait_until(fun() -> erpc:call(Leader, ets, member, [bcast_msg, Did]) end, 100)),
+    Parent = self(),
+    ok = erpc:call(Leader, fun() ->
+        ok = meck:new(emqx_rpc, [passthrough, no_link]),
+        Once = atomics:new(1, []),
+        meck:expect(emqx_rpc, call, fun(Key, Node, Module, Function, Args, Timeout) ->
+            Match =
+                case {Fault, Args} of
+                    {read, [0, charged_ids, _]} -> true;
+                    {write, [0, {recovered_charges, _}, _]} -> true;
+                    _ -> false
+                end,
+            case Node =:= Peer andalso Match andalso atomics:add_get(Once, 1, 1) =:= 1 of
+                true ->
+                    Parent ! {injected, Did},
+                    {badrpc, timeout};
+                false ->
+                    meck:passthrough([Key, Node, Module, Function, Args, Timeout])
+            end
+        end)
+    end),
+    try
+        ok = erpc:call(Leader, Owner, rebuild_index, []),
+        receive
+            {injected, Did} -> ok
+        after 1000 -> ct:fail(missing_fault)
+        end,
+        ?assertEqual(1, erpc:call(Leader, Owner, pending_count_for, [{PK, DN}])),
+        ?assertEqual(1, erpc:call(Leader, Owner, pending_count_local, [])),
+        Cleared = fun() -> erpc:call(Peer, emqx_bcast_intake, charged_ids, []) =:= [] end,
+        ?assert(wait_until(Cleared, 50)),
+        ?assertEqual(1, erpc:call(Leader, Owner, pending_count_local, []))
+    after
+        erpc:call(Leader, meck, unload, [emqx_rpc])
+    end.
+
+-doc "A remote full device rejects the whole batch while its shard is busy and reopens on ACK.".
+t_remote_device_quota(Config) ->
+    [Leader, Peer] = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster([Leader, Peer]),
+    PK = <<"default">>,
+    DN = <<"cl_ack_part_1">>,
+    Shard = emqx_bcast_index_owner:shard_of({PK, DN}),
+    ?assertEqual(Peer, erpc:call(Leader, emqx_bcast_index_owner, shard_owner, [Shard])),
+    lists:foreach(
+        fun(Node) ->
+            ok = erpc:call(Node, emqx_bcast_config, update, [
+                #{<<"max_pending_deliveries_per_device">> => 10}
+            ])
+        end,
+        [Leader, Peer]
+    ),
+    [ok = publish_message(Peer, PK, [DN], undefined, 1) || _ <- lists:seq(1, 10)],
+    Check = fun() -> erpc:call(Leader, emqx_bcast_index_owner, check_quota, [PK, [DN]]) end,
+    ?assert(wait_until(fun() -> Check() =:= {error, {quota_exceeded, [DN]}} end, 50)),
+    assert_pending_quota(Leader, 10),
+    Name = list_to_atom("emqx_bcast_index_owner_" ++ integer_to_list(Shard)),
+    ok = erpc:call(Peer, sys, suspend, [Name]),
+    try
+        Body = #{
+            <<"Action">> => <<"BatchPub">>,
+            <<"ProductKey">> => PK,
+            <<"DeviceName">> => [DN, <<"free">>],
+            <<"MessageContent">> => base64:encode(?PAYLOAD),
+            <<"Qos">> => 1
+        },
+        {ok, 429, _, #{<<"Devices">> := [DN]}} = api_call(Peer, Body)
+    after
+        ok = erpc:call(Peer, sys, resume, [Name])
+    end,
+    {ok, [Did | _]} = erpc:call(Peer, emqx_bcast_storage, get_device_deliveries, [{PK, DN}]),
+    counted = erpc:call(Peer, emqx_bcast_storage, process_ack, [PK, DN, Did]),
+    ?assert(wait_until(fun() -> Check() =:= ok end, 50)),
+    assert_pending_quota(Leader, 9).
 
 -doc "A failed remote delete-epoch bump must not let management delete return success.".
 t_failed_remote_epoch_blocks_delete_e2e(Config) ->
@@ -830,23 +963,26 @@ t_reused_message_fifo_survives_core_shutdown(Config) ->
     ),
     emqtt:stop(C2).
 
--doc "A partially acknowledged delivery reopened by owner handover may be\n"
-"redelivered, but each logical device ACK is counted once in the ledger.".
+-doc """
+Handover preserves durable ACKs. A replay after a lost ACK can add one matched
+PUBACK, but the two targets still drain their quota and all delivery rows.
+""".
 t_partial_batch_ack_ledger_after_owner_handover(Config) ->
     [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
     settle_cluster([N1, N2]),
     PK = <<"default">>,
     D1 = <<"cl_ack_part_1">>,
     D2 = <<"cl_ack_part_14">>,
-    %% Both device keys hash to shard 47, owned by N2 in this two-core
-    %% cluster. N1 hosts both clients and survives the owner handover.
+    DeviceShard = emqx_bcast_index_owner:shard_of({PK, D1}),
+    ?assertEqual(DeviceShard, emqx_bcast_index_owner:shard_of({PK, D2})),
+    ?assertEqual(N2, erpc:call(N1, emqx_bcast_index_owner, shard_owner, [DeviceShard])),
     C1 = connect(N1, D1),
     sub(C1, topic(D1)),
     ?assert(wait_until(fun() -> node_client_subscribed(N1, D1, topic(D1)) end, 50)),
     W0 = node_metric(N1, <<"batch_pub_qos1_wanted">>),
     A0 = node_metric(N1, <<"batch_pub_qos1_acked">>),
     publish_message(N1, PK, [D1, D2], undefined, 1),
-    ?assertEqual([?PAYLOAD], [maps:get(payload, Msg) || Msg <- recv_ordered(1)]),
+    assert_device_publish(D1),
     ?assert(wait_until(fun() -> node_metric(N1, <<"batch_pub_qos1_acked">>) >= A0 + 1 end, 100)),
     PartiallyAcked = wait_until(
         fun() ->
@@ -862,23 +998,33 @@ t_partial_batch_ack_ledger_after_owner_handover(Config) ->
     {ok, [DeliveryId]} = erpc:call(
         N1, emqx_bcast_storage, get_device_deliveries, [{PK, D2}]
     ),
-    ok = erpc:call(N2, application, stop, [emqx_bcast]),
-    emqx_bcast_test_cluster:wait_ready([N1], [N1]),
-    %% Reconnect D1 through MQTT to arm the rebuilt index. The shard has no
-    %% durable marker for the incomplete part, so D1 is legitimately
-    %% redelivered.
     emqtt:stop(C1),
     ?assert(wait_channel_gone(N1, D1)),
+    Before = erpc:call(N1, mnesia, dirty_read, [bcast_msg_acked, DeliveryId]),
+    ok = erpc:call(N2, application, stop, [emqx_bcast]),
+    emqx_bcast_test_cluster:wait_ready([N1], [N1]),
+    {ok, Reopened} = erpc:call(N1, emqx_bcast_storage, get_device_deliveries, [{PK, D1}]),
+    case Before of
+        [#bcast_msg_acked{device_names = [D1]}] -> ?assertEqual([], Reopened);
+        [] -> ?assert(Reopened =:= [] orelse Reopened =:= [DeliveryId])
+    end,
+    ?assertEqual(
+        {ok, [DeliveryId]}, erpc:call(N1, emqx_bcast_storage, get_device_deliveries, [{PK, D2}])
+    ),
+    assert_pending_quota(N1, 1 + length(Reopened)),
     C1b = connect(N1, D1),
     sub(C1b, topic(D1)),
     ?assert(wait_until(fun() -> node_client_subscribed(N1, D1, topic(D1)) end, 50)),
-    %% Redelivery is allowed by QoS1. Drain it when it happens; the ledger
-    %% assertion below is what must remain exact.
-    _ = recv_ordered(1),
+    case Reopened of
+        [] -> ?assertEqual([], recv(1));
+        [DeliveryId] -> assert_device_publish(D1)
+    end,
+    ?assert(wait_until(fun() -> partial_ack_persisted(N1, DeliveryId, D1) end, 100)),
+    assert_pending_quota(N1, 1),
     C2 = connect(N1, D2),
     sub(C2, topic(D2)),
     ?assert(wait_until(fun() -> node_client_subscribed(N1, D2, topic(D2)) end, 50)),
-    ?assertEqual([?PAYLOAD], [maps:get(payload, Msg) || Msg <- recv_ordered(1)]),
+    assert_device_publish(D2),
     Drained = wait_until(
         fun() ->
             {ok, []} =:= erpc:call(N1, emqx_bcast_storage, get_device_deliveries, [{PK, D1}]) andalso
@@ -905,13 +1051,45 @@ t_partial_batch_ack_ledger_after_owner_handover(Config) ->
         100
     ),
     ?assert(RowsGone),
+    assert_pending_quota(N1, 0),
+    ExpectedAcks = 2 + length(Reopened),
+    ?assert(
+        wait_until(
+            fun() -> node_metric(N1, <<"batch_pub_qos1_acked">>) >= A0 + ExpectedAcks end, 100
+        )
+    ),
     ?assertEqual(2, node_metric(N1, <<"batch_pub_qos1_wanted">>) - W0),
-    ?assertEqual(2, node_metric(N1, <<"batch_pub_qos1_acked">>) - A0),
+    ?assertEqual(ExpectedAcks, node_metric(N1, <<"batch_pub_qos1_acked">>) - A0),
     emqtt:stop(C1b),
     emqtt:stop(C2).
 
--doc "A QoS1 ACK must not wait for a reporter on another core. Replication and\n"
-"completion resume asynchronously, and the cross-core delivery completes.".
+assert_device_publish(DN) ->
+    Topic = topic(DN),
+    ?assertMatch([#{topic := Topic, payload := ?PAYLOAD}], recv_ordered(1)).
+
+assert_pending_quota(Node, Expected) ->
+    ?assert(
+        wait_until(
+            fun() ->
+                erpc:call(Node, emqx_bcast_storage, pending_delivery_count, []) =:= Expected
+            end,
+            100
+        )
+    ).
+
+partial_ack_persisted(Node, DeliveryId, DN) ->
+    erpc:call(Node, fun() ->
+        mnesia:dirty_read(bcast_msg_acked, DeliveryId) =:=
+            [
+                #bcast_msg_acked{delivery_id = DeliveryId, device_names = [DN]}
+            ] andalso
+            case emqx_bcast_storage:get_delivery(DeliveryId) of
+                {ok, #bcast_msg{counter = 1}, _} -> true;
+                _ -> false
+            end
+    end).
+
+-doc "A device shard accepts a QoS1 ACK while the delivery owner on another core is suspended.".
 t_part_reporter_does_not_block_cross_core_ack(Config) ->
     [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
     settle_cluster([N1, N2]),
@@ -922,16 +1100,20 @@ t_part_reporter_does_not_block_cross_core_ack(Config) ->
     ok = erpc:call(N1, emqx_bcast_storage, create_message, [
         ApiMsgId, MsgGuid, Hash, Payload
     ]),
-    DeliveryId = reporter_delivery_on(N1, N2),
+    DeliveryId = delivery_owned_by(N1, N2),
     DN = device_on_node(N1, N1, PK, 1),
     {ok, _} = erpc:call(N1, emqx_bcast_storage, create_delivery, [
         DeliveryId, MsgGuid, PK, <<"tpl">>, [DN], 1
     ]),
-    ReporterShard = erlang:phash2(DeliveryId, emqx_bcast_part_reporter:shard_count()),
-    ReporterName = emqx_bcast_part_reporter:shard_name(ReporterShard),
-    Reporter = erpc:call(N2, erlang, whereis, [ReporterName]),
-    ?assert(is_pid(Reporter)),
-    ok = erpc:call(N2, sys, suspend, [Reporter]),
+    DeliveryShard = erpc:call(
+        N1, emqx_bcast_index_owner, shard_of_delivery, [DeliveryId]
+    ),
+    OwnerName = list_to_atom(
+        "emqx_bcast_index_owner_" ++ integer_to_list(DeliveryShard)
+    ),
+    Owner = erpc:call(N2, erlang, whereis, [OwnerName]),
+    ?assert(is_pid(Owner)),
+    ok = erpc:call(N2, sys, suspend, [Owner]),
     Parent = self(),
     Ack = spawn(fun() ->
         Result = erpc:call(N1, emqx_bcast_storage, process_ack, [PK, DN, DeliveryId]),
@@ -943,7 +1125,7 @@ t_part_reporter_does_not_block_cross_core_ack(Config) ->
         after 500 ->
             timeout
         end,
-    ok = erpc:call(N2, sys, resume, [Reporter]),
+    ok = erpc:call(N2, sys, resume, [Owner]),
     case AckResult of
         counted ->
             ok;
@@ -958,11 +1140,13 @@ t_part_reporter_does_not_block_cross_core_ack(Config) ->
     ?assert(
         wait_until(
             fun() ->
-                erpc:call(N1, mnesia, dirty_read, [bcast_msg, DeliveryId]) =:= []
+                erpc:call(N1, mnesia, dirty_read, [bcast_msg, DeliveryId]) =:= [] andalso
+                    erpc:call(N1, mnesia, dirty_read, [bcast_msg_acked, DeliveryId]) =:= []
             end,
             100
         )
-    ).
+    ),
+    ?assert(erpc:call(N2, erlang, is_process_alive, [Owner])).
 
 -doc "A plugin roll under QoS1 publish load must account every committed\n"
 "logical delivery in wanted even when rebuild delivers it before promoter\n"

@@ -1,4 +1,4 @@
-ARG BUILD_FROM=ghcr.io/emqx/emqx-builder/6.3-7:1.19.1-28.4.1-13-debian13
+ARG BUILD_FROM=ghcr.io/emqx/emqx-builder/6.4-2:1.19.1-28.4.1-15-debian13
 ARG RUN_FROM=debian:13-slim
 ARG SOURCE_TYPE=src # tgz
 

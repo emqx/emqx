@@ -60,16 +60,16 @@
   "zh": "最大待投递数"
  },
  "$max_pending_deliveries_desc": {
-  "en": "Global cap on pending QoS=1 deliveries stored in core. BatchPub requests that would exceed this cap are rejected with 429 QuotaExceeded.",
-  "zh": "core 中存储的 QoS=1 待投递总数上限。超过此上限的 BatchPub 请求返回 429 QuotaExceeded。"
+  "en": "Global limit on pending QoS=1 deliveries. The last accepted batch can cross the limit. At or above the limit, BatchPub returns 429 QuotaExceeded.",
+  "zh": "QoS=1 待投递总数上限。最后一个获准的批次可以超过上限。已用配额达到或超过上限时，BatchPub 返回 429 QuotaExceeded。"
  },
  "$max_pending_deliveries_per_device_label": {
   "en": "Max Pending Deliveries Per Device",
   "zh": "单设备最大待投递数"
  },
  "$max_pending_deliveries_per_device_desc": {
-  "en": "Per-device cap on pending QoS=1 deliveries (clamped to 10-200). BatchPub requests targeting a device over this cap are rejected with 429 QuotaExceeded and the over-limit device list.",
-  "zh": "单个设备的 QoS=1 待投递上限（限制在 10-200 之间）。目标设备超过此上限的 BatchPub 请求返回 429 QuotaExceeded 并携带超限设备列表。"
+  "en": "Per-device soft limit on pending QoS=1 deliveries (10–200). If any target is marked full, BatchPub rejects the whole batch with 429 QuotaExceeded and lists the full devices. Concurrent requests can exceed the limit.",
+  "zh": "单设备 QoS=1 待投递数软上限（10 到 200）。任一目标设备标记为已满时，BatchPub 拒绝整批请求，返回 429 QuotaExceeded 和已满设备列表。并发请求可能暂时超过上限。"
  },
  "$msg_warn_threshold_label": {
   "en": "Message Warn Threshold",

@@ -37,6 +37,7 @@ init_per_testcase(TestCase, Config) when
     TestCase =/= t_ws_pingreq_before_connected,
     TestCase =/= t_ws_non_check_origin,
     TestCase =/= t_header,
+    TestCase =/= t_cookies,
     TestCase =/= t_header_proxy_disabled_by_empty_name
 ->
     %% Mock cowboy_req
@@ -61,6 +62,7 @@ end_per_testcase(TestCase, _Config) when
     TestCase =/= t_ws_non_check_origin,
     TestCase =/= t_ws_pingreq_before_connected,
     TestCase =/= t_header,
+    TestCase =/= t_cookies,
     TestCase =/= t_header_proxy_disabled_by_empty_name
 ->
     meck:unload([cowboy_req]);
@@ -114,6 +116,37 @@ t_header(_) ->
             peername := {{100, 100, 100, 100}, 1000}
         },
         ConnInfo
+    ).
+
+-doc """
+The connection info keeps the cookies of the upgrade request, except `emqx_auth`.
+""".
+t_cookies(_) ->
+    set_ws_opts(fail_if_no_subprotocol, false),
+    lists:foreach(
+        fun({Headers, Expected}) ->
+            {_Module, _Req, [ConnInfo, _], _ModOpts} = ?ws_conn:init(
+                #{
+                    peer => {{127, 0, 0, 1}, 3456},
+                    sock => {{127, 0, 0, 1}, 54321},
+                    cert => undefined,
+                    headers => Headers
+                },
+                #{
+                    zone => default,
+                    listener => {ws, default}
+                }
+            ),
+            ?assertMatch(#{ws_cookie := Expected}, ConnInfo, Headers)
+        end,
+        [
+            {#{}, []},
+            {#{<<"cookie">> => <<"emqx_auth=v">>}, []},
+            {#{<<"cookie">> => <<"a=1; emqx_auth=v; b=2; emqx_auth=w">>}, [
+                {<<"a">>, <<"1">>}, {<<"b">>, <<"2">>}
+            ]},
+            {#{<<"cookie">> => <<"emqx_auth2=v">>}, [{<<"emqx_auth2">>, <<"v">>}]}
+        ]
     ).
 
 -doc """

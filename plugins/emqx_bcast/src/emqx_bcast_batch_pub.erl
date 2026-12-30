@@ -173,10 +173,6 @@ enqueue_request(
         created_at => Now,
         expires_at => Now + TTL
     },
-    %% Reject on a full queue BEFORE the admission work: a backpressured
-    %% loader otherwise burns a full 1000-device admit (+release) per
-    %% rejected request, saturating the index shards the promoters need
-    %% for appends (measured: shard 0 backed up at 1600 rejected req/s).
     MaxDepth = emqx_bcast_intake:queue_limit(),
     case emqx_bcast_intake:admission_depth() >= MaxDepth of
         true ->
@@ -187,15 +183,8 @@ enqueue_request(
                     RequestId, <<"Busy">>, <<"Intake queue full, retry later">>, #{}
                 )};
         false ->
-            %% Atomic admission: the owner checks the pending quota and
-            %% reserves one slot per device in the same serialized step, so
-            %% concurrent requests cannot all pass a stale count. The
-            %% reservation converts into a real index entry when the
-            %% promoter appends, and is released here if the queue rejects
-            %% the entry (racy tail). During an owner takeover the call
-            %% degrades to `ok` (admission pressure deferred to the bounded
-            %% queue) instead of erroring the request.
-            case quota_admit(ProductKey, DeviceNames) of
+            Did = maps:get(delivery_id, Entry),
+            case quota_admit(ProductKey, DeviceNames, Did) of
                 ok ->
                     case emqx_bcast_intake:enqueue(Entry) of
                         {ok, _Seq} ->
@@ -205,7 +194,7 @@ enqueue_request(
                             %% on committed logical deliveries.
                             {ok, 200, #{}, emqx_bcast_api:success_response(RequestId, ApiMsgId)};
                         full ->
-                            _ = emqx_bcast_index_owner:release_admit(ProductKey, DeviceNames),
+                            _ = emqx_bcast_index_owner:release_admit(ProductKey, DeviceNames, Did),
                             log_intake_busy(RequestId, ProductKey, DeviceNames),
                             {ok, 429, #{},
                                 emqx_bcast_api:error_response(
@@ -217,8 +206,8 @@ enqueue_request(
             end
     end.
 
-quota_admit(ProductKey, DeviceNames) ->
-    try emqx_bcast_index_owner:admit(ProductKey, DeviceNames) of
+quota_admit(ProductKey, DeviceNames, Did) ->
+    try emqx_bcast_index_owner:admit(ProductKey, DeviceNames, Did) of
         ok ->
             ok;
         {error, {quota_exceeded, _} = Exceeded} ->
@@ -397,13 +386,11 @@ validate_device_names(DeviceNames) ->
         false ->
             {error, <<"InvalidDeviceName">>, <<"DeviceName entries must be strings">>};
         true ->
+            Patterns = binary:compile_pattern([<<"/">>, <<"+">>, <<"#">>, <<"$">>]),
             case
                 lists:all(
                     fun(DN) ->
-                        case contains_any(DN, [<<"/">>, <<"+">>, <<"#">>, <<"$">>]) of
-                            false -> true;
-                            true -> false
-                        end
+                        not contains_any(DN, Patterns)
                     end,
                     DeviceNames
                 )
