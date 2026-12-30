@@ -427,6 +427,15 @@ rpc_client_num.desc:
 rpc_client_num.label:
 """RPC TCP Client Num"""
 
+rpc_require_dist_connection.desc:
+"""By default, EMQX opens RPC connections only to the local node and visible Erlang distribution peers.
+If distribution disconnects, existing RPC connections stay open.
+When EMQX refuses a new connection, it drops asynchronous messages that need that connection.
+Set this option to <code>false</code> to allow direct RPC connections without Erlang distribution."""
+
+rpc_require_dist_connection.label:
+"""Require an Erlang Distribution Connection"""
+
 cluster_k8s_address_type.desc:
 """Address type used for connecting to the discovered nodes.
 Setting <code>cluster.k8s.address_type</code> to <code>ip</code> will

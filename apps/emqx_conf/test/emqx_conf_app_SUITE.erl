@@ -232,6 +232,23 @@ t_init_load_with_changed_max_packet_size_before_listeners_start(Config) ->
         stop_cluster([Node])
     end.
 
+-doc "Check that EMQX allows new RPC clients only for visible peers and itself by default.".
+t_rpc_client_connect_check(Config) ->
+    Specs = cluster(?FUNCTION_NAME, [cluster_spec(16), cluster_spec(17)], Config),
+    [N1, N2] = Nodes = start_cluster(Specs),
+    try
+        ?ON(N1, begin
+            ?assertEqual(N2, gen_rpc:call({N2, ?MODULE}, erlang, node, [])),
+            ?assertEqual(N1, gen_rpc:yield(gen_rpc:async_call(N1, erlang, node, []))),
+            ?assertEqual(
+                {badrpc, connect_not_allowed},
+                gen_rpc:call('disconnected@127.0.0.1', erlang, node, [])
+            )
+        end)
+    after
+        stop_cluster(Nodes)
+    end.
+
 %% Verify that changes to `base.hocon` configuration values after initial rolling
 %% cluster restart take effect afterwards.
 %% Essentially:
