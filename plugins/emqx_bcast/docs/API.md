@@ -311,6 +311,10 @@ Deletes the message record and cascade-deletes all deliveries referencing
 it together with their replay index entries. 404 `MessageNotFound` if
 unknown.
 
+If deletion overtakes an inline QoS 1 request during quota admission,
+the publish returns `400 MessageNotFound` and releases its quota. A new
+request after deletion can publish the same content again.
+
 The delete advances the delete generation on every running core before it
 removes any row, so a delivery admitted concurrently with the delete cannot
 rebuild the message afterwards. That makes the request all-or-nothing across
@@ -396,7 +400,7 @@ unknown.
 | `MessageTooLarge` | 400 | MessageContent exceeds size limit |
 | `InvalidBase64` | 400 | MessageContent Base64 decoding failed |
 | `InvalidTopicTemplate` | 400 | TopicShortName, TopicTemplateName or a PubBroadcast TopicFullName is malformed (wildcards, separators or unknown placeholders) |
-| `MessageNotFound` | 400/404 | MessageId does not exist (400 for refresh or reuse on `POST /pub`; 404 on management endpoints) |
+| `MessageNotFound` | 400/404 | A refresh or reuse references a missing message, or deletion overtook an inline QoS 1 publish (400). Management lookups return 404 for a missing message. |
 | `MessageIdContentConflict` | 400 | Both MessageContent and MessageId provided, or neither |
 | `InvalidQos` | 400 | Qos value is not 0 or 1 |
 | `InvalidMessageExpiryInterval` | 400 | BatchPub requires a JSON integer from 1 through `msg_ttl` in seconds. Values such as `0`, `60.0`, `"60"` and `null` are invalid. |

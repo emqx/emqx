@@ -2715,7 +2715,7 @@ t_legacy_delivery_counter_restored_on_rebuild(_Config) ->
     counted = emqx_bcast_storage:process_ack(PK, B, DeliveryId),
     ok = wait_delivery_rows_gone(DeliveryId).
 
--doc "Concurrent BatchPub reuse of one MessageId does not exhaust transaction retries.".
+-doc "Concurrent delivery promotions referencing one message complete without exhausting retries.".
 t_concurrent_same_message_reuse_does_not_return_nomore(_Config) ->
     PK = <<"PREUSEHOT">>,
     Payload = <<"reuse-hot-message">>,
@@ -2746,7 +2746,7 @@ t_concurrent_same_message_reuse_does_not_return_nomore(_Config) ->
         ]
     ).
 
--doc "At 100 requests/second with a shared MessageId, transaction retries stay bounded.".
+-doc "A burst of 100 concurrent delivery promotions for one message stays within the retry budget.".
 t_same_message_reuse_at_100_rps_does_not_return_nomore(_Config) ->
     PK = <<"PREUSENATURAL">>,
     Payload = <<"reuse-natural-nomore">>,
@@ -3899,6 +3899,43 @@ t_batch_pub_immediate_reuse(_Config) ->
         end,
     ?assertEqual(Guid, (expiry_delivery(<<"first">>))#bcast_msg.msg_id),
     ?assertEqual(Guid, (expiry_delivery(<<"second">>))#bcast_msg.msg_id).
+
+-doc "Deleting an inline message during admission fences the pending write and releases quota.".
+t_batch_pub_delete_during_admission(_Config) ->
+    {ok, 200, _, #{<<"MessageId">> := Id}} = expiry_pub(1, <<"initial">>, #{}),
+    _ = expiry_delivery(<<"initial">>),
+    Admit = fun(PK, DNs, Did) ->
+        ok = meck:passthrough([PK, DNs, Did]),
+        ok = emqx_bcast_storage:delete_message(Id)
+    end,
+    Result = emqx_common_test_helpers:with_mock(
+        emqx_bcast_index_owner, admit, Admit, fun() -> expiry_pub(1, <<"stale">>, #{}) end
+    ),
+    ?assertEqual({error, not_found}, emqx_bcast_id:resolve_message_id(Id)),
+    ?assertMatch({ok, 400, _, #{<<"Code">> := <<"MessageNotFound">>}}, Result),
+    ?assertEqual(0, mnesia:table_info(bcast_message, size)),
+    ?assertEqual(0, emqx_bcast_intake:depth()),
+    ?assertEqual([], emqx_bcast_intake:charged_ids()),
+    ?assertEqual(0, emqx_bcast_index_owner:pending_count()),
+    {ok, 200, _, _} = expiry_pub(1, <<"fresh">>, #{}),
+    _ = expiry_delivery(<<"fresh">>),
+    ?assertEqual([], indexed_deliveries(<<"P1">>, <<"stale">>)).
+
+-doc "A full queue after storage retains the message and releases the rejected batch's quota.".
+t_batch_pub_full_after_store(_Config) ->
+    Result = emqx_common_test_helpers:with_mock(
+        emqx_bcast_intake, enqueue, fun(_) -> full end, fun() -> expiry_pub(1, <<"busy">>, #{}) end
+    ),
+    ?assertMatch({ok, 429, _, #{<<"Code">> := <<"Busy">>}}, Result),
+    {ok, Msg} = emqx_bcast_storage:lookup_message_by_hash(crypto:hash(sha256, <<"hello">>)),
+    ?assertEqual(
+        {ok, Msg#bcast_message.msg_id},
+        emqx_bcast_id:resolve_message_id(Msg#bcast_message.api_msg_id)
+    ),
+    ?assertEqual(0, emqx_bcast_intake:depth()),
+    ?assertEqual(0, mnesia:table_info(bcast_msg, size)),
+    ?assertEqual([], emqx_bcast_intake:charged_ids()),
+    ?assertEqual(0, emqx_bcast_index_owner:pending_count()).
 
 -doc "A failed synchronous message write leaves no queued delivery or pending quota.".
 t_batch_pub_message_write_failure(_Config) ->

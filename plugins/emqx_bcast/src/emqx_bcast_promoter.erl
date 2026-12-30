@@ -192,11 +192,26 @@ release_deleted_admits(Entries) ->
         fun
             (#{promoted := true, delivery_id := Did}) ->
                 emqx_bcast_index_owner:forget_committed_admit(Did);
-            (#{product_key := PK, devices := DNs, delivery_id := Did}) ->
+            (#{product_key := PK, devices := DNs, delivery_id := Did} = Entry) ->
+                check_expired_before_promotion(Entry, DNs),
                 emqx_bcast_index_owner:release_admit(PK, DNs, Did)
         end,
         Entries
     ).
+
+%% Cleanup can reap the payload before there is a delivery index to scan.
+%% A management delete advances the epoch and cancels the queued work.
+check_expired_before_promotion(#{hash := Hash, expires_at := End} = Entry, DNs) ->
+    case
+        ?BCAST_PAST_GRACE(End, emqx_bcast_utils:now_sec()) andalso
+            maps:get(epoch, Entry, 0) =:= emqx_bcast:msg_epoch(Hash)
+    of
+        true ->
+            Batch = maps:with([product_key, topic_template, delivery_id, expires_at], Entry),
+            emqx_bcast_pull_server_pool:check_expired(Batch, DNs);
+        false ->
+            ok
+    end.
 
 process_batch(Batch, Failures) ->
     Entries = [Entry || {_Seq, Entry} <- Batch],

@@ -697,6 +697,40 @@ durable_subscription(DN, Pid, Topic) ->
             false
     end.
 
+-doc "A timely subscriber gets a timeout diagnostic if cleanup passes a stalled promoter.".
+t_batch_pub_cleanup_before_promotion(_Config) ->
+    DN = <<"cleanup_before_promotion">>,
+    C = connect(DN),
+    try
+        wait_registered(DN),
+        {ok, _, [1]} = sub_default(C, DN),
+        wait_subscribed(DN, topic(DN)),
+        ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
+        End = publish_expiring(DN, 30),
+        [Did] = emqx_bcast_intake:charged_ids(),
+        ?assertEqual(0, mnesia:table_info(bcast_msg, size)),
+        Logs = capture_pull_timeouts(DN, fun() -> resume_after_cleanup(End) end),
+        ?assertMatch([{error, #{delivery_id := Did, expires_at := End}}], Logs),
+        ?assertEqual(0, emqx_bcast_index_owner:pending_count()),
+        ?assertEqual([], recv(1))
+    after
+        _ = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter),
+        disconnect(C)
+    end.
+
+resume_after_cleanup(End) ->
+    emqx_common_test_helpers:with_mock(
+        emqx_bcast_utils,
+        now_sec,
+        fun() -> End + 61 end,
+        fun() ->
+            ok = emqx_bcast_storage:cleanup_expired(),
+            ?assertEqual(0, mnesia:table_info(bcast_message, size)),
+            {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter),
+            ?assert(wait_until(fun() -> emqx_bcast_intake:charged_ids() =:= [] end, 50))
+        end
+    ).
+
 -doc "Cleanup logs a timeout when an eligible pull is still queued after the grace period.".
 t_batch_pub_cleanup_before_pull(_Config) ->
     check_delayed_pull(<<"cleanup_before_pull">>, queued).

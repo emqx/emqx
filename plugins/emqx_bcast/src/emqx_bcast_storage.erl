@@ -99,8 +99,8 @@ lookup_or_create_message(Payload, Hash, ApiMsgId, MsgId) ->
 %% extend the lifetime of the exact message resolved by the API.
 -spec ensure_batch_message(map(), integer(), integer()) ->
     {created | existing, api_msg_id(), msg_id()} | {error, term()}.
-ensure_batch_message(#{payload := Payload, hash := Hash}, Now, End) ->
-    sync_message(fun() -> store_message_tx(Payload, Hash, new, Now, End) end);
+ensure_batch_message(#{payload := Payload, hash := Hash, epoch := Epoch}, Now, End) ->
+    sync_message(fun() -> store_message_tx(Payload, Hash, {batch, Epoch}, Now, End) end);
 ensure_batch_message(#{msg_id := MsgId}, _Now, End) ->
     sync_message(fun() ->
         case mnesia:read(?TAB_MSG, MsgId) of
@@ -1007,15 +1007,21 @@ delete_orphan_part_accounting(Dids) ->
 %% A read-only hit lets callers sharing a payload proceed concurrently.
 %% Only a new or extended lifetime needs a write on the cores.
 store_message_tx(Payload, Hash, Ids, Now, End) ->
+    %% Hold the hash lock before checking the admission epoch on each
+    %% transaction attempt. Delete Message takes the same lock to remove it.
+    Rows = mnesia:read(?TAB_MSG_HASH, Hash),
     maybe
-        [#bcast_message_hash{msg_id = ExistingId}] ?= mnesia:read(?TAB_MSG_HASH, Hash),
+        ok ?= check_message_epoch(Ids, Hash),
+        [#bcast_message_hash{msg_id = ExistingId}] ?= Rows,
         [Existing] ?= mnesia:read(?TAB_MSG, ExistingId),
         retain_message_tx(Existing, End)
     else
+        {error, _} = Error ->
+            Error;
         [] ->
             {ApiId, Guid} =
                 case Ids of
-                    new -> emqx_bcast_id:generate_message_id_from_hash(Hash);
+                    {batch, _} -> emqx_bcast_id:generate_message_id_from_hash(Hash);
                     _ -> Ids
                 end,
             write_message_rows_tx(#bcast_message{
@@ -1028,6 +1034,14 @@ store_message_tx(Payload, Hash, Ids, Now, End) ->
             }),
             {created, ApiId, Guid}
     end.
+
+check_message_epoch({batch, Epoch}, Hash) ->
+    case Epoch =:= emqx_bcast:msg_epoch(Hash) of
+        true -> ok;
+        false -> {error, not_found}
+    end;
+check_message_epoch({_ApiId, _Guid}, _Hash) ->
+    ok.
 
 retain_message_tx(
     #bcast_message{api_msg_id = ApiId, msg_id = MsgId, expires_at = Until} = Msg, End

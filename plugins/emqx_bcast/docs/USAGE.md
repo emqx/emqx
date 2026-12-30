@@ -254,7 +254,8 @@ way to change behaviour through them.
 
 Check that the device subscribed before `ExpiresAt` and that its
 `ProductKey` and `DeviceName` match the request. If the request omitted
-`MessageExpiryInterval`, the batch uses the `msg_ttl` in effect at admission.
+`MessageExpiryInterval`, the plugin reads `msg_ttl` during request validation.
+The interval starts after quota admission.
 For a resumed or persistent session, check the first PINGREQ and the
 [session requirements](#session-requirements).
 

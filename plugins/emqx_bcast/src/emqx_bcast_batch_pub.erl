@@ -109,17 +109,18 @@ enqueue_request(
 ) ->
     emqx_bcast_metrics:qos1_in(),
     Did = emqx_bcast_utils:gen_guid(),
+    Epoch = emqx_bcast:msg_epoch(Hash),
     maybe
         false ?= emqx_bcast_intake:admission_depth() >= emqx_bcast_intake:queue_limit(),
         ok ?= quota_admit(ProductKey, DeviceNames, Did),
         Now = emqx_bcast_utils:now_sec(),
         ExpiresAt = Now + Interval,
         {_Status, ApiMsgId, MsgId} ?=
-            emqx_bcast_storage:ensure_batch_message(Content, Now, ExpiresAt),
+            emqx_bcast_storage:ensure_batch_message(Content#{epoch => Epoch}, Now, ExpiresAt),
         Entry = #{
             hash => Hash,
             msg_id => MsgId,
-            epoch => emqx_bcast:msg_epoch(Hash),
+            epoch => Epoch,
             delivery_id => Did,
             product_key => ProductKey,
             topic_template => TopicTemplate,

@@ -1241,126 +1241,48 @@ t_plugin_roll_restart_under_qos1_load(Config) ->
     ?assertEqual(Count, node_metric(N1, <<"batch_pub_qos1_acked">>) - A0),
     emqtt:stop(C2).
 
--doc "High-concurrency reuse of one MessageId across multiple cores must not\n"
-"exhaust distributed Mnesia transaction retries. Every request has a unique\n"
-"delivery and device set, leaving the message/hash rows as the only shared\n"
-"promotion state.".
+-doc "Concurrent BatchPub requests on both cores retain the longest deadline for one message.".
 t_concurrent_same_message_reuse_across_cores(Config) ->
-    [N1, N2] = emqx_cth_cluster:start(?config(cluster, Config)),
-    settle_cluster([N1, N2]),
-    Payload = <<"cluster-reuse-hot-message">>,
-    Hash = crypto:hash(sha256, Payload),
-    ApiMsgId = emqx_bcast_utils:gen_api_uuid(),
-    MsgId = emqx_bcast_utils:gen_guid(),
-    ok = erpc:call(N1, emqx_bcast_storage, create_message, [
-        ApiMsgId, MsgId, Hash, Payload
-    ]),
-    ?assert(
-        wait_until(
-            fun() ->
-                erpc:call(
-                    N2,
-                    mnesia,
-                    dirty_read,
-                    [bcast_message, MsgId]
-                ) =/= []
+    [N1, N2] = Nodes = emqx_cth_cluster:start(?config(cluster, Config)),
+    settle_cluster(Nodes),
+    Base = #{
+        <<"Action">> => <<"BatchPub">>,
+        <<"ProductKey">> => <<"PREUSECLUSTER">>,
+        <<"Qos">> => 1
+    },
+    {ok, 200, _, #{<<"MessageId">> := Id}} = api_call(N1, Base#{
+        <<"DeviceName">> => [<<"first">>],
+        <<"MessageContent">> => base64:encode(<<"cluster-reuse-hot-message">>),
+        <<"MessageExpiryInterval">> => 1
+    }),
+    Publish = fun(I) ->
+        Node =
+            case I rem 2 of
+                0 -> N1;
+                1 -> N2
             end,
-            100
-        )
-    ),
-    Workers = 32,
-    DevicesPerRequest = 241,
-    Indexed = lists:zip(lists:seq(1, Workers), [
-        reuse_cluster_promotion_entry(
-            ApiMsgId,
-            MsgId,
-            Hash,
-            Payload,
-            I,
-            DevicesPerRequest
-        )
-     || I <- lists:seq(1, Workers)
-    ]),
-    Specs = [
-        {Index,
-            case Index rem 2 of
-                0 -> N2;
-                1 -> N1
-            end,
-            Entry}
-     || {Index, Entry} <- Indexed
-    ],
-    Results = run_cluster_promotions(Specs),
-    ct:pal("cross-core same-MessageId promotion results: ~p", [Results]),
-    ?assertEqual(
-        [],
-        [Result || Result <- Results, Result =/= {ok, [ok]}]
-    ).
-
-reuse_cluster_promotion_entry(ApiMsgId, MsgId, Hash, Payload, Worker, DeviceCount) ->
-    Now = emqx_bcast_utils:now_sec(),
-    #{
-        payload => Payload,
-        hash => Hash,
-        api_msg_id => ApiMsgId,
-        msg_id => MsgId,
-        delivery_id => emqx_bcast_utils:gen_guid(),
-        product_key => <<"PREUSECLUSTER">>,
-        topic_template => <<"reuse/${productKey}/${deviceName}">>,
-        devices => [
-            iolist_to_binary(io_lib:format("CL-REUSE-~B-~B", [Worker, I]))
-         || I <- lists:seq(1, DeviceCount)
+        Devices = [
+            iolist_to_binary(io_lib:format("CL-REUSE-~B-~B", [I, J]))
+         || J <- lists:seq(1, 241)
         ],
-        created_at => Now,
-        expires_at => Now + 3600,
-        epoch => 0
-    }.
-
-run_cluster_promotions(Specs) ->
-    Parent = self(),
-    Workers = [
-        begin
-            Pid = spawn(fun() ->
-                Parent ! {promotion_ready, Index, self()},
-                receive
-                    go ->
-                        Result =
-                            try erpc:call(Node, emqx_bcast_storage, promote_batch, [[Entry]]) of
-                                Promoted -> Promoted
-                            catch
-                                Class:Reason -> {error, {Class, Reason}}
-                            end,
-                        Parent ! {promotion_result, Index, Result}
-                end
-            end),
-            {Index, Pid}
-        end
-     || {Index, Node, Entry} <- Specs
-    ],
-    wait_cluster_promotions_ready(length(Workers)),
-    lists:foreach(fun({_Index, Pid}) -> Pid ! go end, Workers),
-    Results = collect_cluster_promotion_results(length(Workers), #{}),
-    [maps:get(Index, Results) || {Index, _Node, _Entry} <- Specs].
-
-wait_cluster_promotions_ready(0) ->
-    ok;
-wait_cluster_promotions_ready(N) ->
-    receive
-        {promotion_ready, _Index, _Pid} ->
-            wait_cluster_promotions_ready(N - 1)
-    after 10000 ->
-        ct:fail(promotion_worker_ready_timeout)
-    end.
-
-collect_cluster_promotion_results(0, Acc) ->
-    Acc;
-collect_cluster_promotion_results(N, Acc) ->
-    receive
-        {promotion_result, Index, Result} ->
-            collect_cluster_promotion_results(N - 1, maps:put(Index, Result, Acc))
-    after 60000 ->
-        ct:fail({promotion_result_timeout, maps:size(Acc)})
-    end.
+        {ok, 200, _, #{<<"MessageId">> := Id, <<"ExpiresAt">> := End}} = api_call(Node, Base#{
+            <<"DeviceName">> => Devices,
+            <<"MessageId">> => Id,
+            <<"MessageExpiryInterval">> => I + 60
+        }),
+        End
+    end,
+    Latest = lists:max(emqx_utils:pmap(Publish, lists:seq(1, 32), 60000)),
+    lists:foreach(
+        fun(Node) ->
+            {ok, Guid} = erpc:call(Node, emqx_bcast_id, resolve_message_id, [Id]),
+            ?assertMatch(
+                {ok, #bcast_message{api_msg_id = Id, expires_at = Latest}},
+                erpc:call(Node, emqx_bcast_storage, lookup_message, [Guid])
+            )
+        end,
+        Nodes
+    ).
 
 publish_message(Node, PK, Devices, MessageId, Qos) ->
     Body =
@@ -1424,25 +1346,7 @@ t_expired_remote_pull_after_timeout(Config) ->
     try
         {ok, _, _} = sub(C, topic(DN)),
         ?assert(erpc:call(N2, emqx_bcast_utils, now_sec, []) < End),
-        ok = erpc:call(N1, fun() ->
-            ok = meck:new(emqx_bcast_utils, [passthrough, no_link]),
-            try
-                meck:expect(emqx_bcast_utils, now_sec, fun() -> End + 61 end),
-                ok = sys:suspend(Owner),
-                try
-                    ok = emqx_bcast_storage:cleanup_expired(),
-                    1 = mnesia:table_info(bcast_msg, size)
-                after
-                    ok = sys:resume(Owner)
-                end,
-                _ = sys:get_state(Owner),
-                ok = emqx_bcast_storage:cleanup_expired(),
-                0 = mnesia:table_info(bcast_msg, size),
-                ok
-            after
-                meck:unload(emqx_bcast_utils)
-            end
-        end)
+        ok = erpc:call(N1, ?MODULE, cleanup_with_suspended_owner, [Owner, End])
     after
         ok = erpc:call(N2, sys, resume, [Name])
     end,
@@ -1461,6 +1365,27 @@ t_expired_remote_pull_after_timeout(Config) ->
     ),
     ?assertEqual([], recv(1, 500)),
     emqtt:stop(C).
+
+cleanup_with_suspended_owner(Owner, End) ->
+    ok = meck:new(emqx_bcast_utils, [passthrough, no_link]),
+    try
+        meck:expect(emqx_bcast_utils, now_sec, fun() -> End + 61 end),
+        cleanup_while_suspended(Owner),
+        _ = sys:get_state(Owner),
+        ok = emqx_bcast_storage:cleanup_expired(),
+        ?assertEqual(0, mnesia:table_info(bcast_msg, size))
+    after
+        meck:unload(emqx_bcast_utils)
+    end.
+
+cleanup_while_suspended(Owner) ->
+    ok = sys:suspend(Owner),
+    try
+        ok = emqx_bcast_storage:cleanup_expired(),
+        ?assertEqual(1, mnesia:table_info(bcast_msg, size))
+    after
+        ok = sys:resume(Owner)
+    end.
 
 -doc "A delayed release from the previous node cannot cancel a reused local claim tag.".
 t_claim_tag_after_node_change(Config) ->

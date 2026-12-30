@@ -24,7 +24,7 @@ All notable changes to the emqx_bcast plugin since version `0.1.0` are documente
   period, including batches that use the default `msg_ttl`. Pending quota
   can remain in use until cleanup runs.
 - For resumed sessions and connections with a nonzero session expiry,
-  BatchPub waits for the first PINGREQ the plugin observes on the connection.
+  QoS 1 BatchPub waits for the first PINGREQ the plugin observes on the connection.
   If the connection stays open across a plugin restart, send another
   PINGREQ after startup. The plugin uses the time it first observes each
   existing subscription after startup to determine eligibility.
