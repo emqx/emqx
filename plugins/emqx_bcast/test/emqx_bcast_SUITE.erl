@@ -3928,6 +3928,28 @@ t_batch_pub_after_delete_and_expiry(_Config) ->
     ?assertNotEqual(Guid, NewGuid),
     ?assertEqual(NewGuid, (expiry_delivery(<<"new">>))#bcast_msg.msg_id).
 
+-doc "An old delete cannot remove a new copy that reused the API ID after cleanup.".
+t_batch_pub_delete_preserves_replacement(_Config) ->
+    {ok, 200, _, #{<<"MessageId">> := Id}} = expiry_pub(1, <<"old">>, #{}),
+    #bcast_msg{msg_id = Old} = expiry_delivery(<<"old">>),
+    Bump = fun(Target) ->
+        ok = meck:passthrough([Target]),
+        [Msg] = mnesia:dirty_read(bcast_message, Old),
+        ok = mnesia:dirty_write(Msg#bcast_message{expires_at = 0}),
+        ok = emqx_bcast_storage:cleanup_expired(),
+        ?assertEqual([], mnesia:dirty_read(bcast_message, Old)),
+        {ok, 200, _, #{<<"MessageId">> := Id}} = expiry_pub(1, <<"replacement">>, #{}),
+        ok
+    end,
+    ok = emqx_common_test_helpers:with_mock(
+        emqx_bcast, bump_msg_epoch_everywhere, Bump, fun() ->
+            emqx_bcast_storage:delete_message(Id)
+        end
+    ),
+    {ok, New} = emqx_bcast_id:resolve_message_id(Id),
+    ?assertNotEqual(Old, New),
+    ?assertEqual(New, (expiry_delivery(<<"replacement">>))#bcast_msg.msg_id).
+
 check_inline_delete(Order) ->
     {ok, 200, _, #{<<"MessageId">> := Id}} = expiry_pub(1, <<"initial">>, #{}),
     _ = expiry_delivery(<<"initial">>),
@@ -10259,6 +10281,36 @@ check_quota_handoff(Operation) ->
     after
         meck:unload(emqx_bcast_intake)
     end.
+
+-doc "An append delayed past grace retries only the still valid batch for the device.".
+t_append_crosses_expiry_grace(_Config) ->
+    PK = <<"PDEADLINE">>,
+    [DN] = same_shard_dns(PK, 4, 1),
+    End = emqx_bcast_utils:now_sec() + 30,
+    Old = (retry_entry(PK, DN))#{expires_at => End},
+    New = #{delivery_id := NewDid} = retry_entry(PK, DN),
+    Batch = [{1, Old}, {2, New}],
+    [ok = emqx_bcast_index_owner:admit(PK, [DN], Did) || {_, #{delivery_id := Did}} <- Batch],
+    Owner = whereis(index_shard_name(4)),
+    Clock = fun() ->
+        case self() =:= Owner of
+            true -> End + 61;
+            false -> End - 30
+        end
+    end,
+    {noreply, Retry = #{failures := 1}} = emqx_common_test_helpers:with_mock(
+        emqx_bcast_utils, now_sec, Clock, fun() ->
+            emqx_bcast_promoter:handle_info(drain, #{pending => Batch, failures => 0})
+        end
+    ),
+    ?assertEqual([], device_order(PK, DN)),
+    {noreply, #{pending := undefined}} = emqx_common_test_helpers:with_mock(
+        emqx_bcast_utils, now_sec, fun() -> End + 61 end, fun() ->
+            emqx_bcast_promoter:handle_info(drain, Retry)
+        end
+    ),
+    ?assertEqual([NewDid], device_order(PK, DN)),
+    ?assertEqual([], emqx_bcast_intake:charged_ids()).
 
 -doc "A late append cannot restore an ACK still waiting for its owner to flush.".
 t_append_timeout_pending_ack(_Config) ->

@@ -484,7 +484,9 @@ inflight_count() ->
 append_batch(Entries) ->
     append_batch(Entries, false).
 
-append_batch(Entries, Retry) ->
+append_batch(Entries, Retry) when is_boolean(Retry) ->
+    append_batch(Entries, {Retry, infinity});
+append_batch(Entries, {Retry, End}) ->
     Dids = lists:uniq([Did || {_, _, Did} <- Entries]),
     Charges =
         #{
@@ -493,7 +495,7 @@ append_batch(Entries, Retry) ->
         },
     case map_size(Charges) of
         0 ->
-            append_groups(group_entries(Entries), new, #{}, Retry);
+            append_groups(group_entries(Entries), new, #{}, {Retry, End});
         Size ->
             Mode =
                 case Size =:= length(Dids) of
@@ -503,7 +505,7 @@ append_batch(Entries, Retry) ->
             {Groups, Partial} = charged_groups(Entries, Charges),
             IsRetry = Retry orelse Partial,
             Result = with_quota_change(fun() ->
-                Reply = append_groups(Groups, Mode, Charges, IsRetry),
+                Reply = append_groups(Groups, Mode, Charges, {IsRetry, End}),
                 ets:update_counter(?TAB_QUOTA_LOCAL, handoffs, 1, {handoffs, 0}),
                 Reply
             end),
@@ -526,7 +528,7 @@ charged_groups(Entries, Charges) ->
             {Groups, true}
     end.
 
-append_groups(Groups, Mode, Charges, IsRetry) ->
+append_groups(Groups, Mode, Charges, {IsRetry, End}) ->
     AppendMode =
         case IsRetry of
             true -> {retry, Mode};
@@ -534,7 +536,7 @@ append_groups(Groups, Mode, Charges, IsRetry) ->
         end,
     Results = parallel_map(
         fun({Shard, Sub}) ->
-            route(Shard, {append_batch, Sub, AppendMode}, ?SYNC_TIMEOUT_MS)
+            route(Shard, {append_batch, Sub, AppendMode, End}, ?SYNC_TIMEOUT_MS)
         end,
         Groups
     ),
@@ -911,7 +913,9 @@ delete_message(ApiId) ->
                 ok ->
                     case delete_delivery_chunks(Deliveries) of
                         ok ->
-                            case route(0, {delete_message_meta_rows, ApiId}, ?SYNC_TIMEOUT_MS) of
+                            case
+                                route(0, {delete_message_meta_rows, ApiId, MsgId}, ?SYNC_TIMEOUT_MS)
+                            of
                                 ok ->
                                     delete_message_stragglers(MsgId);
                                 {error, _} = Error ->
@@ -1268,6 +1272,13 @@ handle_call(charged_ids, _From, State) ->
 handle_call({recovered_charges, Charges}, _From, State) ->
     lists:foreach(fun({Did, Counts}) -> emqx_bcast_intake:retain_charge(Did, Counts) end, Charges),
     {reply, ok, State};
+%% A queued append can outlive the grace period. Retry the shard so the
+%% promoter handles expired targets before handing over the remaining ones.
+handle_call({append_batch, Entries, Mode, End}, From, State = #{active := true}) ->
+    case ?BCAST_PAST_GRACE(End, emqx_bcast_utils:now_sec()) of
+        true -> {reply, {error, expired}, State};
+        false -> handle_call({append_batch, Entries, Mode}, From, State)
+    end;
 handle_call({append_batch, Entries}, From, State) ->
     handle_call({append_batch, Entries, new}, From, State);
 handle_call({append_batch, Entries, Mode}, _From, State = #{active := true}) ->
@@ -1277,8 +1288,6 @@ handle_call({append_batch, Entries, Mode}, _From, State = #{active := true}) ->
         quota_update(Delta),
         {reply, ok, flush_full_devices(State2)}
     catch
-        throw:delivery_gone ->
-            {reply, {error, delivery_gone}, State};
         Error:Reason:Stacktrace ->
             ?SLOG(error, #{
                 msg => "bcast_index_owner_op_failed",
@@ -1400,8 +1409,8 @@ handle_call({delete_delivery_rows, Did, MsgId}, _From, State = #{active := true}
     {reply, safe(fun() -> delete_delivery_rows_local(Did, MsgId) end), State};
 handle_call({delete_delivery_rows, DeliveryIds}, _From, State = #{active := true}) ->
     {reply, safe(fun() -> delete_delivery_rows_local(DeliveryIds) end), State};
-handle_call({delete_message_meta_rows, ApiId}, _From, State = #{active := true}) ->
-    {reply, safe(fun() -> delete_message_meta_rows_local(ApiId) end), State};
+handle_call({delete_message_meta_rows, ApiId, MsgId}, _From, State = #{active := true}) ->
+    {reply, safe(fun() -> delete_message_meta_rows_local(ApiId, MsgId) end), State};
 handle_call({cleanup_local}, _From, State = #{active := true}) ->
     State1 = flush_full_devices(reclaim_down_holders(cleanup_orphan_index_local(State))),
     Progress = maps:filter(
@@ -2906,7 +2915,7 @@ fold_append(Entries, State = #{entries := Live, pending_delivery_acks := Pending
         not is_map_key(DN, Names)
     ],
     Dids = lists:uniq([Did || {_, _, Did} <- Missing]),
-    Acked = #{Did => append_evidence(Did, Mode) || Did <- Dids},
+    Acked = #{Did => durable_acks(Did) || Did <- Dids},
     ToAdd = [
         Key
      || {_, DN, Did} = Key <- Missing,
@@ -2927,14 +2936,6 @@ fold_append(Entries, State, Mode) ->
         {State, 0, 0},
         Entries
     ).
-
-%% Preserve the outstanding charge until the promoter can classify the
-%% missing delivery and check for a pull missed during cleanup.
-append_evidence(Did, Mode) ->
-    case durable_acks(Did) of
-        gone when Mode =:= charged; is_map_key(Did, Mode) -> throw(delivery_gone);
-        Evidence -> Evidence
-    end.
 
 %% Recovery fold for an ACK that could not be confirmed durable within the
 %% source retry budget. Rebuild one device's pending queue in canonical
@@ -4610,11 +4611,9 @@ forget_delivery_acks_async(DeliveryIds) ->
         Groups
     ).
 
-%% The message rows, deleted last and in one short transaction: until this
-%% commits the message is still readable, so in-flight deliveries keep their
-%% payload, and afterwards the promotion-time reuse check refuses to
-%% re-create it.
-delete_message_meta_rows_local(ApiId) ->
+%% Cleanup can remove the original while the cascade is still running.
+%% A new copy may share the API ID but has a different internal ID.
+delete_message_meta_rows_local(ApiId, MsgId) ->
     case
         mnesia:transaction(
             fun() ->
@@ -4626,7 +4625,7 @@ delete_message_meta_rows_local(ApiId) ->
                             [] ->
                                 ok
                         end;
-                    [] ->
+                    _ ->
                         ok
                 end
             end,

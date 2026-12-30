@@ -709,6 +709,10 @@ t_batch_pub_cleanup_before_append(_Config) ->
 t_batch_pub_cleanup_during_append_retry(_Config) ->
     check_stalled_promotion(<<"cleanup_during_retry">>, retry).
 
+-doc "An append between index expiry and row deletion still reports the missed pull.".
+t_batch_pub_append_during_cleanup(_Config) ->
+    check_stalled_promotion(<<"append_during_cleanup">>, during_cleanup).
+
 check_stalled_promotion(DN, Stage) ->
     C = connect(DN),
     try
@@ -723,7 +727,7 @@ check_stalled_promotion(DN, Stage) ->
         End = publish_expiring(DN, 30),
         [Did] = emqx_bcast_intake:charged_ids(),
         stall_promotion(Stage, Did),
-        Logs = capture_pull_timeouts(DN, fun() -> resume_promotion(Stage, End) end),
+        Logs = capture_pull_timeouts(DN, fun() -> resume_promotion(Stage, DN, End) end),
         ?assertMatch([{error, #{delivery_id := Did, expires_at := End}}], Logs),
         ?assert(wait_until(fun() -> emqx_bcast_index_owner:pending_count() =:= 0 end, 50)),
         ?assertEqual([], recv(1))
@@ -739,6 +743,11 @@ stall_promotion(_, Did) ->
     {ok, [ok]} = emqx_bcast_storage:promote_batch([Entry]),
     {ok, _} = emqx_bcast_intake:enqueue(emqx_bcast_intake:mark_promoted(Entry)).
 
+resume_promotion(during_cleanup, DN, End) ->
+    with_suspended(pull_shard(DN), fun() -> resume_promotion(during_cleanup, End) end);
+resume_promotion(Stage, _DN, End) ->
+    resume_promotion(Stage, End).
+
 resume_promotion(Stage, End) ->
     with_suspended(emqx_bcast_cleanup, fun() ->
         emqx_common_test_helpers:with_mock(
@@ -746,6 +755,23 @@ resume_promotion(Stage, End) ->
         )
     end).
 
+cleanup_at(during_cleanup) ->
+    Transaction = fun(Fun, Retries) ->
+        {name, Name} = erlang:fun_info(Fun, name),
+        case lists:prefix("-delete_expired_chunk/", atom_to_list(Name)) of
+            true ->
+                ?assertEqual(1, mnesia:table_info(bcast_msg, size)),
+                restart_promoter();
+            false ->
+                ok
+        end,
+        meck:passthrough([Fun, Retries])
+    end,
+    ok = emqx_common_test_helpers:with_mock(
+        mnesia, transaction, Transaction, fun emqx_bcast_storage:cleanup_expired/0
+    ),
+    ?assertEqual([], emqx_bcast_intake:charged_ids()),
+    ?assertEqual(0, mnesia:table_info(bcast_msg, size));
 cleanup_at(retry) ->
     Parent = self(),
     Promote = fun(Entries) ->

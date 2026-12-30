@@ -240,8 +240,16 @@ process_batch(Batch, Failures) ->
             end,
             Pairs = lists:zip(Results, Entries),
             Retried = [Entry || {already_promoted, Entry} <- Pairs],
-            Promoted = [Entry || {ok, Entry} <- Pairs] ++ Retried,
-            CommittedGone = [Entry || {committed_gone, Entry} <- Pairs],
+            Committed = [Entry || {ok, Entry} <- Pairs] ++ Retried,
+            %% A sweep can finish removing indexes before deleting the rows.
+            %% Do not append a new index once its cleanup window has opened.
+            Now = emqx_bcast_utils:now_sec(),
+            {Expired, Promoted} = lists:partition(
+                fun(#{expires_at := End}) -> ?BCAST_PAST_GRACE(End, Now) end, Committed
+            ),
+            CommittedGone =
+                [Entry || {committed_gone, Entry} <- Pairs] ++
+                    [emqx_bcast_intake:mark_promoted(E) || E <- Expired],
             Deleted = [Entry || {deleted, Entry} <- Pairs],
             %% Everything that committed must never be created again. The mark
             %% rides along with the entry through this retry and through a
@@ -249,7 +257,7 @@ process_batch(Batch, Failures) ->
             %% write back rows that were purged in the meantime - which the
             %% storage would otherwise read as "never promoted".
             RetryBatch = mark_promoted(
-                Batch, [maps:get(delivery_id, Entry) || Entry <- Promoted]
+                Batch, [maps:get(delivery_id, Entry) || Entry <- Committed]
             ),
             ok = release_deleted_admits(Deleted ++ CommittedGone),
             %% The batch was already dequeued by the atomic take; the append
@@ -259,7 +267,8 @@ process_batch(Batch, Failures) ->
                 {maps:get(product_key, E), DN, maps:get(delivery_id, E)}
              || E <- Promoted, DN <- maps:get(devices, E)
             ],
-            case emqx_bcast_index_owner:append_batch(Appends, Retried =/= []) of
+            Earliest = lists:min([infinity | [End || #{expires_at := End} <- Promoted]]),
+            case emqx_bcast_index_owner:append_batch(Appends, {Retried =/= [], Earliest}) of
                 ok ->
                     %% Trigger BEFORE counting, and count last: this branch is
                     %% the only place a batch is counted, and a raise from the
