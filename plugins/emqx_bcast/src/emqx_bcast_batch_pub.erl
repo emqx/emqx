@@ -150,9 +150,10 @@ enqueue_request(
 %% A delete advances the epoch before it removes the message. If admission
 %% sees both the new epoch and the old row, pin that row through the write.
 admission_content(#{payload := _, hash := Hash} = Content, Epoch) when Epoch > 0 ->
+    DeletedId = emqx_bcast:deleting_msg_id(Hash),
     case emqx_bcast_storage:lookup_message_id_by_hash(Hash) of
-        {ok, MsgId} -> #{msg_id => MsgId};
-        {error, not_found} -> Content#{epoch => Epoch}
+        {ok, DeletedId} -> #{msg_id => DeletedId};
+        _ -> Content#{epoch => Epoch}
     end;
 admission_content(Content, Epoch) ->
     Content#{epoch => Epoch}.

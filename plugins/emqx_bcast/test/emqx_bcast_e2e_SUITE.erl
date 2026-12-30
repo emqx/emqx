@@ -705,6 +705,10 @@ t_batch_pub_cleanup_before_promotion(_Config) ->
 t_batch_pub_cleanup_before_append(_Config) ->
     check_stalled_promotion(<<"cleanup_before_append">>, committed).
 
+-doc "Cleanup between a promotion retry and the index append reports the missed pull.".
+t_batch_pub_cleanup_during_append_retry(_Config) ->
+    check_stalled_promotion(<<"cleanup_during_retry">>, retry).
+
 check_stalled_promotion(DN, Stage) ->
     C = connect(DN),
     try
@@ -719,7 +723,7 @@ check_stalled_promotion(DN, Stage) ->
         End = publish_expiring(DN, 30),
         [Did] = emqx_bcast_intake:charged_ids(),
         stall_promotion(Stage, Did),
-        Logs = capture_pull_timeouts(DN, fun() -> resume_after_cleanup(End) end),
+        Logs = capture_pull_timeouts(DN, fun() -> resume_promotion(Stage, End) end),
         ?assertMatch([{error, #{delivery_id := Did, expires_at := End}}], Logs),
         ?assert(wait_until(fun() -> emqx_bcast_index_owner:pending_count() =:= 0 end, 50)),
         ?assertEqual([], recv(1))
@@ -730,24 +734,46 @@ check_stalled_promotion(DN, Stage) ->
 
 stall_promotion(queued, _Did) ->
     ?assertEqual(0, mnesia:table_info(bcast_msg, size));
-stall_promotion(committed, Did) ->
+stall_promotion(_, Did) ->
     [{_, Entry = #{delivery_id := Did}}] = emqx_bcast_intake:take_batch(1, 1),
     {ok, [ok]} = emqx_bcast_storage:promote_batch([Entry]),
     {ok, _} = emqx_bcast_intake:enqueue(emqx_bcast_intake:mark_promoted(Entry)).
 
-resume_after_cleanup(End) ->
-    emqx_common_test_helpers:with_mock(
-        emqx_bcast_utils,
-        now_sec,
-        fun() -> End + 61 end,
-        fun() ->
-            ok = emqx_bcast_storage:cleanup_expired(),
-            ?assertEqual(0, mnesia:table_info(bcast_message, size)),
-            ?assertEqual(0, mnesia:table_info(bcast_msg, size)),
-            {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter),
-            ?assert(wait_until(fun() -> emqx_bcast_intake:charged_ids() =:= [] end, 50))
+resume_promotion(Stage, End) ->
+    with_suspended(emqx_bcast_cleanup, fun() ->
+        emqx_common_test_helpers:with_mock(
+            emqx_bcast_utils, now_sec, fun() -> End + 61 end, fun() -> cleanup_at(Stage) end
+        )
+    end).
+
+cleanup_at(retry) ->
+    Parent = self(),
+    Promote = fun(Entries) ->
+        case meck:passthrough([Entries]) of
+            {ok, [already_promoted]} = Result ->
+                ok = emqx_bcast_storage:cleanup_expired(),
+                Parent ! {cleaned, mnesia:table_info(bcast_msg, size)},
+                Result;
+            Result ->
+                Result
         end
-    ).
+    end,
+    emqx_common_test_helpers:with_mock(
+        emqx_bcast_storage, promote_batch, Promote, fun restart_promoter/0
+    ),
+    receive
+        {cleaned, Size} -> ?assertEqual(0, Size)
+    after 1000 -> ct:fail(missed_cleanup)
+    end;
+cleanup_at(_) ->
+    ok = emqx_bcast_storage:cleanup_expired(),
+    ?assertEqual(0, mnesia:table_info(bcast_message, size)),
+    ?assertEqual(0, mnesia:table_info(bcast_msg, size)),
+    restart_promoter().
+
+restart_promoter() ->
+    {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter),
+    ?assert(wait_until(fun() -> emqx_bcast_intake:charged_ids() =:= [] end, 50)).
 
 -doc "Cleanup logs a timeout when an eligible pull is still queued after the grace period.".
 t_batch_pub_cleanup_before_pull(_Config) ->

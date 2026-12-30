@@ -71,15 +71,8 @@
 %% share of the partitions.
 -define(BCAST_READY_GROUP, bcast_node_ready).
 
-%% Node-local delete epoch per content hash. A Delete Message bumps it on
-%% every core, and each intake entry records the epoch it was admitted
-%% under: promotion drops an entry whose epoch is older than the current
-%% one. Node-local is sufficient because the intake queue is itself
-%% node-local and volatile - an entry is only ever promoted on the core
-%% that admitted it, and a restart loses it - so no durable state is needed.
-%% Promotion reads the epoch only AFTER taking the hash row's write lock, so
-%% a delete that removes the rows cannot interleave between the read and the
-%% hash lookup.
+%% {ContentHash, DeleteEpoch, DeletedMessageId}. Each core fences its local
+%% intake before deletion. A replacement with the same hash has a new ID.
 -define(TAB_MSG_EPOCH, bcast_msg_epoch).
 
 %% mria rlog shard hosting the storage tables: writes happen on core

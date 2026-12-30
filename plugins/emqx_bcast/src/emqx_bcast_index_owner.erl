@@ -930,7 +930,7 @@ delete_message(ApiId) ->
 bump_delete_epoch(MsgId) ->
     case mnesia:dirty_read(?TAB_MSG, MsgId) of
         [#bcast_message{content_hash = Hash}] ->
-            case emqx_bcast:bump_msg_epoch_everywhere(Hash) of
+            case emqx_bcast:bump_msg_epoch_everywhere({Hash, MsgId}) of
                 ok ->
                     ok;
                 {error, Reason} = Error ->
@@ -1277,6 +1277,8 @@ handle_call({append_batch, Entries, Mode}, _From, State = #{active := true}) ->
         quota_update(Delta),
         {reply, ok, flush_full_devices(State2)}
     catch
+        throw:delivery_gone ->
+            {reply, {error, delivery_gone}, State};
         Error:Reason:Stacktrace ->
             ?SLOG(error, #{
                 msg => "bcast_index_owner_op_failed",
@@ -2904,7 +2906,7 @@ fold_append(Entries, State = #{entries := Live, pending_delivery_acks := Pending
         not is_map_key(DN, Names)
     ],
     Dids = lists:uniq([Did || {_, _, Did} <- Missing]),
-    Acked = #{Did => durable_acks(Did) || Did <- Dids},
+    Acked = #{Did => append_evidence(Did, Mode) || Did <- Dids},
     ToAdd = [
         Key
      || {_, DN, Did} = Key <- Missing,
@@ -2925,6 +2927,14 @@ fold_append(Entries, State, Mode) ->
         {State, 0, 0},
         Entries
     ).
+
+%% Preserve the outstanding charge until the promoter can classify the
+%% missing delivery and check for a pull missed during cleanup.
+append_evidence(Did, Mode) ->
+    case durable_acks(Did) of
+        gone when Mode =:= charged; is_map_key(Did, Mode) -> throw(delivery_gone);
+        Evidence -> Evidence
+    end.
 
 %% Recovery fold for an ACK that could not be confirmed durable within the
 %% source retry budget. Rebuild one device's pending queue in canonical

@@ -30,6 +30,7 @@
     on_message_acked/2,
     get_product_key/1,
     msg_epoch/1,
+    deleting_msg_id/1,
     ready_cores/0,
     unready_core_nodes/0,
     is_ready_core/1,
@@ -594,9 +595,19 @@ msg_epoch(Hash) ->
         _:_ -> 0
     end.
 
--spec bump_msg_epoch(binary()) -> non_neg_integer().
-bump_msg_epoch(Hash) ->
-    ets:update_counter(?TAB_MSG_EPOCH, Hash, {2, 1}, {Hash, 0}).
+-spec deleting_msg_id(binary()) -> binary() | undefined.
+deleting_msg_id(Hash) ->
+    ets:lookup_element(?TAB_MSG_EPOCH, Hash, 3, undefined).
+
+-type delete_target() :: binary() | {binary(), binary()}.
+
+-spec bump_msg_epoch(delete_target()) -> non_neg_integer().
+bump_msg_epoch(Hash) when is_binary(Hash) ->
+    ets:update_counter(?TAB_MSG_EPOCH, Hash, {2, 1}, {Hash, 0, undefined});
+bump_msg_epoch({Hash, MsgId}) ->
+    %% Publish the target before admitting requests under the new epoch.
+    ets:update_element(?TAB_MSG_EPOCH, Hash, {3, MsgId}, {Hash, 0, undefined}),
+    bump_msg_epoch(Hash).
 
 %% Bump the epoch on every running core before a message's rows are removed.
 %% An unreachable core could still promote an entry admitted before the
@@ -610,8 +621,8 @@ bump_msg_epoch(Hash) ->
 %% they only reconcile residual index and storage rows. The exposure is
 %% bounded by the delete's own duration and only affects requests that were
 %% in flight against that content at that moment.
--spec bump_msg_epoch_everywhere(binary()) -> ok | {error, term()}.
-bump_msg_epoch_everywhere(Hash) ->
+-spec bump_msg_epoch_everywhere(delete_target()) -> ok | {error, term()}.
+bump_msg_epoch_everywhere(Target) ->
     %% Include every running core, even if its plugin is still starting.
     %% Each core must invalidate queued deliveries before deletion proceeds.
     Nodes = lists:usort([node() | mria_core_nodes()]),
@@ -622,18 +633,18 @@ bump_msg_epoch_everywhere(Hash) ->
     %% budget expires - so a sequential fan-out with a 15s leg would let the
     %% framework, not the plugin, decide the outcome, after some cores had
     %% already advanced their epoch for this hash.
-    Results = parallel_legs(fun(Node) -> bump_msg_epoch_on(Node, Hash) end, Nodes),
+    Results = parallel_legs(fun(Node) -> bump_msg_epoch_on(Node, Target) end, Nodes),
     case [N || {N, Result} <- Results, Result =/= true] of
         [] -> ok;
         Failed -> {error, {epoch_bump_failed, Failed}}
     end.
 
-bump_msg_epoch_on(Node, Hash) when Node =:= node() ->
-    _ = bump_msg_epoch(Hash),
+bump_msg_epoch_on(Node, Target) when Node =:= node() ->
+    _ = bump_msg_epoch(Target),
     true;
-bump_msg_epoch_on(Node, Hash) ->
+bump_msg_epoch_on(Node, Target) ->
     Timeout = epoch_bump_timeout_ms(),
-    try emqx_rpc:call(?MODULE, Node, ?MODULE, bump_msg_epoch, [Hash], Timeout) of
+    try emqx_rpc:call(?MODULE, Node, ?MODULE, bump_msg_epoch, [Target], Timeout) of
         {badrpc, _} -> false;
         _ -> true
     catch

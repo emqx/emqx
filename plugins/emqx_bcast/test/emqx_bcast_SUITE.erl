@@ -3909,13 +3909,33 @@ t_batch_pub_admission_during_delete(_Config) ->
     %% Start the delete before admission. Finish removing the rows during admission.
     check_inline_delete(during_delete).
 
+-doc "Expiry of a replacement during admission allows fresh inline content after a past delete.".
+t_batch_pub_after_delete_and_expiry(_Config) ->
+    {OldId, _} = create_test_msg(<<"hello">>),
+    ok = emqx_bcast_storage:delete_message(OldId),
+    {_, Guid} = create_test_msg(<<"hello">>),
+    [Msg] = mnesia:dirty_read(bcast_message, Guid),
+    Admit = fun(PK, DNs, Did) ->
+        ok = meck:passthrough([PK, DNs, Did]),
+        ok = mnesia:dirty_write(Msg#bcast_message{expires_at = 0}),
+        ok = emqx_bcast_storage:cleanup_expired(),
+        ?assertEqual([], mnesia:dirty_read(bcast_message, Guid))
+    end,
+    {ok, 200, _, #{<<"MessageId">> := Id}} = emqx_common_test_helpers:with_mock(
+        emqx_bcast_index_owner, admit, Admit, fun() -> expiry_pub(1, <<"new">>, #{}) end
+    ),
+    {ok, NewGuid} = emqx_bcast_id:resolve_message_id(Id),
+    ?assertNotEqual(Guid, NewGuid),
+    ?assertEqual(NewGuid, (expiry_delivery(<<"new">>))#bcast_msg.msg_id).
+
 check_inline_delete(Order) ->
     {ok, 200, _, #{<<"MessageId">> := Id}} = expiry_pub(1, <<"initial">>, #{}),
     _ = expiry_delivery(<<"initial">>),
     Delete =
         case Order of
             during_delete ->
-                ok = emqx_bcast:bump_msg_epoch_everywhere(crypto:hash(sha256, <<"hello">>)),
+                {ok, Guid} = emqx_bcast_id:resolve_message_id(Id),
+                ok = emqx_bcast:bump_msg_epoch_everywhere({crypto:hash(sha256, <<"hello">>), Guid}),
                 fun finish_delete/1;
             before_delete ->
                 fun emqx_bcast_storage:delete_message/1
@@ -9343,11 +9363,7 @@ t_nomore_promotion_backlog_returns_busy_429(_Config) ->
 
 -doc "An accepted reference extends the payload lifetime before the next cleanup tick.".
 t_reuse_refreshes_message_before_promotion(_Config) ->
-    {Id, Guid} = create_test_msg(<<"ttl edge reuse">>),
-    [Msg] = mnesia:dirty_read(bcast_message, Guid),
-    ok = mnesia:dirty_write(Msg#bcast_message{expires_at = emqx_bcast_utils:now_sec() - 61}),
-    ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
-    try
+    Guid = with_expired_message(<<"ttl edge reuse">>, fun(Id, Guid) ->
         {ok, 200, _, #{<<"ExpiresAt">> := End}} = expiry_pub(1, <<"edge">>, #{
             <<"MessageId">> => Id, <<"MessageExpiryInterval">> => 120
         }),
@@ -9356,18 +9372,12 @@ t_reuse_refreshes_message_before_promotion(_Config) ->
             {ok, #bcast_message{expires_at = End}}, emqx_bcast_storage:lookup_message(Guid)
         ),
         ?assertEqual({ok, Guid}, emqx_bcast_id:resolve_message_id(Id))
-    after
-        {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter)
-    end,
+    end),
     ?assertEqual(Guid, (expiry_delivery(<<"edge">>))#bcast_msg.msg_id).
 
 -doc "Repeated inline content keeps the latest expiry and the stored API id.".
 t_inline_ttl_refresh_is_monotonic(_Config) ->
-    {Id, Guid} = create_test_msg(<<"hello">>),
-    [Msg] = mnesia:dirty_read(bcast_message, Guid),
-    ok = mnesia:dirty_write(Msg#bcast_message{expires_at = 0}),
-    ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
-    try
+    with_expired_message(<<"hello">>, fun(Id, Guid) ->
         {ok, 200, _, #{<<"MessageId">> := Id, <<"ExpiresAt">> := End}} =
             expiry_pub(1, <<"long">>, #{<<"MessageExpiryInterval">> => 3600}),
         {ok, 200, _, #{<<"MessageId">> := Id}} =
@@ -9376,9 +9386,22 @@ t_inline_ttl_refresh_is_monotonic(_Config) ->
             {ok, #bcast_message{expires_at = End}}, emqx_bcast_storage:lookup_message(Guid)
         ),
         ?assertEqual(1, mnesia:table_info(bcast_message, size))
-    after
-        {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter)
-    end.
+    end),
+    ok.
+
+with_expired_message(Payload, Test) ->
+    with_cleanup_paused(fun() ->
+        {Id, Guid} = create_test_msg(Payload),
+        [Msg] = mnesia:dirty_read(bcast_message, Guid),
+        ok = mnesia:dirty_write(Msg#bcast_message{expires_at = 0}),
+        ok = supervisor:terminate_child(emqx_bcast_sup, emqx_bcast_promoter),
+        try
+            Test(Id, Guid),
+            Guid
+        after
+            {ok, _} = supervisor:restart_child(emqx_bcast_sup, emqx_bcast_promoter)
+        end
+    end).
 
 -doc "Synchronous legacy delivery creation also preserves a longer message lifetime.".
 t_legacy_reuse_ttl_refresh_is_monotonic(_Config) ->
