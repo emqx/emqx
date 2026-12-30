@@ -566,11 +566,15 @@ do_parse_connect(
         UsernameFlag,
         PasswordFlag
     ),
-    {Properties, Rest3} = parse_properties(Rest, ProtoVer, StrictMode, MaxUserProperties),
+    {Properties, Rest3} = parse_connect_field(properties, fun() ->
+        parse_properties(Rest, ProtoVer, StrictMode, MaxUserProperties)
+    end),
     %% `strict_mode` here only rejects an invalid UTF-8 client ID. The length limit is
     %% applied later by emqx_packet:check_client_id/2 against `max_clientid_len`, for all
     %% MQTT versions alike (no separate MQTT 3.1 23-byte check). See emqx/emqx#18674.
-    {ClientId, Rest4} = parse_utf8_string(Rest3, StrictMode, invalid_clientid),
+    {ClientId, Rest4} = parse_connect_field(clientid, fun() ->
+        parse_utf8_string(Rest3, StrictMode, invalid_clientid)
+    end),
     ConnPacket = #mqtt_packet_connect{
         proto_name = ProtoName,
         proto_ver = ProtoVer,
@@ -585,33 +589,64 @@ do_parse_connect(
         properties = Properties,
         clientid = ClientId
     },
-    {ConnPacket1, Rest5} = parse_will_message(ConnPacket, Rest4, Options),
-    {Username, Rest6} = parse_optional(
-        Rest5,
-        fun(Bin) ->
-            parse_utf8_string(Bin, StrictMode, invalid_username)
+    try
+        parse_connect_after_clientid(ConnPacket, Rest4, UsernameFlag, PasswordFlag, Options)
+    catch
+        throw:{?FRAME_PARSE_ERROR, Reason} when is_map(Reason) ->
+            ?PARSE_ERR(Reason#{clientid => ClientId});
+        throw:{?FRAME_PARSE_ERROR, Reason} ->
+            ?PARSE_ERR(#{cause => Reason, clientid => ClientId})
+    end;
+do_parse_connect(_ProtoName, _IsBridge, _ProtoVer, Bin, _Options) ->
+    %% sent less than 24 bytes
+    ?PARSE_ERR(#{cause => malformed_connect, header_bytes => Bin}).
+
+%% Parse the CONNECT fields that follow the client ID.
+parse_connect_after_clientid(
+    ConnPacket,
+    Bin,
+    UsernameFlag,
+    PasswordFlag,
+    Options = #options{strict_mode = StrictMode}
+) ->
+    {ConnPacket1, Rest1} = parse_will_message(ConnPacket, Bin, Options),
+    {Username, Rest2} = parse_optional(
+        Rest1,
+        fun(UsernameBin) ->
+            parse_connect_field(username, fun() ->
+                parse_utf8_string(UsernameBin, StrictMode, invalid_username)
+            end)
         end,
         UsernameFlag
     ),
-    {Password, Rest7} = parse_optional(
-        Rest6,
-        fun(Bin) ->
-            parse_utf8_string(Bin, StrictMode, invalid_password)
+    {Password, Rest3} = parse_optional(
+        Rest2,
+        fun(PasswordBin) ->
+            parse_connect_field(password, fun() ->
+                parse_utf8_string(PasswordBin, StrictMode, invalid_password)
+            end)
         end,
         PasswordFlag
     ),
-    case Rest7 of
+    case Rest3 of
         <<>> ->
             ConnPacket1#mqtt_packet_connect{username = Username, password = Password};
         _ ->
             ?PARSE_ERR(#{
                 cause => malformed_connect,
-                unexpected_trailing_bytes => byte_size(Rest7)
+                unexpected_trailing_bytes => byte_size(Rest3)
             })
-    end;
-do_parse_connect(_ProtoName, _IsBridge, _ProtoVer, Bin, _Options) ->
-    %% sent less than 24 bytes
-    ?PARSE_ERR(#{cause => malformed_connect, header_bytes => Bin}).
+    end.
+
+%% The UTF-8 check does not know which string it reads. Add the name of the
+%% CONNECT field to its error.
+parse_connect_field(Field, ParseFun) ->
+    try
+        ParseFun()
+    catch
+        throw:{?FRAME_PARSE_ERROR, utf8_string_invalid} ->
+            ?PARSE_ERR(#{cause => utf8_string_invalid, field => Field})
+    end.
 
 parse_packet(
     <<AckFlags:8, ReasonCode:8, Rest/binary>>,
@@ -765,8 +800,12 @@ parse_will_message(
         max_connect_user_properties = MaxUserProperties
     }
 ) ->
-    {Props, Rest} = parse_properties(Bin, Ver, StrictMode, MaxUserProperties),
-    {Topic, Rest1} = parse_utf8_string(Rest, StrictMode, _Cause = invalid_topic),
+    {Props, Rest} = parse_connect_field(will_properties, fun() ->
+        parse_properties(Bin, Ver, StrictMode, MaxUserProperties)
+    end),
+    {Topic, Rest1} = parse_connect_field(will_topic, fun() ->
+        parse_utf8_string(Rest, StrictMode, _Cause = invalid_topic)
+    end),
     {Payload, Rest2} = parse_will_payload(Rest1),
     {
         Packet#mqtt_packet_connect{

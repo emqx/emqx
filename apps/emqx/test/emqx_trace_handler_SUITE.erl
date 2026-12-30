@@ -11,6 +11,7 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("kernel/include/file.hrl").
 -include_lib("emqx/include/emqx_schema.hrl").
+-include_lib("emqx/include/emqx_mqtt.hrl").
 
 -define(CLIENT, [
     {host, "localhost"},
@@ -210,21 +211,9 @@ t_trace_ip_address(_Config) ->
     test_trace_ip_address("tcp_default", tcp, get_listener_port(tcp, default)).
 
 t_trace_ip_address_gen_tcp(_Config) ->
-    Port = emqx_common_test_helpers:select_free_port(tcp),
-    ConfPath = [listeners, tcp, gen_tcp],
-    RawConf = maps:merge(
-        emqx:get_raw_config([listeners, tcp, default]),
-        #{
-            <<"bind">> => format_bind({{127, 0, 0, 1}, Port}),
-            <<"tcp_backend">> => <<"gen_tcp">>
-        }
-    ),
-    ?assertMatch({ok, _}, emqx:update_config(ConfPath, {create, RawConf})),
-    try
+    with_tcp_listener(gen_tcp, fun(Port) ->
         test_trace_ip_address("gen_tcp", tcp, Port)
-    after
-        _ = emqx:update_config(ConfPath, ?TOMBSTONE_CONFIG_CHANGE_REQ)
-    end.
+    end).
 
 t_trace_ip_address_ws(_Config) ->
     test_trace_ip_address("ws", ws, get_listener_port(ws, default)).
@@ -289,6 +278,117 @@ test_trace_ip_address(Name, Transport, Port) ->
     ok = uninstall_handler(Handler1),
     ok = uninstall_handler(Handler2),
     ?assertEqual([], emqx_trace_handler:running()).
+
+-doc """
+A trace by client ID has the parse error of a malformed CONNECT, for a listener
+with the `gen_tcp` backend.
+""".
+t_trace_clientid_malformed_connect_gen_tcp(_Config) ->
+    with_tcp_listener(gen_tcp, fun(Port) ->
+        test_trace_clientid_malformed_connect("gen_tcp", tcp, Port)
+    end).
+
+-doc """
+A trace by client ID has the parse error of a malformed CONNECT, for a listener
+with the `socket` backend.
+""".
+t_trace_clientid_malformed_connect_socket(_Config) ->
+    with_tcp_listener(socket, fun(Port) ->
+        test_trace_clientid_malformed_connect("socket", tcp, Port)
+    end).
+
+-doc """
+A trace by client ID has the parse error of a malformed CONNECT, for a WebSocket
+listener.
+""".
+t_trace_clientid_malformed_connect_ws(_Config) ->
+    test_trace_clientid_malformed_connect("ws", ws, get_listener_port(ws, default)).
+
+test_trace_clientid_malformed_connect(Name, Transport, Port) ->
+    ClientId = iolist_to_binary(["malformed_", Name]),
+    Password = <<"ab\r\ncd">>,
+    TraceFile = "tmp/malformed_connect_" ++ Name ++ ".log",
+    OtherFile = "tmp/malformed_connect_" ++ Name ++ "_other.log",
+    ok = install_handler("CLI-malformed", {clientid, ClientId}, all, TraceFile),
+    ok = install_handler("CLI-other", {clientid, <<"other">>}, all, OtherFile),
+    emqx_trace:check(),
+    process_flag(trap_exit, true),
+    {ok, Client} = emqtt:start_link([
+        {hosts, [{"127.0.0.1", Port}]},
+        {clientid, ClientId},
+        {username, <<"testuser">>},
+        {password, Password}
+    ]),
+    Result =
+        case Transport of
+            tcp -> emqtt:connect(Client);
+            ws -> emqtt:ws_connect(Client)
+        end,
+    ?assertMatch({error, _}, Result),
+    ok = wait_filesync(),
+    {ok, Trace} = file:read_file(TraceFile),
+    lists:foreach(
+        fun(Text) -> ?assertNotEqual(nomatch, binary:match(Trace, Text), #{text => Text}) end,
+        [
+            <<ClientId/binary, "@127.0.0.1:">>,
+            <<"frame_parse_error">>,
+            <<"cause: utf8_string_invalid">>,
+            <<"field: password">>
+        ]
+    ),
+    %% The event does not have the packet data.
+    ?assertEqual(nomatch, binary:match(Trace, [Password, binary:encode_hex(Password)])),
+    ?assertEqual(0, filelib:file_size(OtherFile)),
+    ok = uninstall_handler("CLI-malformed"),
+    ok = uninstall_handler("CLI-other").
+
+-doc """
+A malformed CONNECT from a client that is already connected stays in the trace of
+that client, not in the trace of the client ID in the packet.
+""".
+t_trace_clientid_malformed_second_connect(_Config) ->
+    ok = install_handler("CLI-first", {clientid, <<"first">>}, all, "tmp/first.log"),
+    ok = install_handler("CLI-second", {clientid, <<"second">>}, all, "tmp/second.log"),
+    emqx_trace:check(),
+    {ok, Socket} = gen_tcp:connect(
+        {127, 0, 0, 1}, get_listener_port(tcp, default), [binary, {active, false}]
+    ),
+    ok = gen_tcp:send(Socket, connect_packet(<<"first">>, <<"pass">>)),
+    {ok, <<16#20, _/binary>>} = gen_tcp:recv(Socket, 0, 5000),
+    ok = gen_tcp:send(Socket, connect_packet(<<"second">>, <<"ab\r\ncd">>)),
+    {error, closed} = gen_tcp:recv(Socket, 0, 5000),
+    ok = wait_filesync(),
+    {ok, Trace} = file:read_file("tmp/first.log"),
+    ?assertNotEqual(nomatch, binary:match(Trace, <<"frame_parse_error">>)),
+    ?assertEqual(0, filelib:file_size("tmp/second.log")),
+    ok = uninstall_handler("CLI-first"),
+    ok = uninstall_handler("CLI-second").
+
+connect_packet(ClientId, Password) ->
+    emqx_frame:serialize(
+        ?CONNECT_PACKET(#mqtt_packet_connect{
+            clientid = ClientId,
+            username = <<"testuser">>,
+            password = Password
+        })
+    ).
+
+with_tcp_listener(Backend, Fun) ->
+    Port = emqx_common_test_helpers:select_free_port(tcp),
+    ConfPath = [listeners, tcp, Backend],
+    RawConf = maps:merge(
+        emqx:get_raw_config([listeners, tcp, default]),
+        #{
+            <<"bind">> => format_bind({{127, 0, 0, 1}, Port}),
+            <<"tcp_backend">> => atom_to_binary(Backend)
+        }
+    ),
+    ?assertMatch({ok, _}, emqx:update_config(ConfPath, {create, RawConf})),
+    try
+        Fun(Port)
+    after
+        _ = emqx:update_config(ConfPath, ?TOMBSTONE_CONFIG_CHANGE_REQ)
+    end.
 
 connect_client(Transport, Port, Opts0) ->
     {ok, Client} = emqtt:start_link([

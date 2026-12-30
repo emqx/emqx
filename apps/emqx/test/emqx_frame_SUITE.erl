@@ -79,6 +79,9 @@ groups() ->
             t_malformed_connect_data_proto_ver,
             t_reserved_connect_flag,
             t_invalid_clientid,
+            t_connect_invalid_utf8_names_field,
+            t_connect_error_has_clientid,
+            t_connect_error_without_clientid,
             t_undefined_password,
             t_invalid_password_flag,
             t_invalid_will_retain,
@@ -1622,6 +1625,88 @@ t_invalid_clientid(_) ->
         {frame_parse_error, #{cause := invalid_clientid}},
         emqx_frame:parse(<<16, 15, 0, 6, 77, 81, 73, 115, 100, 112, 3, 0, 0, 0, 1, 0, 0>>)
     ).
+
+-doc """
+In strict mode, the error for a CONNECT string that is not valid UTF-8 names the
+field. A field after the client ID also reports the client ID.
+""".
+t_connect_invalid_utf8_names_field(_) ->
+    Bad = <<"a\r\nb">>,
+    ClientId = <<"c1">>,
+    Will = #mqtt_packet_connect{will_flag = true, will_topic = <<"t">>, will_payload = <<"p">>},
+    Cases = [
+        {clientid, #mqtt_packet_connect{clientid = Bad}, #{}},
+        {username, #mqtt_packet_connect{username = Bad, password = <<"p">>}, #{
+            clientid => ClientId
+        }},
+        {password, #mqtt_packet_connect{username = <<"u">>, password = Bad}, #{
+            clientid => ClientId
+        }},
+        {will_topic, Will#mqtt_packet_connect{will_topic = Bad}, #{clientid => ClientId}},
+        {properties, #mqtt_packet_connect{properties = #{'User-Property' => [{<<"k">>, Bad}]}},
+            #{}},
+        {will_properties, Will#mqtt_packet_connect{will_props = #{'Content-Type' => Bad}}, #{
+            clientid => ClientId
+        }}
+    ],
+    lists:foreach(
+        fun({Field, Connect0, Extra}) ->
+            Connect =
+                case Field of
+                    clientid -> Connect0;
+                    _ -> Connect0#mqtt_packet_connect{clientid = ClientId}
+                end,
+            Expected = Extra#{
+                cause => utf8_string_invalid,
+                field => Field,
+                proto_ver => ?MQTT_PROTO_V5,
+                proto_name => <<"MQTT">>
+            },
+            ?assertEqual({error, Expected}, parse_connect_error(Connect), #{field => Field})
+        end,
+        Cases
+    ).
+
+-doc """
+A CONNECT that fails to parse after its client ID reports the client ID, for
+errors that the parser reports as a map and in lenient mode too.
+""".
+t_connect_error_has_clientid(_) ->
+    Bin = connect_bin(#mqtt_packet_connect{
+        clientid = <<"c1">>, username = <<"u">>, password = <<"pass">>
+    }),
+    %% Cut the last 2 bytes of the password, and correct the remaining length.
+    <<16#10, Len, Body/binary>> = Bin,
+    Truncated = <<16#10, (Len - 2), (binary:part(Body, 0, Len - 2))/binary>>,
+    lists:foreach(
+        fun(StrictMode) ->
+            ?ASSERT_FRAME_THROW(
+                #{cause := invalid_password, clientid := <<"c1">>, parsed_length := 4},
+                emqx_frame:parse(
+                    Truncated, emqx_frame:initial_parse_state(#{strict_mode => StrictMode})
+                )
+            )
+        end,
+        [true, false]
+    ).
+
+-doc """
+A CONNECT that fails to parse before its client ID is read reports no client ID.
+""".
+t_connect_error_without_clientid(_) ->
+    {error, Reason} = parse_connect_error(#mqtt_packet_connect{clientid = <<"a\nb">>}),
+    ?assertNot(is_map_key(clientid, Reason)).
+
+parse_connect_error(Connect) ->
+    try emqx_frame:parse(connect_bin(Connect), emqx_frame:initial_parse_state()) of
+        Result -> {ok, Result}
+    catch
+        throw:{frame_parse_error, Reason} -> {error, Reason}
+    end.
+
+connect_bin(Connect) ->
+    Packet = ?CONNECT_PACKET(Connect#mqtt_packet_connect{proto_ver = ?MQTT_PROTO_V5}),
+    iolist_to_binary(emqx_frame:serialize(Packet, ?MQTT_PROTO_V5)).
 
 %% for regression: `password` must be `undefined`
 %% BUG-FOR-BUG compatible
