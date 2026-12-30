@@ -1116,22 +1116,34 @@ t_not_a_json(TCConfig) ->
     ),
     ok.
 
+-doc """
+The file of a `file://` secret is not read when the config is checked, so the connector is
+created. It reads and checks the file when it starts, with the rules of the config check,
+and it does not connect.
+""".
 t_file_secret_service_account_json_not_a_json(TCConfig) ->
     Filename = mk_service_account_file(TCConfig, <<"not a json">>),
-    ?assertMatch(
-        {400, #{
-            <<"message">> := #{
-                <<"kind">> := <<"validation_error">>,
-                <<"reason">> := <<"not a json">>,
-                %% should be censored as it contains secrets
-                <<"value">> := <<"******">>
-            }
-        }},
+    {201, #{<<"status">> := <<"disconnected">>, <<"status_reason">> := Reason}} =
         create_connector_api(
             TCConfig,
             #{<<"service_account_json">> => iolist_to_binary(["file://", Filename])}
-        )
-    ).
+        ),
+    ?assertMatch({match, _}, re:run(Reason, <<"invalid_service_account_json">>), Reason),
+    ?assertMatch({match, _}, re:run(Reason, <<"not a json">>), Reason).
+
+t_file_secret_service_account_json_wrong_type(TCConfig) ->
+    ServiceAccountJSON = get_config(service_account_json, TCConfig),
+    Filename = mk_service_account_file(
+        TCConfig,
+        emqx_utils_json:encode(ServiceAccountJSON#{<<"type">> := <<"not a service account">>})
+    ),
+    {201, #{<<"status">> := <<"disconnected">>, <<"status_reason">> := Reason}} =
+        create_connector_api(
+            TCConfig,
+            #{<<"service_account_json">> => iolist_to_binary(["file://", Filename])}
+        ),
+    ?assertMatch({match, _}, re:run(Reason, <<"invalid_service_account_json">>), Reason),
+    ?assertMatch({match, _}, re:run(Reason, <<"wrong_type">>), Reason).
 
 t_file_secret_service_account_json(TCConfig) ->
     ServiceAccountJSON = get_config(service_account_json, TCConfig),

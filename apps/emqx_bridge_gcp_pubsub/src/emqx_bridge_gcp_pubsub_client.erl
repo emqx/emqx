@@ -484,9 +484,22 @@ maybe_initialize_auth_resources(
         {ok, #{auth_config => AuthConfig, project_id => ProjectId}}
     end;
 maybe_initialize_auth_resources(
-    ResourceId, #{authentication := #{type := service_account_json}} = Config
+    ResourceId, #{authentication := #{type := service_account_json} = AuthConfig} = Config
 ) ->
-    {ok, parse_jwt_config(ResourceId, Config)};
+    #{service_account_json := ServiceAccountJSON0} = AuthConfig,
+    %% The config check does not read the value of a `file://' secret, so the value is
+    %% checked here, with the same rules.
+    case
+        emqx_bridge_gcp_pubsub_schema_lib:decode_service_account_json(
+            emqx_secret:unwrap(ServiceAccountJSON0)
+        )
+    of
+        {ok, ServiceAccountJSON} ->
+            {ok, parse_jwt_config(ResourceId, Config, ServiceAccountJSON)};
+        {error, Reason} ->
+            ?tp(error, gcp_client_startup_error, #{error => invalid_service_account_json}),
+            {error, {invalid_service_account_json, Reason}}
+    end;
 maybe_initialize_auth_resources(ResourceId, #{authentication := #{type := wif}} = Config) ->
     #{
         authentication := #{gcp_project_id := ProjectId} = AuthConfig0,
@@ -518,12 +531,8 @@ maybe_initialize_auth_resources(ResourceId, #{authentication := #{type := wif}} 
             {error, Reason}
     end.
 
--spec parse_jwt_config(resource_id(), config()) -> map().
-parse_jwt_config(ResourceId, #{
-    jwt_opts := #{aud := Aud},
-    authentication := #{service_account_json := ServiceAccountJSON0}
-}) ->
-    ServiceAccountJSON = emqx_utils_json:decode(emqx_secret:unwrap(ServiceAccountJSON0)),
+-spec parse_jwt_config(resource_id(), config(), service_account_json()) -> map().
+parse_jwt_config(ResourceId, #{jwt_opts := #{aud := Aud}}, ServiceAccountJSON) ->
     #{
         <<"project_id">> := ProjectId,
         <<"private_key_id">> := KId,

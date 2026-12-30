@@ -94,3 +94,15 @@ namespace_keeps_conversion_errors_test_() ->
         ?_assertThrow(invalid_type, convert(not_a_secret, Opts)),
         ?_assertThrow(invalid_string, convert([16#D800], Opts))
     ].
+
+-doc "A `file://` secret is told from a plain one without a read of the file.".
+is_file_test() ->
+    Convert = fun(Value) -> emqx_schema_secret:convert_secret(Value, #{}) end,
+    ?assert(emqx_schema_secret:is_file(Convert(<<"file:///no/such/file">>))),
+    ?assert(emqx_schema_secret:is_file(Convert("file:///no/such/file"))),
+    ?assertNot(emqx_schema_secret:is_file(Convert(<<"secret">>))),
+    ?assertNot(emqx_schema_secret:is_file(Convert(<<"/no/such/file">>))),
+    %% Not made by `emqx_secret`.
+    ?assertNot(emqx_schema_secret:is_file(fun() -> <<"file:///no/such/file">> end)),
+    ?assertNot(emqx_schema_secret:is_file(<<"file:///no/such/file">>)),
+    ?assertNot(emqx_schema_secret:is_file(undefined)).
