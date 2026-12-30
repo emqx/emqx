@@ -297,6 +297,120 @@ t_exact_in_channel(_Config) ->
         [#{limiter => infinity}, #{limiter => {1, 10000}}]
     ).
 
+-doc """
+An exact-topic subscription with a transient read failure gets SUBACK and its retained
+message in the channel, without using the dispatcher, the read limiter, or ExtSub.
+""".
+t_exact_read_failure_retry(_Config) ->
+    Topic = <<"retainer/retry">>,
+    store_retained(Topic),
+    emqx_config:put([retainer, flow_control, batch_deliver_limiter], {1, 10000}),
+    ok = update_limiter(),
+    ok = restart_workers(),
+    ok = snabbkaffe:start_trace(),
+    {Client, Channel} = connect(#{}),
+    Worker = gproc_pool:pick_worker(?DISPATCHER_POOL, Channel),
+    ok = sys:suspend(Worker),
+    emqx_common_test_helpers:on_exit(fun() -> catch sys:resume(Worker) end),
+    with_exact_read_failure(Topic, 1, fun() -> error(injected_read_failure) end, fun(Attempts) ->
+        {ok, _, [0]} = emqtt:subscribe(Client, Topic, 0),
+        ?assertReceive({publish, #{topic := Topic, retain := true, payload := <<"v">>}}, 3000),
+        ?assertEqual(2, atomics:get(Attempts, 1)),
+        ?assertNotReceive({publish, #{topic := Topic}}, 500),
+        ?assertEqual([], ?of_kind(retainer_handover, snabbkaffe:collect_trace())),
+        ?assertMatch({ok, #{registry := #{by_ref := []}}}, emqx_extsub:inspect(Channel)),
+        assert_no_read_state(Channel),
+        ok = emqtt:stop(Client)
+    end).
+
+-doc "An unexpected error tuple from an exact-topic backend read also triggers the deferred retry.".
+t_exact_read_error_return_retry(_Config) ->
+    Topic = <<"retainer/retry-error-tuple">>,
+    store_retained(Topic),
+    {Client, Channel} = connect(#{}),
+    with_exact_read_failure(Topic, 1, fun() -> {error, injected_read_error} end, fun(Attempts) ->
+        {ok, _, [0]} = emqtt:subscribe(Client, Topic, 0),
+        ?assertReceive({publish, #{topic := Topic, retain := true, payload := <<"v">>}}, 3000),
+        ?assertEqual(2, atomics:get(Attempts, 1)),
+        ?assertNotReceive({publish, #{topic := Topic}}, 500),
+        assert_no_read_state(Channel),
+        ok = emqtt:stop(Client)
+    end).
+
+-doc "A persistent exact-topic read failure ends after one deferred retry without disconnecting.".
+t_exact_read_failure_bounded(_Config) ->
+    Topic = <<"retainer/retry-bounded">>,
+    store_retained(Topic),
+    {Client, Channel} = connect(#{}),
+    with_exact_read_failure(Topic, 2, fun() -> error(injected_read_failure) end, fun(Attempts) ->
+        {ok, _, [0]} = emqtt:subscribe(Client, Topic, 0),
+        ?retry(50, 40, ?assertEqual(2, atomics:get(Attempts, 1))),
+        ?assertNotReceive({publish, #{topic := Topic}}, 500),
+        ?assertEqual(2, atomics:get(Attempts, 1)),
+        assert_no_read_state(Channel),
+        ?assertEqual(pong, emqtt:ping(Client)),
+        %% The retained record was not lost, and a new subscribe still reads it.
+        {ok, _, [0]} = emqtt:subscribe(Client, Topic, 0),
+        ?assertReceive({publish, #{topic := Topic, retain := true, payload := <<"v">>}}, 1000),
+        ?assertEqual(3, atomics:get(Attempts, 1)),
+        ok = emqtt:stop(Client)
+    end).
+
+-doc "Unsubscribe cancels the retry timer and ignores an already queued retry message.".
+t_exact_read_failure_unsubscribe(_Config) ->
+    Topic = <<"retainer/retry-unsubscribe">>,
+    store_retained(Topic),
+    {Client, Channel} = connect(#{}),
+    with_exact_read_failure(Topic, 1, fun() -> error(injected_read_failure) end, fun(Attempts) ->
+        {ok, _, [0]} = emqtt:subscribe(Client, Topic, 0),
+        ?assertEqual(1, atomics:get(Attempts, 1)),
+        {dictionary, Dict} = process_info(Channel, dictionary),
+        #{Topic := {read, Ref, undefined, Timer}} =
+            proplists:get_value(emqx_retainer_reads, Dict),
+        ?assert(is_reference(Timer)),
+        {ok, _, _} = emqtt:unsubscribe(Client, Topic),
+        assert_no_read_state(Channel),
+        Channel ! {retry_exact_read, Topic, Ref},
+        ?assertNotReceive({publish, #{topic := Topic}}, 500),
+        ?assertEqual(1, atomics:get(Attempts, 1)),
+        {ok, _, [0]} = emqtt:subscribe(Client, Topic, 0),
+        ?assertReceive({publish, #{topic := Topic, retain := true, payload := <<"v">>}}, 1000),
+        ?assertEqual(2, atomics:get(Attempts, 1)),
+        ?assertNotReceive({publish, #{topic := Topic}}, 500),
+        ok = emqtt:stop(Client)
+    end).
+
+-doc "A replacement SUBSCRIBE with Retain Handling 0 cancels the pending exact-read retry.".
+t_exact_read_failure_resubscribe(_Config) ->
+    Topic = <<"retainer/retry-resubscribe">>,
+    store_retained(Topic),
+    {Client, Channel} = connect(#{}),
+    with_exact_read_failure(Topic, 1, fun() -> error(injected_read_failure) end, fun(Attempts) ->
+        {ok, _, [0]} = emqtt:subscribe(Client, Topic, [{qos, 0}, {rh, 0}]),
+        ?assertEqual(1, atomics:get(Attempts, 1)),
+        {ok, _, [0]} = emqtt:subscribe(Client, Topic, [{qos, 0}, {rh, 0}]),
+        ?assertReceive({publish, #{topic := Topic, retain := true, payload := <<"v">>}}, 1000),
+        ?assertNotReceive({publish, #{topic := Topic}}, 500),
+        ?assertEqual(2, atomics:get(Attempts, 1)),
+        assert_no_read_state(Channel),
+        ok = emqtt:stop(Client)
+    end).
+
+with_exact_read_failure(Topic, Failures, FailFun, Fun) ->
+    Attempts = atomics:new(1, []),
+    ok = meck:new(emqx_retainer_mnesia, [passthrough, no_link]),
+    try
+        ok = meck:expect(emqx_retainer_mnesia, read_message, fun(State, ReadTopic) ->
+            case ReadTopic =:= Topic andalso atomics:add_get(Attempts, 1, 1) =< Failures of
+                true -> FailFun();
+                false -> meck:passthrough([State, ReadTopic])
+            end
+        end),
+        Fun(Attempts)
+    after
+        meck:unload(emqx_retainer_mnesia)
+    end.
+
 -doc "Exact-topic requests of ExtSub handlers use the dispatcher queue alongside wildcard reads.".
 t_exact_limited(_Config) ->
     store_messages(),
@@ -435,7 +549,8 @@ t_lazy_dropped(_Config) ->
     emqx_common_test_helpers:on_exit(fun() -> catch sys:resume(Worker) end),
     {ok, _, _} = emqtt:subscribe(Client, <<"t/+/a">>, 1),
     {dictionary, Dict} = process_info(Channel, dictionary),
-    #{<<"t/+/a">> := {read, Ref, Worker}} = proplists:get_value(emqx_retainer_reads, Dict),
+    #{<<"t/+/a">> := {read, Ref, Worker, undefined}} =
+        proplists:get_value(emqx_retainer_reads, Dict),
 
     %% The drop reply ends the read and releases the worker monitor
     Channel ! #retained_dropped{topic_filter = <<"t/+/a">>, request_ref = Ref},
@@ -770,6 +885,10 @@ store(Topic) ->
     emqx_retainer_mnesia:store_retained(
         #{max_retained_messages => 0}, emqx_message:make(Topic, <<"v">>)
     ).
+
+store_retained(Topic) ->
+    Msg = emqx_message:make(test, 0, Topic, <<"v">>, #{retain => true}, #{retained => true}),
+    emqx_retainer_mnesia:store_retained(#{max_retained_messages => 0}, Msg).
 
 %% Send one request for `t/+/a' to the worker, from a live or a dead target.
 fetch_request(Worker, live) ->
