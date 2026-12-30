@@ -105,11 +105,11 @@ assert_http_default_bind(Inet6, ExpectedBind, ExpectedInetOpt) ->
     }),
     [Listener] = emqx_dashboard:list_listeners(),
     ?assertMatch(
-        {'http:dashboard', http, ExpectedBind, _RanchOpts, _ProtoOpts},
+        {'http:dashboard', http, ExpectedBind, _EsockdOpts, _ProtoOpts},
         Listener
     ),
-    {'http:dashboard', http, ExpectedBind, RanchOpts, _ProtoOpts} = Listener,
-    SocketOpts = maps:get(socket_opts, RanchOpts),
+    {'http:dashboard', http, ExpectedBind, EsockdOpts, _ProtoOpts} = Listener,
+    SocketOpts = proplists:get_value(tcp_options, EsockdOpts),
     ?assert(lists:member(ExpectedInetOpt, SocketOpts)),
     ?assertEqual(false, lists:keymember(bind, 1, SocketOpts)),
     ok.

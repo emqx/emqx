@@ -38,7 +38,7 @@ end_per_suite(Config) ->
 init_per_testcase(Case, Config) when
     Case =:= t_start_stop_listeners;
     Case =:= t_restart_listeners;
-    Case =:= t_wait_for_stop_listeners;
+    Case =:= t_stop_ws_listeners_releases_port;
     Case =:= t_restart_listeners_with_hibernate_after_disabled
 ->
     ok = emqx_listeners:stop(),
@@ -58,36 +58,101 @@ t_start_stop_listeners(_) ->
     ?assertException(error, _, emqx_listeners:start_listener(ws, {"127.0.0.1", 8083}, #{})),
     ok = emqx_listeners:stop().
 
-t_wait_for_stop_listeners(_) ->
-    ct:timetrap({seconds, 120}),
+-doc "Stopping a ws or wss listener closes its listen socket before the call returns.".
+t_stop_ws_listeners_releases_port(_) ->
     ok = emqx_listeners:start(),
-    meck:new([cowboy], [passthrough, no_history, no_link]),
-    %% mock stop_listener return ok but listen port is still open
-    meck:expect(cowboy, stop_listener, fun(_) -> ok end),
-    List = [
-        {<<"ws:default">>, {"127.0.0.1", 8083}},
-        {<<"wss:default">>, {"127.0.0.1", 8084}}
-    ],
     lists:foreach(
-        fun({Id, ListenerOn}) ->
-            Start = erlang:system_time(seconds),
+        fun({Id, Port}) ->
+            {ok, Sock} = gen_tcp:connect("127.0.0.1", Port, [{active, false}]),
+            ok = gen_tcp:close(Sock),
             ok = emqx_listeners:stop_listener(Id),
-            ?assertEqual(timeout, emqx_listeners:wait_cowboy_listener_stopped(ListenerOn)),
-            End = erlang:system_time(seconds),
-            ?assert(End - Start >= 9, "wait_cowboy_listener_stopped should wait at least 9 seconds")
+            ?assertEqual(
+                {error, econnrefused}, gen_tcp:connect("127.0.0.1", Port, [{active, false}])
+            )
         end,
-        List
+        [{<<"ws:default">>, 8083}, {<<"wss:default">>, 8084}]
     ),
-    meck:unload(cowboy),
-    lists:foreach(
-        fun({Id, ListenerOn}) ->
-            ok = emqx_listeners:stop_listener(Id),
-            ?assertEqual(ok, emqx_listeners:wait_cowboy_listener_stopped(ListenerOn))
+    ok = emqx_listeners:stop().
+
+%% A plain HTTP connection to a ws listener exits with
+%% `{shutdown, {socket_error, closed, _}}' when the client closes it. The
+%% listener counts it as `closed', and esockd reports nothing.
+t_ws_http_close_shutdown_count(_) ->
+    Bind = emqx_config:get([listeners, ws, default, bind]),
+    Count = fun() ->
+        Counts = emqx_listeners:shutdown_count(<<"ws:default">>, Bind),
+        proplists:get_value(closed, Counts, 0)
+    end,
+    Before = Count(),
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
+    try
+        {ok, Sock} = gen_tcp:connect("127.0.0.1", 8083, [binary, {active, false}]),
+        ok = gen_tcp:send(Sock, <<"GET /mqtt HTTP/1.1\r\nhost: localhost\r\n\r\n">>),
+        {ok, <<"HTTP/1.1 ", _/binary>>} = gen_tcp:recv(Sock, 0, 5000),
+        ok = gen_tcp:close(Sock),
+        ?retry(100, 50, ?assertEqual(Before + 1, Count())),
+        ?assertEqual([], [Report || {esockd_error_report, Report} <- flush()])
+    after
+        logger:remove_handler(?MODULE)
+    end.
+
+%% After the WebSocket upgrade, the connection exits with the reason it closed
+%% for: the close code of a close frame from the client, or `{error,
+%% sock_closed}' when the client drops the socket. Both are counted, and
+%% esockd reports no error.
+t_ws_upgraded_close_shutdown_count(_) ->
+    Bind = emqx_config:get([listeners, ws, default, bind]),
+    Count = fun(Name) ->
+        Counts = emqx_listeners:shutdown_count(<<"ws:default">>, Bind),
+        proplists:get_value(Name, Counts, 0)
+    end,
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{pid => self()}}),
+    try
+        %% A close frame with a status code.
+        Remote = Count(remote),
+        {Conn1, Stream1} = ws_upgrade(8083),
+        ok = gun:ws_send(Conn1, Stream1, {close, 1000, <<>>}),
+        ?retry(100, 50, ?assertEqual(Remote + 1, Count(remote))),
+        ok = gun:close(Conn1),
+        %% The client drops the socket.
+        SockClosed = Count(sock_closed),
+        {Conn2, _Stream2} = ws_upgrade(8083),
+        ok = gun:close(Conn2),
+        ?retry(100, 50, ?assertEqual(SockClosed + 1, Count(sock_closed))),
+        ?assertEqual([], [Report || {esockd_error_report, Report} <- flush()])
+    after
+        logger:remove_handler(?MODULE)
+    end.
+
+ws_upgrade(Port) ->
+    {ok, Conn} = gun:open("127.0.0.1", Port, #{protocols => [http], retry => 0}),
+    {ok, http} = gun:await_up(Conn, 5000),
+    Stream = gun:ws_upgrade(Conn, "/mqtt", [], #{protocols => [{<<"mqtt">>, gun_ws_h}]}),
+    receive
+        {gun_upgrade, Conn, Stream, [<<"websocket">>], _Headers} -> {Conn, Stream}
+    after 5000 ->
+        error({ws_upgrade_timeout, flush()})
+    end.
+
+%% logger handler callback, for the WebSocket close count cases.
+log(#{level := error, msg := {report, Report0}}, #{config := #{pid := Pid}}) ->
+    Report =
+        case Report0 of
+            #{report := R} -> R;
+            R -> R
         end,
-        List
-    ),
-    ok = emqx_listeners:stop(),
+    case is_list(Report) andalso lists:keyfind(supervisor, 1, Report) of
+        {supervisor, {esockd_connection_sup, _}} -> Pid ! {esockd_error_report, Report};
+        _ -> ok
+    end;
+log(_Event, _Config) ->
     ok.
+
+flush() ->
+    receive
+        Msg -> [Msg | flush()]
+    after 0 -> []
+    end.
 
 t_restart_listeners(_) ->
     ok = emqx_listeners:start(),

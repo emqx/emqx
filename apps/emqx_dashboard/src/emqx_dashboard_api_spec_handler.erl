@@ -838,12 +838,9 @@ find_dashboard_listener() ->
 find_dashboard_listener([]) ->
     undefined;
 find_dashboard_listener([Name | Rest]) ->
-    try
-        _ = ranch_server:get_listener_sup(Name),
-        Name
-    catch
-        error:badarg ->
-            find_dashboard_listener(Rest)
+    case emqx_cowboy_esockd:listen_on(Name) of
+        {ok, _} -> Name;
+        error -> find_dashboard_listener(Rest)
     end.
 
 %% Keep trails that have at least one HTTP method tagged with NormTag.
@@ -1109,7 +1106,7 @@ filter_plural_examples(Map, NameLower) ->
 %% Keep only array items whose "type" field matches NameLower.
 filter_singular_example(Map, NameLower) ->
     case find_map_key(Map, [<<"example">>, example]) of
-        {ok, ExampleKey, Example} when is_list(Example), length(Example) > 1 ->
+        {ok, ExampleKey, [_, _ | _] = Example} ->
             Matched = [
                 Item
              || Item <- Example,

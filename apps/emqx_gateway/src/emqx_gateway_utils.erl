@@ -212,15 +212,10 @@ do_start_listener(#{
 %
 do_start_listener(#{
     listener_id := ListenerId,
-    listener_opts := {cowboy, #{type := ws, ranch_opts := RanchOpts, ws_opts := WsOpts}}
+    listen_on := ListenOn,
+    listener_opts := {cowboy, #{socket_opts := SocketOpts}}
 }) ->
-    cowboy:start_clear(ListenerId, RanchOpts, WsOpts);
-%
-do_start_listener(#{
-    listener_id := ListenerId,
-    listener_opts := {cowboy, #{type := wss, ranch_opts := RanchOpts, ws_opts := WsOpts}}
-}) ->
-    cowboy:start_tls(ListenerId, RanchOpts, WsOpts).
+    emqx_cowboy_esockd:open(ListenerId, ListenOn, SocketOpts).
 
 -doc """
 Stop specified listeners of a gateway using runtime listener configurations or runtime listener ids.
@@ -255,40 +250,19 @@ stop_listener(#{listener_id := ListenerId, listen_on := ListenOn} = ListenerRunt
     end,
     StopRet.
 
-do_stop_listener(#{listener_id := ListenerId, listen_on := ListenOn, listener_type := {esockd, _}}) ->
-    esockd:close(ListenerId, ListenOn);
-do_stop_listener(#{listener_id := ListenerId, listen_on := ListenOn, listener_type := {cowboy, _}}) ->
-    case cowboy:stop_listener(ListenerId) of
-        ok ->
-            wait_cowboy_listener_stopped(ListenOn);
-        Error ->
-            Error
-    end.
+%% Both listener types run on esockd.
+do_stop_listener(#{listener_id := ListenerId, listen_on := ListenOn}) ->
+    esockd:close(ListenerId, ListenOn).
 
 -spec is_listener_running(listener_runtime_id()) -> boolean().
-is_listener_running(#{
-    listener_id := ListenerId, listen_on := ListenOn, listener_type := {esockd, _}
-}) ->
+is_listener_running(#{listener_id := ListenerId, listen_on := ListenOn}) ->
     try esockd:listener({ListenerId, ListenOn}) of
         Pid when is_pid(Pid) ->
             true
     catch
         _:_ ->
             false
-    end;
-is_listener_running(#{listener_id := ListenerId, listener_type := {cowboy, _}}) ->
-    try ranch:get_status(ListenerId) of
-        running ->
-            true;
-        _ ->
-            false
-    catch
-        _:_ ->
-            false
     end.
-
-wait_cowboy_listener_stopped(ListenOn) ->
-    emqx_listeners:wait_cowboy_listener_stopped(ListenOn).
 
 -spec update_gateway_listeners(
     gw_name(), list(listener_runtime_config()), list(listener_runtime_config())
@@ -358,15 +332,9 @@ update_listener(#{
 update_listener(#{
     listener_id := ListenerId,
     listen_on := ListenOn,
-    listener_opts := {cowboy, #{ranch_opts := RanchOpts, ws_opts := WsOpts}}
+    listener_opts := {cowboy, #{socket_opts := SocketOpts}}
 }) ->
-    ok = ranch:suspend_listener(ListenerId),
-    ok = ranch:set_transport_options(ListenerId, RanchOpts),
-    ok = ranch:set_protocol_options(ListenerId, WsOpts),
-    %% NOTE: ranch:suspend_listener/1 will close the listening socket,
-    %% so we need to wait for the listener to be stopped.
-    ok = wait_cowboy_listener_stopped(ListenOn),
-    ranch:resume_listener(ListenerId).
+    esockd:reset_options({ListenerId, ListenOn}, SocketOpts).
 
 apply({M, F, A}, A2) when
     is_atom(M),

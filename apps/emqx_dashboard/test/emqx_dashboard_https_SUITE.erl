@@ -250,9 +250,13 @@ t_verify_cacertfile(Config) ->
     %% verify_peer and cacertfile is ok.
     ct:pal("testing with verify_peer and cacertfile"),
     VerifyPeerConf2 = emqx_utils_maps:deep_put(
-        [<<"dashboard">>, <<"listeners">>, <<"https">>, <<"ssl_options">>, <<"cacertfile">>],
+        [<<"dashboard">>, <<"listeners">>, <<"https">>, <<"ssl_options">>],
         VerifyPeerConf1,
-        emqx_common_test_helpers:test_cert("cacert.pem")
+        #{
+            <<"verify">> => <<"verify_peer">>,
+            <<"cacertfile">> => emqx_common_test_helpers:test_cert("cacert.pem"),
+            <<"fail_if_no_peer_cert">> => true
+        }
     ),
     {ok, _} = emqx:update_config([<<"dashboard">>], maps:get(<<"dashboard">>, VerifyPeerConf2)),
     wait_listener_config_processed_requests(),
@@ -286,7 +290,26 @@ t_verify_cacertfile(Config) ->
             ok;
         Other ->
             throw({unexpected, Other})
-    end.
+    end,
+
+    %% With fail_if_no_peer_cert = false, a client without a certificate gets in.
+    ct:pal("testing with verify_peer and fail_if_no_peer_cert = false"),
+    VerifyPeerConf3 = emqx_utils_maps:deep_put(
+        [
+            <<"dashboard">>,
+            <<"listeners">>,
+            <<"https">>,
+            <<"ssl_options">>,
+            <<"fail_if_no_peer_cert">>
+        ],
+        VerifyPeerConf2,
+        false
+    ),
+    {ok, _} = emqx:update_config([<<"dashboard">>], maps:get(<<"dashboard">>, VerifyPeerConf3)),
+    wait_listener_config_processed_requests(),
+    ok = emqx_dashboard:stop_listeners(),
+    ok = emqx_dashboard:start_listeners(),
+    validate_https(MaxConnection, NodeDefaultCert, verify_peer).
 
 t_bad_certfile(init, Config) ->
     erlang:process_flag(trap_exit, true),
@@ -410,64 +433,48 @@ https_path(Parts) ->
     filename:join([?BASE_PATH | Parts]).
 
 validate_https(MaxConnection, SSLCert, Verify) ->
-    assert_ranch_options(MaxConnection, SSLCert, Verify),
+    assert_listener_options(MaxConnection, SSLCert, Verify),
     assert_https_request().
 
-assert_ranch_options(MaxConnections0, SSLCert, Verify) ->
+assert_listener_options(MaxConnections0, SSLCert, Verify) ->
     Middlewares = [emqx_dashboard_middleware, cowboy_router, cowboy_handler],
-    [
-        ?NAME,
-        ranch_ssl,
-        #{
-            max_connections := MaxConnections,
-            num_acceptors := _,
-            socket_opts := SocketOpts
-        },
-        cowboy_tls,
-        #{
-            env := #{
-                dispatch := {persistent_term, ?NAME},
-                options := #{
-                    name := ?NAME,
-                    protocol := https,
-                    protocol_options := #{proxy_header := false},
-                    security := [#{basicAuth := []}, #{bearerAuth := []}],
-                    swagger_global_spec := _
-                }
-            },
-            middlewares := Middlewares,
-            proxy_header := false
-        }
-    ] = ranch_server:get_listener_start_args(?NAME),
-    ?assertEqual(MaxConnections0, MaxConnections),
-    ?assert(lists:member(inet, SocketOpts), SocketOpts),
-    #{
-        backlog := 1024,
-        ciphers := Ciphers,
-        port := 18084,
-        send_timeout := 10000,
-        verify := Verify,
-        versions := Versions
-    } = SocketMaps = maps:from_list(SocketOpts -- [inet]),
-    %% without tlsv1.1 tlsv1
-    ?assertMatch(['tlsv1.3', 'tlsv1.2'], Versions),
-    ?assert(Ciphers =/= []),
-    maps:foreach(
-        fun(K, ConfVal) ->
-            case maps:find(K, SocketMaps) of
-                {ok, File} -> ?assertEqual(naive_env_interpolation(ConfVal), File);
-                error -> ?assertEqual(<<"">>, ConfVal)
-            end
-        end,
-        SSLCert
-    ),
+    {ok, ListenOn} = emqx_cowboy_esockd:listen_on(?NAME),
+    Opts = esockd:get_options({?NAME, ListenOn}),
+    {emqx_cowboy_esockd, start_link, [?NAME, ProtoOpts]} =
+        proplists:get_value(connection_mfargs, Opts),
     ?assertMatch(
         #{
             env := #{dispatch := {persistent_term, ?NAME}},
             middlewares := Middlewares,
             proxy_header := false
         },
-        ranch:get_protocol_options(?NAME)
+        ProtoOpts
+    ),
+    %% The minirest options stay out of each connection's protocol options.
+    ?assertNot(maps:is_key(options, maps:get(env, ProtoOpts))),
+    ?assertEqual(MaxConnections0, proplists:get_value(max_connections, Opts)),
+    TcpOpts = proplists:get_value(tcp_options, Opts),
+    ?assert(lists:member(inet, TcpOpts), TcpOpts),
+    ?assertMatch(
+        #{backlog := 1024, send_timeout := 10000}, maps:from_list(TcpOpts -- [inet, binary])
+    ),
+    #{
+        ciphers := Ciphers,
+        verify := Verify,
+        versions := Versions,
+        alpn_preferred_protocols := [<<"h2">>, <<"http/1.1">>]
+    } = SslMaps = maps:from_list(proplists:get_value(ssl_options, Opts)),
+    %% without tlsv1.1 tlsv1
+    ?assertMatch(['tlsv1.3', 'tlsv1.2'], Versions),
+    ?assert(Ciphers =/= []),
+    maps:foreach(
+        fun(K, ConfVal) ->
+            case maps:find(K, SslMaps) of
+                {ok, File} -> ?assertEqual(naive_env_interpolation(ConfVal), File);
+                error -> ?assertEqual(<<"">>, ConfVal)
+            end
+        end,
+        SSLCert
     ),
     ok.
 

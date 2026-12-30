@@ -100,7 +100,7 @@ do_regenerate_dispatch(ListenerNames) ->
     {Time, ok} = timer:tc(fun() ->
         lists:foreach(
             fun(Name) ->
-                ok = minirest:update_dispatch(Name)
+                ok = emqx_dashboard:update_dispatch(Name)
             end,
             ListenerNames
         )
