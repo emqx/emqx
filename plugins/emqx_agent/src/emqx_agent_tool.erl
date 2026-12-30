@@ -83,23 +83,31 @@ is_tool_module(Module) ->
 %% Replies to message__request share the $cap/ root but never carry tool requests.
 on_message_publish(#message{topic = <<"$cap/mqtt_response/", _/binary>>} = Msg) ->
     {ok, Msg};
-on_message_publish(#message{topic = <<"$cap/", _/binary>> = Topic, payload = Payload} = Msg) ->
-    case emqx_agent_topics:parse_cap_request_topic(Topic) of
-        {ok, Type, ToolId, ReqId} ->
-            dispatch(Type, ToolId, ReqId, Payload);
-        error ->
+on_message_publish(
+    #message{topic = <<"$cap/", _/binary>> = Topic, from = From, payload = Payload} = Msg
+) ->
+    case
+        {
+            emqx_agent_topics:is_valid_publisher(From),
+            emqx_agent_topics:parse_cap_request_topic(Topic)
+        }
+    of
+        {true, {ok, Type, ToolId, ReqId}} ->
+            dispatch(Type, ToolId, From, ReqId, Payload);
+        _ ->
             ?tp(debug, agent_tool_request_topic_ignored, #{topic => Topic})
     end,
     {ok, Msg};
 on_message_publish(Msg) ->
     {ok, Msg}.
 
-dispatch(Type, ToolId, ReqId, Payload) ->
+dispatch(Type, ToolId, From, ReqId, Payload) ->
+    Metadata = #{from => From, <<"req_id">> => ReqId},
     DispatchResult =
         case emqx_agent_tool_registry:lookup(Type, ToolId) of
             {ok, #{module := Module} = Tool} ->
                 Context = maps:get(context, Tool, #{}),
-                case parse_payload(Payload, ReqId) of
+                case parse_payload(Payload, Metadata) of
                     {ok, Request} ->
                         Timeout = maps:get(<<"timeout_ms">>, Request, ?DEFAULT_INVOKE_TIMEOUT_MS),
                         case
@@ -123,15 +131,15 @@ dispatch(Type, ToolId, ReqId, Payload) ->
             emqx_agent_tool_helpers:publish_reply(
                 Type,
                 ToolId,
-                #{<<"req_id">> => ReqId},
+                Metadata,
                 emqx_agent_tool_helpers:error_response(Reason)
             )
     end.
 
-parse_payload(Payload, ReqId) ->
+parse_payload(Payload, Metadata) ->
     try emqx_utils_json:decode(Payload) of
         Decoded when is_map(Decoded) ->
-            {ok, Decoded#{<<"req_id">> => ReqId}};
+            {ok, maps:merge(Decoded, Metadata)};
         _ ->
             {error, payload_not_a_map}
     catch

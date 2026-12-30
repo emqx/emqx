@@ -284,7 +284,7 @@ t_delete_pipeline_reply_correlation(_Config) ->
 %%--------------------------------------------------------------------
 
 reply_topic(ReqId) ->
-    <<"$cap/+/+/response/", ReqId/binary>>.
+    <<"$cap/+/+/response/+/", ReqId/binary>>.
 
 invoke(Type, ToolId, Args, ReqId) ->
     invoke(Type, ToolId, Args, ReqId, #{}).

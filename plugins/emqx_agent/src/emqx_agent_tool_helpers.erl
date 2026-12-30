@@ -7,6 +7,22 @@
 -include_lib("emqx/include/emqx_mqtt.hrl").
 
 -export([cap_response/1, format_error/1, publish_reply/4, error_response/1, unwrap_union/1]).
+-export([publisher/2]).
+
+-doc "Keep the original caller when a messaging tool sends another agent request.".
+-spec publisher(binary(), map()) -> atom() | binary().
+publisher(<<"$sess/in/", _/binary>>, #{from := From}) ->
+    From;
+publisher(<<"$cap/", _/binary>> = Topic, #{from := From} = Request) ->
+    case emqx_agent_topics:parse_cap_request_topic(Topic) of
+        {ok, _, _, _} -> From;
+        error -> publisher_arg(Request)
+    end;
+publisher(_Topic, Request) ->
+    publisher_arg(Request).
+
+publisher_arg(#{<<"args">> := Args}) ->
+    maps:get(<<"from">>, Args, <<>>).
 
 %% Copies correlation fields from an invoke Request into a reply skeleton.
 %%
@@ -30,10 +46,10 @@ format_error(Reason) ->
 error_response(Reason) ->
     #{<<"status">> => <<"error">>, <<"reason">> => format_error(Reason)}.
 
-%% Build and publish a unary tool reply to `$cap/<Type>/<ToolId>/response/<ReqId>`.
+%% Publish a unary tool reply to the caller's response topic.
 -spec publish_reply(binary(), binary(), map(), map()) -> ok.
 publish_reply(Type, ToolId, Request, Data) ->
-    ReqId = maps:get(<<"req_id">>, Request),
+    #{from := From, <<"req_id">> := ReqId} = Request,
     Reply = correlation(
         Request,
         #{
@@ -41,7 +57,7 @@ publish_reply(Type, ToolId, Request, Data) ->
             <<"response">> => Data
         }
     ),
-    ReplyTopic = emqx_agent_topics:cap_response_topic(Type, ToolId, ReqId),
+    ReplyTopic = emqx_agent_topics:cap_response_topic(Type, ToolId, From, ReqId),
     Msg = emqx_message:make(ToolId, ?QOS_0, ReplyTopic, emqx_utils_json:encode(Reply)),
     _ = emqx_broker:publish(Msg),
     ok.

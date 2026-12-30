@@ -34,6 +34,14 @@ Before enabling MQTT Agent, configure MQTT authentication and authorization for 
 Deny publish and subscribe access to these topics unless a client needs an explicit grant.
 The `$` prefix does not restrict access.
 
+Configure authentication to bind each client ID to its user. A `${clientid}` ACL isolates replies only if authentication prevents users from connecting with another user's client ID.
+The agent accepts tool and session requests from MQTT clients and the pipeline process.
+It ignores requests from the HTTP publish API and MQTT bridge ingress because they use shared atom identities.
+
+The rule engine sets `from` to the rule ID when it republishes a message.
+If the rule ID is a valid client ID for the agent, all requests republished by that rule share the rule ID for reply topics and session ownership.
+Reserve these rule IDs so MQTT clients cannot connect with them.
+
 Use authenticated usernames in the examples below. Do not give these clients superuser access.
 Place the rules before broader rules in `acl.conf`. If you use multiple authorization sources, make sure no earlier source grants broader access to these topics.
 
@@ -65,10 +73,11 @@ To add monitoring or tool calls to the policy above, insert these rules before i
 {allow, {username, "agent-monitor"}, subscribe, [
     "$cap/message__publish/alerts/request/+",
     "$cap/message__publish/alerts/response/+",
+    "$cap/message__publish/alerts/response/+/+",
     "$pipe/temperature-check/inst/+/events"
 ]}.
 {allow, {username, "alerts-caller"}, publish, ["$cap/message__publish/alerts/request/+"]}.
-{allow, {username, "alerts-caller"}, subscribe, ["$cap/message__publish/alerts/response/+"]}.
+{allow, {username, "alerts-caller"}, subscribe, ["$cap/message__publish/alerts/response/${clientid}/+"]}.
 ```
 
 #### Authorize a `message__request` responder
@@ -103,9 +112,15 @@ Tools are addressed by type and ID: `type@id`. Type identifies the tool implemen
 
 ### Tool Topics
 
-Tool calls are MQTT request/response exchanges. The caller publishes a JSON request to the tool instance request topic (`$cap/<type>/<tool_id>/request/<req_id>`) and waits for a JSON response on the matching response topic (`$cap/<type>/<tool_id>/response/<req_id>`):
+MQTT clients publish JSON requests to `$cap/<type>/<tool_id>/request/<req_id>`.
+Subscribe to `$cap/<type>/<tool_id>/response/<clientid>/<req_id>` before sending a request.
+The agent inserts the publisher's client ID as one literal topic level. Use a nonempty client ID without `/`, `+`, or `#`.
+Pipeline calls still receive replies on `$cap/<type>/<tool_id>/response/<req_id>`.
 
-Percent-encode the type, tool ID, and request ID separately. Leave letters `A-Z` and `a-z`, digits, and `-._~` unchanged. Encode every other UTF-8 byte as `%` followed by two uppercase hex digits. Use `%20` for a space. For example, tool `echo@a/b` with request ID `1` uses `$cap/echo/a%2Fb/request/1` and `$cap/echo/a%2Fb/response/1`. JSON fields keep their original values.
+When `message__publish` or `message__request` targets a tool request or session input, the agent keeps the original caller's identity and ignores the `from` argument.
+Agent replies use the fixed tool or session topic. They do not use the MQTT 5 `Response-Topic` that `message__request` waits on.
+
+Percent-encode the type, tool ID, and request ID separately. Leave letters `A-Z` and `a-z`, digits, and `-._~` unchanged. Encode every other UTF-8 byte as `%` followed by two uppercase hex digits. Use `%20` for a space. For example, client `device42` calls tool `echo@a/b` with request ID `1` on `$cap/echo/a%2Fb/request/1` and receives the reply on `$cap/echo/a%2Fb/response/device42/1`. JSON fields keep their original values.
 
 Use the encoded levels in MQTT clients, subscriptions, and ACLs. The broker ignores a request topic that does not follow this encoding and sends no response.
 
@@ -115,14 +130,14 @@ Before upgrading, find types, tool IDs, and request IDs that contain characters 
 - The tool ID `a%2Fb` becomes `a%252Fb`. The level `a%2Fb` now names the tool ID `a/b`.
 - The request ID `a/b` becomes the single level `a%2Fb`. Publish requests to `.../request/a%2Fb` instead of `.../request/a/b`.
 
-Topics for types and IDs that use only letters, digits, and `-._~` do not change. Response filters that end in `/response/+` still match.
+Update client subscriptions and ACLs before upgrading. Filters that end in `/response/+` now match only pipeline replies.
 
 The tool decodes the request payload, validates the `args` field against the tool input schema, executes the action, and publishes the result to the response topic with the same `req_id`.
 
-For example, invoking `message__publish@alerts` with request ID `req-42` uses:
+For example, client `device42` invokes `message__publish@alerts` with request ID `req-42`:
 
 - `$cap/message__publish/alerts/request/req-42` as the request topic
-- `$cap/message__publish/alerts/response/req-42` as the response topic
+- `$cap/message__publish/alerts/response/device42/req-42` as the response topic
 
 Assume the `alerts` instance has the topic prefix `factory/line-1/alerts/` and a payload schema that accepts the object below. The caller publishes this request payload to the request topic:
 
@@ -142,7 +157,7 @@ Assume the `alerts` instance has the topic prefix `factory/line-1/alerts/` and a
 After publishing the MQTT message, the tool publishes this response payload to the response topic:
 
 ```jsonc
-// PUBLISH $cap/message__publish/alerts/response/req-42
+// PUBLISH $cap/message__publish/alerts/response/device42/req-42
 {
   "req_id": "req-42",
   "trace_id": "trace-id",
@@ -353,12 +368,14 @@ rejects their invocation. To run them for a trusted builder workflow, set
 
 Sessions are addressable LLM state machines routed over MQTT topics. A session owns conversation history, pending events, queued requests, tool-call state, and usage counters.
 
-Session traffic uses two topic schemas:
+Session traffic uses these topics:
 
 - `$sess/in/<sid>` -- inbound frames to the session.
-- `$sess/out/<sid>` -- outbound frames from the session.
+- `$sess/out/<clientid>/<sid>` -- outbound frames for MQTT clients. Use `$sess/out/${clientid}/+` in the client's subscribe ACL.
+- `$sess/out/<sid>` -- outbound frames for pipelines.
 
-Each session is identified by a `sid` (session ID). Persistent session IDs are derived from the step's key expression. Nonpersistent session IDs are derived from the pipeline instance and step.
+The publisher and session ID (`sid`) identify a session. Send all frames for a session with the same client ID. The same client ID restrictions apply as for tool calls.
+Pipelines share an internal publisher identity. Persistent pipeline session IDs come from the step's key expression. Nonpersistent IDs come from the pipeline instance and step.
 
 Inbound frames on `$sess/in/<sid>`:
 
@@ -369,7 +386,7 @@ Inbound frames on `$sess/in/<sid>`:
 | `event` | Add new event context to the next LLM turn. |
 | `stop` | Explicitly terminate the session. |
 
-Outbound frames on `$sess/out/<sid>`:
+Outbound frames:
 
 | Frame type | Purpose |
 |---|---|

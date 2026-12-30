@@ -103,6 +103,22 @@ t_create_rejects_malformed_payload_schema(_Config) ->
         emqx_agent_tool_publish:create(RuntimeContext)
     ).
 
+-doc "A nested tool call replies to the original caller even when the arguments specify a sender.".
+t_nested_publish(_Config) ->
+    Id = <<"nested">>,
+    Context = test_context(),
+    ok = register_tool(Context#{<<"id">> := Id, <<"topic_prefix">> := <<"$cap/">>}),
+    Reply = <<"$cap/message__publish/missing/response/nested/inner">>,
+    ok = emqx:subscribe(Reply),
+    Args = #{
+        <<"topic">> => <<"message__publish/missing/request/inner">>, <<"payload">> => <<"{}">>
+    },
+    invoke(Id, Args, <<"outer1">>),
+    ?assertMatch(#deliver{}, await_deliver(Reply)),
+    invoke(Id, Args#{<<"from">> => <<"other">>}, <<"outer2">>),
+    ?assertMatch(#deliver{}, await_deliver(Reply)),
+    ok = emqx:unsubscribe(Reply).
+
 %% A basic invoke publishes to prefix+topic and replies with status=ok.
 t_publish_basic(_Config) ->
     FullTopic = <<?TOPIC_PREFIX/binary, "temperature">>,
@@ -142,7 +158,7 @@ t_publish_encoded_tool_id(_Config) ->
     ok = register_tool(Context#{<<"id">> := ToolId, <<"topic_prefix">> := <<"devices/room2/">>}),
     ReqId = <<"reading/1">>,
     Topic = emqx_agent_topics:cap_request_topic(Type, ToolId, ReqId),
-    ReplyTopic = emqx_agent_topics:cap_response_topic(Type, ToolId, ReqId),
+    ReplyTopic = emqx_agent_topics:cap_response_topic(Type, ToolId, <<"caller">>, ReqId),
     ok = emqx:subscribe(ReplyTopic),
 
     Args = #{<<"topic">> => <<"temp">>, <<"payload">> => <<"21">>},
@@ -169,7 +185,7 @@ t_publish_selects_exact_tool_id(_Config) ->
     ok = emqx:subscribe(ShortTopic),
     ok = emqx:subscribe(<<"devices/long/x">>),
     ReqId = <<"req-exact-1">>,
-    ReplyTopic = emqx_agent_topics:cap_response_topic(Type, LongId, ReqId),
+    ReplyTopic = emqx_agent_topics:cap_response_topic(Type, LongId, <<"caller">>, ReqId),
     ok = emqx:subscribe(ReplyTopic),
 
     %% Invoke the long ID and check that only its own prefix receives a message.
@@ -408,7 +424,7 @@ invoke(ToolId, Args, ReqId, Extra) ->
     ok.
 
 reply_topic(ToolId, ReqId) ->
-    <<"$cap/message__publish/", ToolId/binary, "/response/", ReqId/binary>>.
+    <<"$cap/message__publish/", ToolId/binary, "/response/", ToolId/binary, "/", ReqId/binary>>.
 
 await_deliver(Topic) ->
     receive
