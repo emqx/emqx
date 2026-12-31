@@ -184,7 +184,7 @@ parse_sql(Template, ReplaceWith) ->
     emqx_auth_template:parse_sql(Template, ReplaceWith, ?AUTHN_DEFAULT_ALLOWED_VARS).
 
 -spec check_password_from_selected_map(atom(), #{binary() => term()}, binary() | undefined) ->
-    {error, bad_username_or_password} | ok.
+    {error, bad_username_or_password | not_authorized | server_busy} | ok.
 check_password_from_selected_map(_Algorithm, _Selected, undefined) ->
     {error, bad_username_or_password};
 check_password_from_selected_map(Algorithm, Selected, Password) ->
@@ -204,7 +204,8 @@ check_password_from_selected_map(Algorithm, Selected, Password) ->
                 )
             of
                 true -> ok;
-                false -> {error, bad_username_or_password}
+                false -> {error, bad_username_or_password};
+                {error, server_busy} = Error -> Error
             end
     end.
 

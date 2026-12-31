@@ -51,7 +51,7 @@
 
 %% callbacks for emqx_config_handler
 -export([
-    pre_config_update/3,
+    pre_config_update/4,
     post_config_update/5
 ]).
 
@@ -371,9 +371,36 @@ import_config(_Namespace, RawConf) ->
 -spec pre_config_update(
     list(atom()),
     emqx_config:update_request(),
-    emqx_config:raw_config()
+    emqx_config:raw_config(),
+    emqx_config_handler:extra_context()
 ) ->
     {ok, emqx_config:update_request()} | {error, term()}.
+pre_config_update(Path, UpdateReq, RawConf, ExtraContext) ->
+    maybe
+        {ok, NewRawConf} ?= pre_config_update(Path, UpdateReq, RawConf),
+        ok ?=
+            emqx_authn_config:check_cluster_support(
+                all_authns(NewRawConf), all_authns(RawConf), ExtraContext
+            ),
+        {ok, NewRawConf}
+    end.
+
+%% All authenticators of all gateways and gateway listeners.
+all_authns(RawConf) when is_map(RawConf) ->
+    [
+        Authn
+     || GwConf <- maps:values(RawConf),
+        Conf <- [GwConf | listener_confs(GwConf)],
+        #{?AUTHN_BIN := Authn} <- [Conf]
+    ];
+all_authns(_) ->
+    [].
+
+listener_confs(#{<<"listeners">> := Listeners}) when is_map(Listeners) ->
+    lists:append([maps:values(Confs) || Confs <- maps:values(Listeners), is_map(Confs)]);
+listener_confs(_) ->
+    [].
+
 pre_config_update(?GATEWAY, {load_gateway, GwName, Conf}, RawConf) ->
     case maps:get(GwName, RawConf, undefined) of
         undefined ->

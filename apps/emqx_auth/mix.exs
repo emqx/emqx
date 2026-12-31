@@ -32,7 +32,8 @@ defmodule EMQXAuth.MixProject do
       {:emqx, in_umbrella: true},
       {:emqx_utils, in_umbrella: true},
       :minirest,
-      :hackney
+      :hackney,
+      :jargon
     ])
   end
 

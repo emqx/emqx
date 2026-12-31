@@ -239,6 +239,12 @@ fields("settings") ->
             hoconsc:mk(emqx_schema:timeout_duration_ms(), #{
                 default => <<"1h">>,
                 importance => ?IMPORTANCE_HIDDEN
+            })},
+        {"argon2id_max_concurrency",
+            hoconsc:mk(hoconsc:union([auto, pos_integer()]), #{
+                default => auto,
+                desc => ?DESC(argon2id_max_concurrency),
+                importance => ?IMPORTANCE_LOW
             })}
     ];
 fields("metrics_status_fields") ->

@@ -488,6 +488,8 @@ reason2msg(
     );
 reason2msg({bad_ssl_config, Reason}) ->
     fmtstr("Bad TLS configuration: ~0p", [Reason]);
+reason2msg(argon2id_not_supported_by_cluster) ->
+    "argon2id requires that all nodes in the cluster run EMQX 7.0 or later";
 reason2msg({listener_name_invalid_chars, Message}) ->
     Message;
 reason2msg({listener_name_too_long, Message}) ->

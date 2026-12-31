@@ -34,6 +34,12 @@
     dk_length = undefined
 }).
 
+-record(argon2id, {
+    memory_cost,
+    time_cost,
+    parallelism
+}).
+
 -define(AUTHN_RESOURCE_GROUP, <<"authn">>).
 
 %% VAR_NS_CLIENT_ATTRS is added here because it can be initialized before authn.

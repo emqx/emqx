@@ -198,6 +198,15 @@ authentication_cache.desc:
 authentication_cache.label:
 """Authentication Cache"""
 
+argon2id_max_concurrency.desc:
+"""Maximum number of `argon2id` password hash calculations that run at the same time on one node.
+`auto` means half of the dirty CPU schedulers of the node, and at least 1.
+
+A client that logs in when the limit is reached waits up to 5 seconds. After that, EMQX refuses the login with the reason "server busy".
+The highest memory use is this limit multiplied by the memory cost of the password hashes. The Erlang VM memory statistics do not include this memory."""
+argon2id_max_concurrency.label:
+"""Argon2id Maximum Concurrency"""
+
 ignore_backend_failures.desc:
 """Decides what happens when an authentication backend fails, for example when the database is unreachable or the request times out.
 - `per_security_profile`: Follow the security profile. The `legacy` profile ignores the failure. The `hardened` profile denies the client.

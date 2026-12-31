@@ -502,7 +502,7 @@ t_full_gateway_update_propagates_deobfuscation_error(_Config) ->
                 reason := "masked_secret_without_matching_old_value",
                 value := token
             }}},
-        emqx_gateway_conf:pre_config_update([gateway], NewConf, OldConf)
+        emqx_gateway_conf:pre_config_update([gateway], NewConf, OldConf, #{})
     ).
 
 t_gateway_client_management(Config) ->

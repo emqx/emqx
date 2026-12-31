@@ -121,6 +121,7 @@
 %% Don't forget to update `emqx_log_throttler:new_throttler/1` when adding a message that
 %% is throttled on a per-resource basis.
 -define(LOG_THROTTLING_MSGS, [
+    argon2id_password_check_failed,
     async_reply_to_expired_request,
     async_send_error,
     authentication_failure,
