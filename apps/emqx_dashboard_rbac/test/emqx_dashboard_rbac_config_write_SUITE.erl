@@ -24,6 +24,8 @@ see a call whose module or function is a variable, or a message to a process.
 -include_lib("common_test/include/ct.hrl").
 -include_lib("emqx_utils/include/emqx_api_key_scopes.hrl").
 
+-define(FEATURES_ENV_VAR, "EMQX_FEATURES").
+
 suite() -> [{timetrap, {minutes, 5}}].
 
 all() ->
@@ -35,11 +37,15 @@ init_per_suite(Config) ->
         filename:join([filename:dirname(code:lib_dir(emqx)), "emqx*", "ebin"])
     ),
     ok = code:add_pathsz(EbinDirs),
+    %% A module can register its paths only when its feature is on, for example
+    %% `emqx_mgmt_api_plugins'. The lists of this suite are for all features.
+    OldFeatures = set_features("FULL"),
     %% Reading the roots injects the authentication and authorization schemas,
     %% which the `schema/1' callbacks need.
     _ = emqx_conf_schema:roots(),
     Beams = lists:flatmap(fun(Dir) -> filelib:wildcard(filename:join(Dir, "*.beam")) end, EbinDirs),
     [
+        {old_features, OldFeatures},
         {old_path, OldPath},
         {handlers, non_get_handlers(Beams)},
         {config_writers, config_writers(Beams)}
@@ -48,8 +54,21 @@ init_per_suite(Config) ->
 
 end_per_suite(Config) ->
     _ = emqx_schema_hooks:erase_injections(),
+    _ = set_features(?config(old_features, Config)),
     true = code:set_path(?config(old_path, Config)),
     ok.
+
+%% Set the feature set of the node and return the previous setting. `false'
+%% means that the variable is not set.
+set_features(Features) ->
+    Old = os:getenv(?FEATURES_ENV_VAR),
+    case Features of
+        false -> true = os:unsetenv(?FEATURES_ENV_VAR);
+        _ -> true = os:putenv(?FEATURES_ENV_VAR, Features)
+    end,
+    %% The feature set is cached on first use.
+    ok = emqx_machine_features:clear_features(),
+    Old.
 
 %%--------------------------------------------------------------------
 %% Test cases
