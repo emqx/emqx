@@ -9,7 +9,7 @@ Retained-message delivery in the channel process.
 
 On SUBSCRIBE, the module starts a retained read for the topic filter:
 * An exact topic is read in the channel, without the read limiter. The channel sends the
-  result to itself. When the read fails, the channel schedules one delayed retry to itself.
+  result to itself.
 * A wildcard topic filter requests one batch from a dispatcher worker.
 
 The channel receives each batch as a `#retained_batch{}` message. The `client.handle_info`
@@ -57,25 +57,16 @@ The module passes the rest of the delivery to an ExtSub handler
 -define(HEADER_READ, retainer_read).
 %% Tag of the down message of a dispatcher worker
 -define(DOWN_TAG, emqx_retainer_dispatcher_down).
--define(EXACT_READ_RETRY_DELAY_MS, 300).
 
-%% A read that waits for its batch or retry
+%% A read that waits for its batch
 -record(read, {
     request_ref :: reference(),
     %% The dispatcher worker that serves the request, `undefined' for a read in the channel
-    worker :: pid() | undefined,
-    %% Timer of a deferred retry for a failed exact-topic read
-    timer :: reference() | undefined
+    worker :: pid() | undefined
 }).
 
 %% Hand over a read that no dispatcher worker serves
 -record(retry_read, {
-    topic_filter :: emqx_types:topic(),
-    request_ref :: reference()
-}).
-
-%% Retry a failed exact-topic read in the channel
--record(retry_exact_read, {
     topic_filter :: emqx_types:topic(),
     request_ref :: reference()
 }).
@@ -142,7 +133,6 @@ on_session_unsubscribed(_ClientInfo, TopicFilter, _SubOpts) ->
     stop_read(TopicFilter).
 
 on_session_disconnected(_ClientInfo, _SessionInfo) ->
-    maps:foreach(fun(_TopicFilter, #read{timer = Timer}) -> cancel_timer(Timer) end, get_reads()),
     maps:foreach(fun(_Worker, {MRef, _N}) -> erlang:demonitor(MRef, [flush]) end, get_monitors()),
     _ = erase(?MONITORS_PD_KEY),
     _ = erase(?READS_PD_KEY),
@@ -184,15 +174,6 @@ on_client_handle_info(ClientInfo, #retry_read{} = Retry, Acc) ->
             ok
     end,
     {stop, Acc};
-on_client_handle_info(ClientInfo, #retry_exact_read{} = Retry, Acc0) ->
-    #retry_exact_read{topic_filter = TopicFilter, request_ref = Ref} = Retry,
-    case get_reads() of
-        #{TopicFilter := #read{request_ref = Ref}} ->
-            ok = stop_read(TopicFilter),
-            {stop, retry_exact(ClientInfo, TopicFilter, Ref, Acc0)};
-        _ ->
-            {stop, Acc0}
-    end;
 on_client_handle_info(_ClientInfo, _Info, _Acc) ->
     ok.
 
@@ -228,46 +209,21 @@ need_dispatcher(Words) ->
 %% Read an exact topic in the channel and send the result to the channel itself.
 read_exact(TopicFilter, #read{request_ref = Ref} = Read) ->
     case read_exact_messages(TopicFilter) of
-        {ok, []} ->
+        [] ->
             ok;
-        {ok, Messages} ->
+        Messages ->
             _ = erlang:send(self(), #retained_batch{
                 topic_filter = TopicFilter, request_ref = Ref, messages = Messages, cursor = done
             }),
-            put_read(TopicFilter, Read);
-        error ->
-            %% Retry once in the channel after a short delay, without blocking SUBACK.
-            Timer = erlang:send_after(?EXACT_READ_RETRY_DELAY_MS, self(), #retry_exact_read{
-                topic_filter = TopicFilter, request_ref = Ref
-            }),
-            put_read(TopicFilter, Read#read{timer = Timer})
+            put_read(TopicFilter, Read)
     end.
 
-retry_exact(ClientInfo, TopicFilter, Ref, Acc) ->
-    SessionInfoFn = session_info_fn(),
-    maybe
-        true ?= maps:is_key(TopicFilter, SessionInfoFn(subscriptions)),
-        {ok, [_ | _] = Messages} ?= read_exact_messages(TopicFilter),
-        Batch = #retained_batch{
-            topic_filter = TopicFilter,
-            request_ref = Ref,
-            messages = Messages,
-            cursor = done
-        },
-        handle_batch(ClientInfo, Batch, Acc)
-    else
-        _ ->
-            Acc
-    end.
-
+%% Like a failed dispatcher read, a failed exact read ends delivery for this subscription.
 read_exact_messages(TopicFilter) ->
     try
-        case emqx_retainer:read_message(TopicFilter) of
-            {ok, []} ->
-                {ok, []};
-            {ok, [_ | _] = Messages} ->
-                {ok, Messages}
-        end
+        {ok, Messages} = emqx_retainer:read_message(TopicFilter),
+        true = is_list(Messages),
+        Messages
     catch
         Class:Reason:Stacktrace ->
             ?SLOG(error, #{
@@ -277,7 +233,7 @@ read_exact_messages(TopicFilter) ->
                 reason => Reason,
                 stacktrace => Stacktrace
             }),
-            error
+            []
     end.
 
 request(TopicFilter, Words, #read{request_ref = Ref} = Read) ->
@@ -302,9 +258,8 @@ worker() ->
 
 stop_read(TopicFilter) ->
     case get_reads() of
-        #{TopicFilter := #read{worker = Worker, timer = Timer}} = Reads ->
+        #{TopicFilter := #read{worker = Worker}} = Reads ->
             ok = release_worker(Worker),
-            ok = cancel_timer(Timer),
             put_reads(maps:remove(TopicFilter, Reads));
         _ ->
             ok
@@ -413,11 +368,6 @@ release_worker(Worker) ->
         #{Worker := {MRef, N}} = Monitors ->
             put_monitors(Monitors#{Worker := {MRef, N - 1}})
     end.
-
-cancel_timer(undefined) ->
-    ok;
-cancel_timer(Timer) ->
-    ok = erlang:cancel_timer(Timer, [{async, true}, {info, false}]).
 
 check_clientid_banned(Msg) ->
     case emqx_banned:check_clientid(Msg#message.from) of
