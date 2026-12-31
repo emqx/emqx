@@ -1120,6 +1120,56 @@ t_subscribe_invalid_topic(_) ->
     end,
     with_connection(Topics, Action).
 
+-doc """
+Reject shared subscription topic filters on CoAP Observe subscribe and
+unsubscribe requests with 4.00 Bad Request, without registering any
+subscription in the session or broker.
+""".
+t_reject_shared_subscription(_) ->
+    SharedTopics = [
+        "$share/g1/qa/coap/shared",
+        "$share/g1/a/%2B/%23",
+        "%24share/g1/qa/coap/shared",
+        "$queue/qa/coap/shared",
+        "%24queue/qa/coap/shared",
+        "$share/",
+        "$share/g1/"
+    ],
+    with_clean_connection(fun(Channel, Token) ->
+        lists:foreach(
+            fun(Topic) -> assert_shared_observe_rejected(Channel, Token, Topic) end,
+            SharedTopics
+        ),
+        [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+        ?assertEqual([], emqx_broker:subscriptions(Pid)),
+        ?assertEqual({200, []}, request(get, "/gateways/coap/clients/client1/subscriptions")),
+
+        %% `$share` in a later topic level is a plain topic filter, not a shared subscription.
+        LiteralURI = pubsub_uri("topic/$share/1", Token),
+        SubReq = make_req(get, <<>>, [{observe, 0}]),
+        {ok, content, SubReply} = do_observe_request(Channel, LiteralURI, SubReq),
+        UnsubReq = (make_req(get, <<>>, [{observe, 1}]))#coap_message{
+            token = SubReply#coap_message.token
+        },
+        ?assertMatch({ok, nocontent, _}, do_message_request(Channel, LiteralURI, UnsubReq))
+    end).
+
+assert_shared_observe_rejected(Channel, Token, Topic) ->
+    URI = pubsub_uri(Topic, Token),
+    lists:foreach(
+        fun(Observe) ->
+            Req = make_req(get, <<>>, [{observe, Observe}]),
+            ?assertMatch(
+                {error, bad_request, #coap_content{
+                    payload = <<"shared subscription is not supported">>
+                }},
+                do_request(Channel, URI, Req),
+                {Topic, Observe}
+            )
+        end,
+        [0, 1]
+    ).
+
 t_connectionless_no_auth_config_pub_sub(Config) ->
     Profile = ?config(security_profile, Config),
     with_connectionless_coap(true, fun() ->
@@ -2845,6 +2895,47 @@ t_clients_subscription_api_with_mountpoint(_) ->
     after
         update_coap_with_mountpoint(<<>>)
     end.
+
+-doc """
+Reject shared and invalid subscription topic filters in the CoAP client
+subscription REST API with 400 Bad Request.
+""".
+t_clients_subscription_api_rejects_invalid_and_shared_topics(_) ->
+    with_clean_connection(fun(_Channel, _Token) ->
+        Path = "/gateways/coap/clients/client1/subscriptions",
+        lists:foreach(
+            fun({Topic, ExpectedMsg}) ->
+                SubReq = #{topic => Topic, qos => 0, nl => 0, rap => 0, rh => 0},
+                ?assertMatch(
+                    {400, #{code := <<"BAD_REQUEST">>, message := ExpectedMsg}},
+                    request(post, Path, SubReq),
+                    Topic
+                )
+            end,
+            [
+                {<<"$share/g1/tx">>, <<"shared subscription is not supported">>},
+                {<<"$queue/tx">>, <<"shared subscription is not supported">>},
+                {<<"a/#/b">>, <<"invalid topic">>}
+            ]
+        ),
+        [Pid] = emqx_gateway_cm_registry:lookup_channels(coap, <<"client1">>),
+        ?assertEqual([], emqx_broker:subscriptions(Pid)),
+        ?assertEqual({200, []}, request(get, Path)),
+        ?assertEqual(
+            {error, <<"shared subscription is not supported">>},
+            emqx_gateway_http:client_unsubscribe(coap, <<"client1">>, <<"$share/g1/tx">>)
+        )
+    end).
+
+with_clean_connection(Action) ->
+    do(fun(Channel) ->
+        Token = connection(Channel),
+        try
+            Action(Channel, Token)
+        after
+            disconnection(Channel, Token)
+        end
+    end).
 
 t_on_offline_event(_) ->
     Fun = fun(Channel) ->
