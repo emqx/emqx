@@ -190,7 +190,9 @@ authenticate(
                 true ->
                     {ok, #{is_superuser => IsSuperuser}};
                 false ->
-                    {error, bad_username_or_password}
+                    {error, bad_username_or_password};
+                {error, server_busy} = Error ->
+                    Error
             end
     end.
 
@@ -244,7 +246,8 @@ import_users({PasswordType, Filename, FileData}, State, Opts) ->
                     {error, empty_users}
             end
     catch
-        error:Reason:Stk ->
+        error:Reason0:Stk ->
+            Reason = explain_import_error(Reason0, PasswordType, Filename, State),
             ?SLOG(
                 warning,
                 #{
@@ -257,6 +260,18 @@ import_users({PasswordType, Filename, FileData}, State, Opts) ->
             ),
             {error, Reason}
     end.
+
+%% An Argon2id string contains commas, and the CSV reader splits on every comma.
+explain_import_error(Reason, hash, Filename, #{password_hash_algorithm := #{name := argon2id}}) when
+    Filename =/= prepared_user_list
+->
+    case {filename:extension(to_binary(Filename)), Reason} of
+        {<<".csv">>, bad_format} -> argon2id_hash_import_requires_json;
+        {<<".csv">>, #{cause := _}} -> argon2id_hash_import_requires_json;
+        _ -> Reason
+    end;
+explain_import_error(Reason, _PasswordType, _Filename, _State) ->
+    Reason.
 
 do_import_users([], _Opts) ->
     {error, empty_users};
@@ -309,8 +324,11 @@ add_user(UserInfo, #{autogenerate_password := false}) when not is_map_key(passwo
     {error, password_required};
 add_user(UserInfo, State) ->
     Algorithm = maps:get(password_hash_algorithm, State),
-    UserInfoRecord = user_info_record(UserInfo, State, Algorithm),
-    add_user_record(UserInfoRecord, undefined).
+    maybe
+        ok ?= emqx_authn_password_hashing:check_cluster_support(Algorithm),
+        UserInfoRecord = user_info_record(UserInfo, State, Algorithm),
+        add_user_record(UserInfoRecord, undefined)
+    end.
 
 add_user_record(UserInfoRecord, Password) ->
     Res = trans(fun ?MODULE:add_user_tx/1, [UserInfoRecord]),
@@ -374,7 +392,17 @@ delete_user_tx(Namespace, UserId, #{user_group := UserGroup}) ->
 
 update_user(_Namespace, _UserId, #{password := _}, #{autogenerate_password := true}) ->
     {error, password_not_allowed};
+update_user(
+    Namespace, UserId, #{password := _} = UserInfo, #{password_hash_algorithm := Algorithm} = State
+) ->
+    maybe
+        ok ?= emqx_authn_password_hashing:check_cluster_support(Algorithm),
+        do_update_user(Namespace, UserId, UserInfo, State)
+    end;
 update_user(Namespace, UserId, UserInfo, State) ->
+    do_update_user(Namespace, UserId, UserInfo, State).
+
+do_update_user(Namespace, UserId, UserInfo, State) ->
     FieldsToUpdate = fields_to_update(
         UserInfo,
         [
@@ -1004,6 +1032,10 @@ convert_user(
             null -> ?global_ns;
             Ns -> Ns
         end,
+    maybe
+        {error, Reason} ?= emqx_authn_password_hashing:check_cluster_support(Algorithm),
+        error(Reason)
+    end,
     {PasswordHash, Salt} = find_password_hash(PasswordType, User, Algorithm),
     #{
         namespace => Namespace,
@@ -1017,6 +1049,23 @@ convert_user(
 convert_user(_, _, _) ->
     error(bad_format).
 
+find_password_hash(
+    hash, User = #{<<"password_hash">> := PasswordHash}, #{name := argon2id}
+) ->
+    maybe
+        %% The string has the salt.
+        true ?= lists:member(maps:get(<<"salt">>, User, <<>>), [<<>>, null]) orelse
+            {error, salt_not_allowed},
+        {ok, _} ?= emqx_authn_argon2id:parse(PasswordHash),
+        {PasswordHash, <<>>}
+    else
+        {error, Reason} ->
+            error(#{
+                cause => invalid_argon2id_password_hash,
+                reason => Reason,
+                user_id => maps:get(<<"user_id">>, User)
+            })
+    end;
 find_password_hash(hash, User = #{<<"password_hash">> := PasswordHash}, _) ->
     {PasswordHash, maps:get(<<"salt">>, User, <<>>)};
 find_password_hash(plain, #{<<"password">> := Password}, Algorithm) ->

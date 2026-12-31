@@ -31,6 +31,16 @@ init([]) ->
         ?AUTHN_CACHE, [authentication_settings, node_cache], ?METRICS_WORKER_NAME
     ),
 
+    %% Must start before the chains: a bootstrap file can need new hashes.
+    Argon2idLimiter = #{
+        id => emqx_authn_argon2id_limiter,
+        start => {emqx_authn_argon2id_limiter, start_link, []},
+        restart => permanent,
+        shutdown => 1000,
+        type => worker,
+        modules => [emqx_authn_argon2id_limiter]
+    },
+
     AuthN = #{
         id => emqx_authn_chains,
         start => {emqx_authn_chains, start_link, []},
@@ -40,6 +50,6 @@ init([]) ->
         modules => [emqx_authn_chains]
     },
 
-    ChildSpecs = [Metrics, AuthNCache, AuthN],
+    ChildSpecs = [Metrics, AuthNCache, Argon2idLimiter, AuthN],
 
     {ok, {SupFlags, ChildSpecs}}.

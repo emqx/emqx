@@ -344,6 +344,7 @@ t_listener_id_length_validation(_) ->
         emqx_gateway_conf:pre_config_update(
             [gateway],
             {load_gateway, <<"stomp">>, ListenerConfig},
+            #{},
             #{}
         )
     ),
@@ -352,7 +353,8 @@ t_listener_id_length_validation(_) ->
         emqx_gateway_conf:pre_config_update(
             [gateway],
             {add_listener, <<"stomp">>, {<<"tcp">>, Name}, #{}},
-            #{<<"stomp">> => EmptyGateway}
+            #{<<"stomp">> => EmptyGateway},
+            #{}
         )
     ),
     RawWithLongListener = #{<<"stomp">> => ListenerConfig},
@@ -361,7 +363,8 @@ t_listener_id_length_validation(_) ->
         emqx_gateway_conf:pre_config_update(
             [gateway],
             RawWithLongListener,
-            #{<<"stomp">> => EmptyGateway}
+            #{<<"stomp">> => EmptyGateway},
+            #{}
         )
     ),
     Raw0 = emqx:get_raw_config([gateway]),
@@ -374,7 +377,8 @@ t_listener_id_length_validation(_) ->
         emqx_gateway_conf:pre_config_update(
             [gateway],
             RawWithLongListener,
-            RawWithLongListener
+            RawWithLongListener,
+            #{}
         )
     ),
     ?assert(is_atom(emqx_gateway_utils:listener_id(stomp, tcp, Name))),
@@ -391,7 +395,8 @@ t_listener_id_length_validation(_) ->
         emqx_gateway_conf:pre_config_update(
             [gateway],
             {add_listener, <<"stomp">>, {<<"tcp">>, InvalidName}, #{}},
-            #{<<"stomp">> => EmptyGateway}
+            #{<<"stomp">> => EmptyGateway},
+            #{}
         )
     ),
     ?assertEqual(
@@ -431,6 +436,46 @@ t_authn_create_failure_log_redacts_secret(_) ->
     after
         _ = logger:remove_handler(HandlerId),
         meck:unload(emqx_authn_chains)
+    end.
+
+-doc """
+While a node in the cluster does not know `argon2id`, a gateway or a gateway listener cannot get an
+authenticator that uses it. Other updates still work when a gateway already has one.
+""".
+t_argon2id_not_supported_by_cluster(_) ->
+    Argon2id = maps:put(
+        <<"password_hash_algorithm">>,
+        #{<<"name">> => <<"argon2id">>, <<"memory_cost">> => 64},
+        ?CONF_STOMP_AUTHN_1
+    ),
+    StompConf = compose_listener(?CONF_STOMP_BAISC_1, ?CONF_STOMP_LISTENER_1),
+    Refused = {error, argon2id_not_supported_by_cluster},
+    ok = meck:new(emqx_bpapi, [passthrough, no_history, no_link]),
+    SetVersion = fun(Vsn) ->
+        meck:expect(emqx_bpapi, supported_version, fun
+            (emqx_authn) -> Vsn;
+            (API) -> meck:passthrough([API])
+        end)
+    end,
+    try
+        ok = SetVersion(2),
+        ?assertEqual(
+            Refused,
+            emqx_gateway_conf:load_gateway(<<"stomp">>, compose_authn(StompConf, Argon2id))
+        ),
+        {ok, _} = emqx_gateway_conf:load_gateway(<<"stomp">>, StompConf),
+        ?assertEqual(Refused, emqx_gateway_conf:add_authn(<<"stomp">>, Argon2id)),
+        ?assertEqual(
+            Refused,
+            emqx_gateway_conf:add_authn(<<"stomp">>, {<<"tcp">>, <<"default">>}, Argon2id)
+        ),
+        ok = SetVersion(3),
+        {ok, _} = emqx_gateway_conf:add_authn(<<"stomp">>, Argon2id),
+        ok = SetVersion(2),
+        {ok, _} = emqx_gateway_conf:update_gateway(<<"stomp">>, ?CONF_STOMP_BAISC_2),
+        ok = emqx_gateway_conf:remove_authn(<<"stomp">>)
+    after
+        meck:unload(emqx_bpapi)
     end.
 
 t_load_remove_authn(_) ->

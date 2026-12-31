@@ -118,6 +118,7 @@ defmodule EMQXUmbrella.MixProject do
       # set by hackney (dependency)
       {:ssl_verify_fun, "1.1.9", override: true},
       common_dep(:bcrypt),
+      common_dep(:jargon),
       common_dep(:uuid),
       {:quickrand,
        github: "okeuday/quickrand", tag: "v2.0.7.1", manager: :rebar3, override: true},
@@ -242,6 +243,9 @@ defmodule EMQXUmbrella.MixProject do
 
   def common_dep(:bcrypt),
     do: {:bcrypt, github: "emqx/erlang-bcrypt", tag: "0.6.3", override: true}
+
+  # Argon2 NIF. The Hex package writes non-standard `v=13' hashes, use our fork.
+  def common_dep(:jargon), do: {:jargon, github: "emqx/jargon", tag: "1.1.1", override: true}
 
   def common_dep(:minirest),
     do: {:minirest, github: "emqx/minirest", tag: "1.5.7", override: true}

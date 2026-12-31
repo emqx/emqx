@@ -8,9 +8,9 @@
 -behaviour(emqx_config_handler).
 
 -export([
-    pre_config_update/3,
+    pre_config_update/4,
     post_config_update/5,
-    propagated_pre_config_update/3,
+    propagated_pre_config_update/4,
     propagated_post_config_update/5
 ]).
 
@@ -22,11 +22,13 @@
 %% Used in emqx_gateway
 -export([
     certs_dir/2,
-    convert_certs/2
+    convert_certs/2,
+    check_cluster_support/3
 ]).
 
 -export_type([config/0]).
 
+-include_lib("emqx/include/emqx.hrl").
 -include_lib("emqx/include/logger.hrl").
 -include("emqx_authn_chains.hrl").
 
@@ -53,12 +55,21 @@
 %% Callbacks of config handler
 %%------------------------------------------------------------------------------
 
--spec pre_config_update(list(atom()), update_request(), emqx_config:raw_config()) ->
+-spec pre_config_update(
+    list(atom()),
+    update_request(),
+    emqx_config:raw_config(),
+    emqx_config:cluster_rpc_opts()
+) ->
     {ok, map() | list()} | {error, term()}.
-pre_config_update(ConfPath, UpdateReq, OldConfig) ->
-    try do_pre_config_update(ConfPath, UpdateReq, to_list(OldConfig)) of
-        {error, Reason} -> {error, Reason};
-        {ok, NewConfig} -> {ok, NewConfig}
+pre_config_update(ConfPath, UpdateReq, OldConfig0, ExtraContext) ->
+    OldConfig = to_list(OldConfig0),
+    try
+        maybe
+            {ok, NewConfig} ?= do_pre_config_update(ConfPath, UpdateReq, OldConfig),
+            ok ?= check_cluster_support(NewConfig, OldConfig, ExtraContext),
+            {ok, NewConfig}
+        end
     catch
         throw:Reason ->
             {error, Reason}
@@ -132,12 +143,51 @@ do_pre_config_update(ConfPath, NewConfig, _OldConfig) ->
 
 %% @doc Handle listener config changes made at higher level.
 
--spec propagated_pre_config_update(list(binary()), update_request(), emqx_config:raw_config()) ->
+-spec propagated_pre_config_update(
+    list(binary()),
+    update_request(),
+    emqx_config:raw_config(),
+    emqx_config_handler:extra_context()
+) ->
     {ok, map() | list()} | {error, term()}.
-propagated_pre_config_update(_, OldConfig, OldConfig) ->
+propagated_pre_config_update(_, OldConfig, OldConfig, _ExtraContext) ->
     {ok, OldConfig};
-propagated_pre_config_update(ConfPath, NewConfig, _OldConfig) ->
-    convert_certs_for_conf_path(ConfPath, NewConfig).
+propagated_pre_config_update(ConfPath, NewConfig0, OldConfig, ExtraContext) ->
+    maybe
+        {ok, NewConfig} ?= convert_certs_for_conf_path(ConfPath, NewConfig0),
+        ok ?= check_cluster_support(NewConfig, to_list(OldConfig), ExtraContext),
+        {ok, NewConfig}
+    end.
+
+-doc """
+Refuses a new or a changed authenticator that uses a password hash algorithm which a node in the
+cluster does not know.
+
+Only the node that starts the update checks this. Other nodes must apply an update that is already
+in the cluster log.
+""".
+-spec check_cluster_support(
+    [raw_config()],
+    [raw_config()],
+    emqx_config:cluster_rpc_opts() | emqx_config_handler:extra_context()
+) ->
+    ok | {error, atom()}.
+check_cluster_support(_NewConfig, _OldConfig, #{kind := ?KIND_REPLICATE}) ->
+    ok;
+check_cluster_support(NewConfig, OldConfig, _ExtraContext) ->
+    check_cluster_support(NewConfig -- OldConfig).
+
+check_cluster_support([]) ->
+    ok;
+check_cluster_support([#{<<"password_hash_algorithm">> := #{<<"name">> := Name}} | Rest]) when
+    Name =:= <<"argon2id">>; Name =:= argon2id
+->
+    maybe
+        ok ?= emqx_authn_password_hashing:check_cluster_support(#{name => argon2id}),
+        check_cluster_support(Rest)
+    end;
+check_cluster_support([_ | Rest]) ->
+    check_cluster_support(Rest).
 
 -spec post_config_update(
     list(atom()),

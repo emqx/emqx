@@ -532,6 +532,28 @@ cases() ->
 
         #{
             data => #{
+                username => <<"argon2id">>,
+                password_hash =>
+                    "$argon2id$v=19$m=256,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$mrtrnY8TKMWRex38aBZfeWwFlTzf/2+DfME1FX2gNEg",
+                is_superuser_int => 0
+            },
+            credentials => #{
+                username => <<"argon2id">>,
+                password => <<"argon2id">>
+            },
+            config_params => #{
+                <<"query">> =>
+                    ~b"""
+                    SELECT password_hash, salt, is_superuser_int as is_superuser
+                    FROM users where username = ${username} LIMIT 1
+                    """,
+                <<"password_hash_algorithm">> => #{<<"name">> => <<"argon2id">>}
+            },
+            result => {ok, #{is_superuser => false}}
+        },
+
+        #{
+            data => #{
                 username => <<"bcrypt">>,
                 password_hash => "$2b$12$wtY3h20mUjjmeaClpqZVveDWGlHzCGsvuThMlneGHA7wVeFYyns2u",
                 salt => "$2b$12$wtY3h20mUjjmeaClpqZVve",

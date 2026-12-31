@@ -144,6 +144,124 @@ t_add_user_while_cluster_version_missing(Config) ->
     end,
     assert_namespaced_record(Nodes).
 
+-doc """
+While a node in the cluster does not know `argon2id`, EMQX refuses to create or update an
+authenticator that uses it, and refuses to store users with such a hash. An authenticator from the
+configuration file still starts, and other changes of the configuration still work.
+""".
+t_argon2id_during_rolling_upgrade(Config) ->
+    [OldNode, NewNode] = Nodes = ?config(nodes, Config),
+    ok = announce_authn_version(OldNode, 2),
+    wait_authn_version(Nodes, 2),
+    Refused = {error, argon2id_not_supported_by_cluster},
+    Argon2id = argon2id_raw_config(),
+    Sha256 = Argon2id#{<<"password_hash_algorithm">> => #{<<"name">> => <<"sha256">>}},
+    Create = fun(Conf) -> {create_authenticator, 'mqtt:global', Conf} end,
+    Update = fun(Conf) ->
+        {update_authenticator, 'mqtt:global', <<"password_based:built_in_database">>, Conf}
+    end,
+
+    %% Configuration updates
+    assert_update_refused(NewNode, [authentication], Create(Argon2id)),
+    assert_update_refused(NewNode, [authentication], [Argon2id]),
+    assert_update_refused(
+        NewNode,
+        [listeners, tcp, default],
+        {update, #{<<"bind">> => <<"127.0.0.1:0">>, <<"authentication">> => [Argon2id]}}
+    ),
+    ?assertMatch({ok, _}, update_config(NewNode, [authentication], Create(Sha256))),
+    assert_update_refused(NewNode, [authentication], Update(Argon2id)),
+    %% A replicated update is already in the cluster log and must apply.
+    ?assertMatch(
+        {ok, [#{<<"password_hash_algorithm">> := #{<<"name">> := <<"argon2id">>}}]},
+        ?ON(
+            NewNode,
+            emqx_authn_config:pre_config_update(
+                [authentication], Create(Argon2id), [], #{kind => replicate}
+            )
+        )
+    ),
+
+    %% The authenticator starts as at boot, but it does not store new hashes.
+    State = ?ON(NewNode, begin
+        {ok, S} = emqx_authn_mnesia:create(?AUTHN_ID, argon2id_authn_config()),
+        S
+    end),
+    User = #{user_id => ?USER_ID, password => <<"p">>},
+    ImportUser = #{<<"user_id">> => ?USER_ID, <<"password">> => <<"p">>},
+    ?assertEqual(Refused, ?ON(NewNode, emqx_authn_mnesia:add_user(User, State))),
+    ?assertEqual(
+        Refused,
+        ?ON(
+            NewNode,
+            emqx_authn_mnesia:import_users({plain, prepared_user_list, [ImportUser]}, State)
+        )
+    ),
+    ?assertEqual(
+        Refused,
+        ?ON(
+            NewNode,
+            emqx_authn_mnesia:update_user(?global_ns, ?USER_ID, #{password => <<"p">>}, State)
+        )
+    ),
+
+    %% The upgrade is complete.
+    ok = announce_authn_version(OldNode, 3),
+    wait_authn_version(Nodes, 3),
+    ?assertMatch({ok, _}, update_config(NewNode, [authentication], Update(Argon2id))),
+    ?assertMatch({ok, _}, ?ON(NewNode, emqx_authn_mnesia:add_user(User, State))),
+    lists:foreach(
+        fun(Node) ->
+            ?assertMatch(
+                {ok, _},
+                ?ON(
+                    Node,
+                    emqx_authn_mnesia:authenticate(
+                        #{username => ?USER_ID, password => <<"p">>}, State
+                    )
+                )
+            )
+        end,
+        Nodes
+    ),
+
+    %% Unchanged authenticators do not block other updates when an older node joins again.
+    ok = announce_authn_version(OldNode, 2),
+    wait_authn_version(Nodes, 2),
+    ?assertMatch(
+        {ok, _},
+        update_config(
+            NewNode,
+            [authentication],
+            {move_authenticator, 'mqtt:global', <<"password_based:built_in_database">>, front}
+        )
+    ).
+
+update_config(Node, Path, Request) ->
+    ?ON(Node, emqx:update_config(Path, Request)).
+
+assert_update_refused(Node, Path, Request) ->
+    ?assertMatch(
+        {error, {pre_config_update, emqx_authn_config, argon2id_not_supported_by_cluster}},
+        update_config(Node, Path, Request)
+    ).
+
+argon2id_raw_config() ->
+    #{
+        <<"mechanism">> => <<"password_based">>,
+        <<"backend">> => <<"built_in_database">>,
+        <<"autogenerate_password">> => false,
+        <<"password_hash_algorithm">> => #{<<"name">> => <<"argon2id">>, <<"memory_cost">> => 64}
+    }.
+
+argon2id_authn_config() ->
+    Config = authn_config(),
+    Config#{
+        password_hash_algorithm => #{
+            name => argon2id, memory_cost => 64, time_cost => 1, parallelism => 1
+        }
+    }.
+
 announce_authn_version(Node, Version) ->
     APIs0 = ?ON(Node, emqx_bpapi:supported_apis(Node)),
     APIs = [{emqx_authn, Version} | lists:keydelete(emqx_authn, 1, APIs0)],

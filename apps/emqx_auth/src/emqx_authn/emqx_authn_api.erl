@@ -1522,6 +1522,8 @@ serialize_error({user_error, password_rotation_disabled}) ->
     }};
 serialize_error({user_error, unsupported_operation}) ->
     serialize_error(unsupported_operation);
+serialize_error({user_error, argon2id_not_supported_by_cluster = Reason}) ->
+    serialize_error(Reason);
 serialize_error({user_error, Reason}) ->
     {400, #{
         code => <<"BAD_REQUEST">>,
@@ -1566,6 +1568,17 @@ serialize_error(unsupported_operation) ->
     {400, #{
         code => <<"BAD_REQUEST">>,
         message => <<"Operation not supported in this authentication type">>
+    }};
+serialize_error(argon2id_not_supported_by_cluster) ->
+    {400, #{
+        code => <<"BAD_REQUEST">>,
+        message => <<"argon2id requires that all nodes in the cluster run EMQX 7.0 or later">>
+    }};
+serialize_error(argon2id_hash_import_requires_json) ->
+    {400, #{
+        code => <<"BAD_REQUEST">>,
+        message =>
+            <<"argon2id password hashes contain commas and must be imported from a JSON file">>
     }};
 serialize_error({bad_ssl_config, Details}) ->
     {400, #{

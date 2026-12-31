@@ -534,6 +534,232 @@ t_stored_algorithm_survives_config_change(_) ->
         emqx_authn_mnesia:authenticate(#{username => <<"u">>, password => <<"new">>}, NewState)
     ).
 
+-doc """
+Creates a user with an Argon2id hash, logs in, and changes the password. The stored hash has all
+that a login needs, so users keep access when the settings change to other parameters or to another
+algorithm.
+""".
+t_argon2id_user(_) ->
+    Algorithm1 = argon2id(#{memory_cost => 64, time_cost => 2}),
+    {ok, State1} = emqx_authn_mnesia:create(
+        ?AUTHN_ID, config(#{password_hash_algorithm => Algorithm1})
+    ),
+    {ok, _} = emqx_authn_mnesia:add_user(#{user_id => <<"u">>, password => <<"p1">>}, State1),
+    #{password_hash := Hash1} = User1 = lookup_record(<<"u">>),
+    ?assertMatch(
+        #{
+            password_hash := <<"$argon2id$v=19$m=64,t=2,p=1$", _/binary>>,
+            salt := <<>>,
+            extra := #{algo := #argon2id{memory_cost = 64, time_cost = 2, parallelism = 1}}
+        },
+        User1
+    ),
+    ?assertMatch({ok, _}, login(<<"u">>, <<"p1">>, State1)),
+    ?assertEqual({error, bad_username_or_password}, login(<<"u">>, <<"p2">>, State1)),
+
+    %% Other parameters: an old user has access, a new password uses them.
+    Algorithm2 = argon2id(#{memory_cost => 128, time_cost => 1}),
+    {ok, State2} = emqx_authn_mnesia:update(
+        config(#{password_hash_algorithm => Algorithm2}), State1
+    ),
+    ?assertMatch({ok, _}, login(<<"u">>, <<"p1">>, State2)),
+    {ok, _} = emqx_authn_mnesia:update_user(?global_ns, <<"u">>, #{is_superuser => true}, State2),
+    ?assertMatch(#{password_hash := Hash1}, lookup_record(<<"u">>)),
+    ?assertEqual({ok, #{is_superuser => true}}, login(<<"u">>, <<"p1">>, State2)),
+    {ok, _} = emqx_authn_mnesia:update_user(?global_ns, <<"u">>, #{password => <<"p2">>}, State2),
+    ?assertMatch(
+        #{
+            password_hash := <<"$argon2id$v=19$m=128,t=1,p=1$", _/binary>>,
+            extra := #{algo := #argon2id{memory_cost = 128}}
+        },
+        lookup_record(<<"u">>)
+    ),
+    ?assertEqual({error, bad_username_or_password}, login(<<"u">>, <<"p1">>, State2)),
+
+    %% Another algorithm.
+    {ok, State3} = emqx_authn_mnesia:update(
+        config(#{password_hash_algorithm => #{name => sha256, salt_position => prefix}}), State2
+    ),
+    ?assertMatch({ok, _}, login(<<"u">>, <<"p2">>, State3)).
+
+-doc """
+Imports Argon2id hashes. The parameters of the hash do not have to match the settings. The hash in
+this case is from another Argon2 implementation.
+""".
+t_argon2id_import_hash(_) ->
+    {ok, State} = emqx_authn_mnesia:create(
+        ?AUTHN_ID, config(#{password_hash_algorithm => argon2id(#{})})
+    ),
+    Hash = argon2id_hash(),
+    Users = [
+        #{<<"user_id">> => <<"u1">>, <<"password_hash">> => Hash, <<"is_superuser">> => true},
+        #{<<"user_id">> => <<"u2">>, <<"password_hash">> => Hash, <<"salt">> => <<>>},
+        #{<<"user_id">> => <<"u3">>, <<"password_hash">> => Hash, <<"salt">> => null}
+    ],
+    ?assertMatch(
+        {ok, #{total := 3, success := 3}},
+        emqx_authn_mnesia:import_users({hash, prepared_user_list, Users}, State)
+    ),
+    ?assertMatch(
+        {ok, #{total := 3, skipped := 3}},
+        emqx_authn_mnesia:import_users(
+            {hash, <<"users.json">>, emqx_utils_json:encode(Users)}, State
+        )
+    ),
+    ?assertMatch(
+        #{password_hash := Hash, salt := <<>>, extra := #{algo := #argon2id{}}},
+        lookup_record(<<"u1">>)
+    ),
+    ?assertEqual({ok, #{is_superuser => true}}, login(<<"u1">>, <<"argon2id">>, State)),
+    ?assertEqual({ok, #{is_superuser => false}}, login(<<"u3">>, <<"argon2id">>, State)),
+    ?assertEqual({error, bad_username_or_password}, login(<<"u1">>, <<"p">>, State)).
+
+-doc """
+Refuses an import when a hash is not a valid Argon2id string or is outside the limits. The error
+names the user and the reason, and does not have the hash. No user of the file is imported.
+""".
+t_argon2id_import_hash_refused(_) ->
+    {ok, State} = emqx_authn_mnesia:create(
+        ?AUTHN_ID, config(#{password_hash_algorithm => argon2id(#{})})
+    ),
+    Good = argon2id_hash(),
+    <<"$argon2id$v=19$m=256,", Tail/binary>> = Good,
+    lists:foreach(
+        fun({Reason, User}) ->
+            Users = [
+                #{<<"user_id">> => <<"good">>, <<"password_hash">> => Good},
+                User#{<<"user_id">> => <<"bad">>}
+            ],
+            ?assertEqual(
+                {error, #{
+                    cause => invalid_argon2id_password_hash, reason => Reason, user_id => <<"bad">>
+                }},
+                emqx_authn_mnesia:import_users({hash, prepared_user_list, Users}, State)
+            ),
+            ?assertEqual(ignore, login(<<"good">>, <<"argon2id">>, State))
+        end,
+        [
+            {not_argon2id, #{<<"password_hash">> => <<"5f4dcc3b5aa765d61d8327deb882cf99">>}},
+            {not_argon2id, #{<<"password_hash">> => null}},
+            {memory_cost_out_of_range, #{
+                <<"password_hash">> => <<"$argon2id$v=19$m=1048576,", Tail/binary>>
+            }},
+            {salt_not_allowed, #{<<"password_hash">> => Good, <<"salt">> => <<"abc">>}}
+        ]
+    ).
+
+-doc """
+An Argon2id hash has commas, so a CSV file cannot have it. The error says so, also when the number
+of the split fields is the number of the columns.
+""".
+t_argon2id_import_csv(_) ->
+    {ok, State} = emqx_authn_mnesia:create(
+        ?AUTHN_ID, config(#{password_hash_algorithm => argon2id(#{})})
+    ),
+    Row = <<"u1,", (argon2id_hash())/binary>>,
+    lists:foreach(
+        fun(Header) ->
+            Data = <<Header/binary, "\n", Row/binary, "\n">>,
+            ?assertEqual(
+                {error, argon2id_hash_import_requires_json},
+                emqx_authn_mnesia:import_users({hash, <<"users.csv">>, Data}, State)
+            )
+        end,
+        [<<"user_id,password_hash">>, <<"user_id,password_hash,salt,is_superuser">>]
+    ),
+    %% A file without users, as the default bootstrap file, is not an error.
+    ?assertEqual(
+        {error, empty_users},
+        emqx_authn_mnesia:import_users(
+            {hash, <<"users.csv">>, <<"user_id,password_hash\n">>}, State
+        )
+    ),
+    %% Plaintext passwords can be in a CSV file.
+    ?assertMatch(
+        {ok, #{success := 1}},
+        emqx_authn_mnesia:import_users(
+            {plain, <<"users.csv">>, <<"user_id,password\nu1,p1\n">>}, State
+        )
+    ),
+    ?assertMatch({ok, _}, login(<<"u1">>, <<"p1">>, State)).
+
+-doc "Loads users with Argon2id hashes from a JSON bootstrap file.".
+t_argon2id_bootstrap_file(TCConfig) ->
+    File = filename:join(?config(priv_dir, TCConfig), "argon2id-users.json"),
+    ok = file:write_file(
+        File,
+        emqx_utils_json:encode([
+            #{<<"user_id">> => <<"u1">>, <<"password_hash">> => argon2id_hash()}
+        ])
+    ),
+    {ok, State} = emqx_authn_mnesia:create(
+        ?AUTHN_ID,
+        config(#{
+            password_hash_algorithm => argon2id(#{}),
+            bootstrap_file => iolist_to_binary(File),
+            bootstrap_type => hash
+        })
+    ),
+    ?assertMatch({ok, _}, login(<<"u1">>, <<"argon2id">>, State)).
+
+-doc """
+A login that finds no free slot within the wait time ends with `server_busy`. This stops the
+authentication chain: the next authenticator, which accepts the client, is not called.
+""".
+t_argon2id_server_busy_stops_chain(_) ->
+    ListenerID = 'tcp:argon2id_busy',
+    AuthNType = {password_based, http},
+    Listener = #{listener => ListenerID, protocol => mqtt, zone => default},
+    ok = emqx_authn_chains:register_provider(
+        AuthNType, emqx_authn_fake_provider, #{support_user_operations => true}
+    ),
+    {ok, _} = emqx:update_config([authentication_settings, argon2id_max_concurrency], 1),
+    try
+        {ok, _} = emqx_authn_chains:create_authenticator(ListenerID, #{
+            mechanism => password_based,
+            backend => built_in_database,
+            enable => true,
+            user_id_type => username,
+            password_hash_algorithm => argon2id(#{}),
+            autogenerate_password => false
+        }),
+        {ok, _} = emqx_authn_chains:create_authenticator(ListenerID, #{
+            mechanism => password_based, backend => http, enable => true
+        }),
+        [
+            {ok, _} = emqx_authn_chains:add_user(
+                ListenerID, ID, #{user_id => <<"good">>, password => <<"any">>}
+            )
+         || ID <- [<<"password_based:built_in_database">>, <<"password_based:http">>]
+        ],
+        Credential = Listener#{username => <<"good">>, password => <<"any">>},
+        ?assertMatch({ok, _}, emqx_access_control:authenticate(Credential)),
+        TestPid = self(),
+        Blocker = spawn_link(fun() ->
+            emqx_authn_argon2id_limiter:run(
+                fun() ->
+                    TestPid ! {blocking, self()},
+                    receive
+                        stop -> ok
+                    end
+                end,
+                infinity
+            )
+        end),
+        JobPid =
+            receive
+                {blocking, Pid} -> Pid
+            end,
+        ?assertEqual({error, server_busy}, emqx_access_control:authenticate(Credential)),
+        JobPid ! stop,
+        unlink(Blocker),
+        ?assertMatch({ok, _}, emqx_access_control:authenticate(Credential))
+    after
+        {ok, _} = emqx:update_config([authentication_settings, argon2id_max_concurrency], auto),
+        ok = emqx_authn_chains:delete_chain(ListenerID),
+        ok = emqx_authn_chains:deregister_provider(AuthNType)
+    end.
+
 %% Checks legacy global lookup and migration into the namespaced table during update
 t_legacy_global_fallback_and_update(_) ->
     Algorithm = #{name => sha256, salt_position => suffix},
@@ -1366,6 +1592,23 @@ config() ->
 
 config(Overrides) ->
     maps:merge(config(), Overrides).
+
+%% Low costs, because the tests do not need a strong hash.
+argon2id(Overrides) ->
+    maps:merge(
+        #{name => argon2id, memory_cost => 64, time_cost => 1, parallelism => 1}, Overrides
+    ).
+
+%% The hash of the password `argon2id', created with OpenSSL.
+argon2id_hash() ->
+    <<"$argon2id$v=19$m=256,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$mrtrnY8TKMWRex38aBZfeWwFlTzf/2+DfME1FX2gNEg">>.
+
+login(Username, Password, State) ->
+    emqx_authn_mnesia:authenticate(#{username => Username, password => Password}, State).
+
+lookup_record(UserId) ->
+    [Record] = ets:lookup(emqx_authn_mnesia_ns, ?AUTHN_NS_KEY(?global_ns, 'global:mqtt', UserId)),
+    emqx_authn_mnesia:rec_to_map(Record).
 
 emqx_authn_mnesia_create(AuthenticatorID, Config) ->
     {ok, State} = emqx_authn_mnesia:create(AuthenticatorID, Config),

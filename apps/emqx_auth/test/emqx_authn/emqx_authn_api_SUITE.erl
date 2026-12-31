@@ -824,6 +824,27 @@ t_bcrypt_validation(Config) ->
         end,
     {ok, ExpectedStatus, _} = request(post, uri([?CONF_NS]), ConfValid).
 
+-doc "Reads and changes the concurrency limit for Argon2id in the settings API.".
+t_argon2id_max_concurrency(_Config) ->
+    Uri = uri(["authentication", "settings"]),
+    GetSettings = fun() ->
+        {ok, 200, Data} = request(get, Uri),
+        emqx_utils_json:decode(Data)
+    end,
+    Settings = GetSettings(),
+    ?assertMatch(#{<<"argon2id_max_concurrency">> := <<"auto">>}, Settings),
+    {ok, 204, _} = request(put, Uri, Settings#{<<"argon2id_max_concurrency">> => 3}),
+    ?assertEqual(3, emqx:get_config([authentication_settings, argon2id_max_concurrency])),
+    ?assertMatch(#{<<"argon2id_max_concurrency">> := 3}, GetSettings()),
+    [
+        ?assertMatch(
+            {ok, 400, _},
+            request(put, Uri, Settings#{<<"argon2id_max_concurrency">> => Invalid})
+        )
+     || Invalid <- [0, -1, <<"none">>]
+    ],
+    {ok, 204, _} = request(put, Uri, Settings).
+
 t_cache(_Config) ->
     {ok, 200, CacheData0} = request(
         get,

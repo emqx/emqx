@@ -185,7 +185,8 @@ check_password(
                 end,
             case emqx_authn_password_hashing:check_password(Algorithm, Salt, Hash, Password) of
                 true -> ok;
-                false -> {error, bad_username_or_password}
+                false -> {error, bad_username_or_password};
+                {error, server_busy} = Error -> Error
             end
     end.
 
