@@ -382,13 +382,19 @@ handle_call(
         clientinfo = ClientInfo
     }
 ) ->
-    Action = ?AUTHZ_SUBSCRIBE(Qos),
-    case emqx_gateway_ctx:authorize(Ctx, ClientInfo, Action, TopicFilter) of
-        deny ->
-            {reply, {error, ?RESP_PERMISSION_DENY, <<"Authorization deny">>}, Channel};
-        _ ->
-            {ok, _, NChannel} = do_subscribe([{TopicFilter, #{qos => Qos}}], Channel),
-            {reply, ok, [{event, updated}], NChannel}
+    case emqx_gateway_utils:parse_topic_filter(TopicFilter, #{qos => Qos}) of
+        {ok, {ParsedTopicFilter, SubOpts}} ->
+            Action = ?AUTHZ_SUBSCRIBE(Qos),
+            RealTopicFilter = emqx_topic:get_shared_real_topic(ParsedTopicFilter),
+            case emqx_gateway_ctx:authorize(Ctx, ClientInfo, Action, RealTopicFilter) of
+                deny ->
+                    {reply, {error, ?RESP_PERMISSION_DENY, <<"Authorization deny">>}, Channel};
+                _ ->
+                    {_Sub, NChannel} = do_subscribe(ParsedTopicFilter, SubOpts, Channel),
+                    {reply, ok, [{event, updated}], NChannel}
+            end;
+        {error, invalid_topic_filter} ->
+            {reply, {error, ?RESP_PARAMS_TYPE_ERROR, <<"Invalid topic filter">>}, Channel}
     end;
 handle_call({subscribe, Topic, SubOpts}, _From, Channel) ->
     {ok, [{NTopicFilter, NSubOpts}], NChannel} = do_subscribe([{Topic, SubOpts}], Channel),
@@ -559,7 +565,7 @@ do_subscribe(
     IsNew = not maps:is_key(NTopicFilter, Subs),
     case IsNew of
         true ->
-            ok = emqx:subscribe(NTopicFilter, SubId, NSubOpts),
+            ok = emqx_broker:subscribe(NTopicFilter, SubId, NSubOpts),
             ok = emqx_hooks:run(
                 'session.subscribed',
                 [ClientInfo, NTopicFilter, NSubOpts#{is_new => IsNew}]
@@ -569,7 +575,7 @@ do_subscribe(
             }};
         _ ->
             %% Update subopts
-            ok = emqx:subscribe(NTopicFilter, SubId, NSubOpts),
+            ok = emqx_broker:subscribe(NTopicFilter, SubId, NSubOpts),
             {{NTopicFilter, NSubOpts}, Channel#channel{
                 subscriptions = Subs#{NTopicFilter => NSubOpts}
             }}
@@ -598,7 +604,7 @@ do_unsubscribe(
     NTopicFilter = emqx_mountpoint:mount(Mountpoint, TopicFilter),
     case maps:find(NTopicFilter, Subs) of
         {ok, SubOpts} ->
-            ok = emqx:unsubscribe(NTopicFilter),
+            ok = emqx_broker:unsubscribe(NTopicFilter),
             ok = emqx_hooks:run(
                 'session.unsubscribed',
                 [ClientInfo, TopicFilter, maps:merge(SubOpts, UnSubOpts)]
