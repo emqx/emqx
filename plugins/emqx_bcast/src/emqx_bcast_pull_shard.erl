@@ -168,7 +168,8 @@
     %% order of the row table. Rotating the batch keeps a cap-saturated shard
     %% from retrying the same head of the set on every pass, which would
     %% starve every marked client behind ?REARM_SWEEP_MAX.
-    rearm_cursor = 0
+    rearm_cursor = 0,
+    capped = #{}
 }).
 
 %%--------------------------------------------------------------------
@@ -814,25 +815,25 @@ handle_cast({ack, ClientId, DeliveryId, ProductKey}, State) ->
     %% The entry then stays until the core-applied confirmation comes
     %% back, so duplicate PUBACKs can never double-count. Auto-ack from
     %% the QoS0 path has no window entry and does not create one.
-    _ = mark_ack_in_flight(ProductKey, ClientId, DeliveryId),
-    emqx_bcast_ack_shard:ack(ProductKey, ClientId, DeliveryId),
+    case mark_ack_in_flight(ProductKey, ClientId, DeliveryId) of
+        pending -> ok;
+        _ -> emqx_bcast_ack_shard:ack(ProductKey, ClientId, DeliveryId)
+    end,
     {noreply, State};
 handle_cast({ack_applied_batch, Pairs}, State) ->
     Shard = State#state.shard,
     State1 = lists:foldl(
-        fun({ClientId, ProductKey, DeliveryId, RemQueued}, St) ->
-            case take_ack_in_flight(ProductKey, ClientId, DeliveryId) of
-                counted ->
-                    %% A real PUBACK was confirmed applied at core exactly
-                    %% once: count it here (device node) and free the slot.
-                    emqx_bcast_metrics:qos1_acked(),
-                    refill(ProductKey, ClientId, RemQueued, Shard, St);
-                _ ->
-                    %% No matching window entry: an auto-ack (QoS0 path)
-                    %% or stale confirmation. Do not count; still advance
-                    %% the client when the core says more is queued.
-                    refill(ProductKey, ClientId, RemQueued, Shard, St)
-            end
+        fun
+            ({ClientId, ProductKey, {duplicate, DeliveryId}, RemQueued}, St) ->
+                Taken = take_ack_in_flight(ProductKey, ClientId, DeliveryId),
+                More = RemQueued =:= true orelse (RemQueued =:= unknown andalso Taken =:= counted),
+                refill(ProductKey, ClientId, More, Shard, St);
+            ({ClientId, ProductKey, DeliveryId, RemQueued}, St) ->
+                case take_ack_in_flight(ProductKey, ClientId, DeliveryId) of
+                    counted -> emqx_bcast_metrics:qos1_acked();
+                    false -> ok
+                end,
+                refill(ProductKey, ClientId, RemQueued, Shard, St)
         end,
         State,
         Pairs
@@ -1051,6 +1052,30 @@ handle_info({'DOWN', Ref, process, Pid, _Reason}, State) ->
         error ->
             {noreply, State}
     end;
+handle_info(retry_capped, State = #state{shard = Shard, capped = Capped}) ->
+    Slots = ?CLAIM_ROUND_CAP - claim_round_count(Shard),
+    case Slots > 0 andalso not State#state.pools_restarting of
+        false ->
+            erlang:send_after(?FLUSH_FAIL_BACKOFF_MS, self(), retry_capped),
+            {noreply, State};
+        true ->
+            Batch = lists:sublist(maps:keys(Capped), min(Slots, ?FLUSH_MAX_ENTRIES)),
+            State1 = lists:foldl(
+                fun({PK, DN} = Key, St) ->
+                    case row_rearm_at(?TAB_STATE(Shard), Key) of
+                        {_, Origin} when Origin =:= cap; Origin =:= restage ->
+                            reclaim_online(PK, DN, Shard, St);
+                        _ ->
+                            St
+                    end
+                end,
+                State,
+                Batch
+            ),
+            Rest = maps:without(Batch, Capped),
+            map_size(Rest) > 0 andalso erlang:send_after(?FLUSH_MS, self(), retry_capped),
+            {noreply, State1#state{capped = Rest}}
+    end;
 handle_info(sweep_stale_claims, State = #state{pools_restarting = false}) ->
     %% Release claim rounds whose async result never came back (dropped
     %% emqx_rpc cast, core node down, claim worker killed between submit
@@ -1154,8 +1179,10 @@ note_claim_deferred(Shard, ProductKey, ClientId, Origin, PendingRow) ->
     Now = erlang:system_time(millisecond),
     Mark = {Now, Origin},
     case ets:lookup(Tab, Key) of
-        [#bcast_client_state{rearm_at = {Last, _}}] when
-            is_integer(Last), Now - Last < ?REARM_MIN_INTERVAL_MS
+        [#bcast_client_state{rearm_at = {Last, Previous}}] when
+            not (Origin =:= cap andalso Previous =:= residual),
+            is_integer(Last),
+            Now - Last < ?REARM_MIN_INTERVAL_MS
         ->
             ok;
         [#bcast_client_state{rearm_at = Current}] ->
@@ -1555,12 +1582,6 @@ local_channel(DeviceName) ->
 claim_row(Shard, Row, State) ->
     case claim_round_count(Shard) >= ?CLAIM_ROUND_CAP of
         true ->
-            %% Claim-round cap reached (core server pool backpressure): this
-            %% round cannot be submitted now. Remember the client so the sweep
-            %% retries it once the cap has headroom - leaving it idle with no
-            %% follow-up is a lost wakeup, because the promoter trigger is
-            %% one-shot and an idle row (empty window) is never re-armed by
-            %% the stale-claim sweep.
             _ = note_claim_deferred(
                 Shard,
                 Row#bcast_client_state.product_key,
@@ -1568,7 +1589,15 @@ claim_row(Shard, Row, State) ->
                 cap,
                 Row
             ),
-            State;
+            Capped = State#state.capped,
+            case map_size(Capped) < ?CLAIM_ROUND_CAP of
+                true ->
+                    map_size(Capped) =:= 0 andalso
+                        erlang:send_after(?FLUSH_MS, self(), retry_capped),
+                    State#state{capped = Capped#{Row#bcast_client_state.key => true}};
+                false ->
+                    State
+            end;
         false ->
             Tag = next_claim_tag(),
             Restage = row_restage(Row),
@@ -2362,6 +2391,8 @@ mark_ack_in_flight(ProductKey, ClientId, DeliveryId) ->
                         {#bcast_client_state.inflight, [{DeliveryId, {true, Now}} | Rest]}
                     ),
                     true;
+                {value, {DeliveryId, {true, _}}, _} ->
+                    pending;
                 _ ->
                     false
             end;
@@ -2396,7 +2427,8 @@ take_ack_in_flight(ProductKey, ClientId, DeliveryId) ->
 %%--------------------------------------------------------------------
 
 %% Pairs: [{ClientId, ProductKey, DeliveryId, RemQueued}]
--spec ack_applied([{binary(), binary(), binary(), boolean()}]) -> ok.
+-spec ack_applied([{binary(), binary(), binary() | {duplicate, binary()}, boolean() | unknown}]) ->
+    ok.
 ack_applied(Pairs) ->
     lists:foreach(
         fun({Shard, Sub}) ->
@@ -2414,7 +2446,7 @@ deliver_results_remote(Shard, Results, Marks) ->
     ok.
 
 group_ack_pairs(Pairs) ->
-    lists:foldl(
+    lists:foldr(
         fun(Pair = {ClientId, ProductKey, _Did, _Rem}, Acc) ->
             Shard = shard_of(ProductKey, ClientId),
             case lists:keyfind(Shard, 1, Acc) of
@@ -2452,11 +2484,6 @@ sweep_stale_marks(State) ->
                         _ -> C + 1
                     end,
                 RAcc1 =
-                    %% Idle rows carrying a deferred-claim mark: the sweep is
-                    %% the only thing that revisits them, so it hands the
-                    %% whole set to drain_deferred_claims/3 below. Rows with a
-                    %% round in flight are skipped - their own path re-arms
-                    %% them.
                     case {Row#bcast_client_state.rearm_at, Row#bcast_client_state.claim} of
                         {{RearmTs, _Origin}, undefined} when is_integer(RearmTs) ->
                             [

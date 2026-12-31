@@ -53,6 +53,11 @@ init_per_testcase(_TestCase, Config0) ->
     [{pool_name, PoolName} | Config1].
 
 end_per_testcase(_TestCase, Config) ->
+    meck:unload(),
+    _ = [
+        persistent_term:erase(K)
+     || {K = {emqx_s3_client, list_buckets, _, _, _}, _} <- persistent_term:get()
+    ],
     ok = emqx_s3_client_http:stop_pool(?config(pool_name, Config)).
 
 %%--------------------------------------------------------------------
@@ -161,9 +166,131 @@ t_no_credentials(Config) ->
         emqx_s3_client:put_object(Client, ?config(key, Config), <<>>)
     ).
 
+-doc "A health check against an S3 server asks for at most one bucket.".
+t_get_status(Config) ->
+    ok = mock_http_responses(#{}),
+    ?assertEqual(connected, emqx_s3_client:get_status(client_config(Config))),
+    ?assertEqual(connected, emqx_s3_client:get_status(client_config(Config))),
+    ?assertEqual([bounded, bounded], list_buckets_requests()).
+
+-doc """
+When the server answers `501 NotImplemented` to `max-buckets`, as Cloudflare R2 does, the health
+check lists buckets without it and keeps doing so for that endpoint.
+""".
+t_get_status_max_buckets_not_implemented(Config) ->
+    ok = mock_http_responses(#{bounded => r2_max_buckets_response()}),
+    ?assertEqual(connected, emqx_s3_client:get_status(client_config(Config))),
+    ?assertEqual([bounded, unbounded], list_buckets_requests()),
+    ?assertEqual(connected, emqx_s3_client:get_status(client_config(Config))),
+    ?assertEqual([unbounded], list_buckets_requests()).
+
+-doc """
+When the server answers `400` to `max-buckets`, the health check lists buckets without it and
+keeps doing so for that endpoint.
+""".
+t_get_status_max_buckets_bad_request(Config) ->
+    ok = mock_http_responses(#{bounded => invalid_argument_response()}),
+    ?assertEqual(connected, emqx_s3_client:get_status(client_config(Config))),
+    ?assertEqual(connected, emqx_s3_client:get_status(client_config(Config))),
+    ?assertEqual([bounded, unbounded, unbounded], list_buckets_requests()).
+
+-doc """
+When the listing without `max-buckets` fails too, the health check reports that error, and the
+next health check asks for one bucket again.
+""".
+t_get_status_max_buckets_not_implemented_list_fails(Config) ->
+    ok = mock_http_responses(#{
+        bounded => r2_max_buckets_response(),
+        unbounded => access_denied_response()
+    }),
+    ?assertMatch(
+        {disconnected, <<"AWS error: AccessDenied: Access Denied">>},
+        emqx_s3_client:get_status(client_config(Config))
+    ),
+    ?assertMatch(
+        {disconnected, <<"AWS error: AccessDenied: Access Denied">>},
+        emqx_s3_client:get_status(client_config(Config))
+    ),
+    ?assertEqual([bounded, unbounded, bounded, unbounded], list_buckets_requests()).
+
+-doc "An error other than 400 or 501 is reported without a second request.".
+t_get_status_bounded_list_fails(Config) ->
+    ok = mock_http_responses(#{bounded => access_denied_response()}),
+    ?assertMatch(
+        {disconnected, <<"AWS error: AccessDenied: Access Denied">>},
+        emqx_s3_client:get_status(client_config(Config))
+    ),
+    ?assertEqual([bounded], list_buckets_requests()).
+
 %%--------------------------------------------------------------------
 %% Helpers
 %%--------------------------------------------------------------------
+
+client_config(Config) ->
+    emqx_s3_profile_conf:client_config(profile_config(Config), ?config(pool_name, Config)).
+
+%% Replaces the responses to ListBuckets requests, by kind: `bounded' (with `max-buckets')
+%% or `unbounded'. Other requests, and kinds without a response, reach the S3 server.
+mock_http_responses(Responses) ->
+    ok = meck:new(emqx_s3_client_http, [passthrough, no_history]),
+    ok = meck:expect(
+        emqx_s3_client_http,
+        request,
+        fun(Url, Method, Headers, Body, Timeout, HttpClient) ->
+            Kind = list_buckets_request_kind(Method, Url),
+            Kind =/= undefined andalso (self() ! {list_buckets_request, Kind}),
+            case maps:find(Kind, Responses) of
+                {ok, Response} ->
+                    Response;
+                error ->
+                    meck:passthrough([Url, Method, Headers, Body, Timeout, HttpClient])
+            end
+        end
+    ).
+
+list_buckets_request_kind(get, Url) ->
+    case uri_string:parse(iolist_to_binary(Url)) of
+        #{path := Path, query := Query} when Path =:= <<"/">>; Path =:= <<>> ->
+            case lists:keymember(<<"max-buckets">>, 1, uri_string:dissect_query(Query)) of
+                true -> bounded;
+                false -> unbounded
+            end;
+        #{path := Path} when Path =:= <<"/">>; Path =:= <<>> ->
+            unbounded;
+        #{} ->
+            undefined
+    end;
+list_buckets_request_kind(_Method, _Url) ->
+    undefined.
+
+list_buckets_requests() ->
+    receive
+        {list_buckets_request, Kind} -> [Kind | list_buckets_requests()]
+    after 0 -> []
+    end.
+
+r2_max_buckets_response() ->
+    error_response(
+        501,
+        <<"NotImplemented">>,
+        <<"ListBuckets search parameter max-buckets not implemented">>
+    ).
+
+invalid_argument_response() ->
+    error_response(400, <<"InvalidArgument">>, <<"Unknown parameter max-buckets">>).
+
+access_denied_response() ->
+    error_response(403, <<"AccessDenied">>, <<"Access Denied">>).
+
+error_response(Status, Code, Message) ->
+    Body = iolist_to_binary([
+        <<"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>">>,
+        Code,
+        <<"</Code><Message>">>,
+        Message,
+        <<"</Message></Error>">>
+    ]),
+    {ok, {{Status, undefined}, [{"content-type", "application/xml"}], Body}}.
 
 client(Config) ->
     Bucket = ?config(bucket, Config),

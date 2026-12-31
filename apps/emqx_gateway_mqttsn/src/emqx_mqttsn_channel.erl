@@ -1007,6 +1007,7 @@ handle_in(SubPkt = ?SN_SUBSCRIBE_MSG(_, MsgId, _), Channel) ->
         emqx_utils:pipeline(
             [
                 fun preproc_subs_type/2,
+                fun parse_topic_filter/2,
                 fun check_subscribe_authz/2,
                 fun run_client_subs_hook/2,
                 fun do_subscribe/2
@@ -1420,12 +1421,25 @@ preproc_subs_type(
 ) ->
     {error, ?SN_RC_NOT_SUPPORTED}.
 
+parse_topic_filter({TopicId, TopicName, QoS}, Channel) ->
+    case emqx_gateway_utils:parse_topic_filter(TopicName, #{qos => QoS}) of
+        {ok, {TopicFilter, SubOpts}} ->
+            {ok, {TopicId, TopicFilter, SubOpts}, Channel};
+        {error, invalid_topic_filter} ->
+            ?SLOG(warning, #{
+                msg => "invalid_topic_filter",
+                topic_name => TopicName
+            }),
+            {error, ?SN_RC_NOT_SUPPORTED}
+    end.
+
 check_subscribe_authz(
-    {_TopicId, TopicName, QoS},
+    {_TopicId, TopicFilter, #{qos := QoS}},
     Channel = #channel{ctx = Ctx, clientinfo = ClientInfo}
 ) ->
     Action = ?AUTHZ_SUBSCRIBE(QoS),
-    case emqx_gateway_ctx:authorize(Ctx, ClientInfo, Action, TopicName) of
+    RealTopicFilter = emqx_topic:get_shared_real_topic(TopicFilter),
+    case emqx_gateway_ctx:authorize(Ctx, ClientInfo, Action, RealTopicFilter) of
         allow ->
             {ok, Channel};
         _ ->
@@ -1433,20 +1447,19 @@ check_subscribe_authz(
     end.
 
 run_client_subs_hook(
-    {TopicId, TopicName, QoS},
+    {TopicId, TopicFilter, SubOpts},
     Channel = #channel{
         ctx = Ctx,
         clientinfo = ClientInfo
     }
 ) ->
-    {TopicName1, SubOpts0} = emqx_topic:parse(TopicName),
-    TopicFilters = [{TopicName1, SubOpts0#{qos => QoS}}],
+    TopicFilters = [{TopicFilter, SubOpts}],
     emqx_gateway_ctx:metrics_inc(Ctx, 'client.subscribe'),
     case emqx_hooks:'client.subscribe'(ClientInfo, #{}, TopicFilters) of
         [] ->
             ?SLOG(warning, #{
                 msg => "skip_to_subscribe",
-                topic_name => TopicName,
+                topic_name => emqx_topic:maybe_format_share(TopicFilter),
                 reason => "'client.subscribe' filtered it"
             }),
             {error, ?SN_RC2_EXCEED_LIMITATION};
