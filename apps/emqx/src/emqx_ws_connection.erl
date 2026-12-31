@@ -263,7 +263,7 @@ websocket_init([ConnInfo, Opts]) ->
         init_connection(ConnInfo, Opts)
     catch
         Class:Reason:Stacktrace ->
-            raise_scrubbed(Class, Reason, Stacktrace)
+            emqx_utils_scrub:raise(Class, Reason, Stacktrace)
     end.
 
 init_connection(
@@ -390,7 +390,7 @@ websocket_handle(Frame, State) ->
         handle_ws_frame(Frame, State)
     catch
         Class:Reason:Stacktrace ->
-            raise_scrubbed(Class, Reason, Stacktrace)
+            emqx_utils_scrub:raise(Class, Reason, Stacktrace)
     end.
 
 handle_ws_frame({binary, Data}, State) ->
@@ -412,7 +412,7 @@ websocket_info(Info, State) ->
         handle_ws_info(Info, State)
     catch
         Class:Reason:Stacktrace ->
-            raise_scrubbed(Class, Reason, Stacktrace)
+            emqx_utils_scrub:raise(Class, Reason, Stacktrace)
     end.
 
 handle_ws_info({call, From, Req}, State) ->
@@ -433,17 +433,6 @@ handle_ws_info({stop, Reason}, State) ->
     {[{shutdown, Reason}], State};
 handle_ws_info(Info, State) ->
     handle_info(Info, State).
-
-%% An exception in a callback makes cowboy end the process with that exception.
-%% Its reason and its stacktrace arguments can hold the connection state, and
-%% with it client data. Keep their shape only.
--spec raise_scrubbed(error | exit | throw, term(), list()) -> no_return().
-raise_scrubbed(Class, Reason, Stacktrace) ->
-    erlang:raise(
-        Class,
-        emqx_utils_scrub:term(Reason),
-        emqx_utils_scrub:stacktrace(Stacktrace)
-    ).
 
 websocket_close({_, ReasonCode, _Payload}, State) when is_integer(ReasonCode) ->
     websocket_close(ReasonCode, State);
