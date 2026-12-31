@@ -1,0 +1,14 @@
+{
+  "type": "record",
+  "name": "SourceIpQuota",
+  "fields": [
+    {"name": "max_connections", "type": "int", "default": 100},
+    {"name": "call_timeout_ms", "type": "int", "default": 1000},
+    {"name": "allow_list", "default": [], "type": {
+      "type": "array", "items": {"type": "record", "name": "Override", "fields": [
+        {"name": "cidr", "type": "string"},
+        {"name": "max_connections", "type": "int", "doc": "Zero means unlimited"}
+      ]}
+    }}
+  ]
+}
