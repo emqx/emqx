@@ -131,7 +131,9 @@ transformation(Name, Operations0, Overrides) ->
     emqx_utils_maps:deep_merge(Default, Overrides).
 
 normalize_operation({K, V}) ->
-    #{<<"key">> => bin(K), <<"value">> => bin(V)}.
+    #{<<"key">> => bin(K), <<"value">> => bin(V)};
+normalize_operation(#{} = Operation) ->
+    Operation.
 
 dummy_operation() ->
     topic_operation(<<"concat([topic, '/', payload.t])">>).
@@ -1773,6 +1775,120 @@ assert_missing_operation_key_error(Error) ->
         Error
     ),
     ?assertEqual(nomatch, re:run(Error, "converter_crashed|stacktrace"), Error),
+    ok.
+
+%% https://github.com/emqx/emqx/issues/20248
+-doc """
+An operation key with the wrong type is rejected across config merge, CLI config
+load, and the transformation REST API without changing existing transformations
+or reporting a converter crash.
+""".
+t_put_configs_invalid_operation_key(_Config) ->
+    {201, _} = insert(transformation(<<"existing">>, [dummy_operation()])),
+    Before = emqx_message_transformation:list(),
+    RawBefore = emqx_conf_cli:get_config_namespaced(?global_ns, <<"message_transformation">>),
+    lists:foreach(
+        fun(KeyLiteral) ->
+            Conf = invalid_operation_key_hocon(KeyLiteral),
+            assert_put_configs_invalid_operation_key(Conf, Before),
+            assert_load_config_invalid_operation_key(Conf, Before),
+            ?assertEqual(
+                RawBefore,
+                emqx_conf_cli:get_config_namespaced(?global_ns, <<"message_transformation">>)
+            )
+        end,
+        [<<"42">>, <<"[]">>, <<"[\"payload\", \"x\"]">>]
+    ),
+    lists:foreach(
+        fun(Key) ->
+            {400, #{<<"code">> := <<"BAD_REQUEST">>, <<"message">> := Error}} = insert(
+                transformation(<<"invalid">>, [#{<<"key">> => Key, <<"value">> => <<"1">>}])
+            ),
+            ?assertMatch(
+                #{
+                    <<"kind">> := <<"validation_error">>,
+                    <<"path">> := <<"root.operations.1.key">>,
+                    <<"reason">> := #{<<"expected">> := <<"string">>}
+                },
+                Error
+            ),
+            ?assertNot(maps:is_key(<<"stacktrace">>, Error)),
+            ?assertNot(maps:is_key(<<"exception">>, Error)),
+            ?assertEqual(Before, emqx_message_transformation:list()),
+            ?assertEqual(
+                RawBefore,
+                emqx_conf_cli:get_config_namespaced(?global_ns, <<"message_transformation">>)
+            )
+        end,
+        [42, [], [<<"payload">>, <<"x">>]]
+    ),
+    ok.
+
+invalid_operation_key_hocon(KeyLiteral) ->
+    iolist_to_binary([
+        ~"""
+        message_transformation {
+            transformations = [{
+                name = invalid
+                topics = ["t/#"]
+                failure_action = drop
+                operations = [{key =
+        """,
+        <<" ">>,
+        KeyLiteral,
+        ~"""
+        , value = "1"}]
+            }]
+        }
+        """
+    ]).
+
+assert_put_configs_invalid_operation_key(Conf, Before) ->
+    Path = emqx_mgmt_api_test_util:api_path(["configs?mode=merge"]),
+    Headers = [emqx_mgmt_api_test_util:auth_header_()],
+    {ok, {{_, 400, _}, _, Body}} = httpc:request(
+        put, {Path, Headers, "text/plain", Conf}, [], [{body_format, binary}]
+    ),
+    #{<<"errors">> := #{<<"message_transformation">> := RootError}} =
+        emqx_utils_json:decode(Body),
+    %% Root-stage errors may be compacted by conf CLI before reaching the API.
+    Error =
+        case RootError of
+            [E] -> E;
+            #{} = E -> E
+        end,
+    ?assertMatch(
+        #{
+            <<"kind">> := <<"validation_error">>,
+            <<"path">> := <<"message_transformation.transformations.1.operations.1.key">>,
+            <<"reason">> := #{<<"expected">> := <<"string">>}
+        },
+        Error
+    ),
+    ?assertNot(maps:is_key(<<"stacktrace">>, Error)),
+    ?assertNot(maps:is_key(<<"exception">>, Error)),
+    ?assertEqual(Before, emqx_message_transformation:list()),
+    ok.
+
+assert_load_config_invalid_operation_key(Conf, Before) ->
+    {error, [{<<"message_transformation">>, RootError}]} =
+        emqx_conf_cli:load_config(?global_ns, Conf, #{mode => merge}),
+    Error =
+        case RootError of
+            [E] -> E;
+            #{} = E -> E
+        end,
+    ?assertMatch(
+        #{
+            kind := validation_error,
+            path := "message_transformation.transformations.1.operations.1.key",
+            reason := #{expected := <<"string">>}
+        },
+        Error
+    ),
+    ?assertNot(maps:is_key(stacktrace, Error)),
+    ?assertNot(maps:is_key(exception, Error)),
+    ?assertEqual(Before, emqx_message_transformation:list()),
     ok.
 
 %% We need to verify that the final `payload' output by the transformations is a binary.
