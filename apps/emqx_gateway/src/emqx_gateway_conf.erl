@@ -372,7 +372,7 @@ import_config(_Namespace, RawConf) ->
     list(atom()),
     emqx_config:update_request(),
     emqx_config:raw_config(),
-    emqx_config_handler:extra_context()
+    emqx_config:cluster_rpc_opts()
 ) ->
     {ok, emqx_config:update_request()} | {error, term()}.
 pre_config_update(Path, UpdateReq, RawConf, ExtraContext) ->

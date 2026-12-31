@@ -59,7 +59,7 @@
     list(atom()),
     update_request(),
     emqx_config:raw_config(),
-    emqx_config_handler:extra_context()
+    emqx_config:cluster_rpc_opts()
 ) ->
     {ok, map() | list()} | {error, term()}.
 pre_config_update(ConfPath, UpdateReq, OldConfig0, ExtraContext) ->
@@ -166,7 +166,11 @@ cluster does not know.
 Only the node that starts the update checks this. Other nodes must apply an update that is already
 in the cluster log.
 """.
--spec check_cluster_support([raw_config()], [raw_config()], emqx_config_handler:extra_context()) ->
+-spec check_cluster_support(
+    [raw_config()],
+    [raw_config()],
+    emqx_config:cluster_rpc_opts() | emqx_config_handler:extra_context()
+) ->
     ok | {error, atom()}.
 check_cluster_support(_NewConfig, _OldConfig, #{kind := ?KIND_REPLICATE}) ->
     ok;
