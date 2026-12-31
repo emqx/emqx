@@ -3,6 +3,7 @@ emqx_coap_schema {
 coap.desc:
 """CoAP gateway settings.
 Use this gateway to connect CoAP devices to EMQX MQTT messaging.
+Shared subscriptions (<code>$share/</code> and <code>$queue/</code>) are not supported and return <code>4.00 Bad Request</code>.
 Protocol references: RFC 7252 and CoAP Pub/Sub draft:
 https://core-wg.github.io/coap-pubsub/draft-ietf-core-pubsub.html"""
 

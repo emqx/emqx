@@ -313,68 +313,20 @@ handle_timeout(_, _, Channel) ->
 handle_call({send_request, Msg}, From, Channel) ->
     Result = call_session(handle_out, {{send_request, From}, Msg}, Channel),
     erlang:setelement(1, Result, noreply);
-handle_call(
-    {subscribe, Topic, SubOpts},
-    _From,
-    Channel = #channel{
-        ctx = Ctx,
-        clientinfo =
-            ClientInfo =
-                #{
-                    clientid := ClientId,
-                    mountpoint := Mountpoint
-                },
-        session = Session
-    }
-) ->
-    Token = maps:get(
-        token,
-        maps:get(sub_props, SubOpts, #{}),
-        <<>>
-    ),
-    NSubOpts = maps:merge(
-        emqx_gateway_utils:default_subopts(),
-        SubOpts
-    ),
-    MountedTopic = emqx_mountpoint:mount(Mountpoint, Topic),
-    _ = emqx_broker:subscribe(MountedTopic, ClientId, NSubOpts),
-
-    _ = run_hooks(
-        Ctx,
-        'session.subscribed',
-        [ClientInfo, MountedTopic, NSubOpts]
-    ),
-    %% Keep the mounted topic for notification matching and REST API listing.
-    SubReq = #{topic => MountedTopic, token => Token, subopts => NSubOpts},
-    NSession = emqx_coap_session:update_subscription(SubReq, Session),
-    {reply, {ok, {MountedTopic, NSubOpts}}, [{event, updated}], Channel#channel{session = NSession}};
-handle_call(
-    {unsubscribe, Topic},
-    _From,
-    Channel = #channel{
-        ctx = Ctx,
-        clientinfo =
-            ClientInfo =
-                #{mountpoint := Mountpoint},
-        session = Session
-    }
-) ->
-    MountedTopic = emqx_mountpoint:mount(Mountpoint, Topic),
-    ok = emqx_broker:unsubscribe(MountedTopic),
-    _ = run_hooks(
-        Ctx,
-        'session.unsubscribed',
-        [ClientInfo, MountedTopic, #{}]
-    ),
-
-    %% modify session state
-    UnSubReq = MountedTopic,
-    TempMsg = #coap_message{type = non},
-    Result = emqx_coap_session:process_subscribe(
-        UnSubReq, TempMsg, #{}, Session
-    ),
-    {NChannel, Replies} = apply_management_observe_update(Result, Channel),
-    {reply, ok, Replies, NChannel};
+handle_call({subscribe, Topic, SubOpts}, _From, Channel) ->
+    case emqx_coap_pubsub_handler:validate_topic_filter(Topic) of
+        ok ->
+            subscribe_from_management(Topic, SubOpts, Channel);
+        {error, _} = Error ->
+            {reply, Error, Channel}
+    end;
+handle_call({unsubscribe, Topic}, _From, Channel) ->
+    case emqx_coap_pubsub_handler:validate_topic_filter(Topic) of
+        ok ->
+            unsubscribe_from_management(Topic, Channel);
+        {error, _} = Error ->
+            {reply, Error, Channel}
+    end;
 handle_call(subscriptions, _From, Channel = #channel{session = Session}) ->
     Subs = emqx_coap_session:info(subscriptions, Session),
     {reply, {ok, maps:to_list(Subs)}, Channel};
@@ -1206,6 +1158,68 @@ apply_observe_update(Result, Channel) ->
             Result1 = maps:remove(observe_cleared_tokens, Result),
             {attach_and_drain_channel_blockwise(Result1, Channel1), Channel1}
     end.
+
+subscribe_from_management(
+    Topic,
+    SubOpts,
+    Channel = #channel{
+        ctx = Ctx,
+        clientinfo =
+            ClientInfo =
+                #{
+                    clientid := ClientId,
+                    mountpoint := Mountpoint
+                },
+        session = Session
+    }
+) ->
+    Token = maps:get(
+        token,
+        maps:get(sub_props, SubOpts, #{}),
+        <<>>
+    ),
+    NSubOpts = maps:merge(
+        emqx_gateway_utils:default_subopts(),
+        SubOpts
+    ),
+    MountedTopic = emqx_mountpoint:mount(Mountpoint, Topic),
+    _ = emqx_broker:subscribe(MountedTopic, ClientId, NSubOpts),
+    _ = run_hooks(
+        Ctx,
+        'session.subscribed',
+        [ClientInfo, MountedTopic, NSubOpts]
+    ),
+    %% Keep the mounted topic for notification matching and REST API listing.
+    SubReq = #{topic => MountedTopic, token => Token, subopts => NSubOpts},
+    NSession = emqx_coap_session:update_subscription(SubReq, Session),
+    {reply, {ok, {MountedTopic, NSubOpts}}, [{event, updated}], Channel#channel{
+        session = NSession
+    }}.
+
+unsubscribe_from_management(
+    Topic,
+    Channel = #channel{
+        ctx = Ctx,
+        clientinfo =
+            ClientInfo =
+                #{mountpoint := Mountpoint},
+        session = Session
+    }
+) ->
+    MountedTopic = emqx_mountpoint:mount(Mountpoint, Topic),
+    ok = emqx_broker:unsubscribe(MountedTopic),
+    _ = run_hooks(
+        Ctx,
+        'session.unsubscribed',
+        [ClientInfo, MountedTopic, #{}]
+    ),
+    UnSubReq = MountedTopic,
+    TempMsg = #coap_message{type = non},
+    Result = emqx_coap_session:process_subscribe(
+        UnSubReq, TempMsg, #{}, Session
+    ),
+    {NChannel, Replies} = apply_management_observe_update(Result, Channel),
+    {reply, ok, Replies, NChannel}.
 
 apply_management_observe_update(Result, Channel) ->
     {Result1, Channel1} = apply_observe_update(Result, Channel),

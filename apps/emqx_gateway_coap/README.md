@@ -3,6 +3,10 @@
 The CoAP gateway implements publish, subscribe, and receive messages as standard
 with [Publish-Subscribe Broker for the CoAP](https://datatracker.ietf.org/doc/html/draft-ietf-core-coap-pubsub-09).
 
+## Limitations
+
+- Shared subscriptions (`$share/<group>/<topic>` and `$queue/<topic>`) are not supported. The gateway rejects a shared subscription request with `4.00 Bad Request`.
+
 ## Quick Start
 
 In EMQX 5.0, CoAP gateway can be configured and enabled through the Dashboard.

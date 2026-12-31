@@ -10,7 +10,7 @@
 -include_lib("emqx/include/emqx_access_control.hrl").
 -include("emqx_coap.hrl").
 
--export([handle_request/4, handle_request/6]).
+-export([handle_request/4, handle_request/6, validate_topic_filter/1]).
 
 -import(emqx_coap_medium, [reply/2, reply/3]).
 -import(emqx_coap_channel, [run_hooks/3]).
@@ -38,8 +38,8 @@ handle_request(
     case check_topic(Method, Path) of
         {ok, Topic} ->
             handle_method(Method, Topic, Msg, Ctx, CInfo, IsConnectionless, Session);
-        _ ->
-            reply({error, bad_request}, <<"invalid topic">>, Msg)
+        {error, Reason} ->
+            reply({error, bad_request}, Reason, Msg)
     end.
 
 handle_method(get, Topic, Msg, Ctx, CInfo, IsConnectionless, Session) ->
@@ -71,18 +71,48 @@ handle_method(_, _, Msg, _, _, _, _) ->
     reply({error, method_not_allowed}, Msg).
 
 check_topic(_Method, []) ->
-    error;
-check_topic(Method, Path) ->
-    Topic = emqx_http_lib:uri_decode(iolist_to_binary(lists:join(<<"/">>, Path))),
-    try emqx_topic:validate(topic_type(Method), Topic) of
-        true -> {ok, Topic}
-    catch
-        error:_ -> error
+    {error, <<"invalid topic">>};
+check_topic(post, Path) ->
+    Topic = decode_topic(Path),
+    case validate_topic(name, Topic) of
+        ok -> {ok, Topic};
+        {error, _} = Error -> Error
+    end;
+check_topic(get, Path) ->
+    Topic = decode_topic(Path),
+    case validate_topic_filter(Topic) of
+        ok -> {ok, Topic};
+        {error, _} = Error -> Error
+    end;
+check_topic(_Method, Path) ->
+    {ok, decode_topic(Path)}.
+
+decode_topic(Path) ->
+    emqx_http_lib:uri_decode(iolist_to_binary(lists:join(<<"/">>, Path))).
+
+-doc "Validate a CoAP subscription topic filter and reject shared subscriptions.".
+-spec validate_topic_filter(emqx_types:topic()) -> ok | {error, binary()}.
+validate_topic_filter(Topic) ->
+    case is_shared_topic_filter(Topic) of
+        true ->
+            {error, <<"shared subscription is not supported">>};
+        false ->
+            validate_topic(filter, Topic)
     end.
 
-%% A publish takes a topic name. A subscribe and an unsubscribe take a topic filter.
-topic_type(post) -> name;
-topic_type(_) -> filter.
+is_shared_topic_filter(<<?SHARE, "/", _/binary>>) ->
+    true;
+is_shared_topic_filter(<<?QUEUE, "/", _/binary>>) ->
+    true;
+is_shared_topic_filter(_) ->
+    false.
+
+validate_topic(Type, Topic) ->
+    try emqx_topic:validate(Type, Topic) of
+        true -> ok
+    catch
+        error:_ -> {error, <<"invalid topic">>}
+    end.
 
 get_sub_opts(Msg) ->
     SubOpts = maps:fold(
