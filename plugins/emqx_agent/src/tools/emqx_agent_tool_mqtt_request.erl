@@ -26,7 +26,7 @@ Context keys:
 Input args:
   topic       => binary()   — topic suffix; combined with topic_prefix
   payload     => json()     — request payload
-  from        => binary()   — publisher identity (optional)
+  from        => binary()   — publisher identity (optional, ignored for agent requests)
   qos         => 0|1|2      — QoS level (optional, default 0)
   timeout_ms  => integer()  — response wait limit in ms (optional, default 5000)
 
@@ -178,11 +178,11 @@ do_request(TopicPrefix, Context, Request) ->
     Args = maps:get(<<"args">>, Request, #{}),
     TopicSuffix = maps:get(<<"topic">>, Args),
     MsgPayload = normalize_payload(maps:get(<<"payload">>, Args, <<>>)),
-    From = maps:get(<<"from">>, Args, <<>>),
     Qos = maps:get(<<"qos">>, Args, 0),
     TimeoutMs = maps:get(<<"timeout_ms">>, Args, ?DEFAULT_TIMEOUT_MS),
 
     RequestTopic = <<TopicPrefix/binary, TopicSuffix/binary>>,
+    From = emqx_agent_tool_helpers:publisher(RequestTopic, Request),
     ResponseScope = maps:get(<<"response_topic_scope">>, Context, <<>>),
     ResponseTopic = emqx_agent_topics:mqtt_response_topic(ResponseScope, new_nonce()),
 

@@ -24,7 +24,7 @@ Context keys:
 Input args (fixed wrapper + configurable payload schema):
   topic   => binary()  — topic suffix; combined with topic_prefix
   payload => json()    — payload value validated by payload_schema
-  from    => binary()  — publisher identity (optional, defaults to id)
+  from    => binary()  — publisher identity (optional, ignored for agent requests)
   qos     => 0 | 1 | 2  — QoS level (optional, default 0)
 
 Lifecycle:
@@ -186,10 +186,10 @@ do_publish(TopicPrefix, PayloadSchema, Request) ->
     Args = maps:get(<<"args">>, Request, #{}),
     TopicSuffix = maps:get(<<"topic">>, Args),
     Payload = maps:get(<<"payload">>, Args),
-    From = maps:get(<<"from">>, Args, <<>>),
     Qos = maps:get(<<"qos">>, Args, 0),
 
     FullTopic = <<TopicPrefix/binary, TopicSuffix/binary>>,
+    From = emqx_agent_tool_helpers:publisher(FullTopic, Request),
 
     case emqx_agent_oai_tool_value:validate_value(PayloadSchema, Payload) of
         ok ->

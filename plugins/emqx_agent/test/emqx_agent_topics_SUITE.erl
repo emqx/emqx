@@ -11,6 +11,15 @@
 
 all() -> emqx_common_test_helpers:all(?MODULE).
 
+-doc "Only pipelines and client IDs that fit one literal topic level can call the agent.".
+t_request_publishers(_Config) ->
+    ?assert(emqx_agent_topics:is_valid_publisher(emqx_agent_pipeline)),
+    ?assert(emqx_agent_topics:is_valid_publisher(<<"device42">>)),
+    lists:foreach(
+        fun(From) -> ?assertNot(emqx_agent_topics:is_valid_publisher(From), From) end,
+        [<<>>, <<"a/b">>, <<"a+b">>, <<"a#b">>, bridge, http_api, other]
+    ).
+
 -doc "Check that request and response topics preserve each field independently.".
 t_cap_topics(_Config) ->
     lists:foreach(

@@ -22,6 +22,7 @@
 -include_lib("emqx/include/emqx.hrl").
 
 -define(PROVIDER_NAME, <<"test-llm">>).
+-define(PUBLISHER, emqx_agent_pipeline).
 -define(BAD_PROVIDER_NAME, <<"bad-test-llm">>).
 -define(LLM_TIMEOUT, 60_000).
 -define(SHORT_TIMEOUT, 5_000).
@@ -32,6 +33,8 @@
 %% Pure SSE parser tests run without any LLM — they are always included.
 %% LLM integration tests require API key and are skipped when it is absent.
 -define(PARSER_TESTS, [
+    t_session_owners,
+    t_client_session_reply,
     t_sse_parser_simple_content,
     t_sse_parser_finish_reason_not_overwritten_by_null,
     t_sse_parser_tool_call_argument_fragments,
@@ -241,7 +244,7 @@ t_failed_sessions_are_not_restarted(_Config) ->
     %% The request has no fields other than its type, so each session fails on it.
     Payload = emqx_utils_json:encode(#{<<"type">> => <<"request">>}),
     lists:foreach(
-        fun(_) -> _ = emqx_broker:publish(emqx_message:make(?MODULE, 0, Topic, Payload)) end,
+        fun(_) -> _ = emqx_broker:publish(emqx_message:make(?PUBLISHER, 0, Topic, Payload)) end,
         lists:seq(1, 30)
     ),
     ?assertEqual(ok, wait_no_sessions(50)),
@@ -435,7 +438,7 @@ t_persistent_keeps_session(Config) ->
     _Final1 = recv_final(Config),
 
     Sid = ?config(sid, Config),
-    Pid = emqx_agent_session:whereis(Sid),
+    Pid = emqx_agent_session:whereis({?PUBLISHER, Sid}),
     ?assertNotEqual(undefined, Pid),
     Ref = monitor(process, Pid),
 
@@ -480,7 +483,7 @@ t_persistent_compacts_history(Config) ->
     ),
     _Final2 = recv_final(Config),
 
-    {ok, #{messages := History}} = emqx_agent_session:inspect(?config(sid, Config)),
+    {ok, #{messages := History}} = emqx_agent_session:inspect({?PUBLISHER, ?config(sid, Config)}),
     ?assertMatch(
         [
             #{<<"role">> := <<"system">>},
@@ -537,7 +540,9 @@ t_persistent_request_iterations_reset_per_request(Config) ->
 
     Final1 = recv_final(Config),
     assert_final(Final1),
-    {ok, #{request_iterations := Iter1}} = emqx_agent_session:inspect(?config(sid, Config)),
+    {ok, #{request_iterations := Iter1}} = emqx_agent_session:inspect(
+        {?PUBLISHER, ?config(sid, Config)}
+    ),
     ?assert(Iter1 >= 2),
 
     publish_in(
@@ -556,7 +561,7 @@ t_persistent_request_iterations_reset_per_request(Config) ->
     Final2 = recv_final(Config),
     assert_final(Final2),
     {ok, #{messages := History, request_iterations := Iter2}} =
-        emqx_agent_session:inspect(?config(sid, Config)),
+        emqx_agent_session:inspect({?PUBLISHER, ?config(sid, Config)}),
     ?assertEqual(1, Iter2),
     ?assert(length(History) > 4),
     ?assert(maps:get(<<"iterations">>, maps:get(<<"usage">>, Final2)) > Iter2),
@@ -580,7 +585,7 @@ t_explicit_stop_terminates_session(Config) ->
     _Final = recv_final(Config),
 
     Sid = ?config(sid, Config),
-    Pid = emqx_agent_session:whereis(Sid),
+    Pid = emqx_agent_session:whereis({?PUBLISHER, Sid}),
     ?assertNotEqual(undefined, Pid),
     Ref = monitor(process, Pid),
 
@@ -681,7 +686,7 @@ t_request_while_busy_is_queued(Config) ->
     assert_final(Final2),
 
     Sid = ?config(sid, Config),
-    Pid = emqx_agent_session:whereis(Sid),
+    Pid = emqx_agent_session:whereis({?PUBLISHER, Sid}),
     ?assertNotEqual(undefined, Pid),
     Ref = monitor(process, Pid),
     publish_in(Config, #{<<"type">> => <<"stop">>}),
@@ -696,9 +701,59 @@ t_request_while_busy_is_queued(Config) ->
 %% session process to be created.
 t_non_session_topic_ignored(Config) ->
     Sid = ?config(sid, Config),
-    Msg = emqx_message:make(?MODULE, 0, <<"unrelated/topic">>, <<"hello">>),
+    Msg = emqx_message:make(?PUBLISHER, 0, <<"unrelated/topic">>, <<"hello">>),
     emqx_broker:publish(Msg),
-    ?assertEqual(undefined, emqx_agent_session:whereis(Sid)).
+    ?assertEqual(undefined, emqx_agent_session:whereis({?PUBLISHER, Sid})).
+
+-doc "Only the publisher that owns a session can stop it on the shared input topic.".
+t_session_owners(Config) ->
+    Sid = ?config(sid, Config),
+    Owners = [<<"a">>, <<"b">>, emqx_agent_pipeline],
+    %% Start each session through the hook without forwarding the request to a provider.
+    Sessions = lists:map(
+        fun(From) ->
+            Key = {From, Sid},
+            Payload = emqx_utils_json:encode(request(Config, #{<<"persistent">> => true})),
+            Msg = emqx_message:make(From, 0, in_topic(Sid), Payload),
+            {ok, Msg} = emqx_agent_session:on_message_publish(Msg),
+            Pid = emqx_agent_session:whereis(Key),
+            ?assert(is_pid(Pid)),
+            {From, Pid}
+        end,
+        Owners
+    ),
+    lists:foreach(
+        fun({From, Pid}) ->
+            ?assertMatch({ok, _}, emqx_agent_session:inspect({From, Sid})),
+            Ref = monitor(process, Pid),
+            Stop = emqx_utils_json:encode(#{<<"type">> => <<"stop">>}),
+            _ = emqx_broker:publish(emqx_message:make(From, 0, in_topic(Sid), Stop)),
+            receive
+                {'DOWN', Ref, process, Pid, normal} -> ok
+            after ?SHORT_TIMEOUT ->
+                ct:fail({session_not_stopped, From})
+            end
+        end,
+        Sessions
+    ).
+
+-doc "Session errors use the publisher's reply topic and preserve the original SID.".
+t_client_session_reply(Config) ->
+    Sid = ?config(sid, Config),
+    Topic = <<"$sess/out/client1/", Sid/binary>>,
+    ok = emqx:subscribe(Topic),
+    Payload = emqx_utils_json:encode(request(Config, #{<<"provider_name">> => <<"missing">>})),
+    _ = emqx_broker:publish(emqx_message:make(<<"client1">>, 0, in_topic(Sid), Payload)),
+    receive
+        #deliver{topic = Received, message = #message{payload = Reply}} ->
+            ?assertEqual(Topic, Received),
+            ?assertMatch(
+                #{<<"sid">> := Sid, <<"type">> := <<"error">>}, emqx_utils_json:decode(Reply)
+            )
+    after ?SHORT_TIMEOUT ->
+        ct:fail(no_session_reply)
+    end,
+    ok = emqx:unsubscribe(Topic).
 
 %%--------------------------------------------------------------------
 %% Helpers
@@ -732,7 +787,7 @@ publish_in(Config, Msg) ->
     Sid = ?config(sid, Config),
     Payload = emqx_utils_json:encode(Msg),
     emqx_broker:publish(
-        emqx_message:make(?MODULE, 0, in_topic(Sid), Payload)
+        emqx_message:make(?PUBLISHER, 0, in_topic(Sid), Payload)
     ).
 
 %% Wait for a `final` frame, transparently skipping `intermediate` chunks
@@ -791,7 +846,7 @@ wait_for_session(Sid) ->
 wait_for_session(_Sid, 0) ->
     ct:fail("session never started");
 wait_for_session(Sid, N) ->
-    case emqx_agent_session:whereis(Sid) of
+    case emqx_agent_session:whereis({?PUBLISHER, Sid}) of
         undefined ->
             timer:sleep(100),
             wait_for_session(Sid, N - 1);
@@ -801,7 +856,7 @@ wait_for_session(Sid, N) ->
 
 stop_persistent_session(Config) ->
     Sid = ?config(sid, Config),
-    Pid = emqx_agent_session:whereis(Sid),
+    Pid = emqx_agent_session:whereis({?PUBLISHER, Sid}),
     ?assertNotEqual(undefined, Pid),
     Ref = monitor(process, Pid),
     publish_in(Config, #{<<"type">> => <<"stop">>}),

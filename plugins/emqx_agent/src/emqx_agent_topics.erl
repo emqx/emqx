@@ -10,9 +10,11 @@
     evt_topic/1,
     sess_in_topic/1,
     sess_out_topic/1,
+    is_valid_publisher/1,
     cap_request_topic/3,
     parse_cap_request_topic/1,
     cap_response_topic/3,
+    cap_response_topic/4,
     mqtt_response_prefix/0,
     mqtt_response_topic/2,
     pipe_events_topic/2,
@@ -25,6 +27,14 @@ evt_topic(Suffix) ->
 sess_in_topic(Sid) ->
     <<?AGENT_SESS_IN_PREFIX/binary, Sid/binary>>.
 
+-spec is_valid_publisher(atom() | binary()) -> boolean().
+is_valid_publisher(ClientId) when is_binary(ClientId) ->
+    ClientId =/= <<>> andalso binary:match(ClientId, [<<"/">>, <<"+">>, <<"#">>]) =:= nomatch;
+is_valid_publisher(From) ->
+    From =:= emqx_agent_pipeline.
+
+sess_out_topic({From, Sid}) ->
+    <<?AGENT_SESS_OUT_PREFIX/binary, (publisher_prefix(From))/binary, Sid/binary>>;
 sess_out_topic(Sid) ->
     <<?AGENT_SESS_OUT_PREFIX/binary, Sid/binary>>.
 
@@ -33,6 +43,13 @@ cap_request_topic(Type, ToolId, ReqId) ->
 
 cap_response_topic(Type, ToolId, ReqId) ->
     cap_topic(<<"response">>, Type, ToolId, ReqId).
+
+-spec cap_response_topic(binary(), binary(), atom() | binary(), binary()) -> binary().
+cap_response_topic(Type, ToolId, From, ReqId) ->
+    cap_topic(<<"response">>, Type, ToolId, publisher_prefix(From), ReqId).
+
+publisher_prefix(emqx_agent_pipeline) -> <<>>;
+publisher_prefix(ClientId) -> <<ClientId/binary, "/">>.
 
 -doc "Return the original type, tool ID, and request ID from a canonical request topic.".
 -spec parse_cap_request_topic(binary()) -> {ok, binary(), binary(), binary()} | error.
@@ -61,6 +78,9 @@ req_id_from_cap_response_topic(Topic) ->
     end.
 
 cap_topic(Direction, Type, ToolId, ReqId) ->
+    cap_topic(Direction, Type, ToolId, <<>>, ReqId).
+
+cap_topic(Direction, Type, ToolId, Prefix, ReqId) ->
     iolist_to_binary([
         ?AGENT_CAP_PREFIX,
         uri_string:quote(Type),
@@ -69,6 +89,7 @@ cap_topic(Direction, Type, ToolId, ReqId) ->
         "/",
         Direction,
         "/",
+        Prefix,
         uri_string:quote(ReqId)
     ]).
 
