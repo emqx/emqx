@@ -123,7 +123,9 @@ unrestricted_admin_operations() ->
             {path_to_bin(Path), Method, Mod}
          || {Mod, Method, OperationId} <- emqx_dashboard_rbac:unrestricted_admin_handlers(),
             Path <- Mod:paths(),
-            maps:get('operationId', Mod:schema(Path)) =:= OperationId
+            #{'operationId' := Id} = Schema <- [Mod:schema(Path)],
+            Id =:= OperationId,
+            is_map_key(Method, Schema)
         ])
     catch
         _:_ -> []

@@ -493,13 +493,11 @@ path declares. A path that declares a list of scopes appears under each of them.
 The reference must also name the operations that a scope alone does not grant.
 """.
 t_scopes_doc_lists_each_declared_scope(Config) ->
-    Script = filename:join(
-        [emqx_common_test_helpers:proj_root(), "scripts", "gen-api-scopes-doc.escript"]
-    ),
     LibDir = filename:dirname(code:lib_dir(emqx)),
-    Doc = filename:join(?config(priv_dir, Config), "api-scopes.md"),
-    Output = os:cmd(lists:flatten(lists:join(" ", ["escript", Script, LibDir, Doc]))),
-    ?assertMatch({ok, _}, file:read_file(Doc), Output),
+    %% The output path has a space, as a build directory can have one.
+    Doc = filename:join([?config(priv_dir, Config), "scope reference", "api-scopes.md"]),
+    ok = filelib:ensure_dir(Doc),
+    ?assertMatch({0, _Output}, gen_scopes_doc(LibDir, Doc)),
     {ok, Content} = file:read_file(Doc),
     Rows = scopes_doc_rows(Content),
     Expected = [
@@ -555,23 +553,62 @@ t_scopes_doc_lists_each_declared_scope(Config) ->
         ],
         lists:sort([{Scope, Path} || {Scope, Path, <<"emqx_retainer_api">>} <- Rows])
     ),
-    %% Each handler of the list has at least one row. Two handlers of a module
-    %% can share a method, and one handler can serve several paths.
-    Handlers = emqx_dashboard_rbac:unrestricted_admin_handlers(),
-    Operations = [{Method, Path} || {unrestricted_admin, Method, Path, _Module} <- Rows],
-    ?assert(length(Operations) >= length(Handlers), Operations),
+    %% The last section has one row for each path that a handler of the list
+    %% serves with its method, and no other row. One handler can serve several
+    %% paths, and each handler serves at least one.
+    HandlerOperations = [
+        {Handler, unrestricted_admin_operations(Handler)}
+     || Handler <- emqx_dashboard_rbac:unrestricted_admin_handlers()
+    ],
+    ?assertEqual([], [Handler || {Handler, []} <- HandlerOperations]),
+    Operations = [
+        {Method, Path, Module}
+     || {unrestricted_admin, Method, Path, Module} <- Rows
+    ],
     ?assertEqual(
-        lists:usort([
-            {string:uppercase(atom_to_binary(Method)), atom_to_binary(Module)}
-         || {Module, Method, _OperationId} <- Handlers
-        ]),
-        lists:usort([{Method, Module} || {unrestricted_admin, Method, _Path, Module} <- Rows])
+        lists:sort(lists:append([Ops || {_Handler, Ops} <- HandlerOperations])),
+        lists:sort(Operations)
     ),
     %% The rule of this section applies to global callers.
     ?assertMatch({_, _}, binary:match(Content, <<"For global callers, these operations require">>)),
     ?assertMatch({_, _}, binary:match(Content, <<"Namespaced administrators keep their">>)),
-    ?assert(lists:member({<<"PUT">>, <<"/mqtt/retainer">>}, Operations)),
-    ?assertNot(lists:member({<<"GET">>, <<"/mqtt/retainer">>}, Operations)).
+    Retainer = [{Method, Path} || {Method, Path, <<"emqx_retainer_api">>} <- Operations],
+    ?assertEqual([{<<"PUT">>, <<"/mqtt/retainer">>}], Retainer).
+
+%% Run the generator and return its exit status and its output. The arguments
+%% are passed one by one, so a path can contain a space.
+gen_scopes_doc(LibDir, Doc) ->
+    Script = filename:join(
+        [emqx_common_test_helpers:proj_root(), "scripts", "gen-api-scopes-doc.escript"]
+    ),
+    Port = open_port(
+        {spawn_executable, os:find_executable("escript")},
+        [{args, [Script, LibDir, Doc]}, exit_status, stderr_to_stdout, binary, hide]
+    ),
+    collect_port_output(Port, []).
+
+collect_port_output(Port, Acc) ->
+    receive
+        {Port, {data, Data}} ->
+            collect_port_output(Port, [Data | Acc]);
+        {Port, {exit_status, Status}} ->
+            {Status, iolist_to_binary(lists:reverse(Acc))}
+    end.
+
+%% The rows that the last section must have for a handler: the paths of the
+%% module whose `operationId' is the handler and which accept its method.
+unrestricted_admin_operations({Module, Method, OperationId}) ->
+    [
+        {
+            string:uppercase(atom_to_binary(Method)),
+            iolist_to_binary(filename:join("/", Path)),
+            atom_to_binary(Module)
+        }
+     || Path <- Module:paths(),
+        #{'operationId' := Id} = Schema <- [Module:schema(Path)],
+        Id =:= OperationId,
+        is_map_key(Method, Schema)
+    ].
 
 declared_scopes(Path, #{} = Scopes) -> declared_scopes(Path, maps:get(Path, Scopes, []));
 declared_scopes(_Path, Scope) when is_binary(Scope) -> [Scope];
