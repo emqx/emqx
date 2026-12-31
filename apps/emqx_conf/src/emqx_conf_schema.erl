@@ -151,6 +151,7 @@
     gcp_client_ehttpc_health_check_failed,
     gcp_client_request_failed,
     gcp_pubsub_consumer_worker_pull_error,
+    gen_rpc_dial_out_refused,
     handle_resource_metrics_failed,
     mq_message_db_key_expression_error,
     mq_sub_auto_create_error,
@@ -1124,6 +1125,15 @@ fields("rpc") ->
                     desc => ?DESC(rpc_client_num)
                 }
             )},
+        {"require_dist_connection",
+            sc(
+                boolean(),
+                #{
+                    default => true,
+                    importance => ?IMPORTANCE_NO_DOC,
+                    desc => ?DESC(rpc_require_dist_connection)
+                }
+            )},
         {"connect_timeout",
             sc(
                 emqx_schema:duration(),
@@ -1577,6 +1587,7 @@ translation("emqx") ->
 translation("gen_rpc") ->
     [
         {"default_client_driver", fun tr_gen_rpc_default_client_driver/1},
+        {"client_connect_check", fun tr_gen_rpc_client_connect_check/1},
         {"tcp_server_port", fun tr_gen_rpc_port/1},
         {"ssl_server_port", fun tr_gen_rpc_port/1},
         {"tcp_client_port", fun tr_gen_rpc_port/1},
@@ -1842,6 +1853,12 @@ tr_kernel_inet_dist_listen_options(Conf) ->
 
 tr_gen_rpc_default_client_driver(Conf) ->
     conf_get("rpc.protocol", Conf).
+
+tr_gen_rpc_client_connect_check(Conf) ->
+    case conf_get("rpc.require_dist_connection", Conf, true) of
+        true -> fun emqx_rpc:allow_client_connection/1;
+        false -> disabled
+    end.
 
 tr_gen_rpc_port(Conf) ->
     conf_get("rpc.server_port", Conf).

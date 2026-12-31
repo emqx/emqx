@@ -14,7 +14,7 @@ environment is event-based, so there is no separate agent loop process outside
 MQTT routing and the session state machine.
 
 Incoming topic:  $sess/in/<SID>
-Outgoing topic:  $sess/out/<SID>
+Outgoing topic:  $sess/out/<ClientId>/<SID> for clients, $sess/out/<SID> for pipelines
 
 Message types on in-topic:
   request     — start LLM work; carries optional persistent (default false)
@@ -85,7 +85,8 @@ Events in initial_idle are buffered and folded in when the first request arrives
 -define(NAME(Sid), {?MODULE, Sid}).
 -define(REG(Sid), {global, ?NAME(Sid)}).
 -define(IN(Sid), <<?AGENT_SESS_IN_PREFIX/binary, (Sid)/binary>>).
--define(OUT(Sid), <<?AGENT_SESS_OUT_PREFIX/binary, (Sid)/binary>>).
+-type key() :: {atom() | binary(), binary()}.
+-export_type([key/0]).
 -define(MAX_ITERATIONS, 20).
 -define(PERSISTENT_IDLE_TIMEOUT_MS, 3_600_000).
 
@@ -94,6 +95,7 @@ Events in initial_idle are buffered and folded in when the first request arrives
 %%--------------------------------------------------------------------
 
 -record(data, {
+    from :: atom() | binary(),
     sid :: binary(),
     iid :: binary(),
     trace_id :: binary(),
@@ -152,20 +154,20 @@ deinit() ->
     ok.
 
 on_message_publish(
-    #message{topic = <<"$sess/in/", Rest/binary>>, payload = Payload} = Message
+    #message{topic = <<"$sess/in/", Sid/binary>>, from = From, payload = Payload} = Message
 ) ->
-    case is_session_topic_sid(Rest) of
+    case is_session_topic_sid(Sid) andalso emqx_agent_topics:is_valid_publisher(From) of
         true ->
-            Sid = Rest,
+            Key = {From, Sid},
             Msg = safe_decode(Payload),
             case Msg of
                 #{<<"type">> := <<"request">>} ->
                     Persistent = maps:get(<<"persistent">>, Msg, false),
-                    case {Persistent, global:whereis_name(?NAME(Sid))} of
+                    case {Persistent, ?MODULE:whereis(Key)} of
                         {true, undefined} ->
-                            _ = emqx_agent_sess_sup:start_session(Sid, true);
+                            _ = emqx_agent_sess_sup:start_session(Key, true);
                         {false, _} ->
-                            _ = emqx_agent_sess_sup:start_session(Sid, false);
+                            _ = emqx_agent_sess_sup:start_session(Key, false);
                         _ ->
                             ok
                     end;
@@ -183,19 +185,19 @@ on_message_publish(Message) ->
 %% Public API
 %%--------------------------------------------------------------------
 
--spec start_link(binary(), boolean()) -> {ok, pid()} | {error, term()}.
-start_link(Sid, true) ->
-    gen_statem:start_link(?REG(Sid), ?MODULE, [Sid, true], []);
-start_link(Sid, false) ->
-    gen_statem:start_link(?MODULE, [Sid, false], []).
+-spec start_link(key(), boolean()) -> {ok, pid()} | {error, term()}.
+start_link(Key, true) ->
+    gen_statem:start_link(?REG(Key), ?MODULE, [Key, true], []);
+start_link(Key, false) ->
+    gen_statem:start_link(?MODULE, [Key, false], []).
 
--spec whereis(binary()) -> pid() | undefined.
-whereis(Sid) ->
-    global:whereis_name(?NAME(Sid)).
+-spec whereis(key()) -> pid() | undefined.
+whereis(Key) ->
+    global:whereis_name(?NAME(Key)).
 
--spec inspect(binary()) -> {ok, map()} | {error, not_found}.
-inspect(Sid) ->
-    case ?MODULE:whereis(Sid) of
+-spec inspect(key()) -> {ok, map()} | {error, not_found}.
+inspect(Key) ->
+    case ?MODULE:whereis(Key) of
         undefined -> {error, not_found};
         Pid -> gen_statem:call(Pid, inspect)
     end.
@@ -206,10 +208,10 @@ inspect(Sid) ->
 
 callback_mode() -> handle_event_function.
 
-init([Sid, Persistent]) ->
+init([{From, Sid}, Persistent]) ->
     ?SLOG(info, #{msg => "session_started", sid => Sid, persistent => Persistent}),
     _ = emqx:subscribe(?IN(Sid)),
-    {ok, initial_idle, #data{sid = Sid, persistent = Persistent}}.
+    {ok, initial_idle, #data{from = From, sid = Sid, persistent = Persistent}}.
 
 terminate(_Reason, _State, #data{sid = Sid}) ->
     ?SLOG(info, #{msg => "session_terminating", sid => Sid}),
@@ -226,9 +228,9 @@ terminate(_Reason, _State, #data{sid = Sid}) ->
 
 handle_event(
     info,
-    #deliver{topic = Topic, message = #message{payload = Payload}},
+    #deliver{topic = Topic, message = #message{from = From, payload = Payload}},
     State,
-    #data{sid = Sid} = Data
+    #data{from = From, sid = Sid} = Data
 ) when Topic =:= ?IN(Sid) ->
     case safe_decode(Payload) of
         #{<<"type">> := _} = Msg ->
@@ -403,7 +405,7 @@ do_start_llm_call(Data, Provider) ->
             RecvTimeoutMs,
             Temperature,
             ToolChoice,
-            Data#data.sid,
+            {Data#data.from, Data#data.sid},
             Data#data.iid,
             Data#data.trace_id,
             Data#data.usage
@@ -451,7 +453,7 @@ do_start_compaction_call(Msg, Data, Provider) ->
             provider_recv_timeout(Provider, Data#data.recv_timeout_ms),
             Data#data.temperature,
             <<"none">>,
-            Data#data.sid,
+            {Data#data.from, Data#data.sid},
             Data#data.iid,
             Data#data.trace_id,
             Data#data.usage
@@ -793,7 +795,7 @@ call_llm(
     RecvTimeoutMs,
     Temperature,
     ToolChoice,
-    Sid,
+    Key,
     Iid,
     TraceId,
     Usage
@@ -831,7 +833,7 @@ call_llm(
         Body,
         RecvTimeoutMs,
         Model,
-        Sid,
+        Key,
         Iid,
         TraceId,
         Usage
@@ -843,12 +845,12 @@ call_llm(
 
 %% Entry point.  Adds stream_options, calls hackney, then drives the
 %% SSE receive loop.
-stream_llm_response(Url, Headers, Body0, RecvTimeoutMs, Model, Sid, Iid, TraceId, Usage) ->
+stream_llm_response(Url, Headers, Body0, RecvTimeoutMs, Model, {_, Sid} = Key, Iid, TraceId, Usage) ->
     Body = Body0#{<<"stream_options">> => #{<<"include_usage">> => true}},
     Opts = [{connect_timeout, 30_000}, {recv_timeout, RecvTimeoutMs}],
     case hackney:request(post, Url, Headers, emqx_utils_json:encode(Body), Opts) of
         {ok, 200, _RespHdrs, ClientRef} ->
-            collect_stream(ClientRef, Model, Sid, Iid, TraceId, Usage);
+            collect_stream(ClientRef, Model, Key, Iid, TraceId, Usage);
         {ok, Status, _RespHdrs, ClientRef} ->
             ErrBody = drain_stream_body(ClientRef, <<>>),
             ?SLOG(error, #{
@@ -866,8 +868,8 @@ stream_llm_response(Url, Headers, Body0, RecvTimeoutMs, Model, Sid, Iid, TraceId
             {error, {request_failed, Reason}}
     end.
 
-collect_stream(ClientRef, Model, Sid, Iid, TraceId, Usage) ->
-    case stream_receive_loop(ClientRef, <<>>, init_stream_acc(), Sid, Iid, TraceId, Usage) of
+collect_stream(ClientRef, Model, Key, Iid, TraceId, Usage) ->
+    case stream_receive_loop(ClientRef, <<>>, init_stream_acc(), Key, Iid, TraceId, Usage) of
         {ok, Acc} ->
             finalize_stream_result(Acc, Model);
         {error, _} = Err ->
@@ -876,17 +878,17 @@ collect_stream(ClientRef, Model, Sid, Iid, TraceId, Usage) ->
 
 %% Receive loop: reads raw TCP chunks from hackney and feeds them into
 %% the SSE buffer splitter.
-stream_receive_loop(ClientRef, Buf, Acc, Sid, Iid, TraceId, Usage) ->
+stream_receive_loop(ClientRef, Buf, Acc, {_, Sid} = Key, Iid, TraceId, Usage) ->
     case hackney:stream_body(ClientRef) of
         {ok, Chunk} ->
             Combined = <<Buf/binary, Chunk/binary>>,
             Normalized = binary:replace(Combined, <<"\r\n">>, <<"\n">>, [global]),
-            {Buf1, Acc1} = feed_sse(Normalized, Acc, Sid, Iid, TraceId, Usage),
-            stream_receive_loop(ClientRef, Buf1, Acc1, Sid, Iid, TraceId, Usage);
+            {Buf1, Acc1} = feed_sse(Normalized, Acc, Key, Iid, TraceId, Usage),
+            stream_receive_loop(ClientRef, Buf1, Acc1, Key, Iid, TraceId, Usage);
         done ->
             %% Flush any remaining bytes in the buffer (edge case: server
             %% does not terminate the last event with \n\n).
-            Acc1 = flush_sse_buf(Buf, Acc, Sid, Iid, TraceId, Usage),
+            Acc1 = flush_sse_buf(Buf, Acc, Key, Iid, TraceId, Usage),
             {ok, Acc1};
         {error, Reason} ->
             ?SLOG(error, #{
@@ -899,28 +901,28 @@ stream_receive_loop(ClientRef, Buf, Acc, Sid, Iid, TraceId, Usage) ->
 
 %% Split the buffer on \n\n and process every complete SSE event.
 %% Returns {UnprocessedRemainder, UpdatedAcc}.
-feed_sse(Buf, Acc, Sid, Iid, TraceId, Usage) ->
+feed_sse(Buf, Acc, Key, Iid, TraceId, Usage) ->
     case binary:split(Buf, <<"\n\n">>, []) of
         [_Incomplete] ->
             %% No complete event yet — keep buffering.
             {Buf, Acc};
         [Event, Rest] ->
-            Acc1 = apply_sse_event(Event, Acc, Sid, Iid, TraceId, Usage),
-            feed_sse(Rest, Acc1, Sid, Iid, TraceId, Usage)
+            Acc1 = apply_sse_event(Event, Acc, Key, Iid, TraceId, Usage),
+            feed_sse(Rest, Acc1, Key, Iid, TraceId, Usage)
     end.
 
 %% Called at stream end to process any remaining buffered bytes.
-flush_sse_buf(<<>>, Acc, _Sid, _Iid, _TraceId, _Usage) ->
+flush_sse_buf(<<>>, Acc, _Key, _Iid, _TraceId, _Usage) ->
     Acc;
-flush_sse_buf(Buf, Acc, Sid, Iid, TraceId, Usage) ->
+flush_sse_buf(Buf, Acc, Key, Iid, TraceId, Usage) ->
     case iolist_to_binary(string:trim(Buf)) of
         <<>> -> Acc;
-        Trimmed -> apply_sse_event(Trimmed, Acc, Sid, Iid, TraceId, Usage)
+        Trimmed -> apply_sse_event(Trimmed, Acc, Key, Iid, TraceId, Usage)
     end.
 
 %% Parse one SSE event block (possibly multi-line: id/event/data/comment).
 %% Extracts all "data: …" lines, joins them, then decodes JSON.
-apply_sse_event(Event, Acc, Sid, Iid, TraceId, Usage) ->
+apply_sse_event(Event, Acc, Key, Iid, TraceId, Usage) ->
     Lines = binary:split(Event, <<"\n">>, [global]),
     DataParts = lists:filtermap(
         fun(Line) ->
@@ -940,14 +942,14 @@ apply_sse_event(Event, Acc, Sid, Iid, TraceId, Usage) ->
                 <<"[DONE]">> ->
                     Acc;
                 _ ->
-                    apply_stream_json(JsonBin, Acc, Sid, Iid, TraceId, Usage)
+                    apply_stream_json(JsonBin, Acc, Key, Iid, TraceId, Usage)
             end
     end.
 
-apply_stream_json(JsonBin, Acc, Sid, Iid, TraceId, Usage) ->
+apply_stream_json(JsonBin, Acc, {_, Sid} = Key, Iid, TraceId, Usage) ->
     case emqx_utils_json:safe_decode(JsonBin) of
         {ok, Chunk} when is_map(Chunk) ->
-            apply_stream_chunk(Chunk, Acc, Sid, Iid, TraceId, Usage);
+            apply_stream_chunk(Chunk, Acc, Key, Iid, TraceId, Usage);
         {ok, _NonMap} ->
             Acc;
         {error, Reason} ->
@@ -960,7 +962,7 @@ apply_stream_json(JsonBin, Acc, Sid, Iid, TraceId, Usage) ->
             Acc
     end.
 
-apply_stream_chunk(Chunk, Acc, Sid, Iid, TraceId, Usage) ->
+apply_stream_chunk(Chunk, Acc, Key, Iid, TraceId, Usage) ->
     %% Extract usage tokens when present (arrives in a final chunk with
     %% choices:[] from OpenAI-compatible servers that set include_usage).
     Acc1 =
@@ -978,11 +980,11 @@ apply_stream_chunk(Chunk, Acc, Sid, Iid, TraceId, Usage) ->
                 Acc
         end,
     case maps:get(<<"choices">>, Chunk, []) of
-        [Choice | _] -> apply_choice(Choice, Acc1, Sid, Iid, TraceId, Usage);
+        [Choice | _] -> apply_choice(Choice, Acc1, Key, Iid, TraceId, Usage);
         _ -> Acc1
     end.
 
-apply_choice(Choice, Acc, Sid, Iid, TraceId, Usage) ->
+apply_choice(Choice, Acc, Key, Iid, TraceId, Usage) ->
     %% Only update finish_reason when we receive a real value.
     %% Intermediate streaming chunks carry "finish_reason": null;
     %% we must NOT overwrite a previously accumulated real value with null.
@@ -994,16 +996,16 @@ apply_choice(Choice, Acc, Sid, Iid, TraceId, Usage) ->
     %% delta is present in streaming responses; message in non-streaming.
     DeltaOrMsg = maps:get(<<"delta">>, Choice, maps:get(<<"message">>, Choice, undefined)),
     case DeltaOrMsg of
-        D when is_map(D) -> apply_delta(D, Acc1, Sid, Iid, TraceId, Usage);
+        D when is_map(D) -> apply_delta(D, Acc1, Key, Iid, TraceId, Usage);
         _ -> Acc1
     end.
 
-apply_delta(Delta, Acc, Sid, Iid, TraceId, Usage) ->
+apply_delta(Delta, Acc, Key, Iid, TraceId, Usage) ->
     %% Accumulate content fragments.
     Acc1 =
         case maps:get(<<"content">>, Delta, undefined) of
             C when is_binary(C), C =/= <<>> ->
-                maybe_publish_stream_chunk(<<"content">>, C, Sid, Iid, TraceId, Usage),
+                maybe_publish_stream_chunk(<<"content">>, C, Key, Iid, TraceId, Usage),
                 Acc#{content => append_bin(maps:get(content, Acc), C)};
             _ ->
                 Acc
@@ -1147,19 +1149,19 @@ append_bin(A, B) when is_binary(A), is_binary(B) ->
 append_bin(A, _B) ->
     A.
 
-maybe_publish_stream_chunk(_ChunkType, Chunk, _Sid, _Iid, _TraceId, _Usage) when
+maybe_publish_stream_chunk(_ChunkType, Chunk, _Key, _Iid, _TraceId, _Usage) when
     Chunk =:= undefined;
     Chunk =:= <<>>
 ->
     ok;
-maybe_publish_stream_chunk(ChunkType, Chunk, Sid, Iid, TraceId, Usage) when is_binary(Chunk) ->
-    publish_stream_frame(Sid, Iid, TraceId, Usage, #{
+maybe_publish_stream_chunk(ChunkType, Chunk, Key, Iid, TraceId, Usage) when is_binary(Chunk) ->
+    publish_frame(Key, Iid, TraceId, Usage, #{
         <<"type">> => <<"intermediate">>,
         <<"chunk_type">> => ChunkType,
         <<"chunk">> => Chunk
     }).
 
-publish_stream_frame(Sid, Iid, TraceId, Usage, Frame) ->
+publish_frame({_, Sid} = Key, Iid, TraceId, Usage, Frame) ->
     Payload = maps:merge(
         #{
             <<"sid">> => Sid,
@@ -1169,7 +1171,7 @@ publish_stream_frame(Sid, Iid, TraceId, Usage, Frame) ->
         },
         Frame
     ),
-    Topic = ?OUT(Sid),
+    Topic = emqx_agent_topics:sess_out_topic(Key),
     Msg = emqx_message:make(?MODULE, ?QOS_0, Topic, emqx_utils_json:encode(Payload)),
     _ = emqx_broker:publish(Msg),
     ok.
@@ -1235,22 +1237,8 @@ compaction_request_msg() ->
         >>
     }.
 
-%% Publish a frame to $sess/out/<Sid>, automatically filling correlation fields
-%% (sid, iid, trace_id) and usage counters from Data.
-publish(#data{sid = Sid, iid = Iid, trace_id = TraceId, usage = Usage} = _Data, Frame) ->
-    Payload = maps:merge(
-        #{
-            <<"sid">> => Sid,
-            <<"iid">> => Iid,
-            <<"trace_id">> => TraceId,
-            <<"usage">> => Usage
-        },
-        Frame
-    ),
-    Topic = ?OUT(Sid),
-    Msg = emqx_message:make(?MODULE, ?QOS_0, Topic, emqx_utils_json:encode(Payload)),
-    _ = emqx_broker:publish(Msg),
-    ok.
+publish(#data{from = From, sid = Sid, iid = Iid, trace_id = TraceId, usage = Usage}, Frame) ->
+    publish_frame({From, Sid}, Iid, TraceId, Usage, Frame).
 
 attachment_msgs([]) ->
     [];
@@ -1320,7 +1308,7 @@ test_attachment_msgs(Attachments) ->
 test_order_tool_result_msgs(Msgs) ->
     order_tool_result_msgs(Msgs).
 
--define(TEST_SID, <<"test-sid">>).
+-define(TEST_SID, {emqx_agent_pipeline, <<"test-sid">>}).
 -define(TEST_IID, <<"test-iid">>).
 -define(TEST_TRACE, <<"test-trace">>).
 
@@ -1353,7 +1341,7 @@ test_busy_request_queue_iids(Msgs) ->
             {keep_state, Data1} = handle_sess_msg(Msg, calling_llm, Data0),
             Data1
         end,
-        #data{sid = ?TEST_SID},
+        #data{sid = <<"test-sid">>},
         Msgs
     ),
     test_request_queue_iids(Data#data.request_queue, []).

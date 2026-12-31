@@ -24,9 +24,9 @@ LLM context, so restart => temporary.
 start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
--spec start_session(binary(), boolean()) -> {ok, pid()} | {error, term()}.
-start_session(Sid, Persistent) ->
-    supervisor:start_child(?MODULE, [Sid, Persistent]).
+-spec start_session(emqx_agent_session:key(), boolean()) -> {ok, pid()} | {error, term()}.
+start_session(Key, Persistent) ->
+    supervisor:start_child(?MODULE, [Key, Persistent]).
 
 init([]) ->
     SupFlags = #{

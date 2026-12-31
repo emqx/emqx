@@ -59,7 +59,9 @@ t_multiple_instances(_Config) ->
 
 t_invoke_queries_postgresql(_Config) ->
     ReqId = <<"req-PG-001">>,
-    ReplyTopic = <<"$cap/postgresql__query/", ?TOOL_ID/binary, "/response/", ReqId/binary>>,
+    ReplyTopic = emqx_agent_topics:cap_response_topic(
+        <<"postgresql__query">>, ?TOOL_ID, ?TOOL_ID, ReqId
+    ),
     ok = emqx:subscribe(ReplyTopic),
 
     Invoke = #{

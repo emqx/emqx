@@ -64,6 +64,18 @@ t_destroy_accepts_runtime_tool(_Config) ->
     {ok, Tool} = emqx_agent_tool_registry:lookup(<<"message__request">>, ?TOOL_ID),
     ?assertEqual(ok, emqx_agent_tool_mqtt_request:destroy(Tool)).
 
+-doc "Requests to a session carry the original publisher without a from argument.".
+t_session_publisher(_Config) ->
+    Id = <<"session-caller">>,
+    ok = register_tool(test_context(#{<<"id">> => Id, <<"topic_prefix">> => <<"$sess/in/">>})),
+    Topic = <<"$sess/in/example">>,
+    ok = emqx:subscribe(Topic),
+    invoke(Id, #{<<"topic">> => <<"example">>, <<"payload">> => #{}}, <<"outer">>),
+    #deliver{message = Msg} = await_deliver(Topic),
+    _ = emqx_broker:publish(emqx_message:make(<<"responder">>, 0, response_topic(Msg), <<"ok">>)),
+    ?assertEqual(Id, Msg#message.from),
+    ok = emqx:unsubscribe(Topic).
+
 %% Happy path: request arrives on the device topic with a Response-Topic
 %% MQTT 5 property; responder publishes back; tool reply arrives.
 t_request_response(_Config) ->
@@ -433,7 +445,7 @@ maybe_encode_schema(Field, Body) ->
     end.
 
 reply_topic(ToolId, ReqId) ->
-    <<"$cap/message__request/", ToolId/binary, "/response/", ReqId/binary>>.
+    emqx_agent_topics:cap_response_topic(<<"message__request">>, ToolId, ToolId, ReqId).
 
 invoke(ToolId, Args, ReqId) ->
     invoke(ToolId, Args, ReqId, #{}).

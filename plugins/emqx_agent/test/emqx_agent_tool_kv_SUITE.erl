@@ -248,7 +248,7 @@ response(Type, ToolId) ->
     emqx_agent_tool_helpers:cap_response(Reply).
 
 reply_topic(Type, ToolId, ReqId) ->
-    <<"$cap/", Type/binary, "/", ToolId/binary, "/response/", ReqId/binary>>.
+    emqx_agent_topics:cap_response_topic(Type, ToolId, ToolId, ReqId).
 
 await_deliver(Topic) ->
     receive

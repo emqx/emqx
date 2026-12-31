@@ -144,7 +144,7 @@ invoke_topic(ReqId) ->
     emqx_agent_topics:cap_request_topic(<<"image__fetch">>, ?TOOL_ID, ReqId).
 
 reply_topic(ReqId) ->
-    emqx_agent_topics:cap_response_topic(<<"image__fetch">>, ?TOOL_ID, ReqId).
+    emqx_agent_topics:cap_response_topic(<<"image__fetch">>, ?TOOL_ID, ?TOOL_ID, ReqId).
 
 invoke_and_assert_response(_Config, Args, AssertFn) ->
     ReqId = base64:encode(crypto:strong_rand_bytes(8)),

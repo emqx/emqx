@@ -41,6 +41,18 @@ end_per_testcase(_TestCase, _Config) ->
     _ = emqx_agent_config:delete_tool(?MOCK_TOOL_TYPE, ?MOCK_TOOL_ID),
     ok = emqx_agent_plugin_config_fixture:teardown().
 
+-doc "Tool replies use the publisher's client ID and keep the request ID.".
+t_client_tool_reply(_Config) ->
+    Topic = <<"$cap/message__publish/test-invoke-1/response/client1/r1">>,
+    ok = emqx:subscribe(Topic),
+    Input = <<"$cap/message__publish/test-invoke-1/request/r1">>,
+    Args = #{<<"topic">> => <<"hello">>, <<"payload">> => #{<<"message">> => <<"world">>}},
+    Payload = emqx_utils_json:encode(#{<<"args">> => Args}),
+    _ = emqx_broker:publish(emqx_message:make(<<"client1">>, 0, Input, Payload)),
+    Reply = decode_reply(await_deliver(Topic)),
+    ?assertMatch(#{<<"req_id">> := <<"r1">>, <<"response">> := #{<<"status">> := <<"ok">>}}, Reply),
+    ok = emqx:unsubscribe(Topic).
+
 %% A basic invoke replies with status=ok and echoes the args.
 t_successful_invoke(_Config) ->
     ReqId = <<"req-success-1">>,
@@ -205,13 +217,14 @@ reply_topic(ReqId) ->
     reply_topic(?TOOL_TYPE, ?TOOL_ID, ReqId).
 
 reply_topic(Type, ToolId, ReqId) ->
-    <<"$cap/", Type/binary, "/", ToolId/binary, "/response/", ReqId/binary>>.
+    <<"$cap/", Type/binary, "/", ToolId/binary, "/response/", ToolId/binary, "/", ReqId/binary>>.
 
 invoke(Args, ReqId) ->
     invoke(Args, ReqId, #{}).
 
 direct_invoke(Args, ReqId, Timeout) ->
     Request = #{
+        from => ?TOOL_ID,
         <<"req_id">> => ReqId,
         <<"trace_id">> => null,
         <<"iid">> => null,
