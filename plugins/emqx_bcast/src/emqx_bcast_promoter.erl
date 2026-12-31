@@ -181,9 +181,6 @@ process_batch_guarded(Batch, Failures) ->
             end
     end.
 
-%% Entries dropped because their message was deleted after the request was
-%% accepted. Nothing durable was written for them and no ledger counter was
-%% touched, so only the admission reservation has to be released.
 release_deleted_admits([]) ->
     ok;
 release_deleted_admits(Entries) ->
@@ -192,10 +189,11 @@ release_deleted_admits(Entries) ->
         entries => length(Entries)
     }),
     lists:foreach(
-        fun(E) ->
-            _ = emqx_bcast_index_owner:release_admit(
-                maps:get(product_key, E), maps:get(devices, E)
-            )
+        fun
+            (#{promoted := true, delivery_id := Did}) ->
+                emqx_bcast_index_owner:forget_committed_admit(Did);
+            (#{product_key := PK, devices := DNs, delivery_id := Did}) ->
+                emqx_bcast_index_owner:release_admit(PK, DNs, Did)
         end,
         Entries
     ).
@@ -217,45 +215,28 @@ process_batch(Batch, Failures) ->
                 true -> ok;
                 false -> error({unexpected_promote_results, Results})
             end,
-            Promoted = [
-                Entry
-             || {Result, Entry} <- lists:zip(Results, Entries), Result =:= ok
-            ],
-            AlreadyPromoted = [
-                Entry
-             || {Result, Entry} <- lists:zip(Results, Entries), Result =:= already_promoted
-            ],
-            CommittedGone = [
-                Entry
-             || {Result, Entry} <- lists:zip(Results, Entries), Result =:= committed_gone
-            ],
-            %% Entries whose message was removed by Delete Message after the
-            %% request was accepted. No delivery row and no index entry was
-            %% written for them, so they must not be appended and must not
-            %% count as wanted. Their admission reservation is released here -
-            %% exactly like a dropped batch - or it would linger until the
-            %% stale-reservation sweep.
-            Deleted = [
-                Entry
-             || {Result, Entry} <- lists:zip(Results, Entries), Result =:= deleted
-            ],
+            Pairs = lists:zip(Results, Entries),
+            Retried = [Entry || {already_promoted, Entry} <- Pairs],
+            Promoted = [Entry || {ok, Entry} <- Pairs] ++ Retried,
+            CommittedGone = [Entry || {committed_gone, Entry} <- Pairs],
+            Deleted = [Entry || {deleted, Entry} <- Pairs],
             %% Everything that committed must never be created again. The mark
             %% rides along with the entry through this retry and through a
             %% requeue, so a later promotion of the same entry can no longer
             %% write back rows that were purged in the meantime - which the
             %% storage would otherwise read as "never promoted".
             RetryBatch = mark_promoted(
-                Batch, [maps:get(delivery_id, Entry) || Entry <- Promoted ++ AlreadyPromoted]
+                Batch, [maps:get(delivery_id, Entry) || Entry <- Promoted]
             ),
-            ok = release_deleted_admits(Deleted),
+            ok = release_deleted_admits(Deleted ++ CommittedGone),
             %% The batch was already dequeued by the atomic take; the append
             %% completes the promotion. On failure the worker retries the
             %% same batch (idempotent: already_promoted + append dedup).
             Appends = [
                 {maps:get(product_key, E), DN, maps:get(delivery_id, E)}
-             || E <- Promoted ++ AlreadyPromoted, DN <- maps:get(devices, E)
+             || E <- Promoted, DN <- maps:get(devices, E)
             ],
-            case emqx_bcast_index_owner:append_batch(Appends) of
+            case emqx_bcast_index_owner:append_batch(Appends, Retried =/= []) of
                 ok ->
                     %% Trigger BEFORE counting, and count last: this branch is
                     %% the only place a batch is counted, and a raise from the
@@ -267,7 +248,7 @@ process_batch(Batch, Failures) ->
                     %% already_promoted entries were committed by an earlier
                     %% run that failed before its append/trigger; re-trigger
                     %% them too so committed deliveries are always claimed.
-                    ok = trigger_broadcast(Promoted ++ AlreadyPromoted),
+                    ok = trigger_broadcast(Promoted),
                     %% Durable ledger base: count logical deliveries (one
                     %% per appended device) only after the mria commit AND
                     %% the per-device index append both succeeded. The
