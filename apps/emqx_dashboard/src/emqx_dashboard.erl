@@ -248,11 +248,14 @@ ranch_opts(Options) ->
         shutdown,
         socket
     ],
-    RanchOpts = maps:with(Keys, Options),
+    %% Explicit false TLS options can override true defaults in OTP.
+    TLSOpts = maps:get(ssl_options, Options, #{}),
+    RanchOpts = maps:with(Keys, maps:merge(Options, TLSOpts)),
+    Excluded = [inet6, ipv6_v6only, proxy_header, user_lookup_fun, ssl_options | Keys],
     SocketOpts = maps:fold(
         fun filter_false/3,
-        [],
-        maps:without([inet6, ipv6_v6only, proxy_header, user_lookup_fun | Keys], Options)
+        maps:to_list(maps:without(Excluded, TLSOpts)),
+        maps:without(Excluded ++ maps:keys(TLSOpts), Options)
     ),
     InetOpts =
         case Options of
@@ -469,8 +472,7 @@ audit_rbac_denied(Req, AuthType, Source) ->
 
 ensure_ssl_cert(Listeners = #{https := Https0 = #{ssl_options := SslOpts}}) ->
     SslOpt1 = maps:from_list(emqx_tls_lib:to_server_opts(tls, SslOpts)),
-    Https1 = maps:remove(ssl_options, Https0),
-    Listeners#{https => maps:merge(Https1, SslOpt1)};
+    Listeners#{https => Https0#{ssl_options := SslOpt1}};
 ensure_ssl_cert(Listeners) ->
     Listeners.
 

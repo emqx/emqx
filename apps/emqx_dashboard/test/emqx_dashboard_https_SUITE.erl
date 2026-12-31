@@ -199,7 +199,10 @@ t_verify_cacertfile(init, Config) ->
             <<"listeners">> => #{
                 <<"https">> => #{
                     <<"bind">> => 18084,
-                    <<"ssl_options">> => #{<<"cacertfile">> => <<"">>},
+                    <<"ssl_options">> => #{
+                        <<"cacertfile">> => <<"">>,
+                        <<"fail_if_no_peer_cert">> => false
+                    },
                     <<"max_connections">> => MaxConnection
                 }
             }
@@ -249,9 +252,26 @@ t_verify_cacertfile(Config) ->
     ct:pal("l. ~b: starting", [?LINE]),
     ok = emqx_dashboard:start_listeners(),
 
-    %% we always test client with verify_none and no client cert is sent
-    %% since the server is configured with verify_peer
-    %% hence the expected observation on the client side is an error
+    %% With fail_if_no_peer_cert=false, verify a certificate only if the client sends one.
+    validate_https(MaxConnection, DefaultSSLCert, verify_peer),
+
+    VerifyPeerConf3 = emqx_utils_maps:deep_put(
+        [
+            <<"dashboard">>,
+            <<"listeners">>,
+            <<"https">>,
+            <<"ssl_options">>,
+            <<"fail_if_no_peer_cert">>
+        ],
+        VerifyPeerConf2,
+        true
+    ),
+    {ok, _} = emqx:update_config([<<"dashboard">>], maps:get(<<"dashboard">>, VerifyPeerConf3)),
+    wait_listener_config_processed_requests(),
+    ok = emqx_dashboard:stop_listeners(),
+    ok = emqx_dashboard:start_listeners(),
+
+    %% The same client without a certificate must now be rejected.
     ErrorReason =
         try
             validate_https(MaxConnection, DefaultSSLCert, verify_peer)
