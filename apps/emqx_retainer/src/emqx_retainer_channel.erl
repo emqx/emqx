@@ -26,6 +26,7 @@ The module passes the rest of the delivery to an ExtSub handler
 
 -include("emqx_retainer.hrl").
 -include_lib("emqx/include/emqx_hooks.hrl").
+-include_lib("emqx/include/logger.hrl").
 -include_lib("snabbkaffe/include/trace.hrl").
 
 -export([
@@ -207,14 +208,32 @@ need_dispatcher(Words) ->
 
 %% Read an exact topic in the channel and send the result to the channel itself.
 read_exact(TopicFilter, #read{request_ref = Ref} = Read) ->
-    case emqx_retainer:read_message(TopicFilter) of
-        {ok, []} ->
+    case read_exact_messages(TopicFilter) of
+        [] ->
             ok;
-        {ok, Messages} ->
+        Messages ->
             _ = erlang:send(self(), #retained_batch{
                 topic_filter = TopicFilter, request_ref = Ref, messages = Messages, cursor = done
             }),
             put_read(TopicFilter, Read)
+    end.
+
+%% Like a failed dispatcher read, a failed exact read ends delivery for this subscription.
+read_exact_messages(TopicFilter) ->
+    try
+        {ok, Messages} = emqx_retainer:read_message(TopicFilter),
+        true = is_list(Messages),
+        Messages
+    catch
+        Class:Reason:Stacktrace ->
+            ?SLOG(error, #{
+                msg => "retained_message_read_failed",
+                topic => TopicFilter,
+                class => Class,
+                reason => Reason,
+                stacktrace => Stacktrace
+            }),
+            []
     end.
 
 request(TopicFilter, Words, #read{request_ref = Ref} = Read) ->

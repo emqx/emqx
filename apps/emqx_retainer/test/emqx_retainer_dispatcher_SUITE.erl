@@ -297,6 +297,93 @@ t_exact_in_channel(_Config) ->
         [#{limiter => infinity}, #{limiter => {1, 10000}}]
     ).
 
+-doc "An injected exact-topic read exception is logged without retrying or disconnecting.".
+t_exact_read_failure(_Config) ->
+    assert_exact_read_failure(
+        <<"retainer/read-error">>,
+        fun() -> error(injected_read_failure) end,
+        error,
+        injected_read_failure
+    ).
+
+-doc "An injected backend exit is logged without retrying or disconnecting.".
+t_exact_read_exit(_Config) ->
+    Reason = {aborted, injected_read_failure},
+    assert_exact_read_failure(
+        <<"retainer/read-exit">>, fun() -> exit(Reason) end, exit, Reason
+    ).
+
+-doc "An unexpected backend return value is logged without retrying or disconnecting.".
+t_exact_read_error_return(_Config) ->
+    Reason = {error, injected_read_error},
+    assert_exact_read_failure(
+        <<"retainer/read-error-return">>, fun() -> Reason end, error, {badmatch, Reason}
+    ).
+
+-doc "An empty exact-topic read is not a failure and does not emit an error log.".
+t_exact_read_empty(_Config) ->
+    Topic = <<"retainer/read-empty">>,
+    {Client, Channel} = connect(#{}),
+    Events = emqx_cth_log_capture:capture_events(error, fun() ->
+        {ok, _, [0]} = emqtt:subscribe(Client, Topic, 0),
+        ?assertNotReceive({publish, #{topic := Topic}}, 500),
+        ?assertEqual(pong, emqtt:ping(Client)),
+        assert_no_read_state(Channel)
+    end),
+    ?assertEqual([], exact_read_error_logs(Topic, Events)),
+    ok = emqtt:stop(Client).
+
+assert_exact_read_failure(Topic, FailFun, Class, Reason) ->
+    store_retained(Topic),
+    {Client, Channel} = connect(#{}),
+    Attempts = atomics:new(1, []),
+    ok = meck:new(emqx_retainer_mnesia, [passthrough, no_link]),
+    try
+        ok = meck:expect(emqx_retainer_mnesia, read_message, fun(State, ReadTopic) ->
+            case ReadTopic =:= Topic andalso atomics:add_get(Attempts, 1, 1) =:= 1 of
+                true -> FailFun();
+                false -> meck:passthrough([State, ReadTopic])
+            end
+        end),
+        Events = emqx_cth_log_capture:capture_events(error, fun() ->
+            {ok, _, [0]} = emqtt:subscribe(Client, Topic, 0),
+            ?assertNotReceive({publish, #{topic := Topic}}, 500),
+            ?assertEqual(pong, emqtt:ping(Client)),
+            ?assertEqual(1, atomics:get(Attempts, 1)),
+            assert_no_read_state(Channel),
+            %% The subscription remains active for ordinary live publications.
+            ok = emqtt:publish(Client, Topic, <<"live">>, 0),
+            ?assertReceive(
+                {publish, #{topic := Topic, retain := false, payload := <<"live">>}}, 1000
+            )
+        end),
+        ?assertMatch(
+            [
+                #{
+                    level := error,
+                    msg := {report, #{class := Class, reason := Reason, stacktrace := [_ | _]}}
+                }
+            ],
+            exact_read_error_logs(Topic, Events)
+        ),
+        %% A new SUBSCRIBE reads the original retained record.
+        {ok, _, [0]} = emqtt:subscribe(Client, Topic, 0),
+        ?assertReceive({publish, #{topic := Topic, retain := true, payload := <<"v">>}}, 1000),
+        ?assertEqual(2, atomics:get(Attempts, 1)),
+        ?assertNotReceive({publish, #{topic := Topic}}, 500),
+        assert_no_read_state(Channel),
+        ok = emqtt:stop(Client)
+    after
+        meck:unload(emqx_retainer_mnesia)
+    end.
+
+exact_read_error_logs(Topic, Events) ->
+    [
+        Event
+     || #{msg := {report, #{msg := "retained_message_read_failed", topic := T}}} = Event <- Events,
+        T =:= Topic
+    ].
+
 -doc "Exact-topic requests of ExtSub handlers use the dispatcher queue alongside wildcard reads.".
 t_exact_limited(_Config) ->
     store_messages(),
@@ -770,6 +857,10 @@ store(Topic) ->
     emqx_retainer_mnesia:store_retained(
         #{max_retained_messages => 0}, emqx_message:make(Topic, <<"v">>)
     ).
+
+store_retained(Topic) ->
+    Msg = emqx_message:make(test, 0, Topic, <<"v">>, #{retain => true}, #{retained => true}),
+    emqx_retainer_mnesia:store_retained(#{max_retained_messages => 0}, Msg).
 
 %% Send one request for `t/+/a' to the worker, from a live or a dead target.
 fetch_request(Worker, live) ->
