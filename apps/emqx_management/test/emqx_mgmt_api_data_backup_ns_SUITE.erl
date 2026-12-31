@@ -331,6 +331,91 @@ t_namespaced_import_foreign_content_forbidden(Config) ->
     ok.
 
 -doc """
+Every config file of a namespaced backup must be self-contained. The upload and
+the import of an archive with an `include` directive return the same 400
+response, whether or not the named file exists, and change no configuration.
+The import check also covers an archive that is already on disk.
+""".
+t_namespaced_config_is_self_contained(Config) ->
+    [Core1 | _] = Nodes = ?config(cluster, Config),
+    Ns1Auth = ?config(ns_admin_auth, Config),
+    %% `mqtt' is not in the default allowed namespaced roots.
+    _ = ?ON_ALL(Nodes, emqx_config:add_allowed_namespaced_config_root(<<"mqtt">>)),
+    PrivDir = ?config(priv_dir, Config),
+    Existing = filename:join(PrivDir, "other.hocon"),
+    ok = file:write_file(Existing, <<"max_awaiting_rel = 4321">>),
+    Missing = filename:join(PrivDir, "missing.hocon"),
+    GetConfig = fun() ->
+        ?ON(Core1, emqx_config:get_all_roots_from_namespace(<<"ns1">>))
+    end,
+    ConfigBefore = GetConfig(),
+    Responses = [
+        begin
+            BaseName = lists:flatten(io_lib:format("emqx-export-~s-~b", [Kind, N])),
+            Text = iolist_to_binary(io_lib:format(Format, [Target])),
+            {LocalPath, Base} = forge_backup(Config, BaseName, #{<<"ns1">> => Text}),
+            {ok, Content} = file:read_file(LocalPath),
+            ok = plant_ns_backup_file(Core1, <<"ns1">>, Base, Content),
+            ImportRes = import_backup_ns(?NODE1_PORT, Ns1Auth, Base, #{}),
+            ?assertEqual(ConfigBefore, GetConfig(), Text),
+            ?assertMatch({204, _}, delete_backup(?NODE1_PORT, Ns1Auth, Base)),
+            UploadRes = upload_backup_full(?NODE1_PORT, Ns1Auth, LocalPath, #{}),
+            ?assertEqual([], list_filenames(?NODE1_PORT, Ns1Auth), Text),
+            ?assertMatch({400, _}, UploadRes, Text),
+            ?assertEqual(UploadRes, ImportRes, Text),
+            UploadRes
+        end
+     || {N, Format} <- lists:enumerate(include_formats()),
+        {Kind, Target} <- [{"existing", Existing}, {"missing", Missing}]
+    ],
+    ?assertMatch(
+        [{400, #{<<"message">> := <<"invalid backup archive content: ", _/binary>>}}],
+        lists:usort(Responses)
+    ),
+    [{400, Body}] = lists:usort(Responses),
+    ?assertEqual(nomatch, binary:match(emqx_utils_json:encode(Body), <<"4321">>)).
+
+include_formats() ->
+    [
+        "mqtt { include \"~ts\" }",
+        "mqtt { include required(\"~ts\") }",
+        "mqtt { include = \"~ts\" }",
+        "mqtt { include\"~ts\" }",
+        "include \"~ts\"",
+        """
+        delayed { include "~ts" }
+        mqtt { max_awaiting_rel = ${delayed.max_awaiting_rel} }
+        """
+    ].
+
+-doc """
+A namespaced import of a config file that is not valid HOCON returns 400, and
+the response does not name a path on the server.
+""".
+t_namespaced_import_malformed_config(Config) ->
+    [Core1 | _] = ?config(cluster, Config),
+    Ns1Auth = ?config(ns_admin_auth, Config),
+    lists:foreach(
+        fun({N, Text}) ->
+            BaseName = "emqx-export-malformed-" ++ integer_to_list(N),
+            {LocalPath, Base} = forge_backup(Config, BaseName, #{<<"ns1">> => Text}),
+            {ok, Content} = file:read_file(LocalPath),
+            ok = plant_ns_backup_file(Core1, <<"ns1">>, Base, Content),
+            {Status, Body} = import_backup_ns(?NODE1_PORT, Ns1Auth, Base, #{}),
+            ct:pal("~p~n~p", [Text, {Status, Body}]),
+            ?assertEqual(400, Status, Text),
+            ?assertEqual(
+                nomatch, binary:match(emqx_utils_json:encode(Body), <<"cluster.hocon">>), Text
+            )
+        end,
+        lists:enumerate([
+            <<"mqtt {">>,
+            <<"mqtt { a = \"unclosed }">>,
+            <<"mqtt { a = \"", 255, 254, "\" }">>
+        ])
+    ).
+
+-doc """
 The global scope is a full-cluster artifact: importing a global archive
 restores every `ns/<NS>/cluster.hocon' entry into its own namespace, and a
 subsequent global export emits every namespace's configuration back into the

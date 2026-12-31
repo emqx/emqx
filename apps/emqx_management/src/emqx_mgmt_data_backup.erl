@@ -571,6 +571,8 @@ format_error(invalid_version) ->
     "invalid backup archive content: wrong EMQX version value in " ?META_FILENAME;
 format_error(bad_archive_dir) ->
     "invalid backup archive content: all files in the archive must be under <backup name> directory";
+format_error(config_not_self_contained) ->
+    "invalid backup archive content: config files must be self-contained, 'include' is not supported";
 format_error(not_found) ->
     "backup file not found";
 format_error(bad_backup_name) ->
@@ -658,13 +660,14 @@ do_upload(BackupFilePath, BackupFileContent) ->
             {ok, BackupDir} ?= backup_dir(BackupFilePath),
             ok ?= file:write_file(BackupFilePath, BackupFileContent),
             ok ?= extract_backup(BackupFilePath),
+            ok ?= validate_archive_hocon_files(BackupDir),
             {ok, _} ?= validate_backup(BackupDir),
             HoconFilename = filename:join(BackupDir, ?CLUSTER_HOCON_FILENAME),
             ok ?=
                 case filelib:is_regular(HoconFilename) of
                     true ->
                         maybe
-                            {ok, RawConf} ?= hocon:files([HoconFilename]),
+                            {ok, RawConf} ?= parse_archive_hocon(HoconFilename),
                             RawConf1 = upgrade_raw_conf(emqx_conf:schema_module(), RawConf),
                             {ok, _} ?= validate_cluster_hocon(without_ssrf(RawConf1)),
                             ok
@@ -882,7 +885,7 @@ validate_file_exists(FilePath) ->
     end.
 
 validate_backup(BackupDir) ->
-    case hocon:files([filename:join(BackupDir, ?META_FILENAME)]) of
+    case parse_archive_hocon(filename:join(BackupDir, ?META_FILENAME)) of
         {ok, #{
             <<"edition">> := Edition,
             <<"version">> := Version
@@ -958,6 +961,7 @@ do_import(BackupFilePath, Opts) ->
             {ok, BackupDir} ?= backup_dir(BackupFilePath),
             ok ?= validate_backup_basename(BackupFilePath),
             ok ?= extract_backup(BackupFilePath),
+            ok ?= validate_archive_hocon_files(BackupDir),
             {ok, _} ?= validate_backup(BackupDir),
             {ok, #{conf_errors := ConfErrors, mnesia_errors := MnesiaErrors}} ?=
                 do_import_for_namespace(Namespace, BackupDir, Opts),
@@ -1357,6 +1361,68 @@ validate_filenames(BackupFilePath) ->
         end
     end.
 
+%% Check every config file of the archive before any of them is applied, so that
+%% a refused archive changes nothing.
+validate_archive_hocon_files(BackupDir) ->
+    validate(
+        [
+            fun() -> validate_archive_hocon_file(Filename) end
+         || Filename <- archive_hocon_files(BackupDir)
+        ],
+        ok
+    ).
+
+validate_archive_hocon_file(Filename) ->
+    maybe
+        {ok, Text} ?= read_archive_hocon(Filename),
+        check_self_contained(Text)
+    end.
+
+archive_hocon_files(BackupDir) ->
+    Namespaces =
+        case file:list_dir(filename:join(BackupDir, ?NS_BACKUP_SUBDIR)) of
+            {ok, Names} -> Names;
+            {error, _} -> []
+        end,
+    Filenames = [
+        filename:join(BackupDir, ?META_FILENAME),
+        filename:join(BackupDir, ?CLUSTER_HOCON_FILENAME)
+        | [filename:join(?HOCON_NS_INTERNAL_TAR_PATH(BackupDir, NS)) || NS <- Namespaces]
+    ],
+    lists:filter(fun filelib:is_regular/1, Filenames).
+
+%% Parse a HOCON file of an extracted backup archive. Use this function for
+%% every such file: the result comes only from the text of the file itself.
+parse_archive_hocon(Filename) ->
+    maybe
+        {ok, Text} ?= read_archive_hocon(Filename),
+        ok ?= check_self_contained(Text),
+        hocon:binary(Text)
+    end.
+
+read_archive_hocon(Filename) ->
+    try
+        {ok, hocon_token:read(Filename)}
+    catch
+        throw:{Reason, _Filename} ->
+            {error, {bad_backup_file, Reason}}
+    end.
+
+check_self_contained(Text) ->
+    %% `filename' is what `hocon:binary/1' sets for a text without a file.
+    try hocon_token:scan(Text, #{filename => [undefined]}) of
+        Tokens ->
+            case lists:keymember(include, 1, Tokens) of
+                true -> {error, config_not_self_contained};
+                false -> ok
+            end
+    catch
+        throw:_ ->
+            %% Not a HOCON text. `hocon:binary/1' does the same scan and
+            %% returns the error.
+            ok
+    end.
+
 import_cluster_hocon(BackupDir, Opts) ->
     HoconFilename = filename:join(BackupDir, ?CLUSTER_HOCON_FILENAME),
     do_import_cluster_hocon(?global_ns, BackupDir, HoconFilename, Opts).
@@ -1397,7 +1463,7 @@ do_import_cluster_hocon(Namespace, BackupDir, Filename, Opts) ->
     case filelib:is_regular(Filename) of
         true ->
             maybe
-                {ok, RawConf0} ?= hocon:files([Filename]),
+                {ok, RawConf0} ?= parse_archive_hocon(Filename),
                 RawConf1 = upgrade_raw_conf(emqx_conf:schema_module(), RawConf0),
                 RawConf2 = drop_global_only_roots(Namespace, RawConf1, Opts),
                 {ok, RawConf} ?= check_import_config(Namespace, RawConf2, Opts),
