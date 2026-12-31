@@ -1168,13 +1168,14 @@ t_receive_after_recovery(matrix) ->
     [[?tcp_plain, ?no_auth]];
 t_receive_after_recovery(TCConfig) ->
     _ = get_config(proxy_name, TCConfig),
-    ct:timetrap(120_000),
+    ct:timetrap(180_000),
     KafkaClientId = consumer_clientid(TCConfig),
     NPartitions = ?N_PARTITIONS,
     ?check_trace(
         begin
-            {201, _} = create_connector_api(TCConfig, #{}),
-            case create_source_api(TCConfig, #{}) of
+            HealthOpts = #{<<"resource_opts">> => #{<<"health_check_interval">> => <<"200ms">>}},
+            {201, _} = create_connector_api(TCConfig, HealthOpts),
+            case create_source_api(TCConfig, HealthOpts) of
                 {201, #{<<"status">> := Status}} ->
                     ?assert(Status =:= <<"connected">> orelse Status =:= <<"connecting">>);
                 Result ->
@@ -1242,6 +1243,13 @@ t_receive_after_recovery(TCConfig) ->
             {ok, _, [0]} = emqtt:subscribe(C, MQTTTopic),
             with_brokers_down(TCConfig, fun() ->
                 wait_downs(WorkerRefs, _Timeout2 = 1_000),
+                %% The REST status must lose connectivity while the brokers are down.
+                ?retry(500, 30, begin
+                    {200, #{<<"status">> := ConnectorStatus}} = get_connector_api(TCConfig),
+                    {200, #{<<"status">> := SourceStatus}} = get_source_api(TCConfig),
+                    ?assertNotEqual(<<"connected">>, ConnectorStatus),
+                    ?assertNotEqual(<<"connected">>, SourceStatus)
+                end),
                 %% 2) publish messages while the consumer is down.
                 %% we use `pmap' to avoid wolff sending the whole
                 %% batch to a single partition.
@@ -1258,6 +1266,12 @@ t_receive_after_recovery(TCConfig) ->
                 _Timeout3 = 60_000
             ),
             {ok, _} = snabbkaffe:receive_events(SRef1),
+            ?retry(500, 30, begin
+                ?assertMatch(
+                    {200, #{<<"status">> := <<"connected">>}}, get_connector_api(TCConfig)
+                ),
+                ?assertMatch({200, #{<<"status">> := <<"connected">>}}, get_source_api(TCConfig))
+            end),
             #{num_msgs => NumMsgs, msgs => lists:sort(Messages1)}
         end,
         fun(#{num_msgs := NumMsgs, msgs := ExpectedMsgs}, Trace) ->
@@ -1894,7 +1908,7 @@ t_pretty_api_dry_run_reason(TCConfig) ->
                 brod_client,
                 get_leader_connection,
                 fun(_KafkaClientId, _KafkaTopic, _Partition) ->
-                    {error, "error-injection"}
+                    {error, {closed, api_versions}}
                 end,
                 fun() ->
                     Res = probe_source_api(
@@ -1903,16 +1917,17 @@ t_pretty_api_dry_run_reason(TCConfig) ->
                     ),
                     ?assertMatch({400, _}, Res),
                     {400, #{<<"message">> := Msg}} = Res,
-                    case
-                        re:run(Msg, <<"Failed to connect partition 0; topic=.+; error=.+">>, [
-                            {capture, none}
-                        ])
-                    of
-                        match ->
-                            ok;
-                        nomatch ->
-                            error({unexpected_error_message, Msg})
-                    end
+                    ?assertMatch(
+                        {_, _},
+                        binary:match(
+                            Msg,
+                            <<
+                                "Failed to connect partition 0; topic=test-topic-three-partitions;"
+                                " error={closed,api_versions}"
+                            >>
+                        ),
+                        #{message => Msg}
+                    )
                 end
             ),
             %% Wait for recovery; avoids affecting other test cases due to Kafka restabilizing...

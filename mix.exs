@@ -282,7 +282,7 @@ defmodule EMQXUmbrella.MixProject do
 
   def common_dep(:brod_gssapi), do: {:brod_gssapi, "0.1.3"}
 
-  def common_dep(:kafka_protocol), do: {:kafka_protocol, "4.3.8", override: true}
+  def common_dep(:kafka_protocol), do: {:kafka_protocol, "4.3.12", override: true}
 
   def common_dep(:brod), do: {:brod, "4.5.5"}
   ## TODO: remove `mix.exs` from `wolff` and remove this override

@@ -5,6 +5,13 @@
 
 -behaviour(emqx_resource).
 
+%% `brod' requires an atom client ID; dry runs use a fixed atom.
+-elvis([
+    {elvis_style, no_common_caveats_call, #{
+        ignore => [{emqx_bridge_kafka_impl_consumer, make_client_id, 1}]
+    }}
+]).
+
 %% `emqx_resource' API
 -export([
     resource_type/0,
@@ -529,7 +536,7 @@ do_get_status(ClientID, [KafkaTopic | RestTopics], SubscriberId) ->
                 "Unauthorized topic. Please check your configurations and Kafka ACLs",
             {?status_disconnected, Message};
         {error, Reason} ->
-            {?status_disconnected, Reason}
+            {?status_disconnected, maybe_clean_error(Reason)}
     end;
 do_get_status(_ClientID, _KafkaTopics = [], SubscriberId) ->
     %% After all kafka topics are checked, check group subscriber
@@ -578,8 +585,8 @@ get_topics_connectivity_status(ClientID, [KafkaTopic | Rest]) ->
         ok ->
             get_topics_connectivity_status(ClientID, Rest);
         {error, Reason} ->
-            Msg = io_lib:format("Failed to connect partition 0; topic=~s; error=~p", [
-                KafkaTopic, Reason
+            Msg = io_lib:format("Failed to connect partition 0; topic=~s; error=~0p", [
+                KafkaTopic, maybe_clean_error(Reason)
             ]),
             {?status_disconnected, iolist_to_binary(Msg)}
     end.
@@ -620,36 +627,65 @@ check_client_connectivity(ClientPid) ->
     %% will ensure a connection to the broker.
     FakeGroupId = <<"____emqx_consumer_probe">>,
     case brod_client:get_group_coordinator(ClientPid, FakeGroupId) of
-        {error, client_down} ->
-            {?status_disconnected, client_down};
         {error, {client_down, Reason}} ->
-            %% `brod' should have already logged the client being down.
             {?status_disconnected, maybe_clean_error(Reason)};
         {error, Reason} ->
             %% `brod' should have already logged the client being down.
-            case maybe_clean_error(Reason) of
-                {group_authorization_failed, _} ->
-                    %% We're connected.
+            case is_group_acl_denied(Reason) of
+                true ->
+                    %% We're connected. Classify the original reply, not the display text.
                     ?tp("kafka_consumer_hc_group_acl_deny", #{}),
                     ?status_connected;
-                CleanReason ->
-                    {?status_disconnected, CleanReason}
+                false ->
+                    {?status_disconnected, maybe_clean_error(Reason)}
             end;
         {ok, _Metadata} ->
             ?status_connected
     end.
 
-%% Attempt to make the returned error a bit more friendly.
+is_group_acl_denied([{error_code, group_authorization_failed}, {error_msg, _} | _]) -> true;
+is_group_acl_denied({group_authorization_failed, _}) -> true;
+is_group_acl_denied(_) -> false.
+
+%% Show the failed API but omit the generic connection stage.
+maybe_clean_error({Reason, connect}) ->
+    Reason;
+maybe_clean_error({client_down, Reason}) ->
+    {client_down, maybe_clean_error(Reason)};
+maybe_clean_error(
+    {connection_down, {shutdown, [{api, _}, {vsn, _}, {caller, _}, {reason, Reason}]}}
+) ->
+    {connection_down, Reason};
+maybe_clean_error({connection_down, {shutdown, Reason}}) ->
+    {connection_down, Reason};
+maybe_clean_error([{error_code, Code}, {error_msg, Msg} | _]) ->
+    {Code, Msg};
+maybe_clean_error([{{_, _}, _} | _] = Errors) ->
+    try lists:map(fun format_broker_error/1, Errors) of
+        [Single] -> Single;
+        Many -> lists:sort(Many)
+    catch
+        %% Keep an unfamiliar diagnostic rather than failing the health check.
+        error:_ -> Errors
+    end;
 maybe_clean_error(Reason) ->
-    case Reason of
-        [{{Host, Port}, {nxdomain, _Stacktrace}} | _] when is_integer(Port) ->
-            HostPort = iolist_to_binary([Host, ":", integer_to_binary(Port)]),
-            {HostPort, nxdomain};
-        [{error_code, Code}, {error_msg, Msg} | _] ->
-            {Code, Msg};
-        _ ->
-            Reason
-    end.
+    Reason.
+
+format_broker_error({{Host, Port}, Reason}) when is_integer(Port), Port >= 0, Port =< 65535 ->
+    HostBin = host_bin(Host),
+    Address =
+        case {HostBin, binary:match(HostBin, <<":">>)} of
+            {<<"[", _/binary>>, _} -> HostBin;
+            {_, nomatch} -> HostBin;
+            _ -> <<"[", HostBin/binary, "]">>
+        end,
+    Endpoint = <<Address/binary, ":", (integer_to_binary(Port))/binary>>,
+    {Endpoint, maybe_clean_error(Reason)}.
+
+host_bin(Host) when is_binary(Host), Host =/= <<>> -> Host;
+host_bin(Host) when is_atom(Host) -> atom_to_binary(Host, utf8);
+host_bin(Host) when is_tuple(Host) -> list_to_binary(inet:ntoa(Host));
+host_bin([_ | _] = Host) -> list_to_binary(Host).
 
 %% Client ID is better to be unique to make it easier for Kafka side trouble shooting.
 -spec make_client_id(connector_resource_id()) -> atom().
