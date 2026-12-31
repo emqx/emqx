@@ -793,10 +793,10 @@ ignore_switch_to_global_chain(_) ->
     ok = emqtt:disconnect(Client4).
 
 -doc """
-Checks that the REST API accepts bcrypt with a valid work factor in every security profile,
+Checks that the REST API accepts bcrypt with a valid work factor in the legacy profile only,
 and rejects a work factor that is out of range.
 """.
-t_bcrypt_validation(_Config) ->
+t_bcrypt_validation(Config) ->
     BaseConf = #{
         mechanism => <<"password_based">>,
         backend => <<"built_in_database">>,
@@ -821,7 +821,12 @@ t_bcrypt_validation(_Config) ->
         ConfInvalid
     ),
 
-    {ok, 200, _} = request(post, uri([?CONF_NS]), ConfValid).
+    ExpectedStatus =
+        case ?config(security_profile, Config) of
+            legacy -> 200;
+            hardened -> 400
+        end,
+    {ok, ExpectedStatus, _} = request(post, uri([?CONF_NS]), ConfValid).
 
 -doc """
 Checks that the REST API accepts a weak password hash algorithm in the legacy profile only,

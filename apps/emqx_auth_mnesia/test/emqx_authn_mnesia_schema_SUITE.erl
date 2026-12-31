@@ -169,28 +169,10 @@ t_hardened(_Config) ->
     ).
 
 -doc """
-Checks that a pre-7.0 config with bcrypt and no `autogenerate_password` field is valid in the
-hardened profile.
+Checks that the hardened profile rejects each weak or deprecated algorithm in a pre-7.0 config
+(no `autogenerate_password` field), and that the error names the security profile as the reason.
 """.
-t_hardened_accepts_bcrypt(_Config) ->
-    emqx_common_test_helpers:with_security_profile(hardened, fun() ->
-        {ok, _} = update_password_hash_algorithm(#{<<"name">> => <<"bcrypt">>}),
-        ?assertMatch(
-            [
-                #{
-                    autogenerate_password := false,
-                    password_hash_algorithm := #{name := bcrypt, salt_rounds := 10}
-                }
-            ],
-            emqx:get_config([authentication])
-        )
-    end).
-
--doc """
-Checks that the hardened profile rejects each weak algorithm, and that the error names the
-security profile as the reason.
-""".
-t_hardened_rejects_weak_algorithms(_Config) ->
+t_hardened_rejects_algorithms(_Config) ->
     emqx_common_test_helpers:with_security_profile(hardened, fun() ->
         lists:foreach(
             fun(Algorithm) ->
@@ -208,6 +190,8 @@ t_hardened_rejects_weak_algorithms(_Config) ->
                 #{<<"name">> => <<"plain">>},
                 #{<<"name">> => <<"md5">>},
                 #{<<"name">> => <<"sha">>},
+                #{<<"name">> => <<"bcrypt">>},
+                #{<<"name">> => <<"bcrypt">>, <<"salt_rounds">> => 10},
                 #{
                     <<"name">> => <<"pbkdf2">>,
                     <<"mac_fun">> => <<"sha">>,
@@ -217,27 +201,10 @@ t_hardened_rejects_weak_algorithms(_Config) ->
         )
     end).
 
--doc "Checks that generated passwords do not accept bcrypt in the hardened profile.".
-t_hardened_generated_rejects_bcrypt(_Config) ->
-    emqx_common_test_helpers:with_security_profile(hardened, fun() ->
-        ?assertMatch(
-            {error, #{
-                kind := validation_error,
-                path := "authentication.1.password_hash_algorithm" ++ _
-            }},
-            update_authenticator(#{
-                <<"autogenerate_password">> => true,
-                <<"password_hash_algorithm">> => #{<<"name">> => <<"bcrypt">>}
-            })
-        )
-    end).
-
 update_password_hash_algorithm(Algorithm) ->
-    update_authenticator(#{<<"password_hash_algorithm">> => Algorithm}).
-
-update_authenticator(Overrides) ->
     Authenticator = #{
         <<"mechanism">> => <<"password_based">>,
-        <<"backend">> => <<"built_in_database">>
+        <<"backend">> => <<"built_in_database">>,
+        <<"password_hash_algorithm">> => Algorithm
     },
-    emqx:update_config([authentication], [maps:merge(Authenticator, Overrides)]).
+    emqx:update_config([authentication], [Authenticator]).

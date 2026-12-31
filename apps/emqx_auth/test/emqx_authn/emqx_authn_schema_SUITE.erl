@@ -81,7 +81,14 @@ t_check_schema(_Config) ->
         )
     end),
     emqx_common_test_helpers:with_security_profile("hardened", fun() ->
-        _ = Check(ConfigBcrypt),
+        ?assertThrow(
+            #{
+                path := "authentication.1.password_hash_algorithm",
+                reason := "password_hash_algorithm_rejected_by_security_profile",
+                algorithm := #{name := <<"bcrypt">>}
+            },
+            Check(ConfigBcrypt)
+        ),
         %% An unknown name is not reported as rejected by the security profile.
         ?assertThrow(
             #{

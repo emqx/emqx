@@ -10,7 +10,7 @@ Authentication:
 - Clients are denied when an authentication backend fails, instead of the failure being ignored.
 - A JWT authenticator denies clients that present no token.
 - Dashboard login is denied while the default admin password is unchanged.
-- Built-in database authentication auto-generates user passwords, hashes manually set passwords with `pbkdf2` by default, and rejects the weak hash algorithms `plain`, `md5`, `sha`, and `pbkdf2` with `mac_fun = sha`, in new and in existing authenticator configurations.
+- Built-in database authentication auto-generates user passwords, hashes manually set passwords with `pbkdf2` by default, and rejects the weak hash algorithms `plain`, `md5`, `sha`, and `pbkdf2` with `mac_fun = sha`, and the deprecated `bcrypt`, in new and in existing authenticator configurations.
 - A namespaced built-in database user is rejected when a global user has the same user ID.
 
 Authorization:
@@ -34,5 +34,5 @@ Set `EMQX_SECURITY_PROFILE=legacy` to retain the previous behaviour during migra
 
 Check the `password_hash_algorithm` of each existing built-in database authenticator before the upgrade:
 
-- `sha256`, `sha512`, `bcrypt`, and `pbkdf2` with a SHA-2 `mac_fun` (`sha224`, `sha256`, `sha384` or `sha512`) remain valid.
-- With `plain`, `md5`, `sha`, or `pbkdf2` with `mac_fun = sha`, the node does not start in the `hardened` profile. Set `EMQX_SECURITY_PROFILE=legacy` to start the node with the existing configuration. Do not only change the algorithm in the configuration: versions before 7.0 do not store the algorithm with each user, so EMQX checks the existing users with the algorithm in the configuration, and they can no longer log in.
+- `sha256`, `sha512`, and `pbkdf2` with a SHA-2 `mac_fun` (`sha224`, `sha256`, `sha384` or `sha512`) remain valid.
+- With `plain`, `md5`, `sha`, `bcrypt`, or `pbkdf2` with `mac_fun = sha`, the node does not start in the `hardened` profile. Set `EMQX_SECURITY_PROFILE=legacy` to start the node with the existing configuration. Do not only change the algorithm in the configuration: versions before 7.0 do not store the algorithm with each user, so EMQX checks the existing users with the algorithm in the configuration, and they can no longer log in.
