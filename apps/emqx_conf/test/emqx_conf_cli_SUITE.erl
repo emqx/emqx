@@ -543,6 +543,58 @@ t_load_namespaced_replace_error_shows_ns_config(_Config) ->
         emqx_config_handler:remove_handler([mqtt])
     end.
 
+-doc """
+`conf load --replace` reports a missing required field with the same compacted
+diagnostic as `--merge` and leaves the stored configuration unchanged.
+""".
+t_replace_missing_required_field_reports_error(Config) ->
+    ExistingPath = [schema_registry, schemas, <<"existing">>],
+    ExistingConf = #{
+        <<"schema_registry">> => #{
+            <<"schemas">> => #{
+                <<"existing">> => #{<<"type">> => <<"json">>, <<"source">> => <<"{}">>}
+            }
+        }
+    },
+    BadConf = #{
+        <<"schema_registry">> => #{
+            <<"schemas">> => #{<<"bad">> => #{<<"type">> => <<"json">>}}
+        }
+    },
+    ok = load_conf(merge, ExistingConf, Config),
+    try
+        _ = [
+            check_cli_missing_required_field(Mode, BadConf, ExistingPath, Config)
+         || Mode <- [merge, replace]
+        ],
+        ok
+    after
+        {ok, _} = emqx_conf:remove(ExistingPath, #{override_to => cluster})
+    end.
+
+check_cli_missing_required_field(Mode, BadConf, ExistingPath, Config) ->
+    {Res, Prints} = capture(fun() -> load_conf(Mode, BadConf, Config) end),
+    ?assertEqual(
+        {error, [
+            {<<"schema_registry">>, #{
+                kind => validation_error,
+                matched_type => "schema_registry:json",
+                path => "schema_registry.schemas.bad.source",
+                reason => required_field
+            }}
+        ]},
+        Res,
+        Mode
+    ),
+    Output = iolist_to_binary(Prints),
+    ?assertNotEqual(nomatch, binary:match(Output, <<"load schema check failed">>), Output),
+    ?assertNotEqual(
+        nomatch, binary:match(Output, <<"schema_registry.schemas.bad.source">>), Output
+    ),
+    ?assertNotEqual(nomatch, binary:match(Output, <<"required_field">>), Output),
+    ?assertMatch(#{type := json, source := <<"{}">>}, emqx_conf:get(ExistingPath)),
+    ?assertEqual(undefined, emqx_conf:get([schema_registry, schemas, <<"bad">>], undefined)).
+
 pre_config_update([cluster, links], _NewConf, _OldConf) ->
     {error, rejected_by_test};
 pre_config_update([mqtt], _NewConf, _OldConf) ->

@@ -1726,52 +1726,109 @@ t_load_config(_Config) ->
 
     ok.
 
-%% https://github.com/emqx/emqx/issues/19814
 -doc """
-Tests that `PUT /configs` rejects an operation without `key` with a `required_field`
-error for that key, not with a converter crash.
+Both merge and replace via `PUT /configs` reject an operation without `key` or
+`value` with HTTP 400, the same compacted required-field JSON diagnostic, and
+no change to existing transformations.
 """.
 t_put_configs_missing_operation_key(_Config) ->
-    Path = emqx_mgmt_api_test_util:api_path(["configs?mode=merge"]),
-    Headers = [emqx_mgmt_api_test_util:auth_header_()],
-    Res = httpc:request(
-        put,
-        {Path, Headers, "text/plain", missing_operation_key_hocon()},
-        [],
-        [{body_format, binary}]
-    ),
-    ?assertMatch({ok, {{_, 400, _}, _, _}}, Res),
-    {ok, {_, _, Body}} = Res,
-    assert_missing_operation_key_error(Body),
-    ?assertEqual([], emqx_message_transformation:list()),
+    {201, _} = insert(transformation(<<"existing">>, [topic_operation(<<"topic">>)])),
+    _ = [
+        check_put_configs_missing_operation_field(Mode, Field)
+     || Mode <- [merge, replace],
+        Field <- [key, value]
+    ],
     ok.
 
-%% https://github.com/emqx/emqx/issues/19814
 -doc """
-Tests that `emqx ctl conf load` rejects an operation without `key` with a
-`required_field` error for that key, not with a converter crash.
+Both modes of `emqx ctl conf load` return and print the same compacted
+required-field diagnostic for a missing operation `key` or `value` without
+altering existing transformations.
 """.
 t_load_config_missing_operation_key(_Config) ->
-    Res = emqx_conf_cli:load_config(?global_ns, missing_operation_key_hocon(), #{mode => merge}),
-    ?assertMatch({error, _}, Res),
-    {error, Reason} = Res,
-    assert_missing_operation_key_error(iolist_to_binary(io_lib:format("~0p", [Reason]))),
-    ?assertEqual([], emqx_message_transformation:list()),
+    {201, _} = insert(transformation(<<"existing">>, [topic_operation(<<"topic">>)])),
+    _ = [
+        check_load_config_missing_operation_field(Mode, Field)
+     || Mode <- [merge, replace],
+        Field <- [key, value]
+    ],
     ok.
 
-missing_operation_key_hocon() ->
-    <<
-        "message_transformation { transformations = [{ name = r, topics = [\"t/#\"],"
-        " failure_action = drop, operations = [{ value = \"1\" }] }] }"
-    >>.
-
-assert_missing_operation_key_error(Error) ->
-    ?assertMatch({match, _}, re:run(Error, "required_field"), Error),
-    ?assertMatch(
-        {match, _},
-        re:run(Error, "message_transformation\\.transformations\\.1\\.operations\\.1\\.key"),
-        Error
+check_put_configs_missing_operation_field(Mode, Field) ->
+    Headers = [emqx_mgmt_api_test_util:auth_header_()],
+    Path = emqx_mgmt_api_test_util:api_path(["configs?mode=" ++ atom_to_list(Mode)]),
+    BodyIn = missing_operation_field_hocon(Field),
+    Res = httpc:request(put, {Path, Headers, "text/plain", BodyIn}, [], [{body_format, binary}]),
+    ?assertMatch({ok, {{_, 400, _}, _, _}}, Res, {Mode, Field}),
+    {ok, {_, _, Body}} = Res,
+    assert_missing_operation_field_error(Field, Body),
+    ?assertEqual(
+        #{
+            <<"errors">> => #{
+                <<"message_transformation">> => #{
+                    <<"kind">> => <<"validation_error">>,
+                    <<"path">> => expected_operation_field_path(Field),
+                    <<"reason">> => <<"required_field">>
+                }
+            }
+        },
+        emqx_utils_json:decode(Body),
+        {Mode, Field}
     ),
+    ?assertMatch([#{name := <<"existing">>}], emqx_message_transformation:list()).
+
+check_load_config_missing_operation_field(Mode, Field) ->
+    {Res, Prints} = emqx_common_test_helpers:capture_io_format(fun() ->
+        emqx_conf_cli:load_config(?global_ns, missing_operation_field_hocon(Field), #{
+            mode => Mode
+        })
+    end),
+    PathStr = binary_to_list(expected_operation_field_path(Field)),
+    ?assertEqual(
+        {error, [
+            {<<"message_transformation">>, #{
+                kind => validation_error,
+                path => PathStr,
+                reason => required_field
+            }}
+        ]},
+        Res,
+        {Mode, Field}
+    ),
+    Output = iolist_to_binary(Prints),
+    ?assertNotEqual(nomatch, binary:match(Output, <<"load schema check failed">>), Output),
+    assert_missing_operation_field_error(Field, Output),
+    ?assertMatch([#{name := <<"existing">>}], emqx_message_transformation:list()).
+
+missing_operation_field_hocon(key) ->
+    ~"""
+    message_transformation {
+      transformations = [{
+        name = r
+        topics = ["t/#"]
+        failure_action = drop
+        operations = [{ value = "1" }]
+      }]
+    }
+    """;
+missing_operation_field_hocon(value) ->
+    ~"""
+    message_transformation {
+      transformations = [{
+        name = r
+        topics = ["t/#"]
+        failure_action = drop
+        operations = [{ key = "payload.x" }]
+      }]
+    }
+    """.
+
+expected_operation_field_path(Field) ->
+    <<"message_transformation.transformations.1.operations.1.", (atom_to_binary(Field))/binary>>.
+
+assert_missing_operation_field_error(Field, Error) ->
+    ?assertNotEqual(nomatch, binary:match(Error, <<"required_field">>), Error),
+    ?assertNotEqual(nomatch, binary:match(Error, expected_operation_field_path(Field)), Error),
     ?assertEqual(nomatch, re:run(Error, "converter_crashed|stacktrace"), Error),
     ok.
 
