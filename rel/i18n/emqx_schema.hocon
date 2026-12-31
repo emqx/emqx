@@ -1842,6 +1842,15 @@ force_shutdown_enable.desc:
 force_shutdown_enable.label:
 """Enable `force_shutdown` feature"""
 
+broker_sync_persist_publish.label:
+"""Wait for a durable commit before PUBACK"""
+
+broker_sync_persist_publish.desc:
+"""For QoS 1 publishes that match a durable subscription, wait for durable storage to confirm the write before sending PUBACK.
+This increases publish latency. If the write fails or storage does not confirm it within five seconds, EMQX disconnects the publisher without sending PUBACK.
+An unconfirmed write can still commit, so retrying the publish can produce duplicates.
+Disabled by default."""
+
 broker_enable_session_registry.desc:
 """The Global Session Registry is a cluster-wide mechanism designed to maintain the uniqueness of client IDs within the cluster.
 Recommendations for Use<br/>

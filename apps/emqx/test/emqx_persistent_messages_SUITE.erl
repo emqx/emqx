@@ -9,7 +9,9 @@
 -include_lib("emqx/include/asserts.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include_lib("emqx/include/emqx.hrl").
+-include_lib("emqx/include/emqx_hooks.hrl").
 -include_lib("emqx/include/emqx_mqtt.hrl").
+-include_lib("emqx_durable_storage/include/emqx_ds.hrl").
 
 -compile(export_all).
 -compile(nowarn_export_all).
@@ -75,6 +77,131 @@ common_init_per_testcase(TestCase, Config, Opts0) ->
 
 end_per_testcase(_TestCase, Config) ->
     emqx_common_test_helpers:run_cleanups(Config, 60_000).
+
+-doc "By default QoS 1 does not request a storage reply.".
+t_persist_publish_default(_Config) ->
+    Topic = atom_to_binary(?FUNCTION_NAME),
+    subscribe_durable(Topic),
+    mock_message_append(fun(false) -> noreply end),
+    ?assertEqual([persisted], emqx_broker:publish(emqx_message:make(?MODULE, 1, Topic, <<"1">>))),
+    ?assertEqual(false, emqx:get_config([broker, sync_persist_publish])).
+
+-doc "Withhold PUBACK until the durable write commits, even for a transient publisher.".
+t_sync_persist_publish(_Config) ->
+    ok = emqx_config:put([broker, sync_persist_publish], true),
+    Topic = atom_to_binary(?FUNCTION_NAME),
+    subscribe_durable(Topic),
+    Pub = connect(<<"pub">>, true, 0),
+    Test = self(),
+    mock_message_append(fun
+        (true) ->
+            Ref = make_ref(),
+            Test ! {append, self(), Ref},
+            Ref;
+        (false) ->
+            noreply
+    end),
+    Callback = fun(Result) -> Test ! {puback, Result} end,
+    ok = emqtt:publish_async(Pub, Topic, <<"1">>, 1, Callback),
+    {append, Channel, Ref} = ?assertReceive({append, _, _}),
+    ?assertNotReceive({puback, _}),
+    Channel ! ?ds_tx_commit_ok(Ref, undefined, 1),
+    ?assertReceive({puback, {ok, #{reason_code := ?RC_SUCCESS}}}),
+    ?assertMatch(
+        {ok, #{reason_code := ?RC_NO_MATCHING_SUBSCRIBERS}},
+        emqtt:publish(Pub, <<"unmatched">>, <<"2">>, 1)
+    ).
+
+-doc "A storage error disconnects the publisher before PUBACK or live delivery.".
+t_sync_persist_publish_error(_Config) ->
+    ok = emqx_config:put([broker, sync_persist_publish], true),
+    Topic = atom_to_binary(?FUNCTION_NAME),
+    subscribe_durable(Topic),
+    ok = emqx_broker:subscribe(Topic),
+    on_exit(fun() -> emqx_broker:unsubscribe(Topic) end),
+    Pub = connect(<<"pub">>, true, 0),
+    unlink(Pub),
+    mock_message_append(fun append_error/1),
+    ?assertMatch(
+        {error, {disconnected, ?RC_IMPLEMENTATION_SPECIFIC_ERROR, _}},
+        emqtt:publish(Pub, Topic, <<"1">>, 1)
+    ),
+    ?assertNotReceive({deliver, Topic, _}).
+
+-doc "A missing commit reply times out and releases the storage monitor.".
+t_sync_persist_publish_timeout(_Config) ->
+    ok = emqx_config:put([broker, sync_persist_publish], true),
+    Topic = atom_to_binary(?FUNCTION_NAME),
+    Sub = subscribe_durable(Topic),
+    mock_message_append(fun
+        (true) -> monitor(process, Sub, [{alias, reply_demonitor}]);
+        (false) -> noreply
+    end),
+    Monitors = process_info(self(), monitors),
+    Msg = emqx_message:make(?MODULE, 1, Topic, <<"1">>),
+    ?assertEqual(disconnect, emqx_broker:publish(Msg)),
+    ?assertEqual(Monitors, process_info(self(), monitors)).
+
+-doc "An immediate append error is returned without waiting for a commit reply.".
+t_sync_persist_publish_rejected(_Config) ->
+    Topic = atom_to_binary(?FUNCTION_NAME),
+    subscribe_durable(Topic),
+    Error = {error, recoverable, {database_is_not_open, ?PERSISTENT_MESSAGE_DB}},
+    mock_message_append(fun(true) -> Error end),
+    Msg = emqx_message:make(?MODULE, 1, Topic, <<"1">>),
+    ?assertEqual(Error, emqx_persistent_message:persist(Msg, #{sync => true})).
+
+-doc "A failed commit in a hook result stops the remaining publishes and fails the original QoS 1 publish.".
+t_sync_persist_publish_many(_Config) ->
+    ok = emqx_config:put([broker, sync_persist_publish], true),
+    Topic = atom_to_binary(?FUNCTION_NAME),
+    subscribe_durable(Topic),
+    mock_message_append(fun append_error/1),
+    ok = emqx_hooks:add('message.publish', {?MODULE, split_publish, [Topic]}, ?HP_LOWEST),
+    on_exit(fun() -> emqx_hooks:del('message.publish', {?MODULE, split_publish}) end),
+    ok = emqx_broker:subscribe(<<"after">>),
+    on_exit(fun() -> emqx_broker:unsubscribe(<<"after">>) end),
+    Msg = emqx_message:make(?MODULE, 1, Topic, <<"1">>),
+    ?assertEqual(disconnect, emqx_broker:publish(Msg)),
+    ?assertNotReceive({deliver, <<"after">>, _}).
+
+split_publish(#message{topic = Topic} = Msg, Topic) ->
+    {ok, [
+        Msg#message{topic = <<"before">>}, Msg#message{qos = 0}, Msg#message{topic = <<"after">>}
+    ]};
+split_publish(Msg, _) ->
+    {ok, Msg}.
+
+-doc "Only QoS 1 requests a storage reply when synchronous persistence is enabled.".
+t_sync_persist_publish_other_qos(_Config) ->
+    ok = emqx_config:put([broker, sync_persist_publish], true),
+    Topic = atom_to_binary(?FUNCTION_NAME),
+    subscribe_durable(Topic),
+    mock_message_append(fun append_error/1),
+    Publish = fun(QoS) -> emqx_broker:publish(emqx_message:make(?MODULE, QoS, Topic, <<"1">>)) end,
+    ?assertEqual([persisted], Publish(0)),
+    ?assertEqual(disconnect, Publish(1)),
+    ?assertEqual([persisted], Publish(2)).
+
+subscribe_durable(Topic) ->
+    Sub = connect(<<"sub">>, true, 30),
+    {ok, _, [?RC_GRANTED_QOS_1]} = emqtt:subscribe(Sub, Topic, qos1),
+    Sub.
+
+mock_message_append(Fun) ->
+    ok = meck:new(emqx_ds, [passthrough, no_link, no_history]),
+    on_exit(fun() -> meck:unload(emqx_ds) end),
+    meck:expect(emqx_ds, dirty_append, fun
+        (#{db := ?PERSISTENT_MESSAGE_DB, reply := Reply}, _) -> Fun(Reply);
+        (Opts, Data) -> meck:passthrough([Opts, Data])
+    end).
+
+append_error(true) ->
+    Ref = make_ref(),
+    self() ! ?ds_tx_commit_error(Ref, undefined, recoverable, leader_down),
+    Ref;
+append_error(false) ->
+    noreply.
 
 t_messages_persisted(_Config) ->
     C1 = connect(<<?MODULE_STRING "1">>, true, 30),
