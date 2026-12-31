@@ -71,6 +71,7 @@
 check_rbac(Req, HandlerInfo, ActorContext) ->
     maybe
         true ?= check_unrestricted_global_admin(ActorContext, Req, HandlerInfo),
+        true ?= check_global_only_scope(ActorContext, HandlerInfo),
         true ?= do_check_rbac(ActorContext, Req, HandlerInfo),
         {ok, ActorContext}
     end.
@@ -344,6 +345,23 @@ is_unrestricted_global_admin(#{
     Scopes =:= undefined orelse lists:member(?SCOPE_SYSTEM, Scopes);
 is_unrestricted_global_admin(_ActorContext) ->
     false.
+
+%% `GET /mqtt/retainer' declares `connections' and `system'. The `system' scope
+%% is there so that a global administrator can read the settings that it can
+%% change. For a namespaced caller the path keeps `connections' as its only
+%% scope. A caller with no scope list is not checked here.
+check_global_only_scope(
+    #{?namespace := Namespace, ?scopes := Scopes}, ?RETAINER_API(get, config)
+) when is_binary(Namespace), is_list(Scopes) ->
+    case lists:member(?SCOPE_CONNECTIONS, Scopes) of
+        true ->
+            true;
+        false ->
+            {error,
+                <<"Namespaced users need the 'connections' scope to read the retainer settings">>}
+    end;
+check_global_only_scope(_ActorContext, _HandlerInfo) ->
+    true.
 
 -spec do_check_rbac(actor_context(), emqx_dashboard:request(), emqx_dashboard:handler_info()) ->
     true | {error, binary()}.

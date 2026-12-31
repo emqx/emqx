@@ -37,7 +37,9 @@ scopes() ->
     #{
         %% `PUT' requires an unrestricted global administrator, see
         %% `emqx_dashboard_rbac:unrestricted_admin_handlers/0'. The `system' scope
-        %% lets an administrator read the settings that it can change.
+        %% lets an administrator read the settings that it can change. It applies
+        %% to global callers only: `emqx_dashboard_rbac' keeps `connections' as
+        %% the read scope of a namespaced caller.
         ?PREFIX => [?SCOPE_CONNECTIONS, ?SCOPE_SYSTEM],
         ?PREFIX ++ "/messages" => ?SCOPE_CONNECTIONS,
         ?PREFIX ++ "/message/:topic" => ?SCOPE_CONNECTIONS

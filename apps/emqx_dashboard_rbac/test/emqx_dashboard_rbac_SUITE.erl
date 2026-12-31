@@ -1297,6 +1297,37 @@ t_unrestricted_admin_handlers_namespaced_admin(_) ->
     end.
 
 -doc """
+`GET /mqtt/retainer` declares the `system` scope for global callers only. A
+namespaced caller with a scope list passes RBAC only when the list has
+`connections`. A namespaced caller with no scope list passes, and so does a
+global caller with `system`.
+""".
+t_retainer_settings_read_scope_of_namespaced_caller(_) ->
+    Handler = handler_info({emqx_retainer_api, get, config}),
+    Check = fun(ActorContext, Scopes) ->
+        emqx_dashboard_rbac:check_rbac(#{}, Handler, ActorContext#{?scopes => Scopes})
+    end,
+    lists:foreach(
+        fun(ActorContext) ->
+            ?assertMatch({ok, _}, Check(ActorContext, undefined)),
+            ?assertMatch({ok, _}, Check(ActorContext, [?SCOPE_CONNECTIONS])),
+            ?assertMatch({ok, _}, Check(ActorContext, [?SCOPE_SYSTEM, ?SCOPE_CONNECTIONS])),
+            ?assertMatch(
+                {error, <<"Namespaced users need the 'connections' scope", _/binary>>},
+                Check(ActorContext, [?SCOPE_SYSTEM])
+            ),
+            ?assertMatch({error, _}, Check(ActorContext, []))
+        end,
+        namespaced_actor_contexts()
+    ),
+    lists:foreach(
+        fun(ActorContext) ->
+            ?assertMatch({ok, _}, Check(ActorContext, [?SCOPE_SYSTEM]))
+        end,
+        [global_admin_actor_context(), global_viewer_actor_context()]
+    ).
+
+-doc """
 The `text/plain` variant of `GET /configs` is denied to a global administrator
 whose scope list lacks `system`. The same rule does not apply to the
 `application/json` variant.
