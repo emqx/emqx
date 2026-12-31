@@ -792,6 +792,10 @@ ignore_switch_to_global_chain(_) ->
     ),
     ok = emqtt:disconnect(Client4).
 
+-doc """
+Checks that the REST API accepts bcrypt with a valid work factor in the legacy profile only,
+and rejects a work factor that is out of range.
+""".
 t_bcrypt_validation(Config) ->
     BaseConf = #{
         mechanism => <<"password_based">>,
@@ -823,6 +827,27 @@ t_bcrypt_validation(Config) ->
             hardened -> 400
         end,
     {ok, ExpectedStatus, _} = request(post, uri([?CONF_NS]), ConfValid).
+
+-doc """
+Checks that the REST API accepts a weak password hash algorithm in the legacy profile only,
+and that the error in the hardened profile names the security profile as the reason.
+""".
+t_weak_password_hash_validation(Config) ->
+    Conf = #{
+        mechanism => <<"password_based">>,
+        backend => <<"built_in_database">>,
+        autogenerate_password => false,
+        user_id_type => <<"username">>,
+        password_hash_algorithm => #{name => <<"md5">>, salt_position => <<"suffix">>}
+    },
+    {ok, Status, Body} = request(post, uri([?CONF_NS]), Conf),
+    case ?config(security_profile, Config) of
+        legacy ->
+            ?assertEqual(200, Status);
+        hardened ->
+            ?assertEqual(400, Status),
+            ?assertMatch({match, _}, re:run(Body, "EMQX_SECURITY_PROFILE=legacy"))
+    end.
 
 t_cache(_Config) ->
     {ok, 200, CacheData0} = request(

@@ -25,6 +25,7 @@ bcrypt, and PBKDF2 settings:
 Manually supplied passwords in the hardened profile accept SHA-256, SHA-512,
 and PBKDF2 with safe mac functions. Being insecure for human-entered manual passwords,
 SHA hashes are intended for high-entropy password generation on the client side.
+The hardened profile rejects bcrypt because it is deprecated for new systems.
 
 ```erlang
 #{name => sha512, salt_position => prefix}
@@ -274,6 +275,8 @@ hardened_builtin_union_selector() ->
     fun
         (all_union_members) ->
             hardened_builtin_refs();
+        ({value, #{<<"name">> := <<"pbkdf2">>, <<"mac_fun">> := <<"sha">>}}) ->
+            throw_rejected_by_security_profile(#{name => <<"pbkdf2">>, mac_fun => <<"sha">>});
         ({value, #{<<"name">> := <<"pbkdf2">>, <<"mac_fun">> := <<"sha224">>}}) ->
             [hardened_pbkdf2_ref(<<"sha224">>)];
         ({value, #{<<"name">> := <<"pbkdf2">>, <<"mac_fun">> := <<"sha384">>}}) ->
@@ -282,11 +285,27 @@ hardened_builtin_union_selector() ->
             [hardened_pbkdf2_ref(<<"sha512">>)];
         ({value, #{<<"name">> := <<"pbkdf2">>}}) ->
             [hardened_pbkdf2_ref(<<"sha256">>)];
+        ({value, #{<<"name">> := Name}}) when
+            Name =:= <<"plain">>;
+            Name =:= <<"md5">>;
+            Name =:= <<"sha">>;
+            Name =:= <<"bcrypt">>
+        ->
+            throw_rejected_by_security_profile(#{name => Name});
         ({value, #{<<"name">> := _}}) ->
             [hardened_simple_ref()];
         ({value, _}) ->
             throw(#{reason => "algorithm_name_missing"})
     end.
+
+-spec throw_rejected_by_security_profile(map()) -> no_return().
+throw_rejected_by_security_profile(Algorithm) ->
+    throw(#{
+        reason => "password_hash_algorithm_rejected_by_security_profile",
+        algorithm => Algorithm,
+        security_profile => hardened,
+        hint => "Set EMQX_SECURITY_PROFILE=legacy to accept this algorithm"
+    }).
 
 hardened_builtin_refs() ->
     [hardened_simple_ref()] ++

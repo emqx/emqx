@@ -167,3 +167,44 @@ t_hardened(_Config) ->
         ],
         emqx:get_config([authentication])
     ).
+
+-doc """
+Checks that the hardened profile rejects each weak or deprecated algorithm in a pre-7.0 config
+(no `autogenerate_password` field), and that the error names the security profile as the reason.
+""".
+t_hardened_rejects_algorithms(_Config) ->
+    emqx_common_test_helpers:with_security_profile(hardened, fun() ->
+        lists:foreach(
+            fun(Algorithm) ->
+                ?assertMatch(
+                    {error, #{
+                        reason := "password_hash_algorithm_rejected_by_security_profile",
+                        security_profile := hardened,
+                        path := "authentication.1.password_hash_algorithm"
+                    }},
+                    update_password_hash_algorithm(Algorithm),
+                    Algorithm
+                )
+            end,
+            [
+                #{<<"name">> => <<"plain">>},
+                #{<<"name">> => <<"md5">>},
+                #{<<"name">> => <<"sha">>},
+                #{<<"name">> => <<"bcrypt">>},
+                #{<<"name">> => <<"bcrypt">>, <<"salt_rounds">> => 10},
+                #{
+                    <<"name">> => <<"pbkdf2">>,
+                    <<"mac_fun">> => <<"sha">>,
+                    <<"iterations">> => 10000
+                }
+            ]
+        )
+    end).
+
+update_password_hash_algorithm(Algorithm) ->
+    Authenticator = #{
+        <<"mechanism">> => <<"password_based">>,
+        <<"backend">> => <<"built_in_database">>,
+        <<"password_hash_algorithm">> => Algorithm
+    },
+    emqx:update_config([authentication], [Authenticator]).
