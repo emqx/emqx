@@ -44,7 +44,8 @@ groups() ->
             t_no_conflicting_declarations,
             t_scope_map_keys_are_declared_paths,
             t_init_cache_no_missing_path_warnings,
-            t_public_handlers_are_unscoped
+            t_public_handlers_are_unscoped,
+            t_scopes_doc_lists_each_declared_scope
         ]},
         {integration_tests, [parallel], [
             t_authorize_with_scopes,
@@ -485,6 +486,159 @@ t_init_cache_no_missing_path_warnings(_Config) ->
             )
         )
     ).
+
+-doc """
+The generated scope reference must list each path under each scope that the
+path declares. A path that declares a list of scopes appears under each of them.
+The reference must also name the operations that a scope alone does not grant.
+""".
+t_scopes_doc_lists_each_declared_scope(Config) ->
+    LibDir = filename:dirname(code:lib_dir(emqx)),
+    %% The output path has a space, as a build directory can have one.
+    Doc = filename:join([?config(priv_dir, Config), "scope reference", "api-scopes.md"]),
+    ok = filelib:ensure_dir(Doc),
+    ?assertMatch({0, _Output}, gen_scopes_doc(LibDir, Doc)),
+    {ok, Content} = file:read_file(Doc),
+    Rows = scopes_doc_rows(Content),
+    Expected = [
+        {Scope, iolist_to_binary(filename:join("/", Path)), atom_to_binary(Module)}
+     || Module <- emqx_mgmt_api_key_scopes:find_api_modules(),
+        Path <- safe_paths(Module),
+        Scope <- declared_scopes(Path, safe_scopes(Module))
+    ],
+    ?assert(length(Expected) > 100),
+    ?assertEqual([], Expected -- Rows),
+    %% The reference covers both kinds of caller. It marks the scopes that
+    %% an API key cannot hold, and the paths that need no scope.
+    HasLine = fun(Line) -> lists:member(iolist_to_binary(Line), scopes_doc_lines(Content)) end,
+    ?assert(HasLine("# API scopes for Dashboard users and API keys")),
+    ?assertEqual(
+        [],
+        [S || S <- ?LOGIN_ONLY_SCOPES, not HasLine(["## `", S, "` (Dashboard login only)"])]
+    ),
+    ?assert(HasLine(["## `", ?SCOPE_CONNECTIONS, "`"])),
+    ?assert(HasLine(["## `", ?SCOPE_PUBLIC, "` (no scope required)"])),
+    %% The counts of the header are counts of scopes that a caller can hold
+    %% and of distinct paths.
+    Assignable = [
+        {Scope, Path}
+     || {Scope, Path, _Module} <- Rows, Scope =/= ?SCOPE_PUBLIC, Scope =/= ?SCOPE_DENY_API_KEY
+    ],
+    ?assert(
+        HasLine(
+            io_lib:format(
+                "**~p scopes** covering **~p endpoints**. "
+                "~p of the scopes are for Dashboard login users only. "
+                "~p endpoints need no scope. "
+                "~p denied endpoints (not accessible via API keys).",
+                [
+                    length(lists:usort([Scope || {Scope, _Path} <- Assignable])),
+                    length(lists:usort([Path || {_Scope, Path} <- Assignable])),
+                    length(?LOGIN_ONLY_SCOPES),
+                    length([Path || {?SCOPE_PUBLIC, Path, _} <- Rows]),
+                    length([Path || {?SCOPE_DENY_API_KEY, Path, _} <- Rows])
+                ]
+            )
+        ),
+        hd(binary:split(Content, <<"## ">>))
+    ),
+    %% The retainer settings can be read with either scope. The retained
+    %% messages need `connections'.
+    ?assertEqual(
+        [
+            {?SCOPE_CONNECTIONS, <<"/mqtt/retainer">>},
+            {?SCOPE_CONNECTIONS, <<"/mqtt/retainer/message/:topic">>},
+            {?SCOPE_CONNECTIONS, <<"/mqtt/retainer/messages">>},
+            {?SCOPE_SYSTEM, <<"/mqtt/retainer">>}
+        ],
+        lists:sort([{Scope, Path} || {Scope, Path, <<"emqx_retainer_api">>} <- Rows])
+    ),
+    %% The last section has one row for each path that a handler of the list
+    %% serves with its method, and no other row. One handler can serve several
+    %% paths, and each handler serves at least one.
+    HandlerOperations = [
+        {Handler, unrestricted_admin_operations(Handler)}
+     || Handler <- emqx_dashboard_rbac:unrestricted_admin_handlers()
+    ],
+    ?assertEqual([], [Handler || {Handler, []} <- HandlerOperations]),
+    Operations = [
+        {Method, Path, Module}
+     || {unrestricted_admin, Method, Path, Module} <- Rows
+    ],
+    ?assertEqual(
+        lists:sort(lists:append([Ops || {_Handler, Ops} <- HandlerOperations])),
+        lists:sort(Operations)
+    ),
+    %% The rule of this section applies to global callers.
+    ?assertMatch({_, _}, binary:match(Content, <<"For global callers, these operations require">>)),
+    ?assertMatch({_, _}, binary:match(Content, <<"Namespaced administrators keep their">>)),
+    Retainer = [{Method, Path} || {Method, Path, <<"emqx_retainer_api">>} <- Operations],
+    ?assertEqual([{<<"PUT">>, <<"/mqtt/retainer">>}], Retainer).
+
+%% Run the generator and return its exit status and its output. The arguments
+%% are passed one by one, so a path can contain a space.
+gen_scopes_doc(LibDir, Doc) ->
+    Script = filename:join(
+        [emqx_common_test_helpers:proj_root(), "scripts", "gen-api-scopes-doc.escript"]
+    ),
+    Port = open_port(
+        {spawn_executable, os:find_executable("escript")},
+        [{args, [Script, LibDir, Doc]}, exit_status, stderr_to_stdout, binary, hide]
+    ),
+    collect_port_output(Port, []).
+
+collect_port_output(Port, Acc) ->
+    receive
+        {Port, {data, Data}} ->
+            collect_port_output(Port, [Data | Acc]);
+        {Port, {exit_status, Status}} ->
+            {Status, iolist_to_binary(lists:reverse(Acc))}
+    end.
+
+%% The rows that the last section must have for a handler: the paths of the
+%% module whose `operationId' is the handler and which accept its method.
+unrestricted_admin_operations({Module, Method, OperationId}) ->
+    [
+        {
+            string:uppercase(atom_to_binary(Method)),
+            iolist_to_binary(filename:join("/", Path)),
+            atom_to_binary(Module)
+        }
+     || Path <- Module:paths(),
+        #{'operationId' := Id} = Schema <- [Module:schema(Path)],
+        Id =:= OperationId,
+        is_map_key(Method, Schema)
+    ].
+
+declared_scopes(Path, #{} = Scopes) -> declared_scopes(Path, maps:get(Path, Scopes, []));
+declared_scopes(_Path, Scope) when is_binary(Scope) -> [Scope];
+declared_scopes(_Path, Scopes) when is_list(Scopes) -> Scopes.
+
+scopes_doc_lines(Content) ->
+    binary:split(Content, <<"\n">>, [global]).
+
+%% `{Scope, Path, Module}' for a row of a scope section, and
+%% `{unrestricted_admin, Method, Path, Module}' for a row of the last section.
+scopes_doc_rows(Content) ->
+    {_Section, Rows} = lists:foldl(
+        fun(Line, {Section, Acc}) ->
+            case binary:split(Line, <<"`">>, [global]) of
+                [<<"## ">>, Scope | _] ->
+                    {Scope, Acc};
+                [<<"## ", _/binary>>] ->
+                    {unrestricted_admin, Acc};
+                [<<"| ">>, Method, _, Path, _, Module, _] when Section =:= unrestricted_admin ->
+                    {Section, [{unrestricted_admin, Method, Path, Module} | Acc]};
+                [<<"| ">>, Path, _, Module, _] when is_binary(Section) ->
+                    {Section, [{Section, Path, Module} | Acc]};
+                _ ->
+                    {Section, Acc}
+            end
+        end,
+        {undefined, []},
+        scopes_doc_lines(Content)
+    ),
+    Rows.
 
 safe_scopes(M) ->
     try

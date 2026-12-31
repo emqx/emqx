@@ -472,7 +472,8 @@ set_admin_override(Username, V) when
 scopes_of(Username) ->
     case get_extra(Username) of
         {ok, #{scopes := S}} -> S;
-        _ -> undefined
+        {ok, _} -> undefined;
+        {error, username_not_found} -> []
     end.
 
 %% @doc Return the EFFECTIVE scope list for a user — expands the

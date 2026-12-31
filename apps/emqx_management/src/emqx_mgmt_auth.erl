@@ -320,12 +320,16 @@ not_allowed_resource(_HandlerInfo) ->
     false.
 
 check_rbac_and_scopes(Req, HandlerInfo, ApiKey, Role, Namespace, Extra) ->
-    case check_rbac(Req, HandlerInfo, ApiKey, Role, Namespace) of
+    case check_rbac(Req, HandlerInfo, ApiKey, Role, Namespace, Extra) of
         {ok, ActorContext} ->
-            case check_scopes(Extra, HandlerInfo) of
-                ok ->
+            case
+                emqx_dashboard_rbac:is_granted_by_unrestricted_admin_rule(
+                    HandlerInfo, ActorContext
+                ) orelse check_scopes(Extra, HandlerInfo) =:= ok
+            of
+                true ->
                     {ok, ActorContext};
-                {error, unauthorized_role} ->
+                false ->
                     {error, {unauthorized_role, ?API_KEY_NOT_ALLOW_MSG}}
             end;
         {error, Reason} when is_binary(Reason) ->
@@ -1021,8 +1025,8 @@ normalize_extra(Map) when is_map(Map) ->
 normalize_extra(Desc) ->
     #{desc => Desc, ?role => ?ROLE_API_DEFAULT, ?namespace => ?global_ns}.
 
-check_rbac(Req, HandlerInfo, ApiKey, Role, Namespace) ->
-    ActorContext = actor_context_of(ApiKey, Role, Namespace),
+check_rbac(Req, HandlerInfo, ApiKey, Role, Namespace, Extra) ->
+    ActorContext = actor_context_of(ApiKey, Role, Namespace, get_scopes(Extra)),
     emqx_dashboard_rbac:check_rbac(Req, HandlerInfo, ActorContext).
 
 format_app_extend(App) ->
@@ -1040,9 +1044,10 @@ format_app_extend(App) ->
 parse_role(Role) ->
     emqx_dashboard_rbac:parse_api_role(Role).
 
-actor_context_of(ApiKey, Role, Namespace) ->
+actor_context_of(ApiKey, Role, Namespace, Scopes) ->
     #{
         ?actor => ApiKey,
         ?namespace => Namespace,
-        ?role => Role
+        ?role => Role,
+        ?scopes => Scopes
     }.

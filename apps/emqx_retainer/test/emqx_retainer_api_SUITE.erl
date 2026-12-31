@@ -12,9 +12,10 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 -include_lib("emqx/include/asserts.hrl").
+-include_lib("emqx_utils/include/emqx_api_key_scopes.hrl").
 
 -import(emqx_mgmt_api_test_util, [
-    request_api/2, request_api/4, request_api/5, api_path/1, auth_header_/0
+    request_api/2, request_api/3, request_api/4, request_api/5, api_path/1, auth_header_/0
 ]).
 
 all() ->
@@ -86,6 +87,61 @@ t_config(_Config) ->
     ),
     UpdateRawConf = emqx_utils_json:decode(UpdateResJson),
     ?assertEqual(54321, maps:get(<<"max_payload_size">>, UpdateRawConf)).
+
+-doc """
+A global caller can read the retainer settings with the `connections` scope or
+with the `system` scope. A namespaced caller needs `connections`. A global
+administrator needs `system` to change the settings. The retained messages are
+available to global callers with `connections` only.
+
+The rules are the same for an API key and for a Dashboard login user.
+""".
+t_config_scopes(_Config) ->
+    ConfPath = api_path(["mqtt", "retainer"]),
+    MsgsPath = api_path(["mqtt", "retainer", "messages"]),
+    {ok, ConfJson} = request_api(get, ConfPath),
+    Conf = emqx_utils_json:decode(ConfJson),
+    StatusCode = fun
+        ({ok, _}) -> 200;
+        ({error, {_, Code, _}}) -> Code
+    end,
+    NsAdmin = <<"ns:ns1::administrator">>,
+    NsViewer = <<"ns:ns1::viewer">>,
+    Cases = [
+        {<<"administrator">>, undefined, #{read => 200, update => 200, messages => 200}},
+        {<<"administrator">>, [?SCOPE_SYSTEM], #{read => 200, update => 200, messages => 403}},
+        {<<"administrator">>, [?SCOPE_CONNECTIONS], #{
+            read => 200, update => 403, messages => 200
+        }},
+        {<<"administrator">>, [?SCOPE_MONITORING], #{
+            read => 403, update => 403, messages => 403
+        }},
+        {<<"viewer">>, [?SCOPE_SYSTEM], #{read => 200, update => 403, messages => 403}},
+        {NsAdmin, undefined, #{read => 200, update => 403, messages => 403}},
+        {NsAdmin, [?SCOPE_CONNECTIONS], #{read => 200, update => 403, messages => 403}},
+        {NsAdmin, [?SCOPE_CONNECTIONS, ?SCOPE_MONITORING], #{
+            read => 200, update => 403, messages => 403
+        }},
+        {NsAdmin, [?SCOPE_SYSTEM], #{read => 403, update => 403, messages => 403}},
+        {NsViewer, [?SCOPE_CONNECTIONS], #{read => 200, update => 403, messages => 403}},
+        {NsViewer, [?SCOPE_SYSTEM], #{read => 403, update => 403, messages => 403}}
+    ],
+    lists:foreach(
+        fun({Caller, Role, Scopes, Expected}) ->
+            Actual = with_scoped_caller(Caller, Role, Scopes, fun(Auth) ->
+                #{
+                    read => StatusCode(request_api(get, ConfPath, Auth)),
+                    update => StatusCode(request_api(put, ConfPath, [], Auth, Conf)),
+                    messages => StatusCode(request_api(get, MsgsPath, Auth))
+                }
+            end),
+            ?assertEqual(Expected, Actual, #{caller => Caller, role => Role, scopes => Scopes})
+        end,
+        [
+            {Caller, Role, Scopes, Expected}
+         || Caller <- [api_key, login_user], {Role, Scopes, Expected} <- Cases
+        ]
+    ).
 
 t_config_enable_toggle_with_retain_available(Config) ->
     Path = api_path(["mqtt", "retainer"]),
@@ -515,6 +571,32 @@ t_namespaced_user_forbidden(_Config) ->
 %%--------------------------------------------------------------------
 %% Internal funcs
 %%--------------------------------------------------------------------
+
+%% Call `Fun' with the authorization header of an API key or of a Dashboard
+%% login user that has the given role and scope list.
+with_scoped_caller(api_key, Role, Scopes, Fun) ->
+    Name = <<"retainer_scopes_key">>,
+    {ok, Key} = emqx_mgmt_auth:create(Name, true, infinity, <<>>, Role, Scopes),
+    try
+        Fun(emqx_common_test_http:auth_header(Key))
+    after
+        {ok, _} = emqx_mgmt_auth:delete(Name)
+    end;
+with_scoped_caller(login_user, Role, Scopes, Fun) ->
+    Username = <<"retainer_scopes_user">>,
+    Password = <<"SuperP@ss!1">>,
+    {ok, _} = emqx_dashboard_admin:add_user(Username, Password, Role, <<>>),
+    try
+        {ok, ok} =
+            case Scopes of
+                undefined -> emqx_dashboard_admin:clear_user_scopes(Username);
+                _ -> emqx_dashboard_admin:set_user_scopes(Username, Scopes)
+            end,
+        {ok, #{token := Token}} = emqx_dashboard_admin:sign_token(Username, Password),
+        Fun({"Authorization", "Bearer " ++ binary_to_list(Token)})
+    after
+        {ok, _} = emqx_dashboard_admin:remove_user(Username)
+    end.
 
 namespaced_admin_headers() ->
     emqx_bridge_v2_testlib:create_namespaced_admin_headers(#{}).

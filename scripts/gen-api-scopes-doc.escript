@@ -21,6 +21,8 @@
 
 -mode(compile).
 
+-define(PUBLIC, <<"$public">>).
+
 main([LibDir]) ->
     main([LibDir, "api-scopes.md"]);
 main([LibDir, OutFile]) ->
@@ -31,9 +33,10 @@ main([LibDir, OutFile]) ->
     {ScopeMap, DeniedPaths} = collect_scope_map(Modules),
     Doc = format_doc(ScopeMap, DeniedPaths),
     ok = file:write_file(OutFile, Doc),
+    Scopes = maps:remove(?PUBLIC, ScopeMap),
     io:format(
         "Generated ~s (~p scopes, ~p endpoints)~n",
-        [OutFile, maps:size(ScopeMap), count_paths(ScopeMap)]
+        [OutFile, maps:size(Scopes), count_paths(Scopes)]
     );
 main(_) ->
     io:format("Usage: gen-api-scopes-doc.escript <lib_dir> [output_file]~n"),
@@ -71,50 +74,62 @@ is_api_module(Module) ->
 
 collect_scope_map(Modules) ->
     lists:foldl(
-        fun(Mod, {AccMap, AccDenied}) ->
+        fun(Mod, Acc) ->
             try
-                Paths = [path_to_bin(P) || P <- Mod:paths()],
-                case erlang:function_exported(Mod, scopes, 0) of
-                    false ->
-                        {AccMap, AccDenied};
-                    true ->
-                        ScopeSpec = Mod:scopes(),
-                        collect_mod(Mod, Paths, ScopeSpec, AccMap, AccDenied)
-                end
+                true = erlang:function_exported(Mod, scopes, 0),
+                ScopeSpec = Mod:scopes(),
+                lists:foldl(
+                    fun(Path, Acc1) ->
+                        add_path(Mod, Path, path_scopes(Path, ScopeSpec), Acc1)
+                    end,
+                    Acc,
+                    Mod:paths()
+                )
             catch
-                _:_ -> {AccMap, AccDenied}
+                _:_ -> Acc
             end
         end,
         {#{}, []},
         lists:sort(Modules)
     ).
 
-collect_mod(Mod, Paths, ScopeName, AccMap, AccDenied) when is_binary(ScopeName) ->
-    case ScopeName of
-        <<"$deny_api_key">> ->
-            Entries = [{P, Mod} || P <- Paths],
-            {AccMap, AccDenied ++ Entries};
-        _ ->
-            Existing = maps:get(ScopeName, AccMap, []),
-            New = [{P, Mod} || P <- Paths],
-            {AccMap#{ScopeName => Existing ++ New}, AccDenied}
-    end;
-collect_mod(Mod, Paths, ScopeMapSpec, AccMap, AccDenied) when is_map(ScopeMapSpec) ->
+%% A map is keyed by the exact terms that `paths/0' returns. A path declares
+%% one scope or a list of scopes. Any one scope of a list grants access.
+path_scopes(Path, #{} = ScopeSpec) -> declared_scopes(maps:get(Path, ScopeSpec, []));
+path_scopes(_Path, ScopeSpec) -> declared_scopes(ScopeSpec).
+
+declared_scopes(Scope) when is_binary(Scope) -> [Scope];
+declared_scopes(Scopes) when is_list(Scopes) -> Scopes.
+
+add_path(Mod, Path, Scopes, Acc) ->
+    Entry = {path_to_bin(Path), Mod},
     lists:foldl(
-        fun(Path, {AMap, ADenied}) ->
-            case maps:get(Path, ScopeMapSpec, undefined) of
-                undefined ->
-                    {AMap, ADenied};
-                <<"$deny_api_key">> ->
-                    {AMap, [{Path, Mod} | ADenied]};
-                Scope ->
-                    Existing = maps:get(Scope, AMap, []),
-                    {AMap#{Scope => Existing ++ [{Path, Mod}]}, ADenied}
-            end
+        fun
+            (<<"$deny_api_key">>, {AccMap, AccDenied}) ->
+                {AccMap, [Entry | AccDenied]};
+            (Scope, {AccMap, AccDenied}) ->
+                {maps:update_with(Scope, fun(L) -> [Entry | L] end, [Entry], AccMap), AccDenied}
         end,
-        {AccMap, AccDenied},
-        Paths
+        Acc,
+        Scopes
     ).
+
+%% The operations that need more than a scope: `{Path, Method, Module}'.
+unrestricted_admin_operations() ->
+    try
+        %% Reading the roots injects the schemas that some `schema/1' callbacks need.
+        _ = emqx_conf_schema:roots(),
+        lists:sort([
+            {path_to_bin(Path), Method, Mod}
+         || {Mod, Method, OperationId} <- emqx_dashboard_rbac:unrestricted_admin_handlers(),
+            Path <- Mod:paths(),
+            #{'operationId' := Id} = Schema <- [Mod:schema(Path)],
+            Id =:= OperationId,
+            is_map_key(Method, Schema)
+        ])
+    catch
+        _:_ -> []
+    end.
 
 path_to_bin(P) when is_binary(P) -> ensure_slash(P);
 path_to_bin(P) when is_list(P) -> ensure_slash(list_to_binary(filename:join("/", P))).
@@ -122,29 +137,92 @@ path_to_bin(P) when is_list(P) -> ensure_slash(list_to_binary(filename:join("/",
 ensure_slash(<<"/", _/binary>> = P) -> P;
 ensure_slash(P) -> <<"/", P/binary>>.
 
+%% The number of distinct paths. A path can be listed under several scopes.
 count_paths(ScopeMap) ->
-    maps:fold(fun(_, Ps, Acc) -> Acc + length(Ps) end, 0, ScopeMap).
+    length(lists:usort([Path || {Path, _Mod} <- lists:append(maps:values(ScopeMap))])).
+
+%% The scopes that only a Dashboard login user can hold.
+login_only_scopes() ->
+    try
+        [Name || #{name := Name} <- emqx_scope_catalog:admin_only_scope_catalog()]
+    catch
+        _:_ -> []
+    end.
 
 format_doc(ScopeMap, DeniedPaths) ->
+    Scopes = maps:remove(?PUBLIC, ScopeMap),
+    PublicPaths = maps:get(?PUBLIC, ScopeMap, []),
+    LoginOnly = [Name || Name <- login_only_scopes(), is_map_key(Name, Scopes)],
     Header = [
-        "# API Key Scopes Reference\n\n",
+        "# API scopes for Dashboard users and API keys\n\n",
         "> Auto-generated by `scripts/gen-api-scopes-doc.escript`.\n",
         "> Do not edit manually.\n\n",
         io_lib:format(
             "**~p scopes** covering **~p endpoints**. "
+            "~p of the scopes are for Dashboard login users only. "
+            "~p endpoints need no scope. "
             "~p denied endpoints (not accessible via API keys).\n\n",
-            [maps:size(ScopeMap), count_paths(ScopeMap), length(DeniedPaths)]
+            [
+                maps:size(Scopes),
+                count_paths(Scopes),
+                length(LoginOnly),
+                length(PublicPaths),
+                length(DeniedPaths)
+            ]
         )
     ],
-    ScopeNames = lists:sort(maps:keys(ScopeMap)),
-    ScopeSections = [format_scope(Name, maps:get(Name, ScopeMap)) || Name <- ScopeNames],
+    ScopeSections = [
+        format_scope(Name, scope_note(Name, LoginOnly), maps:get(Name, Scopes))
+     || Name <- lists:sort(maps:keys(Scopes))
+    ],
+    PublicSection = format_public(PublicPaths),
     DeniedSection = format_denied(DeniedPaths),
-    iolist_to_binary([Header, ScopeSections, DeniedSection]).
+    AdminSection = format_unrestricted_admin(unrestricted_admin_operations()),
+    iolist_to_binary([Header, ScopeSections, PublicSection, DeniedSection, AdminSection]).
 
-format_scope(Name, PathMods) ->
+scope_note(Name, LoginOnly) ->
+    case lists:member(Name, LoginOnly) of
+        true -> " (Dashboard login only)";
+        false -> ""
+    end.
+
+format_scope(Name, Note, PathMods) ->
     Sorted = lists:sort(PathMods),
     [
-        io_lib:format("## `~s`\n\n", [Name]),
+        io_lib:format("## `~s`~s\n\n", [Name, Note]),
+        "| Endpoint | Module |\n",
+        "|----------|--------|\n",
+        [io_lib:format("| `~s` | `~s` |\n", [P, M]) || {P, M} <- Sorted],
+        "\n"
+    ].
+
+format_unrestricted_admin([]) ->
+    [];
+format_unrestricted_admin(Operations) ->
+    [
+        "## Operations that require an unrestricted global administrator\n\n",
+        "For global callers, these operations require an administrator with no scope\n",
+        "list or with the `system` scope. Such a caller does not need the scope under\n",
+        "which the endpoint is listed above. Namespaced administrators keep their\n",
+        "existing per-operation rules.\n\n",
+        "`GET /configs` has the same requirement for global callers when the response\n",
+        "type is `text/plain`. Namespaced callers cannot use that response type.\n\n",
+        "| Method | Endpoint | Module |\n",
+        "|--------|----------|--------|\n",
+        [
+            io_lib:format("| `~s` | `~s` | `~s` |\n", [string:uppercase(atom_to_list(Me)), P, M])
+         || {P, Me, M} <- Operations
+        ],
+        "\n"
+    ].
+
+format_public([]) ->
+    [];
+format_public(PathMods) ->
+    Sorted = lists:sort(PathMods),
+    [
+        "## `$public` (no scope required)\n\n",
+        "These endpoints need no scope. Some of them still require authentication.\n\n",
         "| Endpoint | Module |\n",
         "|----------|--------|\n",
         [io_lib:format("| `~s` | `~s` |\n", [P, M]) || {P, M} <- Sorted],
