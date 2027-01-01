@@ -416,7 +416,6 @@ t_round_robin_counter_gc(Config) ->
 -doc """
 This testcase verifies subscriber selection after a slot disappears.
 - A missing slot falls back to slot zero.
-- Selection skips the excluded PID even during fallback.
 - Stale population yields no destination after the last subscriber leaves.
 - Local dispatch returns `{error, no_subscribers}` after last subscriber leaves.
 """.
@@ -435,22 +434,15 @@ t_stale_slot(_) ->
     {Alias, 2} = emqx_shared_sub_v2:lookup_population(G, T),
     %% A stale selection refers to the tail that just moved to slot zero.
     ok = emqx_shared_sub:unsubscribe(G, T, A),
-    ?assertEqual(B, emqx_shared_sub_v2:pick_slot(Alias, 1, undefined)),
-    ?assertEqual(excluded, emqx_shared_sub_v2:pick_slot(Alias, 1, B)),
-    ok = emqx_shared_sub:subscribe(G, T, A),
-    ?assertEqual(A, emqx_shared_sub_v2:pick_slot(Alias, 2, B)),
-    ?assertEqual(B, emqx_shared_sub_v2:pick_slot(Alias, 1, A)),
+    ?assertEqual(B, emqx_shared_sub_v2:pick_slot(Alias, 1)),
     ok = emqx_shared_sub:unsubscribe(G, T, B),
-    ?assertEqual(excluded, emqx_shared_sub_v2:pick_slot(Alias, 1, A)),
-    ?assertEqual(false, emqx_shared_sub_v2:destination_local(G, T, {Alias, 1}, 0, A)),
-    ok = emqx_shared_sub:unsubscribe(G, T, A),
-    ?assertEqual(empty, emqx_shared_sub_v2:pick_slot(Alias, 1, undefined)),
-    ?assertEqual(false, emqx_shared_sub_v2:destination_local(G, T, {Alias, 1}, 0, undefined)),
+    ?assertEqual(false, emqx_shared_sub_v2:pick_slot(Alias, 1)),
+    ?assertEqual(false, emqx_shared_sub_v2:destination_local(G, T, {Alias, 1}, 0)),
     ?assertEqual({error, no_subscribers}, emqx_shared_sub_v2:dispatch_local(G, T, 0, #message{})).
 
 -doc """
 This testcase verifies that selection finds the replacement subscriber
-when the local population is recreated, unless that subscriber is excluded.
+when the local population is recreated.
 """.
 t_select_across_recreation(_) ->
     G = ~"recreate",
@@ -463,8 +455,7 @@ t_select_across_recreation(_) ->
     ok = emqx_shared_sub:unsubscribe(G, T, A),
     ok = subscribe(G, T, B),
     {Alias, 1} = emqx_shared_sub_v2:lookup_population(G, T),
-    ?assertEqual({Alias, B}, emqx_shared_sub_v2:destination_local(G, T, Population, 0, undefined)),
-    ?assertEqual(false, emqx_shared_sub_v2:destination_local(G, T, Population, 0, B)).
+    ?assertEqual({Alias, B}, emqx_shared_sub_v2:destination_local(G, T, Population, 0)).
 
 -doc """
 This testcase verifies sticky delivery across membership changes.

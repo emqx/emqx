@@ -23,6 +23,7 @@
 }).
 
 -define(RETRY_DEQUEUE_TIMER, retry_dequeue).
+-define(SUITE_MOCKS, [emqx_broker, emqx_cm]).
 
 -define(on_exit(EXPR), emqx_common_test_helpers:on_exit(fun() -> EXPR end)).
 
@@ -33,10 +34,7 @@
 all() -> emqx_common_test_helpers:all(?MODULE).
 
 init_per_suite(Config) ->
-    ok = meck:new(
-        [emqx_broker, emqx_cm],
-        [passthrough, no_history, no_link]
-    ),
+    ok = meck:new(?SUITE_MOCKS, [passthrough, no_history, no_link]),
     Apps = emqx_cth_suite:start(
         [
             {emqx, #{
@@ -50,13 +48,14 @@ init_per_suite(Config) ->
 
 end_per_suite(Config) ->
     ok = emqx_cth_suite:stop(?config(suite_apps, Config)),
-    meck:unload().
+    meck:unload(?SUITE_MOCKS).
 
 init_per_testcase(_TestCase, TCConfig) ->
     TCConfig.
 
 end_per_testcase(_TestCase, _TCConfig) ->
     emqx_common_test_helpers:call_janitor(),
+    [meck:delete(M, F, A) || {M, F, A} <- meck:expects(?SUITE_MOCKS, true)],
     ok.
 
 %%--------------------------------------------------------------------
@@ -2009,6 +2008,72 @@ t_delivery_rate_limit_nack(_TCConfig) ->
     ?assertEqual(0, emqx_session_mem:info(mqueue_len, Session3)).
 
 %%--------------------------------------------------------------------
+%% Test cases for session redispatch
+%%--------------------------------------------------------------------
+
+-doc """
+This testcase verifies that round-robin redispatch on session termination
+- delivers inflight QoS 1 followed by queued QoS 1 and 2 messages in order,
+- skips inflight QoS 2 messages,
+- sends no messages back to the terminating process.
+""".
+t_terminate_redispatch(_) ->
+    %% Set up round-robin strategy to guarantee every eligible subscriber receives
+    %% shared dispatches:
+    ok = override_conf([mqtt, shared_subscription_strategy], round_robin),
+    Share = emqx_topic:make_shared_record(~"workers", ~"jobs/+"),
+    Self = self(),
+    Client = clientinfo(),
+    %% Set up a limited-inflight non-persistent session:
+    S0 = emqx_session_mem:create(Client, #{receive_maximum => 2, expiry_interval => 0}, undefined),
+    {ok, S1} = emqx_session_mem:subscribe(Client, Share, subopts(#{qos => 2}), S0),
+    %% Deliver 4 messages:
+    [
+        emqx_broker:publish(emqx_message:make(~"publisher", QoS, ~"jobs/1", Payload))
+     || {QoS, Payload} <- [
+            {1, ~"first"},
+            {2, ~"second"},
+            {1, ~"third"},
+            {2, ~"fourth"}
+        ]
+    ],
+    {_Ok, Publishes, S2} = emqx_session:deliver(Client, emqx_utils:drain_deliver(), [], S1),
+    %% One QoS1/2 pair ends up in the inflight, while another in the mqueue:
+    ?assertMatch(
+        [
+            {_, #message{qos = 1, payload = ~"first"}},
+            {_, #message{qos = 2, payload = ~"second"}}
+        ],
+        Publishes
+    ),
+    ?assertEqual(
+        2,
+        emqx_session_mem:info(mqueue_len, S2)
+    ),
+    %% Spawn and set up separate subscriber to the same shared group-topic:
+    Peer = spawn_link(fun() ->
+        ok = emqx_broker:subscribe(Share, subopts(#{qos => 2})),
+        Self ! {subscribed, self()},
+        receive
+            collect -> Self ! {self(), emqx_utils:drain_deliver()};
+            stop -> ok
+        end
+    end),
+    ?on_exit(Peer ! stop),
+    ?assertReceive({subscribed, Peer}),
+    %% Terminate the session, verify it does not redispatch to itself:
+    ok = emqx_session_mem:terminate(Client, expired, S2),
+    ?assertEqual([], emqx_utils:drain_deliver()),
+    %% Deliveries are already in the peer mailbox when it receives `collect`:
+    Peer ! collect,
+    %% Separate subscriber receives every message except for inflight-QoS2 after redispatch:
+    {Peer, Deliveries} = ?assertReceive({Peer, _}),
+    ?assertEqual(
+        [{1, ~"first"}, {1, ~"third"}, {2, ~"fourth"}],
+        [{Q, P} || #deliver{message = #message{qos = Q, payload = P}} <- Deliveries]
+    ).
+
+%%--------------------------------------------------------------------
 %% Test cases for takeover/resume
 %%--------------------------------------------------------------------
 
@@ -2206,6 +2271,11 @@ zone_mqueue_opts(Zone) ->
         priorities => emqx_config:get_zone_conf(Zone, [mqtt, mqueue_priorities]),
         default_priority => emqx_config:get_zone_conf(Zone, [mqtt, mqueue_default_priority])
     }.
+
+override_conf(Path, V) ->
+    V0 = emqx_config:get(Path),
+    ?on_exit(emqx_config:put(Path, V0)),
+    emqx_config:put(Path, V).
 
 set_zone_conf(Key, Value) ->
     Old = emqx_config:get_zone_conf(default, [mqtt, Key]),

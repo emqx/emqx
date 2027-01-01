@@ -17,6 +17,32 @@
 
 all() -> emqx_common_test_helpers:all(?MODULE).
 
+-doc """
+This testcase verifies that fold starts with the supplied accumulator and
+visits messages in delivery order, respecting remaining priority credits
+and stripping queue timestamps.
+""".
+t_fold(_) ->
+    Q0 = ?Q:init(#{
+        max_len => 0,
+        store_qos0 => true,
+        priorities => #{<<"high">> => 1, <<"low">> => 0},
+        shift_multiplier => 1
+    }),
+    Collect = fun(Msg, Acc) -> [Msg | Acc] end,
+    ?assertEqual([initial], ?Q:fold(Collect, [initial], Q0)),
+    First = #message{topic = <<"high">>, payload = <<"1">>},
+    Second = First#message{payload = <<"2">>, extra = #{keep => true}},
+    Third = First#message{payload = <<"3">>},
+    Low = #message{topic = <<"low">>, payload = <<"low">>},
+    {undefined, Q1} = ?Q:in(First, Q0),
+    {undefined, Q2} = ?Q:in(Second, Q1),
+    {undefined, Q3} = ?Q:in(Third, Q2),
+    {undefined, Q4} = ?Q:in(Low, Q3),
+    {{value, First}, Q5} = ?Q:out(Q4),
+    ?assertEqual([Third, Low, Second, initial], ?Q:fold(Collect, [initial], Q5)),
+    ?assertEqual([Second, Low, Third], ?Q:to_list(Q5)).
+
 -doc "Selective extraction preserves retained messages and queue accounting.".
 t_out_qos0(_) ->
     Q0 = ?Q:init(#{max_len => 0, store_qos0 => true}),

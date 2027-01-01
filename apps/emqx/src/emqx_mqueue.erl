@@ -61,6 +61,7 @@
     stats/1,
     dropped/1,
     payload_bytes/1,
+    fold/3,
     to_list/1,
     export/1,
     filter/2,
@@ -177,10 +178,20 @@ len(#mqueue{q = Q}) ->
 
 max_len(#mqueue{max_len = MaxLen}) -> MaxLen.
 
+-doc "Fold over messages in the same order as repeated calls to `out/1`.".
+-spec fold(fun((message(), Acc) -> Acc), Acc, mqueue()) -> Acc.
+fold(Fun, Acc, MQ) ->
+    case out(MQ) of
+        {empty, _} ->
+            Acc;
+        {{value, Msg}, Rest} ->
+            fold(Fun, Fun(Msg, Acc), Rest)
+    end.
+
 %% @doc Return all queued items in a list.
--spec to_list(mqueue()) -> list().
+-spec to_list(mqueue()) -> [message()].
 to_list(MQ) ->
-    to_list(MQ, []).
+    lists:reverse(fold(fun(Msg, Acc) -> [Msg | Acc] end, [], MQ)).
 
 %% Preserve queue metadata and order within each priority for session transfer.
 -spec export(mqueue()) -> [message()].
@@ -284,14 +295,6 @@ sublist_single_pq(Prio, PQ, Len, Acc, AccSize) ->
 
 with_prio(#message{extra = Extra} = Msg, Prio) ->
     Msg#message{extra = Extra#{mqueue_priority => Prio}}.
-
-to_list(MQ, Acc) ->
-    case out(MQ) of
-        {empty, _MQ} ->
-            lists:reverse(Acc);
-        {{value, Msg}, Q1} ->
-            to_list(Q1, [Msg | Acc])
-    end.
 
 %% @doc Return number of dropped messages.
 -spec dropped(mqueue()) -> count().

@@ -35,8 +35,8 @@
 
 -export([
     dispatch/3,
-    dispatch/4,
-    redispatch/1
+    redispatch/3,
+    need_redispatch/1
 ]).
 
 %% Legacy (v1) membership cleanup / recovery
@@ -125,8 +125,15 @@
     strategy(),
     emqx_types:group(),
     emqx_types:topic(),
-    emqx_types:message(),
-    _Exclude :: pid() | undefined
+    emqx_types:message()
+) ->
+    emqx_types:deliver_result().
+
+-callback redispatch(
+    strategy(),
+    emqx_types:group(),
+    emqx_types:topic(),
+    emqx_types:message()
 ) ->
     emqx_types:deliver_result().
 
@@ -207,11 +214,11 @@ post_start() ->
 
 -spec subscribe(emqx_types:group(), emqx_types:topic(), pid()) -> ok.
 subscribe(Group, Topic, SubPid) when is_pid(SubPid) ->
-    gen_server:call(?SERVER, {subscribe, Group, Topic, SubPid}).
+    gen_server:call(?SERVER, {subscribe, Group, Topic, SubPid}, infinity).
 
 -spec unsubscribe(emqx_types:group(), emqx_types:topic(), pid()) -> ok.
 unsubscribe(Group, Topic, SubPid) when is_pid(SubPid) ->
-    gen_server:call(?SERVER, {unsubscribe, Group, Topic, SubPid}).
+    gen_server:call(?SERVER, {unsubscribe, Group, Topic, SubPid}, infinity).
 
 -spec unsubscribe_down(emqx_types:group(), emqx_types:topic(), pid()) -> ok.
 unsubscribe_down(Group, Topic, SubPid) when is_pid(SubPid) ->
@@ -303,13 +310,8 @@ purge_node(Node) ->
 -spec dispatch(emqx_types:group(), emqx_types:topic(), emqx_types:delivery()) ->
     emqx_types:deliver_result().
 dispatch(Group, Topic, #delivery{message = Msg}) ->
-    dispatch(Group, Topic, Msg, undefined).
-
--spec dispatch(emqx_types:group(), emqx_types:topic(), emqx_types:message(), pid() | undefined) ->
-    emqx_types:deliver_result().
-dispatch(Group, Topic, Msg, Exclude) ->
     Mod = get_impl_mod(get_schema_vsn()),
-    Mod:dispatch(strategy(Group), Group, Topic, Msg, Exclude).
+    Mod:dispatch(strategy(Group), Group, Topic, Msg).
 
 -spec strategy(emqx_types:group()) -> strategy().
 strategy(Group) ->
@@ -354,42 +356,28 @@ delivery(Group, Topic, Msg) ->
         message = emqx_message:set_headers(#{redispatch_to => ?REDISPATCH_TO(Group, Topic)}, Msg)
     }.
 
-%% @hidden Redispatch is needed only for the messages which not QOS_0
-is_redispatch_needed(#message{qos = ?QOS_0}) ->
+-doc """
+Return the shared group and topic filter for redispatch, or `false`.
+Session must rule out inflight QoS 2 messages before calling this function.
+""".
+-spec need_redispatch(emqx_types:message()) -> redispatch_to() | false.
+need_redispatch(#message{qos = ?QOS_0}) ->
     false;
-is_redispatch_needed(#message{headers = #{redispatch_to := ?REDISPATCH_TO(_, _)}}) ->
-    true;
-is_redispatch_needed(#message{}) ->
+need_redispatch(#message{headers = #{redispatch_to := ?REDISPATCH_TO(Group, Topic)}}) ->
+    {Group, Topic};
+need_redispatch(#message{}) ->
     false.
 
-%% @doc Redispatch shared deliveries to other members in the group.
-redispatch(Messages0) ->
-    Messages = lists:filter(fun is_redispatch_needed/1, Messages0),
-    case length(Messages) of
-        L when L > 0 ->
-            ?SLOG(info, #{
-                msg => "redispatching_shared_subscription_message",
-                count => L
-            }),
-            lists:foreach(fun redispatch_shared_message/1, Messages);
-        _ ->
-            ok
-    end.
-
-redispatch_shared_message(#message{} = Msg) ->
-    %% As long as it's still a #message{} record in inflight,
-    %% we should try to re-dispatch
-    ?REDISPATCH_TO(Group, Topic) = get_redispatch_to(Msg),
+-doc """
+Redispatch a message after the terminating session has unsubscribed.
+""".
+-spec redispatch(emqx_types:group(), emqx_types:topic(), emqx_types:message()) ->
+    emqx_types:deliver_result().
+redispatch(Group, Topic, MsgIn) ->
     %% delivery/3 restores the header after subscriber selection.
-    Raw = emqx_message:remove_header(redispatch_to, Msg),
-    %% Exclude the terminating session from its own redispatch.
-    dispatch(Group, Topic, Raw, self()).
-
-%% Return the shared subscription group and topic filter
-%% from the `redispatch_to` header, or `false` if absent.
--spec get_redispatch_to(emqx_types:message()) -> redispatch_to() | false.
-get_redispatch_to(Msg) ->
-    emqx_message:get_header(redispatch_to, Msg, false).
+    Msg = emqx_message:remove_header(redispatch_to, MsgIn),
+    Mod = get_impl_mod(get_schema_vsn()),
+    Mod:redispatch(strategy(Group), Group, Topic, Msg).
 
 %%--------------------------------------------------------------------
 %% gen_server callbacks

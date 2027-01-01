@@ -523,7 +523,8 @@ t_dispatch(Config) when is_list(Config) ->
     emqx_broker:subscribe(emqx_topic:make_shared_record(Group, Topic), #{qos => 2}),
     ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, Delivery)),
     ?assertReceive({deliver, Topic, #message{payload = <<"hello">>}}),
-    ?assertEqual({error, no_subscribers}, emqx_shared_sub:dispatch(Group, Topic, Msg, self())).
+    ok = emqx_broker:unsubscribe(emqx_topic:make_shared_record(Group, Topic)),
+    ?assertEqual({error, no_subscribers}, emqx_shared_sub:dispatch(Group, Topic, Delivery)).
 
 t_uncovered_func(Config) when is_list(Config) ->
     ignored = gen_server:call(emqx_shared_sub, ignored),
@@ -602,9 +603,9 @@ t_local(Config) when is_list(Config) ->
 
     rpc:call(Node, emqx, publish, [Message2]),
     {true, UsedSubPid2} = last_message(<<"hello2">>, [ConnPid1, ConnPid2]),
-    [Local] = emqx_shared_sub:list_local_subscribers(Group, Topic),
+    {ok, _, _} = emqtt:unsubscribe(ConnPid1, format_share(Group, Topic)),
     Fallback = emqx_message:make(ClientId1, Topic, <<"fallback">>),
-    ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, Fallback, Local)),
+    ?assertEqual({ok, 1}, emqx_shared_sub:dispatch(Group, Topic, #delivery{message = Fallback})),
     {true, ConnPid2} = last_message(<<"fallback">>, [ConnPid2]),
     RemoteLocalGroupStrategy = rpc:call(Node, emqx_shared_sub, strategy, [<<"local_group">>]),
 
@@ -752,6 +753,20 @@ t_000_stats(Config) when is_list(Config) ->
     emqtt:stop(ConnPid1),
     stop_peer(Node),
     ok.
+
+-doc """
+This testcase verifies that only shared QoS 1 and 2 messages have a redispatch destination,
+which retains the original topic filter.
+""".
+t_need_redispatch(Config) when is_list(Config) ->
+    Group = <<"workers">>,
+    Topic = <<"jobs/+">>,
+    Msg = emqx_message:make(<<"publisher">>, 1, <<"jobs/1">>, <<"hello">>),
+    #deliver{message = Shared} = emqx_shared_sub:delivery(Group, Topic, Msg),
+    ?assertEqual(false, emqx_shared_sub:need_redispatch(Msg)),
+    ?assertEqual(false, emqx_shared_sub:need_redispatch(Shared#message{qos = 0})),
+    ?assertEqual({Group, Topic}, emqx_shared_sub:need_redispatch(Shared)),
+    ?assertEqual({Group, Topic}, emqx_shared_sub:need_redispatch(Shared#message{qos = 2})).
 
 %% This one tests that broker tries to select another shared subscriber
 %% If the first one doesn't return an ACK
