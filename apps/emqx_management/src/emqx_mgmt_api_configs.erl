@@ -103,7 +103,7 @@ schema("/configs") ->
                     )},
                 {node,
                     hoconsc:mk(
-                        typerefl:atom(),
+                        binary(),
                         #{
                             in => query,
                             required => false,
@@ -324,10 +324,10 @@ config_reset(post, _Params, Req) ->
     end.
 
 configs(get, #{query_string := QueryStr, headers := Headers}, _Req) ->
-    %% Should deprecated json v1 since 5.2.0
+    Name = maps:get(<<"node">>, QueryStr, node()),
     case find_suitable_accept(Headers, [<<"text/plain">>, <<"application/json">>]) of
-        {ok, <<"application/json">>} -> get_configs_v1(QueryStr);
-        {ok, <<"text/plain">>} -> get_configs_v2(QueryStr);
+        {ok, <<"application/json">>} -> get_configs_v1(Name);
+        {ok, <<"text/plain">>} -> get_configs_v2(Name, QueryStr);
         {error, _} = Error -> {400, #{code => 'INVALID_ACCEPT', message => ?ERR_MSG(Error)}}
     end;
 configs(put, #{body := Conf, query_string := #{<<"mode">> := Mode} = QS}, _Req) ->
@@ -367,22 +367,22 @@ find_suitable_accept(Headers, Preferences) when is_list(Preferences), length(Pre
             end
     end.
 
-%% To return a JSON formatted configuration file, which is used to be compatible with the already
-%% implemented `GET /configs` in the old versions 5.0 and 5.1.
-%%
-%% In e5.1.1, we support to return a hocon configuration file by `get_configs_v2/1`. It's more
-%% useful for the user to read or reload the configuration file via HTTP API.
-%%
-%% The `get_configs_v1/1` should be deprecated since 5.2.0.
-get_configs_v1(QueryStr) ->
-    Node = maps:get(<<"node">>, QueryStr, node()),
-    case
-        lists:member(Node, emqx:running_nodes()) andalso
-            emqx_management_proto_v5:get_full_config(Node)
-    of
-        false ->
-            Message = list_to_binary(io_lib:format("Bad node ~p, reason not found", [Node])),
-            {404, #{code => 'NOT_FOUND', message => Message}};
+get_configs_v1(Name) ->
+    case emqx_cluster:lookup_member(Name, emqx:running_nodes()) of
+        {ok, Node} ->
+            get_full_config_response(Node);
+        {error, {not_member, Node}} ->
+            node_not_found(io_lib:format("~p", [Node]));
+        {error, invalid_node} ->
+            node_not_found(Name)
+    end.
+
+node_not_found(Name) ->
+    Message = iolist_to_binary(["Bad node ", Name, ", reason not found"]),
+    {404, #{code => 'NOT_FOUND', message => Message}}.
+
+get_full_config_response(Node) ->
+    case emqx_management_proto_v5:get_full_config(Node) of
         {badrpc, R} ->
             Message = list_to_binary(io_lib:format("Bad node ~p, reason ~p", [Node, R])),
             {500, #{code => 'BAD_NODE', message => Message}};
@@ -390,20 +390,27 @@ get_configs_v1(QueryStr) ->
             {200, Res}
     end.
 
-get_configs_v2(QueryStr) ->
-    Node = maps:get(<<"node">>, QueryStr, node()),
-    Conf =
-        case maps:find(<<"key">>, QueryStr) of
-            error ->
-                emqx_conf_proto_v4:get_hocon_config(Node);
-            {ok, Key} ->
-                emqx_conf_proto_v4:get_hocon_config(Node, atom_to_binary(Key))
+get_configs_v2(Name, QueryStr) ->
+    case emqx_cluster:lookup_member(Name) of
+        {ok, Node} ->
+            get_hocon_config_response(Node, maps:find(<<"key">>, QueryStr));
+        {error, _} ->
+            {500, 'INTERNAL_ERROR', <<"Node not found">>}
+    end.
+
+get_hocon_config_response(Node, Key) ->
+    Result =
+        case Key of
+            error -> emqx_conf_proto_v4:get_hocon_config(Node);
+            {ok, K} -> emqx_conf_proto_v4:get_hocon_config(Node, atom_to_binary(K))
         end,
-    {
-        200,
-        #{<<"content-type">> => <<"text/plain">>},
-        iolist_to_binary(hocon_pp:do(Conf, #{}))
-    }.
+    case Result of
+        {badrpc, _} ->
+            {500, 'INTERNAL_ERROR', <<"Node unavailable">>};
+        Conf ->
+            {200, #{<<"content-type">> => <<"text/plain">>},
+                iolist_to_binary(hocon_pp:do(Conf, #{}))}
+    end.
 
 conf_path_reset(Req) ->
     <<"/api/v5", ?PREFIX_RESET, Path/binary>> = cowboy_req:path(Req),

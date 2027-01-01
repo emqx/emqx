@@ -119,6 +119,8 @@ fields(file_node) ->
                 {503, error_msg('SERVICE_UNAVAILABLE', <<"Service unavailable">>)}
         end
     catch
+        throw:node_unavailable ->
+            {503, error_msg('SERVICE_UNAVAILABLE', <<"Service unavailable">>)};
         throw:{invalid, Param} ->
             {404,
                 error_msg(
@@ -146,10 +148,12 @@ mk_export_uri(Node, Filepath) ->
 %%
 
 parse_node(NodeBin) ->
-    case emqx_utils:safe_to_existing_atom(NodeBin) of
+    case emqx_cluster:lookup_member(NodeBin) of
         {ok, Node} ->
             Node;
-        {error, _} ->
+        {error, {not_member, _}} ->
+            throw(node_unavailable);
+        {error, invalid_node} ->
             throw({invalid, NodeBin})
     end.
 

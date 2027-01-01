@@ -66,12 +66,10 @@ metrics(get, #{query_string := Qs}) ->
 
 parse_node(no_value) ->
     no_value;
-parse_node(Node) ->
-    try
-        binary_to_existing_atom(Node)
-    catch
-        _:_ ->
-            invalid
+parse_node(Name) ->
+    case emqx_cluster:lookup_member(Name) of
+        {ok, Node} -> Node;
+        {error, _} -> invalid
     end.
 
 %% if no success (unlikely to happen though), log error level
