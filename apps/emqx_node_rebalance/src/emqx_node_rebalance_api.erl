@@ -333,24 +333,28 @@ format_status(Process, Stats) ->
 
 validate_nodes(Key, Params) when is_map_key(Key, Params) ->
     BinNodes = maps:get(Key, Params),
-    {ValidNodes, InvalidNodes} = lists:foldl(
-        fun(BinNode, {Nodes, UnknownNodes}) ->
-            case parse_node(BinNode) of
-                {ok, Node} -> {[Node | Nodes], UnknownNodes};
-                {error, _} -> {Nodes, [BinNode | UnknownNodes]}
+    Members = emqx:cluster_nodes(all),
+    {Valid, Unavailable, Invalid} = lists:foldl(
+        fun(BinNode, {Nodes, Missing, Bad}) ->
+            case emqx_cluster:lookup_member(BinNode, Members) of
+                {ok, Node} -> {[Node | Nodes], Missing, Bad};
+                {error, {not_member, Node}} -> {Nodes, [Node | Missing], Bad};
+                {error, invalid_node} -> {Nodes, Missing, [BinNode | Bad]}
             end
         end,
-        {[], []},
+        {[], [], []},
         BinNodes
     ),
-    case InvalidNodes of
-        [] ->
-            case emqx_node_rebalance_evacuation:available_nodes(ValidNodes) of
-                ValidNodes -> {ok, Params#{Key => ValidNodes}};
-                OtherNodes -> {error, {unavailable, ValidNodes -- OtherNodes}}
-            end;
-        _ ->
-            {error, {invalid, InvalidNodes}}
+    case {Invalid, Unavailable} of
+        {[_ | _], _} ->
+            {error, {invalid, Invalid}};
+        {[], [_ | _]} ->
+            {error, {unavailable, Unavailable}};
+        {[], []} ->
+            case emqx_node_rebalance_evacuation:available_nodes(Valid) of
+                Valid -> {ok, Params#{Key => Valid}};
+                OtherNodes -> {error, {unavailable, Valid -- OtherNodes}}
+            end
     end;
 validate_nodes(_Key, Params) ->
     {ok, Params}.
@@ -364,14 +368,6 @@ with_nodes_at_key(Key, Params, Fun) ->
             error_response(400, ?NOT_FOUND, binfmt("Nodes unavailable: ~p", [Nodes]));
         {error, {invalid, Nodes}} ->
             error_response(400, ?BAD_REQUEST, binfmt("Invalid nodes: ~p", [Nodes]))
-    end.
-
-parse_node(Bin) when is_binary(Bin) ->
-    try
-        {ok, binary_to_existing_atom(Bin)}
-    catch
-        error:badarg ->
-            {error, {unknown, Bin}}
     end.
 
 format_as_map_list(List) ->

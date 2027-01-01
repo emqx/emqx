@@ -213,7 +213,7 @@ delayed_messages(get, #{query_string := Qs}) ->
     {200, emqx_delayed:cluster_list(Qs)}.
 
 delayed_message(get, #{bindings := #{node := NodeBin, msgid := HexId}}) ->
-    MaybeNode = make_maybe(NodeBin, invalid_node, fun erlang:binary_to_existing_atom/1),
+    MaybeNode = maybe_node(NodeBin),
     MaybeId = make_maybe(HexId, id_schema_error, fun emqx_guid:from_hexstr/1),
     with_maybe(
         [MaybeNode, MaybeId],
@@ -235,7 +235,7 @@ delayed_message(get, #{bindings := #{node := NodeBin, msgid := HexId}}) ->
         end
     );
 delayed_message(delete, #{bindings := #{node := NodeBin, msgid := HexId}}) ->
-    MaybeNode = make_maybe(NodeBin, invalid_node, fun erlang:binary_to_existing_atom/1),
+    MaybeNode = maybe_node(NodeBin),
     MaybeId = make_maybe(HexId, id_schema_error, fun emqx_guid:from_hexstr/1),
     with_maybe(
         [MaybeNode, MaybeId],
@@ -338,6 +338,12 @@ generate_http_code_map(invalid_node, Node) ->
         message =>
             iolist_to_binary(io_lib:format("The node name ~s is invalid", [Node]))
     }.
+
+maybe_node(Name) ->
+    case emqx_cluster:lookup_member(Name) of
+        {ok, Node} -> Node;
+        {error, _} -> {left, Name, invalid_node}
+    end.
 
 make_maybe(X, Error, Fun) ->
     try Fun(X) of

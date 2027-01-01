@@ -228,7 +228,7 @@ do_subscriptions_query_mem(QString) ->
                 Options
             );
         Node0 ->
-            case emqx_utils:safe_to_existing_atom(Node0) of
+            case emqx_cluster:lookup_member(Node0) of
                 {ok, Node1} ->
                     emqx_mgmt_api:node_query(
                         Node1,
@@ -239,6 +239,8 @@ do_subscriptions_query_mem(QString) ->
                         fun ?MODULE:format/2,
                         Options
                     );
+                {error, {not_member, Node1}} ->
+                    {error, Node1, {badrpc, nodedown}};
                 {error, _} ->
                     {error, Node0, {badrpc, <<"invalid node">>}}
             end

@@ -109,7 +109,7 @@ clients(get, #{
                         fun ?MODULE:format_channel_info/2
                     );
                 Node0 ->
-                    case emqx_utils:safe_to_existing_atom(Node0) of
+                    case emqx_cluster:lookup_member(Node0) of
                         {ok, Node1} ->
                             QStringWithoutNode = maps:without([<<"node">>], QString),
                             emqx_mgmt_api:node_query(
@@ -120,6 +120,8 @@ clients(get, #{
                                 fun ?MODULE:qs2ms/2,
                                 fun ?MODULE:format_channel_info/2
                             );
+                        {error, {not_member, Node1}} ->
+                            {error, Node1, {badrpc, nodedown}};
                         {error, _} ->
                             {error, Node0, {badrpc, <<"invalid node">>}}
                     end

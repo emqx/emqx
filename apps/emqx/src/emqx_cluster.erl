@@ -5,6 +5,8 @@
 -module(emqx_cluster).
 
 -export([
+    lookup_member/1,
+    lookup_member/2,
     join/1,
     leave/0,
     force_leave/1,
@@ -28,6 +30,32 @@
 -else.
 -define(DEFAULT_MODE, ?CLUSTER_MODE_SINGLE).
 -endif.
+
+-type member_lookup() :: {ok, node()} | {error, invalid_node | {not_member, node()}}.
+
+-doc "Resolve a node name against all known cluster members, including stopped cores.".
+-spec lookup_member(binary() | node()) -> member_lookup().
+lookup_member(Name) ->
+    lookup_member(Name, all).
+
+-doc "Resolve a node name against a snapshot of the cluster members.".
+-spec lookup_member(binary() | node(), all | [node()]) -> member_lookup().
+lookup_member(Name, Members) ->
+    case emqx_utils:safe_to_existing_atom(Name) of
+        {ok, Node} ->
+            case is_member(Node, Members) of
+                true -> {ok, Node};
+                false -> {error, {not_member, Node}}
+            end;
+        {error, _} ->
+            {error, invalid_node}
+    end.
+
+is_member(Node, all) ->
+    %% On a replicant, Mria can query a core for the list of stopped members.
+    lists:member(Node, emqx:running_nodes()) orelse lists:member(Node, emqx:cluster_nodes(all));
+is_member(Node, Members) ->
+    lists:member(Node, Members).
 
 join(PeerNode) ->
     case not is_boot_complete() andalso mria_rlog:role() =:= core of
