@@ -253,7 +253,7 @@ defmodule EMQXUmbrella.MixProject do
        github: "emqx/emqtt", tag: "1.15.4", override: true, system_env: maybe_no_quic_env()}
 
   def common_dep(:typerefl),
-    do: {:typerefl, github: "ieQu1/typerefl", tag: "0.9.6", override: true}
+    do: {:typerefl, github: "ieQu1/typerefl", tag: "0.9.9", override: true}
 
   def common_dep(:erlang_qq),
     do: {:erlang_qq, github: "k32/erlang_qq", tag: "1.0.0", override: true}
