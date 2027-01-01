@@ -18,12 +18,20 @@
 -define(subscriptions, subscriptions).
 -define(subscription_states, subscription_states).
 -define(seqnos, seqnos).
+-define(qos2_rejected, qos2_rejected).
 -define(streams, streams).
 -define(ranks, ranks).
 -define(awaiting_rel, awaiting_rel).
 
 -define(sessds_pmaps, [
-    ?metadata, ?subscriptions, ?subscription_states, ?seqnos, ?streams, ?ranks, ?awaiting_rel
+    ?metadata,
+    ?subscriptions,
+    ?subscription_states,
+    ?seqnos,
+    ?qos2_rejected,
+    ?streams,
+    ?ranks,
+    ?awaiting_rel
 ]).
 
 -endif.
