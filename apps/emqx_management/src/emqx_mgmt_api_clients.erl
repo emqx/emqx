@@ -870,11 +870,13 @@ list_clients(QString) ->
                 Options = #{fast_total_counting => true},
                 list_clients_cluster_query(QString, Options);
             Node0 ->
-                case emqx_utils:safe_to_existing_atom(Node0) of
+                case emqx_cluster:lookup_member(Node0) of
                     {ok, Node1} ->
                         QStringWithoutNode = maps:remove(<<"node">>, QString),
                         Options = #{},
                         list_clients_node_query(Node1, QStringWithoutNode, Options);
+                    {error, {not_member, Node1}} ->
+                        {error, Node1, {badrpc, nodedown}};
                     {error, _} ->
                         {error, Node0, {badrpc, <<"invalid node">>}}
                 end
