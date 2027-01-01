@@ -22,21 +22,7 @@ start_link(Ref, Transport, #{mode := Mode, notify := TestPid}) when
 ->
     Pid = proc_lib:spawn_link(fun() ->
         {ok, Socket} = ranch:handshake(Ref),
-        ok = Transport:setopts(Socket, [{packet, http_bin}]),
-        case read_request(Transport, Socket, 0) of
-            {ok, Body} ->
-                TestPid ! {http_attempt, Body},
-                case Mode of
-                    close_after_request ->
-                        ok;
-                    raw ->
-                        [{raw_handler, Handler}] = ets:lookup(?MODULE, raw_handler),
-                        ok = Transport:send(Socket, Handler(Body))
-                end;
-            {error, _} ->
-                %% Health checks can open idle connections without sending a request.
-                ok
-        end,
+        serve_request(Transport, Socket, Mode, TestPid),
         Transport:close(Socket)
     end),
     {ok, Pid};
@@ -119,6 +105,29 @@ protocol_settings(_Path, _CowboyModule, #{mode := Mode, notify := TestPid}) when
 protocol_settings(Path, CowboyModule, _Opts) ->
     Dispatch = cowboy_router:compile([{'_', [{Path, ?MODULE, []}]}]),
     {CowboyModule, #{env => #{dispatch => Dispatch}}, supervisor}.
+
+serve_request(Transport, Socket, Mode, TestPid) ->
+    ok = Transport:setopts(Socket, [{packet, http_bin}]),
+    case read_request(Transport, Socket, 0) of
+        {ok, Body} ->
+            TestPid ! {http_attempt, Body},
+            respond(Mode, Body, Transport, Socket, TestPid);
+        {error, _} ->
+            %% Health checks can open idle connections without sending a request.
+            ok
+    end.
+
+respond(close_after_request, _Body, _Transport, _Socket, _TestPid) ->
+    ok;
+respond(raw, Body, Transport, Socket, TestPid) ->
+    [{raw_handler, Handler}] = ets:lookup(?MODULE, raw_handler),
+    case Handler(Body) of
+        {keep_alive, Response} ->
+            ok = Transport:send(Socket, Response),
+            serve_request(Transport, Socket, raw, TestPid);
+        Response ->
+            ok = Transport:send(Socket, Response)
+    end.
 
 read_request(Transport, Socket, Length) ->
     case Transport:recv(Socket, 0, 5_000) of
