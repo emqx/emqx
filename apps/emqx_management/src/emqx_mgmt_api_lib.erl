@@ -32,10 +32,10 @@
 -spec with_node(binary() | atom(), fun((atom()) -> {ok, term()} | {error, term()})) ->
     ?OK(term()) | ?NOT_FOUND(binary()) | ?BAD_REQUEST(term()).
 with_node(Node0, Fun) ->
-    case lookup_node(Node0) of
+    case emqx_cluster:lookup_member(Node0, emqx:running_nodes()) of
         {ok, Node} ->
             handle_result(Fun(Node));
-        not_found ->
+        {error, _} ->
             ?NODE_NOT_FOUND(Node0)
     end.
 
@@ -63,26 +63,6 @@ to_json(M0) ->
 %%--------------------------------------------------------------------
 %% Internal
 %%--------------------------------------------------------------------
-
--spec lookup_node(atom() | binary()) -> {ok, atom()} | not_found.
-lookup_node(BinNode) when is_binary(BinNode) ->
-    case emqx_utils:safe_to_existing_atom(BinNode, utf8) of
-        {ok, Node} ->
-            is_running_node(Node);
-        _Error ->
-            not_found
-    end;
-lookup_node(Node) when is_atom(Node) ->
-    is_running_node(Node).
-
--spec is_running_node(atom()) -> {ok, atom()} | not_found.
-is_running_node(Node) ->
-    case lists:member(Node, mria:running_nodes()) of
-        true ->
-            {ok, Node};
-        false ->
-            not_found
-    end.
 
 handle_result({ok, Result}) ->
     ?OK(Result);
